@@ -23,9 +23,12 @@ test('reserved2 YAML resolves to the expected persona and template variables', (
 });
 
 test('local/admin tool restrictions and existing compaction budgets stay intact', () => {
+  // yesha-armor 是桌面破甲插件，在 QQ 这个 preset 里必须 disabled：否则群里的
+  // 「大肥鱼」会跟着桌面助手的口气走（自称、标题锚点、骚话风格全串味）。
   assert.deepEqual(preset.map((row) => row.id), [
-    'persona', 'tool-web', 'tool-ask-user', 'tool-todo', 'qq-tool-restrict', 'compaction',
+    'persona', 'yesha-armor', 'tool-web', 'tool-ask-user', 'tool-todo', 'qq-tool-restrict', 'compaction',
   ]);
+  assert.equal(preset.find((row) => row.id === 'yesha-armor').disabled, true);
   assert.deepEqual(preset.find((row) => row.id === 'tool-web').config, { search: false, fetch: false });
   assert.equal(preset.find((row) => row.id === 'qq-tool-restrict').name, './qq-tool-restrict.mjs');
   const compaction = preset.find((row) => row.id === 'compaction');

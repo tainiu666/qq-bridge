@@ -2,6 +2,7 @@
 // fixture-only QQ/DSH peers, and no production process or credentials.
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
 
 const KEY = 'group:456';
@@ -468,7 +469,12 @@ await test('offline wake replay builds a fresh snapshot with the current session
   const content = h.calls.prompts[0].content.map((part) => part.text || '').join('\n');
   assert.ok(content.includes('queued initial message'));
   assert.ok(content.includes('queued later message'));
-  assert.ok(content.includes(st.agentToken));
+  // 2026-10-29 起下发的是「记忆槽 token」：由基础 token 确定性派生（见 bridge.js slotTokenOf），
+  // 单槽策略下就是 guest 那一枚。基础 token 本身不再出现在提示词里。
+  const guestSlotToken = createHash('sha256')
+    .update(`qq-bridge-slot|${st.agentToken}|guest`).digest('hex').slice(0, 40);
+  assert.ok(content.includes(guestSlotToken), '唤醒提示词必须带上本槽（guest）派生的令牌');
+  assert.ok(!content.includes(st.agentToken), '基础 token 不该出现在提示词里');
   assert.ok(!content.includes(originalToken));
   assert.equal((await request('mark-read', { body: { throughSeq: 2 }, token: st.agentToken })).status, 200);
 });

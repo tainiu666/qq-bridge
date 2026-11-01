@@ -1028,15 +1028,24 @@ server.tool(
     try {
       // 必须走长轮询通道：全局 fetch（undici）有 300s headersTimeout，而沉睡前观察
       // （本机 180s、默认 300s）和任何长等待都会超过它（见 agentApiLongPoll 的说明）。
-      const requestedTimeoutMs = Number(timeoutMs) || 30000;
+      // 没传 timeoutMs 就**不下发**这个字段：桥接侧的默认值（wait.defaultMs，30000）
+      // 才是唯一权威，这里再造一个默认值只会让两边的默认值各说各话。
+      const hasTimeout = timeoutMs !== undefined && timeoutMs !== null && Number.isFinite(Number(timeoutMs));
+      const requestedTimeoutMs = hasTimeout ? Number(timeoutMs) : 30000;
       // 夹住下发的预算：桥接在「等到新消息」后还会再跑一个静默窗口（上界 +125000ms），
       // 而宿主对单次工具调用只有 725000ms（toolCallTimeoutMs）；两者相加越界时失败面是整次调用被掐，
       // 连「等待超时」都读不到。所以先夹预算，再给看门狗留余量。
       const effectiveTimeoutMs = Math.max(0, Math.min(Math.round(requestedTimeoutMs), MAX_WAIT_TIMEOUT_MS));
-      const clamped = effectiveTimeoutMs !== Math.round(requestedTimeoutMs);
+      const clamped = hasTimeout && effectiveTimeoutMs !== Math.round(requestedTimeoutMs);
       const data = await agentApiLongPoll('/api/socialV2/wait', {
         method: 'POST',
-        body: JSON.stringify({ key, purpose, timeoutMs: effectiveTimeoutMs, minNewMessages, quietMs }),
+        body: JSON.stringify({
+          key,
+          purpose,
+          ...(hasTimeout ? { timeoutMs: effectiveTimeoutMs } : {}),
+          minNewMessages,
+          quietMs
+        }),
         headers: { 'x-agent-token': token },
         timeoutMs: Math.min(
           HOST_TOOL_CAP_MS - WAIT_HOST_MARGIN_MS,

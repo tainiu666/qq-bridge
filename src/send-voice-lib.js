@@ -25,6 +25,7 @@ export {
   LOUDNESS_TARGETS,
   resolveAudioProcessing,
   resolveFfmpeg,
+  resolveYtDlp,
   processAudioVolume,
   cleanupTemp
 } from './voice-core.js';

@@ -9,6 +9,8 @@ import {
 const CFG = normalizeAttitude({ threshold: 3, strongThreshold: 6, decayDays: 7 });
 const CONV = 'group:780075412';
 const T0 = Date.UTC(2026, 9, 26, 12, 0, 0);
+// 2026-10-30 起记仇先过「是不是冲她来的」这道闸（detectTargeting）：
+// 不是冲她说的脏话一律不算她的账，所以这些 fixture 都要显式 addressedToSelf: true。
 
 function fresh() {
   return emptyAttitudeStore();
@@ -32,7 +34,7 @@ test('软化词能抵消：不是骂人就不记账', () => {
 
 test('管理员永远豁免，不进名单', () => {
   const store = fresh();
-  const out = recordDisrespect(store, { convKey: CONV, userId: '2861213709', name: '爸爸', text: '傻逼', isOwner: true, cfg: CFG, nowMs: T0 });
+  const out = recordDisrespect(store, { convKey: CONV, userId: '2861213709', name: '爸爸', text: '傻逼', isOwner: true, cfg: CFG, addressedToSelf: true, nowMs: T0 });
   assert.equal(out.changed, false);
   assert.equal(out.reason, 'owner-exempt');
   assert.equal(Object.keys(store.users).length, 0);
@@ -40,11 +42,11 @@ test('管理员永远豁免，不进名单', () => {
 
 test('骂够次数就进档：介意 → 冷脸 → 记恨', () => {
   const store = fresh();
-  let r = recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '你好笨', cfg: CFG, nowMs: T0 });
+  let r = recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '你好笨', cfg: CFG, addressedToSelf: true, nowMs: T0 });
   assert.equal(r.tierAfter, 1);
-  r = recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼', cfg: CFG, nowMs: T0 + 1000 });
+  r = recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼', cfg: CFG, addressedToSelf: true, nowMs: T0 + 1000 });
   assert.equal(r.tierAfter, 2);
-  r = recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '废物闭嘴', cfg: CFG, nowMs: T0 + 2000 });
+  r = recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '废物闭嘴', cfg: CFG, addressedToSelf: true, nowMs: T0 + 2000 });
   assert.equal(r.tierAfter, 3);
   assert.equal(r.entry.strikes.length, 3);
 });
@@ -58,8 +60,8 @@ test('记仇有保质期：按天半衰', () => {
 
 test('名单只认本会话，别群的记仇不会串场', () => {
   const store = fresh();
-  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼', cfg: CFG, nowMs: T0 });
-  recordDisrespect(store, { convKey: 'private:2861213709', userId: '222', name: '别人', text: '傻逼', cfg: CFG, nowMs: T0 });
+  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼', cfg: CFG, addressedToSelf: true, nowMs: T0 });
+  recordDisrespect(store, { convKey: 'private:2861213709', userId: '222', name: '别人', text: '傻逼', cfg: CFG, addressedToSelf: true, nowMs: T0 });
   const list = listAttitude(store, CONV, { cfg: CFG, nowMs: T0 });
   assert.equal(list.length, 1);
   assert.equal(list[0].name, '张三');
@@ -68,9 +70,9 @@ test('名单只认本会话，别群的记仇不会串场', () => {
 test('提示词段落带上名字、档位和硬规矩；空名单返回空串', () => {
   const store = fresh();
   assert.equal(renderAttitudePrompt([], {}), '');
-  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼闭嘴', cfg: CFG, nowMs: T0 });
-  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '废物', cfg: CFG, nowMs: T0 + 1000 });
-  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '垃圾', cfg: CFG, nowMs: T0 + 2000 });
+  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼闭嘴', cfg: CFG, addressedToSelf: true, nowMs: T0 });
+  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '废物', cfg: CFG, addressedToSelf: true, nowMs: T0 + 1000 });
+  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '垃圾', cfg: CFG, addressedToSelf: true, nowMs: T0 + 2000 });
   const text = renderAttitudePrompt(listAttitude(store, CONV, { cfg: CFG, nowMs: T0 + 3000 }), { ownerLabel: '管理员' });
   assert.ok(text.includes('张三'));
   assert.ok(text.includes('记恨') || text.includes('冷脸'));
@@ -82,7 +84,7 @@ test('提示词段落带上名字、档位和硬规矩；空名单返回空串',
 test('管理员可以按名字/QQ 号/全清赦免', () => {
   const store = fresh();
   for (const [id, name] of [['111', '张三'], ['222', '李四']]) {
-    recordDisrespect(store, { convKey: CONV, userId: id, name, text: '傻逼', cfg: CFG, nowMs: T0 });
+    recordDisrespect(store, { convKey: CONV, userId: id, name, text: '傻逼', cfg: CFG, addressedToSelf: true, nowMs: T0 });
   }
   assert.equal(clearAttitude(store, CONV, '张三'), 1);
   assert.equal(listAttitude(store, CONV, { cfg: CFG, nowMs: T0 }).length, 1);
@@ -94,7 +96,7 @@ test('人数上限：单个会话不会无限膨胀', () => {
   const store = fresh();
   const cfg = normalizeAttitude({ ...CFG, maxUsersPerSession: 3 });
   for (let i = 0; i < 6; i += 1) {
-    recordDisrespect(store, { convKey: CONV, userId: String(100 + i), name: 'u' + i, text: '傻逼', cfg, nowMs: T0 + i });
+    recordDisrespect(store, { convKey: CONV, userId: String(100 + i), name: 'u' + i, text: '傻逼', cfg, addressedToSelf: true, nowMs: T0 + i });
   }
   const list = listAttitude(store, CONV, { cfg, nowMs: T0 + 10 });
   assert.ok(list.length <= 3, '应被裁到 3 人，实际 ' + list.length);
@@ -120,9 +122,9 @@ test('哄人判定：抱抱/别气了算，单个「抱」不算', () => {
 
 test('管理员一抱：分数顺下去一大半（记恨→介意）', () => {
   const store = fresh();
-  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼', cfg: CFG, nowMs: T0 });
-  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '废物', cfg: CFG, nowMs: T0 });
-  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '垃圾', cfg: CFG, nowMs: T0 });
+  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼', cfg: CFG, addressedToSelf: true, nowMs: T0 });
+  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '废物', cfg: CFG, addressedToSelf: true, nowMs: T0 });
+  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '垃圾', cfg: CFG, addressedToSelf: true, nowMs: T0 });
   const before = listAttitude(store, CONV, { cfg: CFG, nowMs: T0 })[0].score;
   const res = sootheAttitude(store, CONV, { cfg: CFG, nowMs: T0 });
   assert.ok(res.changed);
@@ -134,8 +136,8 @@ test('管理员一抱：分数顺下去一大半（记恨→介意）', () => {
 
 test('哄到 1 分以下就真的翻篇（从名单里消失）', () => {
   const store = fresh();
-  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '笨', cfg: CFG, nowMs: T0 });
-  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '丑', cfg: CFG, nowMs: T0 });
+  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '笨', cfg: CFG, addressedToSelf: true, nowMs: T0 });
+  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '丑', cfg: CFG, addressedToSelf: true, nowMs: T0 });
   sootheAttitude(store, CONV, { cfg: CFG, nowMs: T0 });
   assert.equal(listAttitude(store, CONV, { cfg: CFG, nowMs: T0 }).length, 0, '气全消了就不该再挂着');
 });
@@ -143,7 +145,7 @@ test('哄到 1 分以下就真的翻篇（从名单里消失）', () => {
 test('点名原谅：只清那一个人，别人照样记着', () => {
   const store = fresh();
   for (const [id, name] of [['111', '张三'], ['222', '李四']]) {
-    recordDisrespect(store, { convKey: CONV, userId: id, name, text: '傻逼', cfg: CFG, nowMs: T0 });
+    recordDisrespect(store, { convKey: CONV, userId: id, name, text: '傻逼', cfg: CFG, addressedToSelf: true, nowMs: T0 });
   }
   const res = sootheAttitude(store, CONV, { cfg: CFG, nowMs: T0, who: '张三' });
   assert.equal(res.affected.length, 1);
@@ -153,7 +155,7 @@ test('点名原谅：只清那一个人，别人照样记着', () => {
 
 test('管理员清单文本能读', () => {
   const store = fresh();
-  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼', cfg: CFG, nowMs: T0 });
+  recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼', cfg: CFG, addressedToSelf: true, nowMs: T0 });
   const text = describeAttitude(listAttitude(store, CONV, { cfg: CFG, nowMs: T0 }));
   assert.ok(text.includes('张三'));
   assert.ok(text.includes('111'));

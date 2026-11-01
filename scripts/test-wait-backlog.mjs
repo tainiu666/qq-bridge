@@ -132,20 +132,22 @@ await test('reply 用途也把未进水位的消息带上（只是不算沉睡�
 
 // ── 4. 上限与 partial：一次别倒太多，但不能跳着给 ──────────────────────────
 await test('积压超过上限时从最老开始给，并标记 partial', async () => {
-  // 说明：unread 缓冲默认只留 30 条，被挤掉的老消息会被水位「跳过」（既有设计：
-  // 挤掉的等于不会再展示）。所以要让补发真的触到上限，得先把缓冲开大。
+  // 说明：普通等待的补发来源是 st.recentMessages（按 context.recentLimit 截，默认 100），
+  // 上限是 waitCap = min(100, max(12, unreadLimit))（2026-10-25 从 50 提到 100）。
+  // 所以要真踩到截断分支：recentLimit 与 unreadLimit 都开到 300，积压造 150 条。
   await withBridge(async ({ h, st, request, append, sleep }) => {
-    h.cfg.socialV2.context.unreadLimit = 60;
+    h.cfg.socialV2.context.unreadLimit = 300;
+    h.cfg.socialV2.context.recentLimit = 300;
     append('已读的一条');
     await request('unread'); // 水位 1
-    for (let i = 0; i < 60; i += 1) append(`积压-${i}`); // seq 2..61
+    for (let i = 0; i < 150; i += 1) append(`积压-${i}`); // seq 2..151
     const waiting = request('wait', { body: { purpose: 'messages', timeoutMs: 800, quietMs: 0, minNewMessages: 1 } });
     await sleep(60);
-    append('触发的最后一条'); // seq 62
+    append('触发的最后一条'); // seq 152
     const result = await waiting;
     const seqList = seqs(result.data.newMessages);
     assert.equal(result.data.partial, true, '被截断必须显式标记');
-    assert.equal(seqList.length, 50, '一次最多给 waitCap 条（min(50, max(12, unreadLimit))）');
+    assert.equal(seqList.length, 100, '一次最多给 waitCap 条（min(100, max(12, unreadLimit))）');
     assert.ok(seqList[0] < 10, `必须从最老的那端开始给，实际起点 ${seqList[0]}`);
     for (let i = 1; i < seqList.length; i += 1) {
       assert.equal(seqList[i], seqList[i - 1] + 1, '必须是连续一段（水位是连续游标，跳着给就卡住）');
