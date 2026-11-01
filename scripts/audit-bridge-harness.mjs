@@ -210,6 +210,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     prefetchForward, forwardHintsForWake, forwardHints, deliverPromptNow,
     syncStickerLibrary, listStickersForV2, getStickerImageData, resolveStickerEntry,
     refreshMode, modeAllowed, trackTurnEvent, replayPendingWakeReasonsV2,
+    scheduleCatchupWakeV2, turnStartUnreadSeq,
     collectors, reverse, setupSleepTimerV2,
     handleSessionSnapshot, replayDeferredDeliveries, deliveryCursors, sessionPolicy,
     getInitialPrompt, setInitialPrompt, loadInitialPrompts, formatInitialPromptV2,

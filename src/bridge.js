@@ -3409,6 +3409,11 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
   // 期间她在 QQ 上一句话都发不出去 —— 那比漏发严重得多。
   const v2HandTypedSessions = new Map(); // sessionId -> timestamp：正在跑、尚未 turn/end 的手打轮
   const V2_HAND_TYPED_LEASE_MS = 10 * 60 * 1000; // turn/end 真丢了也不会永久封死
+  // key -> 本回合开始时收到的最后一条消息 seq。回合结束时拿它做差集，判断
+  // 「这一轮跑的过程中群里又说了什么、而模型完全不知道」。画图/看视频这类长任务
+  // 动辄 40~120 秒，期间的消息以前既不会进 pendingWakeReasons（那只收满足唤醒
+  // 条件的那几条），又会被收尾的 mark_read 一起标读，于是「干完活回来就瞎了」。
+  const turnStartUnreadSeq = new Map();
   function v2PruneHandTyped() {
     const now = Date.now();
     for (const [k, at] of v2HandTypedSessions) {
@@ -6405,7 +6410,21 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             }, 400);
             return;
           }
+          // legacy 语义（不带 throughSeq）会清空全部未读。如果这一轮跑的过程中
+          // 新到、而模型根本没在 prompt 里见过的消息也被一起清掉，她就永久漏看了
+          // （画图 40~120 秒期间群里说的话就是这样丢的）。清之前先把这部分记成
+          // 「待补看」，回合结束时 scheduleCatchupWakeV2 会接着排一次补看唤醒。
+          const turnStartSeq = turnStartUnreadSeq.get(key);
+          const clearingAll = throughSeq === null;
+          const missedBeforeClear = clearingAll && Number.isSafeInteger(turnStartSeq)
+            ? (Array.isArray(st.unread) ? st.unread : []).filter((m) => m && Number.isSafeInteger(m.seq) && m.seq > turnStartSeq)
+            : [];
           const markedCount = acknowledgeMessagesV2(st, throughSeq);
+          if (missedBeforeClear.length) {
+            const prev = st.pendingCatchup && Array.isArray(st.pendingCatchup.seqs) ? st.pendingCatchup.seqs : [];
+            st.pendingCatchup = { seqs: [...new Set([...prev, ...missedBeforeClear.map((m) => m.seq)])].slice(-50), at: Date.now() };
+            log(`[reserved2] ${key} mark_read 清空未读时保住了 ${missedBeforeClear.length} 条本回合没展示过的消息，稍后补看`);
+          }
           st.lastActionAt = Date.now();
           st.wakeConfig.noActionCount = 0;
           // 防止“有限潜水被 timeout 唤醒后 sleepUntil 被清空、又 mark_read 收尾”导致无定时器无触发条件的静默态。
@@ -14916,6 +14935,13 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     if (reasonBase === 'poke') {
       return `${base}【唤醒】${key}\n原因：有人拍了一拍（可能拍了你，也可能拍了别人）。\n先看未读/最近消息里的 [拍一拍] 事件：如果是拍你，可以自然回应一句，也可以用 qq_send_poke 回一个拍一拍；如果是拍别人，觉得有趣也可以接梗。除了回应，偶尔也可以主动戳一下正在聊的人/熟人，像真人手贱/提醒/逗一下，但别频繁。不想接就安静收尾（qq_mark_read 或 qq_set_wake_config）。`;
     }
+    if (reasonBase === 'catchup') {
+      // 补看唤醒：她上一轮在忙（画图/看视频/查资料动辄 40~120 秒），期间的消息
+      // 既没进那一轮的 prompt，也可能被收尾的 mark_read 一并标读。这一轮只做一件事：
+      // 把那几条补看回来，别让她接着旧话题自说自话。
+      const NL = String.fromCharCode(10);
+      return `${base}【补看消息】${key}${NL}原因：你上一轮在忙（画图、看视频、查资料这类活），这期间又有人说话了，而那一轮里你没机会看到。${NL}先调 qq_get_unread_messages 看这几条；如果那里是空的（消息在你上一轮收尾时被标读了），就调 qq_get_recent_messages 看最近 10 条，正文都在里面。${NL}看完再判断要不要接：话题还在继续就自然接一句，已经聊过去了就别硬追；不用道歉、不用解释自己刚才在忙什么。处理完照常用 qq_mark_read 或 qq_set_wake_config 收尾。`;
+    }
     if (reasonBase === 'voicelab') {
       // 语音练习轮：不是闲聊，让她真的把音频能力跑一遍并沉淀笔记，
       // 否则「会用语音」永远停留在工具描述层面，她实战里想不起来。
@@ -15499,6 +15525,54 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     log(`[reserved2] ${key} 繁忙期间唤醒 ${item.reason}@seq${item.seq} 已被当前回合处理，跳过补发`);
     if (st.pendingWakeReasons.length) return replayPendingWakeReasonsV2(key);
     return { reason: item.reason, action: 'skipped' };
+  }
+
+  /**
+   * 回合结束后补看「这一轮跑的过程中新到、模型完全没机会看到」的消息。
+   *
+   * 现象（爸爸 2026-11-01 报告）：她画一张图要 40~120 秒，回来就「看不到下面的信息」，
+   * 要么接着旧话题往下说，要么干脆没反应。
+   *
+   * 根因有两层，缺一不可：
+   *   ① 繁忙期间只有**满足唤醒条件**的那几条会进 pendingWakeReasons
+   *      （replayPendingWakeReasonsV2 只处理这一批），普通发言只是躺在 unread 里；
+   *   ② 模型收尾时按规范要调 qq_mark_read，一标读那些消息就再也浮不上来了。
+   * 于是她要等到下一次唤醒（可能是几十分钟后的 timeout）才「看见」，而那时话题早散了。
+   *
+   * 修法：按「本回合开始时的 lastUnreadSeq」做差集，只要多出未展示的消息就排一次
+   * 短延迟的补看唤醒（reason='catchup'）。它不是新的唤醒源——补看回合本身也会重记
+   * 水位，没有新消息就排不出来，不会自激。
+   */
+  function scheduleCatchupWakeV2(key) {
+    const startSeq = turnStartUnreadSeq.get(key);
+    turnStartUnreadSeq.delete(key);
+    if (cfg.socialV2?.enabled === false || socialV2.paused) return null;
+    if (currentMode !== 'reserved2') return null;
+    if (!isSessionAllowedInCurrentMode(key)) return null;
+    const st = getSocialV2State(key);
+    const seqs = new Set();
+    if (Number.isSafeInteger(startSeq)) {
+      const buffered = Array.isArray(st.unread) ? st.unread : [];
+      // 已经在 prompt 里展示过的（modelSeenSeqs 有回执）不算「没看到」。
+      const seen = st.modelSeenSeqs instanceof Set ? st.modelSeenSeqs : new Set(st.modelSeenSeqs || []);
+      for (const m of buffered) {
+        if (!m || !Number.isSafeInteger(m.seq) || m.seq <= startSeq) continue;
+        if (seen.has(m.seq)) continue;
+        seqs.add(m.seq);
+      }
+    }
+    // mark_read 的 legacy 清空分支保下来的那批：unread 里已经没了，
+    // 但 recentMessages 还留着正文，补看回合的 prompt 照样带得出来。
+    if (st.pendingCatchup && Array.isArray(st.pendingCatchup.seqs)) {
+      for (const s of st.pendingCatchup.seqs) if (Number.isSafeInteger(s) && s > 0) seqs.add(s);
+    }
+    if (!seqs.size) return null;
+    delete st.pendingCatchup;
+    saveSocialV2State();
+    const lastSeq = Math.max(...seqs);
+    log(`[reserved2] ${key} 本回合期间新到 ${seqs.size} 条未展示消息（到 seq${lastSeq}），排一次补看唤醒`);
+    scheduleWakeV2(key, 'catchup', { seq: lastSeq });
+    return { count: seqs.size, seq: lastSeq };
   }
 
   function setupSleepTimerV2(key) {
@@ -16505,6 +16579,10 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
               pendingSendToolCalls.delete(frame.sessionId);
               v2TurnStartAt.set(frame.sessionId, Date.now());
               turnLeaseNoted.delete(frame.sessionId);
+              // 记下"这一轮开始时已经收到的最新 seq"：回合结束时用它算差集，
+              // 把这一轮跑的过程中新到、而模型完全没机会看到的消息补给她。
+              const turnSt = getSocialV2State(key);
+              turnStartUnreadSeq.set(key, Number.isSafeInteger(turnSt.lastUnreadSeq) ? turnSt.lastUnreadSeq : 0);
               // 不是唤醒回合、且距桥接上次投递很久才开始的 turn = 主人在 DSH 会话里手打 => 本轮不发群。
               v2NoteTurnStart(key, pendingWakeKeys.has(key), frame.sessionId);
             }
@@ -16661,6 +16739,9 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
               // 繁忙期间被暂存的唤醒原因：当前 turn 结束后补一次（定时器类与消息类语义不同，
               // 详见 replayPendingWakeReasonsV2 的注释）。
               replayPendingWakeReasonsV2(key);
+              // 这一轮跑的过程中群里又说了话、而模型完全没机会看到：紧接着补一次补看唤醒
+              // （见 scheduleCatchupWakeV2：画图/看视频这类长任务期间的消息以前会永久漏掉）。
+              scheduleCatchupWakeV2(key);
               if (ended.reason.kind === 'completed' && ended.text.trim()) {
                 const plain = mdToPlain(ended.text);
                 // 纯 Markdown/空白输出按“无文本”处理，避免后续 planSocialTimeline 拿空串崩溃。
