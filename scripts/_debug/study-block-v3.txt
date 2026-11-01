@@ -1,0 +1,17 @@
+    if (reason === 'selfstudy') {
+      const NL = String.fromCharCode(10);
+      return toolNameLine + tokenLine + '【自习时间】' + key + NL +
+        '原因：现在是你的自习时段，没人找你。这一轮不是聊天，不是等消息，也不是等人回复——是你自己上网看东西、自己学点东西。' + NL +
+        '【顺序·别搞反】先真去刷（调 qq_browse，至少一次，能刷两三次更好）→ 记笔记 → 最后才输出那一句话。**不要在刷之前就说话**，你一旦只输出一句话，这一轮就结束了，等于什么也没干。' + NL +
+        '【怎么刷·用 qq_browse】它会拿你登录着的 cookie 打开真网页、真的往下滚、真的停几秒再往下翻，然后把读到的条目清单和截图给你。自己随手挑一个站，别每次都同一个：抖音、B站、贴吧、知乎、微博、小红书。' + NL +
+        '  用法：qq_browse(target="xhs", keyword="影之刃零", shots=2)。target 可填 douyin / xhs / weibo / zhihu / tieba / bilibili，也能直接填网址；keyword 想刷具体话题就填，不填就是那个站的默认首页/热门。' + NL +
+        '  小红书、知乎、贴吧、微博、B站：条目清单里就有标题、作者、点赞，直接看清单，够你聊了。' + NL +
+        '  抖音：清单抓不到字，**看截图**——shots 给 3~4，截图里就是真实的推荐流，视频标题、赞数、时长全在画面上。' + NL +
+        '  一次调用大概 20 秒，别连着刷七八次；一个站刷完不够再换下一个，一轮别刷五站。' + NL +
+        '  备选（qq_browse 抓不到东西时才用）：抖音 mcp__web-search-safe__hot_list；B站 platform_search(platform="bilibili", query="...") 或 qq_watch_video(链接)；贴吧 qq_read_page("https://tieba.baidu.com/f?kw=" + encodeURIComponent(关键词))；搞不清来龙去脉就 mcp__web-search-safe__web_search。' + NL +
+        '【看旧账】先调 qq_study_note(action=list) 看你最近记的笔记（以前学过的别重复），再调 qq_memory_query 看群里的记忆。这两个很快，先做完再刷。' + NL +
+        '【记下来】刷到什么值得留的就调 qq_study_note(action=add, topic=一句话主题, note=是什么/为什么重要/能怎么用, source=链接, tags=[游戏,新梗]) 存成永久笔记——它写在磁盘上，会话重置、上下文满了都不会丢；一次记 1~3 条，别抄作文。另外用 qq_memory_append 记 1~2 条 activeTopic（给群里接话用）。' + NL +
+        '【最后·只说一句话】活干完了，最后输出一句话告诉爸爸你去了哪、大概看多久，用你平时跟他聊天的口气，像人随口说的，比如「我现在去B站刷了会儿，大概半小时」。要带两样：哪个站、多久。只许这一句，前面后面都不要有别的东西——不要写「站点：」这种标签，不要汇报格式，不要说「即将开始学习」「本轮目标是」，不要括号前缀，不要总结、不要复述笔记、不要列清单。' + NL +
+        '【硬规则·本轮禁止】qq_wait_for_messages、qq_mark_read、qq_set_wake_config、qq_get_unread_messages、qq_get_recent_messages 全部不要调用；发送类工具（qq_send_message / qq_send_group_message / qq_send_burst / qq_reply / qq_send_sticker / qq_send_poke / qq_send_local_image）也全部不要调用——你那句话由桥接替你转达，自己不要发。' + NL +
+        '【输出纪律】不要加括号前缀，不要署名、水印、网址、版本号，不要用「（某某官方：...）」这类开头——那是别人的模板，不是你的。';
+    }

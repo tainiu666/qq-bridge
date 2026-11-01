@@ -1,0 +1,15 @@
+const DOM_CARDS_EXPR = `(function(){
+  var sel = 'a[href*="/video/"],a[href*="/note/"],a[href*="/explore/"],a[href*="/item/"]';
+  var out = [];
+  var as = document.querySelectorAll(sel);
+  for (var i = 0; i < as.length && out.length < 90; i += 1) {
+    var a = as[i];
+    var parts = (a.innerText || '').split(String.fromCharCode(10));
+    var keep = [];
+    for (var j = 0; j < parts.length; j += 1) { var x = parts[j].trim(); if (x.length > 1) keep.push(x); }
+    var t = keep.join(' | ').slice(0, 200);
+    if (t.length < 6) continue;
+    out.push({ href: a.getAttribute('href') || '', text: t });
+  }
+  return out;
+})()`;

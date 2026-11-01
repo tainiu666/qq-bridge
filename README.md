@@ -92,6 +92,7 @@ QQ 消息 ──► SnowLuma（OneBot v11 WS）──► 本桥接进程 ──�
   - 支持 DSH 斜杠命令（如 `/model`）与 `/reset`（重置会话上下文）
   - 群聊引用/回复会解析成「被引用人 + 原文」注入 DSH（如 `[引用 Derp：El Psy Kongroo是啥]机关的走狗`），让 AI 判断这句话是对谁说的，不会把群友之间引用第三方的对话误当成指向自己；引用机器人自己时会被视为必回
   - **图片/表情（含动图 GIF）**：表情包优先走 QQ 的 CDN 直链，`get_image` 失败时用 `emoji_id` 推出 CDN 地址兜底；媒体元数据保留 `emoji_id`/`summary`/`sub_type` 等字段。下载走同一套 SSRF 防护传输，并修掉了「DNS 先返回 IPv6、本机没有 IPv6 出口 → 每次白等 20 秒」的根因（改为 **IPv4 优先 + 逐地址故障切换**），动图表情不再时好时坏。单条消息上限默认 8MB / 64MP / 5 张（`socialV2.media`）
+  - **视频（QQ 短视频 / 表情小视频）**：桥接把视频字节抓下来交给 ffmpeg 抽帧拼成一张网格图（默认 9 帧 3×3，行优先 左上→右下），再由视觉模型「看」——`qq_get_message_images` 对视频返回的就是这张拼图，说明里会写时长、抽了几帧、只抽了前多少秒。识别**按内容而不是按段类型**：QQ 网关会把短视频发成 `image` 段（`file=xxx.mp4`、`url` 带 `orgfmt=t264/h265`），只认 `video` 段就会把它们当图片送进 `acceptImageBuffer` 然后永远「获取失败」。上限 `socialV2.media.videoMaxBytes`（默认 12MB，本机配置 30MB）、`videoMaxSeconds`（默认 90s，本机 120s）、`videoFrames`/`videoCols`/`videoRows`/`videoTileWidth`；`videoEnabled=false` 可整条关掉。需要 `socialV2.voice.ffmpegPath` 或 `FFMPEG_PATH` 指向 ffmpeg
   - MCP 发送工具支持可选 `replyToMessageId`，并新增专用 `qq_reply` 工具：AI 可以先用 `qq_get_group_history` 拿到真实消息 id，再引用/回复某条消息（是否允许 AI 主动使用由人格/策略决定；桥接会检测发送类工具调用并自动跳过该回合的重复自动转发）
   - 一代仿真模式（`reserved`）下，AI 可以只输出 `[SILENT]` 表示“潜水/不接话”，桥接会静默不发送
   - 一代仿真模式（`reserved`）按空格分句：AI 用空格表示拆成多条消息；中英文/数字之间的空格也会被当成分条信号，不想分条就不要加空格（`reserved2` 不适用，分条请用 `qq_send_message` 数组）

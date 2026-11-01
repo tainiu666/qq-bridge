@@ -11,7 +11,7 @@
 //   R7  预设名必须先校验再拼路径（DSH 未连接时 resolvePresetName 会原样放行）
 //   R8  wake-config 的 triggers 只允许已知字段（防状态文件/提示词被垃圾键撑大）
 //   R9  memory-update 不得凭空建条目、不得写穿原型链
-//   R10 wait 的租约按归一化 key 记账（group:0456 与 group:456 是同一个会话）
+//   R10 wait 的租约按归一化 key 记账（group:0456 与 group:456 是同一个会话；第二个并发等待改为「并入」而非 429）
 //   R11 mdToPlain：`*` 列表/乘法不被当成斜体；超长畸形输入不再 O(n²)
 //   R12 黑话提取的候选扫描次数有上限（大量 `[` 不得卡住事件循环）
 //   R13 表情备注截断不切开代理对
@@ -302,14 +302,22 @@ await test('R10 group:0456 与 group:456 共用同一份 wait 租约', async () 
       const second = await call(port, '/api/socialV2/wait', {
         method: 'POST', token, body: { key: 'group:456', purpose: 'messages', timeoutMs: 300 }
       });
-      assert.equal(second.status, 429, '同一会话的第二个并发等待必须被租约挡住');
+      assert.equal(second.status, 200, second.body);
+      // 2026-10-28 行为变更：同一会话的第二个并发等待**不再 429**，而是并入第一个。
+      // 旧断言（必须 429）实测害处很大：模型拿到 429 会立刻重试 → 又 429，
+      // 2026-10-27T04:43–04:45 两分钟里空转 9 次。现在并入方直接拿同一份结果。
+      assert.equal(second.json?.joined, true, '同一会话的第二个并发等待必须被并入（joined:true）');
+      assert.equal(second.json?.ok, true, second.body);
       const first = await firstPending;
       assert.equal(first.status, 200, first.body);
-      // 第一个结束后租约释放，可再次等待
+      assert.equal(second.json?.readThroughSeq, first.json?.readThroughSeq, '并入方必须拿到与发起方相同的水位');
+      assert.equal(second.json?.waitedMs, first.json?.waitedMs, '并入方必须拿到同一份等待结果（同一用时）');
+      // 第一个结束后租约释放，可再次等待（而且必须是独立的一次，不能挂到旧结果上）
       const third = await call(port, '/api/socialV2/wait', {
         method: 'POST', token, body: { key: 'group:456', purpose: 'messages', timeoutMs: 300 }
       });
       assert.equal(third.status, 200, '前一个等待结束后必须能重新占用租约');
+      assert.notEqual(third.json?.joined, true, '租约已释放，新等待不应再被并入旧结果');
     });
   } finally { await h.close(); }
 });

@@ -2240,8 +2240,13 @@ button:active:not(:disabled) {
 <details class="settings-group"><summary>轻量记忆（activeTopics / pendingThoughts / memberImpressions）</summary><div class="settings-content">
       <div class="row">
         <input type="text" id="v2MemoryKey" placeholder="group:123456789" style="flex:1">
+        <select id="v2MemoryScope" title="管理员槽与群友槽是两份独立记忆，互不串味">
+          <option value="guest" selected>群友记忆（guest 槽）</option>
+          <option value="owner">管理员记忆（owner 槽）</option>
+          <option value="all">两槽都看（只读）</option>
+        </select>
         <button id="v2MemoryLoad" class="small">加载记忆</button>
-        <button id="v2MemoryClearAll" class="small danger">清空全部</button>
+        <button id="v2MemoryClearAll" class="small danger">清空当前槽</button>
         <span class="meta" id="v2MemoryMsg"></span>
       </div>
       <div id="v2MemoryOutput" class="tool-log-table">（空）</div>
@@ -2995,12 +3000,18 @@ async function refreshSessions() {
     const box = document.getElementById('sessionList');
     document.getElementById('metricSessions').textContent = s.sessions.length;
     if (!s.sessions.length) { box.innerHTML = '<div class="empty-state"><strong>还没有会话</strong><p>白名单中的群或好友发来消息后，会话会显示在这里。</p></div>'; return; }
-    let html = '<table><tr><th>QQ 会话</th><th>DSH 会话 ID</th><th>类型</th><th></th></tr>';
+    let html = '<table><tr><th>QQ 会话</th><th>槽</th><th>当前人格</th><th>DSH 会话 ID</th><th></th></tr>';
     for (const x of s.sessions) {
       const isP = x.key.startsWith('private:');
-      const type = isP ? '<span class="pill b">私聊</span>' : '<span class="pill g">群</span>';
       const ownerTag = x.owner ? ' <span class="pill r">管理员</span>' : '';
-      html += `<tr><td>${esc(x.key)}${ownerTag}</td><td><code>${esc(x.sessionId)}</code></td><td>${type}</td><td><button class="small" data-reset-key="${esc(x.key)}">清除上下文</button></td></tr>`;
+      const slotPill = x.slot === 'guest' ? '<span class="pill g">群友槽</span>'
+        : x.slot === 'study' ? '<span class="pill b">自习槽</span>'
+        : x.slot === 'owner' ? '<span class="pill r">群聊</span>'
+        : '<span class="pill b">私聊</span>';
+      const roleCell = x.role ? `<span class="pill r">${esc(x.role)}</span>` : '<span class="meta">默认（小鲸鱼）</span>';
+      const headKey = x.baseKey || x.key;
+      const subKey = x.key !== headKey ? `<br><span class="meta">槽 ${esc(x.key)}</span>` : '';
+      html += `<tr><td>${esc(headKey)}${subKey}${ownerTag}</td><td>${slotPill}</td><td>${roleCell}</td><td><code>${esc(x.sessionId)}</code></td><td><button class="small" data-reset-key="${esc(x.key)}">清除上下文</button></td></tr>`;
     }
     box.innerHTML = html + '</table>';
     box.querySelectorAll('[data-reset-key]').forEach(btn => btn.addEventListener('click', async () => {
@@ -3556,17 +3567,37 @@ document.getElementById('v2ToolLogOutput').addEventListener('click', (ev) => {
   }
 });
 
+function v2MemorySlot() {
+  const sel = document.getElementById('v2MemoryScope');
+  const v = sel ? String(sel.value || 'guest') : 'guest';
+  return (v === 'owner' || v === 'all') ? v : 'guest';
+}
 function renderV2Memory(data) {
   const box = document.getElementById('v2MemoryOutput');
   if (!data || !data.ok) {
     box.innerHTML = '<span class="meta">加载失败</span>';
     return;
   }
-  const raw = data.raw || {};
+  const slot = String(data.scope || v2MemorySlot());
+  if (slot === 'all') {
+    const rawAll = data.raw && typeof data.raw === 'object' ? data.raw : {};
+    box.innerHTML = '<div style="padding:8px">'
+      + renderMemoryBucketHtml('🧑‍💼 管理员记忆（owner 槽）', rawAll.owner, 'owner', true)
+      + renderMemoryBucketHtml('👥 群友记忆（guest 槽）', rawAll.guest, 'guest', true)
+      + '<div class="meta">「两槽都看」是只读预览，要改内容请先在上面切到具体某一槽。</div></div>';
+    return;
+  }
+  const title = slot === 'owner' ? '🧑‍💼 管理员记忆（owner 槽）' : '👥 群友记忆（guest 槽）';
+  box.innerHTML = '<div style="padding:8px">' + renderMemoryBucketHtml(title, data.raw, slot, false) + '</div>';
+}
+function renderMemoryBucketHtml(title, rawInput, slotName, readOnly) {
+  const raw = rawInput && typeof rawInput === 'object' ? rawInput : {};
   const topics = Array.isArray(raw.activeTopics) ? raw.activeTopics : [];
   const thoughts = Array.isArray(raw.pendingThoughts) ? raw.pendingThoughts : [];
   const impressions = raw.memberImpressions && typeof raw.memberImpressions === 'object' ? raw.memberImpressions : {};
-  let html = '<div style="padding:8px">';
+  let html = '<div class="memory-bucket" data-scope="' + esc(String(slotName)) + '"' + (readOnly ? ' data-readonly="1"' : '')
+    + '><div style="font-weight:700;margin:0 0 6px">' + esc(title) + '</div>'
+    + '<div class="meta">槽：' + esc(String(slotName)) + (readOnly ? '（只读）' : '（可编辑）') + '</div>';
   html += '<div class="memory-section"><b>进行中的话题</b> <button class="small" data-action="clear" data-cat="activeTopic">清空</button>';
   if (!topics.length) html += '<div class="meta">（空）</div>';
   for (const t of topics) {
@@ -3590,15 +3621,21 @@ function renderV2Memory(data) {
     html += `<div style="margin:4px 0">👤 ${esc(name)}：${traits.length ? esc(traits.join('、')) : '暂无记录'}（互动 ${Number(im.interactionCount) || 0} 次） <button class="small" data-action="edit" data-cat="memberImpression" data-target="${esc(name)}" data-traits="${esc(traits.join(', '))}">编辑</button> <button class="small" data-action="remove" data-cat="memberImpression" data-target="${esc(name)}">删除</button></div>`;
   }
   html += '</div></div>';
-  box.innerHTML = html;
+  // 「两槽都看」是纯预览：把编辑/删除/清空按钮整段摘掉，避免点了没反应还得看提示。
+  if (readOnly) html = html.replace(/ ?<button class="small" data-action[^>]*>[^<]*<\/button>/g, '');
+  return html;
 }
 function loadV2Memory() {
   const key = document.getElementById('v2MemoryKey').value.trim();
   const msg = document.getElementById('v2MemoryMsg');
   if (!key) { msg.textContent = '请输入会话 key'; msg.className = 'meta err'; return; }
+  // 没手动选过槽就按 key 自动挑：私聊的记忆落在管理员槽，群聊落在群友槽。
+  const sel = document.getElementById('v2MemoryScope');
+  if (sel && !sel.dataset.manual) sel.value = key.startsWith('private:') ? 'owner' : 'guest';
   msg.textContent = '加载中…';
   msg.className = 'meta';
-  return api('/api/socialV2/memory?key=' + encodeURIComponent(key))
+  const scope = v2MemorySlot();
+  return api('/api/socialV2/memory?key=' + encodeURIComponent(key) + '&scope=' + encodeURIComponent(scope))
     .then(r => {
       renderV2Memory(r);
       msg.textContent = r.ok ? '✅ 已加载' : ('❌ ' + (r.error || '失败'));
@@ -3610,13 +3647,20 @@ function loadV2Memory() {
     });
 }
 document.getElementById('v2MemoryLoad').addEventListener('click', loadV2Memory);
+document.getElementById('v2MemoryScope').addEventListener('change', () => {
+  const sel = document.getElementById('v2MemoryScope');
+  if (sel) sel.dataset.manual = '1'; // 手动选过就尊重你的选择，不再按 key 自动改
+  const key = document.getElementById('v2MemoryKey').value.trim();
+  if (key) loadV2Memory();
+});
 document.getElementById('v2MemoryClearAll').addEventListener('click', async () => {
   const key = document.getElementById('v2MemoryKey').value.trim();
   const msg = document.getElementById('v2MemoryMsg');
   if (!key) { msg.textContent = '请输入会话 key'; msg.className = 'meta err'; return; }
-  if (!confirm('确定清空该会话全部轻量记忆？')) return;
-  const r = await api('/api/socialV2/memory-clear', 'POST', { key, category: '' });
-  msg.textContent = r.ok ? '✅ 已清空全部记忆' : ('❌ ' + (r.error || '失败'));
+  const scope = v2MemorySlot();
+  if (!confirm(scope === 'all' ? '确定清空该会话【两槽全部】轻量记忆？' : ('确定清空该会话【' + (scope === 'owner' ? '管理员' : '群友') + '槽】轻量记忆？'))) return;
+  const r = await api('/api/socialV2/memory-clear', 'POST', { key, category: '', scope });
+  msg.textContent = r.ok ? ('✅ 已清空' + (scope === 'all' ? '两槽全部记忆' : (scope === 'owner' ? '管理员槽记忆' : '群友槽记忆'))) : ('❌ ' + (r.error || '失败'));
   msg.className = r.ok ? 'meta ok' : 'meta err';
   if (r.ok) loadV2Memory();
 });
@@ -3628,9 +3672,16 @@ document.getElementById('v2MemoryOutput').addEventListener('click', async (ev) =
   if (!key) { msg.textContent = '请输入会话 key'; msg.className = 'meta err'; return; }
   const cat = btn.dataset.cat;
   const action = btn.dataset.action;
+  const holder = btn.closest('[data-scope]');
+  if (holder && holder.dataset.readonly === '1') {
+    msg.textContent = '「两槽都看」是只读的，请先切到具体某一槽再改';
+    msg.className = 'meta err';
+    return;
+  }
+  const scope = holder ? String(holder.dataset.scope || 'guest') : v2MemorySlot();
   let r;
   if (action === 'clear') {
-    r = await api('/api/socialV2/memory-clear', 'POST', { key, category: cat });
+    r = await api('/api/socialV2/memory-clear', 'POST', { key, category: cat, scope });
   } else if (action === 'edit') {
     let newContent;
     let newExtra = {};
@@ -3643,9 +3694,9 @@ document.getElementById('v2MemoryOutput').addEventListener('click', async (ev) =
       if (input === null) return;
       newContent = input;
     }
-    r = await api('/api/socialV2/memory-update', 'POST', { key, category: cat, oldContent: btn.dataset.content || '', target: btn.dataset.target || '', newContent, newExtra });
+    r = await api('/api/socialV2/memory-update', 'POST', { key, category: cat, oldContent: btn.dataset.content || '', target: btn.dataset.target || '', newContent, newExtra, scope });
   } else {
-    r = await api('/api/socialV2/memory-remove', 'POST', { key, category: cat, content: btn.dataset.content || '', target: btn.dataset.target || '' });
+    r = await api('/api/socialV2/memory-remove', 'POST', { key, category: cat, content: btn.dataset.content || '', target: btn.dataset.target || '', scope });
   }
   msg.textContent = r.ok ? '✅ 已更新' : ('❌ ' + (r.error || '失败'));
   msg.className = r.ok ? 'meta ok' : 'meta err';

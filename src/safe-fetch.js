@@ -13,6 +13,43 @@ import { StringDecoder } from 'node:string_decoder';
 
 const dnsLookup = dns.promises.lookup;
 
+// 系统 DNS 被代理软件接管（TUN / fake-ip 模式）时，QQ CDN 之类域名会解析成
+// 198.18.0.0/15 的「假地址」：它既不是内网，也不能直接连（必须走代理隧道）。
+// 这类结果一律改用 DoH 取真实地址再交给原有校验，避免把整类 QQ 图片误判成 SSRF
+// 而全部拦掉（2026-10-24 实测：multimedia.nt.qq.com.cn → 198.18.0.55）。
+const FAKE_IP_PREFIXES = ['198.18.', '198.19.'];
+
+function isFakeIpAddress(address) {
+  const ip = String(address ?? '');
+  return FAKE_IP_PREFIXES.some((prefix) => ip.startsWith(prefix));
+}
+
+async function resolveViaDoh(hostname, timeoutMs = 5000) {
+  // 用 IP 直连 DoH 端点：避开系统 DNS，也就避开了 fake-ip 本身。
+  const endpoints = [
+    `https://223.5.5.5/resolve?name=${encodeURIComponent(hostname)}&type=A`,
+    `https://1.1.1.1/dns-query?name=${encodeURIComponent(hostname)}&type=A`
+  ];
+  for (const endpoint of endpoints) {
+    try {
+      const res = await fetch(endpoint, {
+        headers: { accept: 'application/dns-json' },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!res.ok) continue;
+      const json = await res.json().catch(() => null);
+      const ips = (json?.Answer ?? [])
+        .filter((a) => a && a.type === 1 && typeof a.data === 'string')
+        .map((a) => a.data.trim())
+        .filter((ip) => net.isIP(ip) === 4);
+      if (ips.length) return ips;
+    } catch {
+      // 换下一个 DoH 端点
+    }
+  }
+  return [];
+}
+
 function withTimeout(promise, ms, label) {
   let timer;
   const timeout = new Promise((_, reject) => {
@@ -150,6 +187,11 @@ export async function resolveSafeAddresses(hostname) {
     throw new Error(`域名解析失败：${error?.message ?? error}`);
   }
   if (!addresses.length) throw new Error('域名没有解析结果');
+  // fake-ip（TUN 代理）：系统 DNS 给的是 198.18/15 假地址，改用 DoH 拿真实 IP。
+  if (addresses.every(({ address }) => isFakeIpAddress(address))) {
+    const real = await resolveViaDoh(h);
+    if (real.length) addresses = real.map((address) => ({ address, family: 4 }));
+  }
   for (const { address } of addresses) {
     if (isPrivateIp(address)) {
       throw new Error('域名解析到内网/本机地址，已阻止');
@@ -193,7 +235,7 @@ function validateLimit(value, name) {
  * 返回 `{ok:true,result}` 或 `{ok:false,error,retryable}`；retryable 只标记网络层失败
  * （连接失败/超时/正文中断），大小与图片签名等策略性拒绝不重试。
  */
-function attemptOnce(url, address, limit, binary, budgetMs) {
+function attemptOnce(url, address, limit, binary, budgetMs, extraHeaders = null) {
   return new Promise((resolve) => {
     let settled = false;
     let req;
@@ -225,6 +267,8 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
           'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36',
           accept: binary ? 'image/*,*/*;q=0.8' : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'accept-language': 'zh-CN,zh;q=0.9',
+          // 调用方追加的头（目前只有 Referer）：不少图床/防盗链 CDN 没有 Referer 会 403。
+          ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : null),
         },
         servername: url.protocol === 'https:' && !net.isIP(hostname) ? hostname : undefined,
         rejectUnauthorized: url.protocol === 'https:',
@@ -300,7 +344,7 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
  * 而「第一个地址是坏的 IPv6」不会再白等 20 秒。
  * 所有地址都失败时抛最后一个错误（保留原始错误文案，便于日志排查）。
  */
-async function requestOnce(url, addresses, limit, binary = false) {
+async function requestOnce(url, addresses, limit, binary = false, extraHeaders = null) {
   const list = (Array.isArray(addresses) ? addresses : [addresses]).filter(Boolean);
   if (!list.length) throw new Error(`没有可用地址：${url.hostname}`);
   const deadline = Date.now() + REQUEST_TIMEOUT_MS;
@@ -312,7 +356,7 @@ async function requestOnce(url, addresses, limit, binary = false) {
     const budget = list.length === 1
       ? REQUEST_TIMEOUT_MS
       : Math.min(ATTEMPT_TIMEOUT_MS, remaining);
-    const outcome = await attemptOnce(url, list[i], limit, binary, budget);
+    const outcome = await attemptOnce(url, list[i], limit, binary, budget, extraHeaders);
     if (outcome.ok) return outcome.result;
     lastError = outcome.error;
     if (!outcome.retryable) throw outcome.error;
@@ -360,13 +404,48 @@ export function looksLikeImageBuffer(buf) {
   return false;
 }
 
-/** 抓取图片字节并返回 Buffer（带 SSRF 防护，且校验确实为图片）。 */
-export async function safeFetchBuffer(urlString, maxBytes = 8 * 1024 * 1024) {
+/**
+ * 把调用方的 opts 折成要追加的请求头。
+ * 目前只认 referer：图片防盗链（pixiv/知乎/各种图床）没有同名 Referer 会直接 403。
+ * 只放行 Referer 一个头，避免调用方通过 tool 参数塞 Host/Cookie 之类的危险头。
+ */
+function headersFromOpts(opts) {
+  const referer = typeof opts?.referer === 'string' ? opts.referer.trim() : '';
+  if (!referer) return null;
+  if (!/^https?:\/\//i.test(referer)) return null;
+  return { referer: referer.slice(0, 512) };
+}
+
+/** 抓取任意字节（带 SSRF 防护，**不**校验图片格式）。视频等非图片内容使用。 */
+export async function safeFetchRawBuffer(urlString, maxBytes = 8 * 1024 * 1024, opts = {}) {
   validateLimit(maxBytes, 'maxBytes');
+  const extraHeaders = headersFromOpts(opts);
   const MAX_REDIRECTS = 5;
   let { url, addresses } = await validateFetchUrl(urlString);
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
-    const result = await requestOnce(url, addresses, maxBytes, true);
+    const result = await requestOnce(url, addresses, maxBytes, true, extraHeaders);
+    if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
+      if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
+      const next = new URL(result.redirect, url).toString();
+      ({ url, addresses } = await validateFetchUrl(next));
+      continue;
+    }
+    if (result.statusCode < 200 || result.statusCode >= 300) {
+      throw new Error(`抓取失败：HTTP ${result.statusCode}`);
+    }
+    return { url: url.toString(), statusCode: result.statusCode, buffer: result.buffer };
+  }
+  throw new Error('重定向次数过多，已停止');
+}
+
+/** 抓取图片字节并返回 Buffer（带 SSRF 防护，且校验确实为图片）。 */
+export async function safeFetchBuffer(urlString, maxBytes = 8 * 1024 * 1024, opts = {}) {
+  validateLimit(maxBytes, 'maxBytes');
+  const extraHeaders = headersFromOpts(opts);
+  const MAX_REDIRECTS = 5;
+  let { url, addresses } = await validateFetchUrl(urlString);
+  for (let i = 0; i <= MAX_REDIRECTS; i++) {
+    const result = await requestOnce(url, addresses, maxBytes, true, extraHeaders);
     if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
       const next = new URL(result.redirect, url).toString();

@@ -1,0 +1,10 @@
+import fs from 'node:fs';
+import { extractItems, itemsFromText } from '../../src/web-browse.js';
+const j = JSON.parse(fs.readFileSync('E:/qq-bridge/state/browse-shots/last.json', 'utf8'));
+console.log('url=' + String(j.url).slice(0, 70) + ' apis=' + (j.apis || []).length);
+console.log('api.body 字段存在:', !!(j.apis[0] && j.apis[0].body));
+const items = extractItems(j.apis || []);
+console.log('items=' + items.length);
+for (const it of items.slice(0, 5)) console.log('  [' + it.site + '] ' + String(it.title).slice(0, 60) + ' @' + (it.author || ''));
+const ft = itemsFromText(j.text || '');
+console.log('fromText=' + ft.length);

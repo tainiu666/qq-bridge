@@ -1,0 +1,72 @@
+
+// ── 从抓到的 XHR 里把「人话条目」抽出来 ─────────────────────────────────
+// 抖音 aweme_list / 小红书 note_card / 微博 realtime；其余站点靠正文兜底。
+function walkJson(node, visit, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 14) return;
+  if (Array.isArray(node)) { for (const v of node) walkJson(v, visit, depth + 1); return; }
+  for (const k of Object.keys(node)) { visit(k, node[k]); walkJson(node[k], visit, depth + 1); }
+}
+
+export function extractItems(apis) {
+  const items = [];
+  const seen = new Set();
+  const add = (site, title, extra) => {
+    const t = String(title == null ? '' : title).replace(/\\s+/g, ' ').trim();
+    if (t.length < 2) return;
+    const key = site + '|' + t.slice(0, 30);
+    if (seen.has(key)) return;
+    seen.add(key);
+    const row = Object.assign({ site, title: t.slice(0, 120) }, extra || {});
+    items.push(row);
+  };
+  for (const api of apis || []) {
+    let json = null;
+    try { json = JSON.parse(api.body); } catch { continue; }
+    walkJson(json, (k, v) => {
+      if (k === 'aweme_list' && Array.isArray(v)) {
+        for (const a of v) {
+          if (!a || typeof a !== 'object') continue;
+          const st = a.statistics || {};
+          const addr = a.video && a.video.play_addr && a.video.play_addr.url_list;
+          add('抖音', a.desc, {
+            author: String((a.author && a.author.nickname) || ''),
+            like: Number(st.digg_count) || 0,
+            comment: Number(st.comment_count) || 0,
+            dur: a.video && a.video.duration ? Math.round(Number(a.video.duration) / 1000) : 0,
+            video: Array.isArray(addr) && addr.length ? String(addr[0]) : ''
+          });
+        }
+      }
+      if (k === 'note_card' && v && typeof v === 'object') {
+        const ii = v.interact_info || {};
+        const u = v.user || {};
+        add('小红书', v.display_title || v.desc, {
+          author: String(u.nickname || u.nick_name || ''),
+          like: String(ii.liked_count == null ? '' : ii.liked_count),
+          type: String(v.type || '')
+        });
+      }
+      if (k === 'realtime' && Array.isArray(v)) {
+        for (const w of v) {
+          if (w && w.word) add('微博热搜', w.word, { hot: Number(w.num) || 0, tag: String(w.label_name || '') });
+        }
+      }
+    });
+  }
+  return items.slice(0, 150);
+}
+
+// 条目为空时（知乎热榜/B站/贴吧结构各不同），从正文里捞看起来像标题的行。
+export function itemsFromText(text) {
+  const noise = /^(首页|推荐|关注|朋友|我的|消息|通知|设置|登录|注册|下载|打开|更多|展开|收起|反馈|举报|关于我们|用户协议|隐私政策|营业执照|京ICP|沪ICP|粤ICP|©)/;
+  const out = [];
+  for (const raw of String(text || '').split(/\\r?\\n/)) {
+    const t = raw.replace(/\\s+/g, ' ').trim();
+    if (t.length < 6 || t.length > 70) continue;
+    if (noise.test(t)) continue;
+    if (/^[\\d\\s.]+$/.test(t)) continue;
+    out.push({ site: '正文', title: t });
+    if (out.length >= 60) break;
+  }
+  return out;
+}

@@ -1,0 +1,62 @@
+function resolveBrowseUrl(target, keyword) {
+  const t = String(target || '').trim();
+  if (/^https?:/i.test(t)) return t;
+  const k = t.toLowerCase();
+  const kw = String(keyword || '').trim();
+  const enc = encodeURIComponent(kw);
+  if (k === 'douyin' || t === '抖音') return kw ? 'https://www.douyin.com/search/' + enc : 'https://www.douyin.com/discover';
+  if (k === 'xhs' || k === 'xiaohongshu' || t === '小红书') return kw ? 'https://www.xiaohongshu.com/search_result?keyword=' + enc : 'https://www.xiaohongshu.com/explore';
+  if (k === 'weibo' || t === '微博') return 'https://s.weibo.com/top/summary';
+  if (k === 'zhihu' || t === '知乎') return 'https://www.zhihu.com/hot';
+  if (k === 'tieba' || t === '贴吧') return kw ? 'https://tieba.baidu.com/f?kw=' + enc : 'https://tieba.baidu.com/index.html';
+  if (k === 'bilibili' || k === 'bili' || t === 'B站' || t === 'b站') return kw ? 'https://search.bilibili.com/all?keyword=' + enc : 'https://www.bilibili.com/v/popular/all';
+  return '';
+}
+
+server.tool(
+  'qq_browse',
+  '真去站上刷一刷（不是抓一页）：桥接开真浏览器、带上池子里的登录 cookie、真滚动好几屏，把页面自己请求到的数据全抓下来，再截图让你看见。返回条目清单（标题/作者/点赞/时长/热度）+ 页面上看到的字 + 截图。抖音/小红书/微博/知乎/贴吧/B站都能刷。想知道「最近大家在聊什么」「这个梗哪来的」「某个游戏或角色现在什么风评」，用它；只想拿一篇长文正文就用 qq_read_page 更省。',
+  {
+    target: z.string().describe('站点代号：douyin / xhs / weibo / zhihu / tieba / bilibili，也可以直接给 http(s) 链接'),
+    keyword: z.string().optional().describe('搜索词（xhs / tieba / bilibili / douyin 用；不给就看首页或热榜）'),
+    scrolls: z.number().optional().describe('刷几屏，默认 6，范围 1~20（越多越慢）'),
+    shots: z.number().optional().describe('回几张截图给你看，默认 2，0 表示不要图'),
+    token: z.string().optional().describe('会话令牌（reserved2 下必填，见唤醒提示中的【会话令牌】）')
+  },
+  async ({ target, keyword, scrolls, shots, token }) => {
+    try {
+      const url = resolveBrowseUrl(target, keyword);
+      if (!url) return { content: [{ type: 'text', text: 'target 只能是 douyin / xhs / weibo / zhihu / tieba / bilibili，或者直接给 http(s) 链接' }], isError: true };
+      const data = await agentApi('/api/web/browse', {
+        method: 'POST',
+        body: JSON.stringify({ url, scrolls: Math.max(1, Math.min(20, Number(scrolls) || 6)) }),
+        headers: token ? { 'x-agent-token': token } : {},
+        timeoutMs: 150000
+      });
+      const lines = [];
+      const list = Array.isArray(data && data.items) ? data.items : [];
+      lines.push('【' + String((data && data.title) || url) + '】' + String((data && data.secs) || '?') + 's｜' + String((data && data.apiCount) || 0) + ' 个接口｜' + list.length + ' 条');
+      for (const it of list.slice(0, 60)) {
+        let one = '- [' + String(it.site || '') + '] ' + String(it.title || '');
+        if (it.author) one += ' @' + it.author;
+        if (it.like) one += ' 赞' + it.like;
+        if (it.dur) one += ' ' + it.dur + '秒';
+        if (it.hot) one += ' 热度' + it.hot;
+        if (it.type) one += ' (' + it.type + ')';
+        lines.push(one);
+      }
+      const body = String((data && data.text) || '').replace(/\\s+/g, ' ').slice(0, 2500);
+      if (body) lines.push('', '── 页面上看到的字 ──', body);
+      const content = [{ type: 'text', text: lines.join(String.fromCharCode(10)) }];
+      const wantShots = Math.max(0, Math.min(4, Number(shots == null ? 2 : shots)));
+      for (const p of ((data && data.shots) || []).slice(0, wantShots)) {
+        try {
+          content.push({ type: 'image', data: fs.readFileSync(p).toString('base64'), mimeType: 'image/jpeg' });
+        } catch (error) { lines.push('（截图读不到：' + String(p) + '）'); }
+      }
+      return { content };
+    } catch (error) {
+      return { content: [{ type: 'text', text: '刷站失败：' + errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);

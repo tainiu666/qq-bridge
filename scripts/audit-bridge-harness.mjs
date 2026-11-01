@@ -20,21 +20,50 @@ import * as modelPrices from '../src/model-prices.js';
 import * as tokenLedger from '../src/token-ledger.js';
 import * as voiceLib from '../src/send-voice-lib.js';
 import * as presetPrompt from '../src/preset-prompt.js';
+import * as attitude from '../src/attitude.js';
+// 2026-10-31：情绪引擎（src/emotion.js）已经是 bridge.js 的真依赖 —— 记仇分、好感、每会话心情
+// 都从它来，attitude.js 退到只提供文案与「这句算不算骂」的判定。VM 里 import 全被剥掉、靠
+// context 注入绑定，这里漏了就等于 observe / snapshotOf / formatEmotionPrompt 全都不存在，
+// 于是「此刻的心情」段永远渲染不出来，老记仇段也跟着哑掉。
+import * as emotion from '../src/emotion.js';
+// 2026-10-31：bridge.js **模块级**（第 81 行，不在 main() 里）就执行
+//   const douyinPlayCache = makePlayCache(path.join(STATE_DIR, 'douyin-play.json'));
+// 所以漏注入不是"某条用例红"，而是整个 vm 在加载 bridge 顶层时直接
+// ReferenceError: makePlayCache is not defined，auditReady 永远不 resolve ——
+// 表现成 attitude/emotion 集成测试全红，看着像情绪逻辑坏了，其实只是桩少了一个绑定。
+import * as douyin from '../src/douyin.js';
+import * as activeWindow from '../src/active-window.js';
 import * as stateAcl from '../src/state-acl.mjs';
+import * as videoFrames from '../src/video-frames.js';
+// 2026-10-28：bridge.js 现在从 ./nekowhale-stickers.js 直接 import
+// parseStickerMarkers / resolveSticker / ensureStickerFile / stickerPromptHint。
+// VM 里 import 全被剥掉、靠 context 注入绑定，这里漏了就等于这四个函数不存在 ——
+// 于是 R1/R2/R15/#29 全部报 `parseStickerMarkers is not defined`
+// / `stickerPromptHint is not defined`（生产没问题，是测试桩陈旧）。
+import * as nekowhale from '../src/nekowhale-stickers.js';
 import { unwrap, createTurnCollector } from '../src/dsh-client.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-export async function bridgeHarness({ config = {}, savedState, files = {}, globals = {} } = {}) {
+export async function bridgeHarness({ config = {}, savedState, files = {}, globals = {}, fixtures = {} } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-audit-bridge-'));
   fs.mkdirSync(path.join(temp, 'src'));
   fs.mkdirSync(path.join(temp, 'state'));
   fs.writeFileSync(path.join(temp, 'config.json'), JSON.stringify({
     dsh: { authToken: 'fixture-only' }, ownerQQ: 123,
     allow: { private: ['123'], groups: ['456'] }, consolePort: 0,
-    consoleToken: 'fixture-console-token', slang: { enabled: false }, ...config,
+    consoleToken: 'fixture-console-token', slang: { enabled: false },
+    // 作息窗口必须关掉：默认配置里它是有规则的（工作日 12:00-14:00 / 18:00-22:00 / 周末全天），
+    // 于是**测试结果随墙上时钟漂**——14:00 之前 R1/R2/R3/R4/R15 全绿，一过 14:00 全变成
+    // "作息静默中：当前不在活跃时段"，看起来像代码坏了。测试必须与时间无关。
+    // 想测作息窗口本身的用例自己传 config.activeWindow 覆盖。
+    activeWindow: { enabled: false },
+    ...config,
   }));
   if (savedState) fs.writeFileSync(path.join(temp, 'state/sessions.json'), JSON.stringify(savedState));
   // 额外状态文件（用于测试"启动时读到损坏/旧版文件"这类路径）。
+  // key 一律相对 temp —— 'state/emotion.json'、'state/attitude.json' 这种状态文件也能直接预置：
+  // 下面会把 bridge 的 import.meta.url 指到 temp/src/bridge.js，于是它的 STATE_DIR = temp/state，
+  // 写进去就等于"进程启动时已经存在的内容"。
   for (const [rel, content] of Object.entries(files)) {
     const target = path.join(temp, rel);
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -99,10 +128,22 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     callUnary: async (method, params) => { calls.cancelled.push({ method, params }); return success({ accepted: true }); },
   };
   class FakeBot {
+    // 合并转发展开用：fixture 网关只会认识 fixtures.forward 里登记过的 id。
+    async raw(action, params = {}) {
+      calls.raw = calls.raw ?? [];
+      calls.raw.push({ action, params });
+      if (action === 'get_forward_msg') {
+        const hit = (fixtures.forward ?? {})[params.id];
+        if (!hit) throw new Error(`get_forward_msg 失败：未知转发 id ${params.id}`);
+        return hit;
+      }
+      return { status: 'ok', retcode: 0, data: [] };
+    }
     async sendPrivateMessage(id, text) { calls.sent.push({ kind: 'private', id, text }); }
     async sendGroupMessage(id, text) { calls.sent.push({ kind: 'group', id, text }); }
     async getImage({ file }) {
       calls.images.push(file);
+
       // Valid 1 × 1 PNG, supplied entirely in memory by the fixture gateway.
       return { base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+k3ioAAAAASUVORK5CYII=' };
     }
@@ -147,7 +188,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     sendToQQ, sendStickerV2, handleIncoming, startConsoleServer, cfg, state, api, promptQueues,
     getSocialV2State, appendSocialV2Message, recordSentMessagesV2,
     buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, socialV2,
-    syncStickerLibrary, listStickersForV2, getStickerImageData,
+    prefetchForward, forwardHintsForWake, forwardHints, deliverPromptNow,
+    syncStickerLibrary, listStickersForV2, getStickerImageData, resolveStickerEntry,
     refreshMode, modeAllowed, trackTurnEvent, replayPendingWakeReasonsV2,
     collectors, setupSleepTimerV2,
     getInitialPrompt, setInitialPrompt, loadInitialPrompts, formatInitialPromptV2,
@@ -165,6 +207,14 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     flushQueue, retireSession,
     voiceCfg, voiceLibrary, resolveVoicePathForV2, resolveVoicePathForOperator,
     voiceBudgetCheck, sendVoiceV2, sendVoiceForV2, assertOutboundAuditOk,
+    // 情绪（emotion.js）的桥接胶水：这些名字都在 bridge.js 里有真实定义（不在 src/ 里另造一套），
+    // 测试拿到的是线上同一个 emotionStore 和同一个 emotionCfgOf —— 不在测试里复刻
+    // 「心情怎么算」，否则测的就不是真实链路。emotionStore 是 let，随进程一辈子只赋值一次，
+    // 这里交出的是同一个对象引用，observe/soothe 都是就地改它，所以断言拿得到最新读数。
+    // 注：recordSentMessagesV2 在上面（getSocialV2State 那行）早就导出了；noteSelfSpoke /
+    // observe / snapshotOf / describeEmotion 属于 emotion 模块，测试直接 import '../src/emotion.js'。
+    emotionStore, saveEmotionStore, emotionCfgOf,
+    recordEmotionV2, sootheEmotionV2, formatEmotionV2, emotionVoiceBiasV2,
     setMode(value) { currentMode = value; },
     setReady(value) { dshReady = value; },
     setPresets(value) { dshPresetIds = value; dshDefaultPreset = 'standard'; },
@@ -187,7 +237,12 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     SnowLumaWebSocketClient: FakeBot, text: (s) => s,
     discoverDshLaunchToken: () => '', unwrap, createTurnCollector,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
-    ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt,
+    ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...attitude, ...activeWindow,
+    ...emotion,
+    // douyin 的 makePlayCache 在 bridge.js 模块级就要用（建播放地址缓存），不在 main() 里：
+    // 少这一行不是某个用例失败，是整份 harness 在 bridge 顶层就挂，全部集成测试跟着红。
+    ...douyin,
+    ...nekowhale,
     // 桥接的出图出口会调归一化（体积/动图抽帧）：VM 里必须能拿到这几个函数。
     normalizeImageForModel: mediaNormalize.normalizeImageForModel,
     sniffImage: mediaNormalize.sniffImage,
@@ -213,6 +268,9 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
       };
     },
     cleanupTemp: () => {},
+    // 桥接顶层的 videoLimits 会读 VIDEO_DEFAULTS（视频抽帧上限）。VM 里 import 被剥掉，
+    // 这里不提供就会在 main() 里直接 ReferenceError，整套 regressions 全红。
+    ...videoFrames,
     ...globals,
   });
   // Execute the pure model view in the bridge realm. Its plain-object checks

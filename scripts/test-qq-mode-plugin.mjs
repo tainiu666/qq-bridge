@@ -43,9 +43,19 @@ test('cordis.patch.yml 的 entry id 恰好等于命名空间名', () => {
   assert.ok(!ids.includes('qq-mode-console'), 'entry id 不应是插件包名');
 });
 
+// schemastery 3.18 起，带 `volatile` 标记的字段解析出来是**句柄**而不是裸值：
+// {@link createVolatile} 返回 `{ get(), [write]() }`，DSH 的设置页就是靠它做实时写回。
+// 所以断言前必须解包，否则 `Config({}).mode` 拿到的是 `{get}`，跟字符串永远不相等
+// （2026-10-28 修：旧断言按裸值写，插件其实一直是对的，是测试没跟上版本）。
+const unwrapVolatile = (value) => (
+  value && typeof value === 'object' && typeof value.get === 'function' && 'get' in value
+    ? value.get()
+    : value
+);
+
 test('Config 是可用的 schemastery schema，且带 volatile 字段', () => {
   const resolved = mod.Config({});
-  assert.equal(resolved.mode, 'reserved2', 'Config 默认 mode 应为 reserved2');
+  assert.equal(unwrapVolatile(resolved.mode), 'reserved2', 'Config 默认 mode 应为 reserved2');
 
   // ③ volatile 标记。注意 schemastery 的 toJSON() 是**引用表**形状：
   //    顶层可能是 { uid, refs: { '<uid>': <node> } }，真正的 dict/字段在 refs 里，
@@ -67,7 +77,7 @@ test('Config 是可用的 schemastery schema，且带 volatile 字段', () => {
 
 test('schema 接受全部规范/历史 mode 拼写，拒绝非法值', () => {
   for (const mode of ['chat', 'closed-agent', 'reserved', 'reserved2', 'simulation']) {
-    assert.equal(mod.Config({ mode }).mode, mode, `${mode} 应被接受`);
+    assert.equal(unwrapVolatile(mod.Config({ mode }).mode), mode, `${mode} 应被接受`);
   }
   assert.throws(() => mod.Config({ mode: 'bogus' }), '非法 mode 必须被拒绝');
 });

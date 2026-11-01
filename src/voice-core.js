@@ -252,7 +252,10 @@ export function describeAudio(info) {
  * 非零开头同时也挡住了 `group:007` 这种写法。
  */
 export function parseTargetKey(key) {
-  const m = /^(group|private):([1-9]\d*)$/.exec(String(key ?? '').trim());
+  // 允许带槽后缀（.guest / .study，兼容旧的 #guest / #study）：语音/图片这类发送动作
+  // 的目标永远是「那个会话」，槽只影响 DSH 会话与人格，不该让人卡在格式校验上。
+  const normalized = String(key ?? '').trim().replace(/[.#](guest|study)$/i, '');
+  const m = /^(group|private):([1-9]\d*)$/.exec(normalized);
   if (!m) return null;
   return { kind: m[1], id: m[2], key: `${m[1]}:${m[2]}` };
 }
@@ -466,4 +469,32 @@ export async function processAudioVolume(file, {
 export function cleanupTemp(file, isTemp) {
   if (!isTemp) return;
   try { fs.unlinkSync(file); } catch {}
+}
+
+/** 找一个真存在的 yt-dlp。
+ *  为什么要有这个：早先 voice-clone.js 与 singing.js 各自写死 'E:/program/tools/yt-dlp.exe'，
+ *  而 2026-10-30 把 exe 挪进桥接自带目录（E:/qq-bridge/tools/）后那个路径就不存在了 ——
+ *  表现是「学新嗓子/点歌」一律报 yt-dlp 找不到，看着像「yt-dlp 没了」，其实是路径过期。
+ *  这里按 环境变量 → 桥接自带 → 旧工作区 → PATH 的顺序找，第一个真实存在的就用。
+ */
+export function resolveYtDlp(extra) {
+  const list = [];
+  const push = (p) => { const s = String(p || '').trim(); if (s && !list.includes(s)) list.push(s); };
+  push(extra);
+  push(process.env.YTDLP_PATH);
+  push(process.env.VOICE_YTDLP);
+  push('E:/qq-bridge/tools/yt-dlp.exe');
+  push('E:/qq-bridge/tools/yt-dlp');
+  push('E:/program/tools/yt-dlp.exe');
+  push('E:/program/tools/yt-dlp');
+  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    push(path.join(dir, process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp'));
+  }
+  push('yt-dlp');
+  for (const c of list) {
+    if (c === 'yt-dlp') return c; // 交给 PATH
+    try { if (fs.existsSync(c)) return c; } catch {}
+  }
+  return 'yt-dlp';
 }

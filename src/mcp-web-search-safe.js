@@ -17,6 +17,8 @@
 import path from 'node:path';
 import { safeFetch } from './safe-fetch.js';
 import { webSearch } from './web-search.js';
+import { characterLookup, hotList, imageLookup, moegirlPage } from './lookup.js';
+import { imageSearch, imageView } from './image-view.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -49,11 +51,33 @@ function sanitizeQuery(query) {
     .slice(0, 120);
 }
 
+/**
+ * 把任意 error / 上游返回的 error 对象变成可读文本。
+ *
+ * 为什么必须有：个别分支抛的是**对象**（例如 {code, message}），直接
+ * `${error?.message ?? error}` 会把它 String 成 "[object Object]"，
+ * 模型和运维都读不到任何信息（2026-10-26 实测 qq_wait_for_messages 连报五次
+ * "Error: [object Object]"，等于把一次真故障变成了噪声）。
+ */
+function errorText(value, fallback) {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (value && typeof value === 'object') {
+    try {
+      const text = JSON.stringify(value);
+      if (text && text !== '{}') return text.slice(0, 500);
+    } catch {}
+    const message = value.message ?? value.msg ?? value.error;
+    if (typeof message === 'string' && message.trim()) return message.trim().slice(0, 500);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return fallback;
+}
+
 const server = new McpServer({ name: 'web-search-safe', version: '0.2.1-r1' });
 
 server.tool(
   'web_search',
-  '只读联网搜索：优先使用与 DSH 相同的 DeepSeek 联网搜索（结果更准、不把群里的词发给搜索引擎广告网络），不可用时自动回退 Bing。返回标题/URL/摘要，不执行任何本地操作。适合查网络用语、梗、事实性问题和热点。',
+  '只读联网搜索（中文优先）：DeepSeek 联网搜索可用就用它，否则自动改用搜狗+百度（这两家对中文多词查询明显比 Bing 准），最后才兜底 Bing。返回标题/URL/摘要。查人名/角色名/热梗时优先用 character_lookup / hot_list，查图里的角色用 image_lookup，本工具负责兜底的事实性问题。',
   { query: z.string().describe('要搜索确认的网络用语/黑话/梗/事实性问题') },
   async ({ query }) => {
     const clean = sanitizeQuery(query);
@@ -65,7 +89,7 @@ server.tool(
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     } catch (error) {
       return {
-        content: [{ type: 'text', text: `搜索失败：${error?.message ?? error}` }],
+        content: [{ type: 'text', text: `搜索失败：${errorText(error, '未知错误')}` }],
         isError: true,
       };
     }
@@ -82,9 +106,122 @@ server.tool(
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     } catch (error) {
       return {
-        content: [{ type: 'text', text: `抓取失败：${error?.message ?? error}` }],
+        content: [{ type: 'text', text: `抓取失败：${errorText(error, '未知错误')}` }],
         isError: true,
       };
+    }
+  }
+);
+
+server.tool(
+  'image_search',
+  '图片搜索：给搜索词，返回一批**图片直链**（标题/尺寸/来源站/原图 imageUrl + 缩略图 thumbUrl），不是文字描述。群友让你"搜张图/找张立绘/找官方形象"时先用它，拿到链接再 image_view 直接看。中文搜索要带限定词（"鸣潮 菲比 立绘"比"菲比"准得多）。',
+  {
+    query: z.string().describe('搜索词，建议 作品名 + 角色名 + 画种，例如 鸣潮 菲比 立绘'),
+    limit: z.number().int().min(1).max(20).optional().describe('返回条数，默认 8'),
+    engine: z.enum(['auto', '360', 'bing']).optional().describe('搜索引擎，默认 auto（先 360 后必应兜底）')
+  },
+  async ({ query, limit, engine }) => {
+    try {
+      const result = await imageSearch(query, { limit, engine });
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], ...(result.ok ? {} : { isError: true }) };
+    } catch (error) {
+      return { content: [{ type: 'text', text: '图片搜索失败：' + (errorText(error, '未知错误')) }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'image_view',
+  '直接看见一张网图：传图片直链，工具会把它下载并作为图像交给你——你能真正"看到"画面，而不是靠文字猜。群友给了图片链接、或 image_search 拿到直链之后，用它看图认角色/认服装/认构图。只接受图片本身的 URL（jpg/png/gif/webp），不接受网页地址；大图会自动缩到能看清脸的大小。',
+  {
+    url: z.string().describe('图片直链（http/https，指向图片文件本身）'),
+    referer: z.string().optional().describe('防盗链站点填图片所在网页地址，例如 https://www.pixiv.net/；多数图床不需要')
+  },
+  async ({ url, referer }) => {
+    try {
+      const result = await imageView(url, { referer });
+      if (!result.ok) {
+        const detail = [result.error, result.hint].filter(Boolean).join('\n');
+        return { content: [{ type: 'text', text: '看不了这张图：' + detail }], isError: true };
+      }
+      const size = (result.bytes / 1024).toFixed(0);
+      const original = result.original?.bytes ? `，原图 ${(result.original.bytes / 1024 / 1024).toFixed(2)}MB ${result.original.width}×${result.original.height}` : '';
+      const note = result.note ? `（${result.note}）` : '';
+      const text = `已加载网图：${result.width}×${result.height}，${size}KB${note}${original}`;
+      return {
+        content: [
+          { type: 'image', data: result.buffer.toString('base64'), mimeType: result.mimeType },
+          { type: 'text', text }
+        ]
+      };
+    } catch (error) {
+      return { content: [{ type: 'text', text: '看图失败：' + (errorText(error, '未知错误')) }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'image_lookup',
+  '以图搜图（动漫截图反查）：把图片上传到 trace.moe，返回作品名/集数/时间点/相似度。用于"这张图是哪部动画的/这个角色是谁"。只有在图片是**动画截图**时可靠；同人插画、AI 图、真人照片多半查不到或误报，similarity<0.85 不要当成事实。配额 100 次/天。',
+  {
+    filePath: z.string().optional().describe('本地图片绝对路径（先用 qq_save_message_image 把群友发的图存下来，再传这个）'),
+    url: z.string().optional().describe('图片直链（http/https）；有本地路径时优先用 filePath')
+  },
+  async ({ filePath, url }) => {
+    try {
+      const result = await imageLookup({ filePath, url });
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: '以图搜图失败：' + (errorText(error, '未知错误')) }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'character_lookup',
+  '角色/作品名反查：给中文名、日文名、英文名或别名，返回 AniList 的角色名（中/日/罗马音/别名）+ 所属作品，再补萌娘百科的中文条目（含发色瞳色等设定）。用于"这是谁/哪部作品/这名字怎么对应"。',
+  { name: z.string().describe('角色名、作品名或别名，例如 菲比 / 爱莉希雅 / elysia / 鸣潮') },
+  async ({ name }) => {
+    try {
+      const result = await characterLookup(name);
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: '角色查询失败：' + (errorText(error, '未知错误')) }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'moegirl_page',
+  '抓萌娘百科条目正文（中文圈角色/游戏/网络梗最全的百科）：给条目名，返回正文前若干字。适合 character_lookup 只给出标题、但你需要具体设定/梗来源时。',
+  {
+    title: z.string().describe('萌娘百科条目名，例如 菲比 / 阿黑颜 / 你说得对但是'),
+    maxChars: z.number().int().min(200).max(3000).optional().describe('返回正文字数上限，默认 1200')
+  },
+  async ({ title, maxChars }) => {
+    try {
+      const result = await moegirlPage(title, { maxChars: maxChars ?? 1200 });
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: '萌娘百科抓取失败：' + (errorText(error, '未知错误')) }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'hot_list',
+  '实时热榜（认热梗用）：抖音热榜 / B站热搜 / 百度热搜，返回排名+标题+热度。想跟上群里正在刷的梗、判断某个词是不是最近的网络热点，先看这里再搜索。',
+  {
+    platforms: z.array(z.enum(['douyin', 'bilibili', 'baidu'])).optional().describe('要哪个榜，默认三个都要'),
+    limit: z.number().int().min(1).max(30).optional().describe('每个榜返回条数，默认 15')
+  },
+  async ({ platforms, limit }) => {
+    try {
+      const result = await hotList({ platforms, limit });
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: '热榜获取失败：' + (errorText(error, '未知错误')) }], isError: true };
     }
   }
 );

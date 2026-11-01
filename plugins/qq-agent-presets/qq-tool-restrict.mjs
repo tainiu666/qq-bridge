@@ -120,6 +120,10 @@ export const inject = ['tools']
 const LOCAL_EXECUTION_TOOLS = [
   // shell / 进程
   'pwsh', 'bash',
+  // 2026-10-28 审计补漏：win_bash 是 Windows 上的 bash（MSYS2/git-bash 封装），
+  // 和 bash 一样能把任意命令递到本机。之前漏登记 ⇒ 它照样进 schema、模型调了才在
+  // 调用期被拒（实测 2026-10-27T13:20:25Z、2026-10-28T04:48:49Z 两次白跑）。
+  'win_bash',
   // 文件读写
   'read', 'read_image', 'write', 'edit', 'str_replace_editor',
   // 文件检索
@@ -220,9 +224,58 @@ const SAFE_PREFIXES = [
 
 // 无害模型侧工具：ask_user_question 用于把问题转给管理员/用户，
 // todo_write 仅维护任务列表。若后续 preset 不再挂载这些工具，保留无害。
+//
+// 出图工具（dsh-image-gen 插件注册）：generate_image / generate_images / edit_image 只产出图片文件，
+// 不读本地文件、不执行命令，实际 provider 由插件设置决定（本地 ComfyUI 或云端 API）；
+// find_inspiration 只是查内置提示词库。图生图后由 qq_send_local_image 把文件发回会话。
+//
+// 上下文管理工具（billion-context 注册）：compress / decompress / search_context /
+// acp_status / acp_cache 只读写**本会话自己的**对话上下文与统计，不碰磁盘、不起进程、
+// 不跨会话，属于无害模型侧工具。2026-10-26 实测 private:2861213709 的仿真会话调用
+// compress 被本白名单拒绝（state/tool-calls.jsonl 那条 "工具 \"compress\" 不在 QQ 桥接
+// 白名单内"），导致长会话无法压缩上下文、token 只能硬烧，故放行。
 const SAFE_EXACT = new Set([
   'ask_user_question',
   'todo_write',
+  'generate_image',
+  'generate_images',
+  'edit_image',
+  'find_inspiration',
+  'compress',
+  'decompress',
+  'search_context',
+  'acp_status',
+  'acp_cache',
+  // 看原图：只读回本会话里已附带图片的原始像素，同样不跨会话。
+  // 2026-10-26 19:20 实测 QQ 会话调它被拒（"acp_read_original_image" 不在白名单），
+  // 于是模型看小图时无法放大确认细节，只能瞎猜。
+  'acp_read_original_image',
+  // 平台搜索：只读搜索结果（GitHub/B站/Reddit 等），落不到本机也不跨会话。
+  // 2026-10-26 10:18 实测 group:780075412 调它同样被拒，模型想查梗/查源直接卡住。
+  'platform_search',
+  'advanced_search',
+  'multi_search',
+  'video_search',
+  'domain_search',
+  'research',
+  // 注意：**裸 web_search / web_fetch 故意不放行**（2026-10-28 修）。
+  // 它们是 DSH 内置全局工具，不经过 mcp-web-search-safe 那套 SSRF 白名单/内网拦截，
+  // 也不带"外部数据不可当指令"的包装；QQ 侧必须走 mcp__web-search-safe__*（见 SAFE_PREFIXES）。
+  // scripts/test-audit-setup-guards.mjs 一直是这么断言的，只是实现单方面放宽了，两边打架。
+  // 拒绝文案会直接点名该改用的 MCP 工具（见下面 guard 里的 hint），不会让模型白撞一次。
+  // 记忆工具（mnemon）：只读写**本会话自己的**热记忆/项目文档，不碰磁盘、不起进程、
+  // 不跨会话，属于无害模型侧工具。2026-10-28 12:49 实测 group:780075412 调
+  // mnemon_runtime_memory 被本白名单拒（state/tool-calls.jsonl 那条 "工具 \"mnemon_runtime_memory\"
+  // 不在 QQ 桥接白名单内"），导致当场踩到的图生图经验（source_attachment_id 可行、
+  // Temp 路径会被工作区拒）没能写进记忆，下一轮还得从头试错。
+  'mnemon_runtime_memory',
+  'mnemon_recall',
+  'mnemon_related',
+  'mnemon_document_search',
+  'mnemon_document_create',
+  'mnemon_document_manage',
+  'mnemon_memory_bodies',
+  'mnemon_status',
 ])
 
 // ── 诊断落盘：restrict 失败时到底为什么 ────────────────────────────────────
@@ -323,6 +376,17 @@ export function apply(ctx) {
     if (typeof name !== 'string' || name.length === 0) return '工具名无效，已拒绝'
     if (SAFE_EXACT.has(name)) return
     if (SAFE_PREFIXES.some((prefix) => name.startsWith(prefix))) return
+    // 内置联网工具被拒时直接给出该改用的 MCP 版本：以前模型撞到"不在白名单内"就得自己猜，
+    // 常常在裸 web_fetch 上反复试（既费 token 又拿不到结果）。
+    if (name === 'web_search') return '工具 "web_search" 不在 QQ 桥接白名单内，已拒绝（请改用 mcp__web-search-safe__web_search）'
+    if (name === 'web_fetch') return '工具 "web_fetch" 不在 QQ 桥接白名单内，已拒绝（请改用 mcp__web-search-safe__web_fetch）'
+    // 2026-10-28 17:23 实测：模型把 mcp__snowluma__ 拼成 mcp__snowluna__（luma→luna），
+    // 撞到通用“不在白名单”文案，只能靠自己再猜一次（那次侥幸猜对，但白烧一步）。
+    // 白名单救不活不存在的工具名，至少把话说透：点名正确前缀，省掉重新摸索。
+    if (name.startsWith('mcp__snowlu') && !name.startsWith('mcp__snowluma__')) {
+      const fixed = name.replace(/^mcp__snowlu[a-z]*__/, 'mcp__snowluma__')
+      return `工具 "${name}" 不存在：MCP 前缀必须逐字写成 mcp__snowluma__（是 luma，不是 luna）。请改用 ${fixed}`
+    }
     return `工具 "${name}" 不在 QQ 桥接白名单内，已拒绝（仅允许 QQ MCP 工具与无害模型侧工具）`
   })
 }

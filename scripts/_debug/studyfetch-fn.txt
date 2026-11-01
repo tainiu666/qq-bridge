@@ -1,0 +1,48 @@
+  // 【自习预取·不靠模型自觉】自习轮开始时桥接自己先真刷一次，把真实条目塞进提示词。
+  let studyFetchCache = { at: 0, key: '', hint: '' };
+  function studyFetchHintV2() {
+    if (!studyFetchCache.hint) return '';
+    if (Date.now() - studyFetchCache.at > 12 * 60 * 1000) return '';
+    return ['【刚刚真刷到的东西·直接拿这些说话】', studyFetchCache.hint, '（上面是从站上刚抓回来的真实条目，标题、作者、点赞都是真的，不是编的。想再刷就换一个站用 qq_browse。）', ''].join(String.fromCharCode(10)) + String.fromCharCode(10) + String.fromCharCode(10);
+  }
+  async function prefetchStudyBrowseV2(key) {
+    try {
+      const browser = findBrowser();
+      if (!browser) return;
+      const pool = [
+        ['小红书', 'https://www.xiaohongshu.com/explore'],
+        ['抖音', 'https://www.douyin.com/discover'],
+        ['微博', 'https://s.weibo.com/top/summary'],
+        ['知乎', 'https://www.zhihu.com/hot'],
+        ['B站', 'https://www.bilibili.com/v/popular/all'],
+        ['贴吧', 'https://tieba.baidu.com/index.html']
+      ];
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      const target = pick[1];
+      const res = await browseWithCookies(browser, target, {
+        cookiesFile: defaultCookiesFileFor(target),
+        profileDir: path.join(STATE_DIR, 'web-browse-profile'),
+        scrolls: 6,
+        profileUnique: true,
+        screenshot: false,
+        timeoutMs: 90000
+      });
+      if (!res || !res.ok) { log('[studyfetch] 预取失败：' + String((res && res.error) || '未知')); return; }
+      let items = extractItems(res.apis || []);
+      if (items.length < 3 && Array.isArray(res.cards) && res.cards.length) {
+        items = items.concat(res.cards.map((c) => ({ site: '页面卡片', title: String(c.text || '') })));
+      }
+      if (items.length < 3) items = items.concat(itemsFromText(res.text));
+      const L = String.fromCharCode(10);
+      const lines = items.slice(0, 18).map((it) => {
+        let one = '- [' + String(it.site || '') + '] ' + String(it.title || '');
+        if (it.author) one += ' @' + it.author;
+        if (it.like) one += ' 赞' + it.like;
+        if (it.hot) one += ' 热度' + it.hot;
+        return one;
+      });
+      if (!lines.length) { log('[studyfetch] ' + pick[0] + ' 没抓到条目'); return; }
+      studyFetchCache = { at: Date.now(), key, hint: pick[0] + '（' + String(res.title || '').slice(0, 40) + '）：' + L + lines.join(L) };
+      log('[studyfetch] 预取 ' + pick[0] + '｜' + items.length + ' 条｜' + res.secs + 's');
+    } catch (e) { log('[studyfetch] 异常：' + String((e && e.message) || e)); }
+  }

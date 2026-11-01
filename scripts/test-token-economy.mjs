@@ -393,7 +393,10 @@ await test('a compact image handle still resolves after unread outlives the rece
     assert.equal(result.data.images[0].mimeType, 'image/png');
     assert.ok(result.data.images[0].data.length > 0, 'fixture gateway should return an actual image');
   }
-  assert.deepEqual(h.calls.images, ['fixture-kept-image', 'fixture-kept-image']);
+  // 同一张图的字节只该从网关取一次。这条消息的图在 snapshot/prefetch 阶段已经被识图流程
+  // （autoRecognitionHint）取过一次，字节进了 mediaBytesCache，所以后面两次显式查看都命中缓存：
+  // 网关调用总数从原来的 3 次（prefetch + 两次重新拉）降到 1 次。
+  assert.deepEqual(h.calls.images, ['fixture-kept-image']);
 });
 
 await test('busy and rate-limited wake attempts preserve the current observation state', async ({ h, st, append }) => {

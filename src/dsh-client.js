@@ -11,9 +11,77 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import YAML from 'js-yaml';
 import { AbstractApiClient } from '@deepseek-ai/dsh-host-apiproxy/client';
+
+/**
+ * DSH 桌面版每次启动的 GUI 端口是**动态**的（实测 3473 → 9508），config.json 里写死的
+ * baseUrl 一旦过时，桥接就整个哑掉（所有回合都报连接失败）。这里给启动流程一个"实测"入口：
+ * 配置的地址活着就用它，死了就扫本机监听端口，认出那个回 "dsh web authentication required"
+ * 或带 __DSH_BOOT__ 的宿主。
+ */
+
+/** 探一个端口上跑的是不是 DSH web（未鉴权的 GET / 会回一句认证提示）。 */
+export async function probeDshBaseUrl(baseUrl, timeoutMs = 1500) {
+  if (!baseUrl) return false;
+  const normalized = String(baseUrl).replace(/\/+$/, '');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(normalized + '/', { signal: ctrl.signal, redirect: 'manual' });
+    const body = await res.text();
+    return /dsh web authentication|__DSH_BOOT__|DeepSeek Harness/i.test(body);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 本机正在 LISTENING 的端口（netstat -ano），失败返回 []。 */
+function listenPorts() {
+  return new Promise((resolve) => {
+    try {
+      execFile('netstat', ['-ano', '-p', 'TCP'], { windowsHide: true, timeout: 8000 }, (error, stdout) => {
+        if (error || !stdout) return resolve([]);
+        const ports = new Set();
+        for (const line of String(stdout).split(/\r?\n/)) {
+          const m = line.match(/^\s*TCP\s+(\[[0-9a-f:]+\]|[\d.]+):(\d+)\s+\S+\s+LISTENING/i);
+          if (!m) continue;
+          const host = m[1];
+          if (!(host === '0.0.0.0' || host === '127.0.0.1' || host === '[::]' || host === '[::1]')) continue;
+          const port = Number(m[2]);
+          if (Number.isInteger(port) && port > 0) ports.add(port);
+        }
+        resolve([...ports]);
+      });
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+/** 扫监听端口找 DSH web，返回 'http://127.0.0.1:<port>' 或 null。 */
+export async function discoverDshBaseUrl({ timeoutMs = 1200, maxPorts = 80 } = {}) {
+  const ports = await listenPorts();
+  if (!ports.length) return null;
+  // 端口多时先探"像 web 的"（高位端口），但保持确定性：按端口升序，最多 maxPorts 个。
+  const candidates = ports.slice(0, maxPorts);
+  const found = await Promise.all(candidates.map(async (port) => {
+    const base = 'http://127.0.0.1:' + port;
+    return (await probeDshBaseUrl(base, timeoutMs)) ? base : null;
+  }));
+  return found.find(Boolean) ?? null;
+}
+
+/** 配置地址可用则原样返回；否则返回探测到的地址；都失败则回原配置（让它自己报错）。 */
+export async function resolveLiveDshBaseUrl(configured) {
+  if (await probeDshBaseUrl(configured)) return configured;
+  const discovered = await discoverDshBaseUrl();
+  return discovered || configured;
+}
 
 /** DSH home：凭据文件与（历史）启动日志都在这里。 */
 export function resolveDshHome() {

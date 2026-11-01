@@ -157,16 +157,49 @@ async function agentApi(path, init = {}) {
   const res = await fetch(`${agentApiBase()}${path}`, { ...rest, headers, signal: AbortSignal.timeout(timeoutMs) });
   let body = null;
   try { body = await res.json(); } catch { body = null; }
+  // 2026-10-29 修复：桥接把机器可读的 readThroughSeq / nextAction 放在 details 里，
+  // 但 HTTP 错误到模型手里只剩 error 字符串，details 全被吞掉 —— 于是「throughSeq 越界」
+  // 只能靠模型自己猜水位，实测 qq_mark_read 连错 15 次、qq_set_wake_config 连错 6 次。
   if (!res.ok) {
-    throw new Error(errorText(body?.error, `桥接 API HTTP ${res.status}`));
+    throw new Error(withAuthHint(errorText(body?.error, `桥接 API HTTP ${res.status}`) + retryHint(body)));
   }
   // 桥接的部分端点会用 200 + {ok:false,error} 表达业务失败（例如发送被审计拦截）。
   // 不检查 body.ok 会把「被拦截」当成「发送成功」上报给模型 —— 模型据此认为消息已发出，
   // 于是不再重试也不告诉用户，是典型的静默错误。
   if (body && typeof body === 'object' && body.ok === false) {
-    throw new Error(errorText(body.error, '桥接 API 返回 ok:false（未说明原因）'));
+    throw new Error(withAuthHint(errorText(body.error, '桥接 API 返回 ok:false（未说明原因）')));
   }
   return body;
+}
+
+/**
+ * 鉴权类错误的可操作提示。
+ * 2026-10-28 审计：reserved2 下桥接强制要求会话令牌，而 qq_get_group_members /
+ * qq_get_message_images / qq_send_group_message 等几个工具的 schema 里 token 还是
+ * optional（closed-agent 模式确实不需要它，所以不能硬改成 required），于是模型漏传时
+ * 只拿到一句「agent token 无效」或「缺少会话令牌」，不知道下一步该干什么。
+ * 这里只**追加**提示，原文案保留，不影响按字符串匹配的既有逻辑。
+ */
+function retryHint(body) {
+  if (!body || typeof body !== 'object') return '';
+  // 桥接新版已经把水位写进 error 文案，这里再拼一遍就是重复噪音。
+  if (/readThroughSeq=/.test(String(body.error ?? ''))) return '';
+  const parts = [];
+  if (Number.isSafeInteger(body.readThroughSeq)) parts.push(`当前安全水位 readThroughSeq=${body.readThroughSeq}`);
+  const next = body.nextAction;
+  if (next && typeof next === 'object' && typeof next.tool === 'string') {
+    let args = '';
+    try { args = JSON.stringify(next.args ?? {}); } catch { args = ''; }
+    parts.push(`立刻重试 ${next.tool}(${args})`);
+  }
+  return parts.length ? `（${parts.join('，')}）` : '';
+}
+
+function withAuthHint(text) {
+  const raw = String(text ?? '');
+  if (!/token 无(效|法)|缺少会话令牌|会话令牌无效|未提供会话令牌/i.test(raw)) return raw;
+  if (/唤醒提示里的【会话令牌】/.test(raw)) return raw;
+  return `${raw} —— 需要该会话的令牌：从本次唤醒提示里的【会话令牌】取值，作为 token 参数传入（closed-agent 管理员私聊模式下不用传）`;
 }
 
 /**
@@ -323,6 +356,7 @@ const TOOL_CONFIG_FLAGS = {
   qq_get_active_members: 'getActiveMembers',
   qq_get_group_members: 'getGroupMembers',
   qq_memory_append: 'memory',
+  qq_study_note: 'memory',
   qq_memory_query: 'memory',
   qq_memory_remove: 'memory',
   qq_memory_clear: 'memory',
@@ -345,6 +379,11 @@ const TOOL_CONFIG_FLAGS = {
   qq_get_self_image: 'getSelfImage',
   qq_sticker_note: 'stickerNote',
   qq_set_sticker_remark: 'setStickerRemark',
+  qq_send_local_image: 'generateImage',
+  // 2026-10-28 审计补漏：qq_recall_message 之前没登记，桥接侧只有调用期的
+  // v2ToolEnabled('recallMessage')（bridge.js 的 socialV2/tools 里叫 recallMessage），
+  // 于是"控制台关掉撤回、模型仍然看得见它、调用再吃 403"。
+  qq_recall_message: 'recallMessage',
 };
 const disabledTools = [];
 {
@@ -370,7 +409,7 @@ server.tool(
       try { status = await onebot('get_status'); } catch {}
       return { content: [{ type: 'text', text: serializeModelData({ ...login, online: status.online, good: status.good }) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `查询失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `查询失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -418,7 +457,7 @@ server.tool(
         return { content: [{ type: 'text', text: '旧只读工具仅在封闭 agent（管理员私聊）模式可用；其它模式请使用带会话令牌的 v2 读工具' }], isError: true };
       }
     } catch (error) {
-      return { content: [{ type: 'text', text: `无法确认当前模式，拒绝执行：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `无法确认当前模式，拒绝执行：${errorText(error, '未知错误')}` }], isError: true };
     }
     try {
       const a = getAccess();
@@ -428,7 +467,7 @@ server.tool(
           .map((g) => ({ group_id: g.group_id, group_name: g.group_name }));
       return { content: [{ type: 'text', text: serializeModelData(list) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `查询失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `查询失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -456,7 +495,7 @@ server.tool(
       const data = await agentApi(`/api/socialV2/group-members?${q.toString()}`, token ? { headers: { 'x-agent-token': token } } : {});
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `获取群成员失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `获取群成员失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -473,7 +512,7 @@ server.tool(
         return { content: [{ type: 'text', text: '旧只读工具仅在封闭 agent（管理员私聊）模式可用；其它模式请使用带会话令牌的 v2 读工具' }], isError: true };
       }
     } catch (error) {
-      return { content: [{ type: 'text', text: `无法确认当前模式，拒绝读取：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `无法确认当前模式，拒绝读取：${errorText(error, '未知错误')}` }], isError: true };
     }
     const a = getAccess();
     if (!isAllowed(a.allowGroups, a.denyGroups, g, a.allowAllWhenEmpty)) {
@@ -485,7 +524,7 @@ server.tool(
       const data = await onebot('get_group_msg_history', params);
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `查询失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `查询失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -512,7 +551,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `发送失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -536,7 +575,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `发送失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -560,7 +599,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `发送失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -575,7 +614,7 @@ server.tool(
       const data = await agentApi(`/api/socialV2/prompt?key=${encodeURIComponent(key)}`, { headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `获取提示词失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `获取提示词失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -594,7 +633,7 @@ server.tool(
       const data = await agentApi(`/api/socialV2/unread?key=${encodeURIComponent(key)}&limit=${limit ?? 30}${afterSeq === undefined ? '' : `&afterSeq=${afterSeq}`}`, { headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `获取未读消息失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `获取未读消息失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -613,7 +652,7 @@ server.tool(
       const data = await agentApi(`/api/socialV2/recent?key=${encodeURIComponent(key)}&limit=${limit ?? 20}&offset=${offset ?? 0}`, { headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `获取最近消息失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `获取最近消息失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -627,14 +666,14 @@ server.tool(
       const data = await agentApi(`/api/socialV2/state?key=${encodeURIComponent(key)}`, { headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `获取状态失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `获取状态失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
 
 server.tool(
   'qq_mark_read',
-  '将指定会话已查看的未读消息标记为已读。throughSeq 使用最近读取结果的 readThroughSeq，避免清除读取后才到达的新消息；省略 throughSeq 会按旧行为清空当前全部未读，因此推荐始终带上水位。注意：每次设置潜水/下一次唤醒前，桥接要求先用 qq_wait_for_messages(timeoutMs=300000) 完成一次沉睡前观察：5 分钟内没人说话可 mark_read 收尾沉睡；期间有人发新消息则先查看 newMessages，判断不需要你参与也可直接 mark_read 收尾；若你参与了回复，则下次想睡需重新等待观察窗口。',
+  '将指定会话已查看的未读消息标记为已读。throughSeq 使用最近读取结果的 readThroughSeq，避免清除读取后才到达的新消息；省略 throughSeq 会按旧行为清空当前全部未读，因此推荐始终带上水位。注意：每次设置潜水/下一次唤醒前，桥接要求先用 qq_wait_for_messages 完成一次沉睡前观察（timeoutMs 取后台 preSleepWaitMs，默认 300000、本机当前 180000，以返回里的 preSleepWaitMs 为准）：整个观察窗口内没人说话可 mark_read 收尾沉睡；期间有人发新消息则先查看 newMessages，判断不需要你参与也可直接 mark_read 收尾；若你参与了回复，则下次想睡需重新等待观察窗口。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -645,14 +684,14 @@ server.tool(
       const data = await agentApi('/api/socialV2/mark-read', { method: 'POST', body: JSON.stringify({ key, throughSeq }), headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `标记已读失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `标记已读失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
 
 server.tool(
   'qq_set_wake_config',
-  '设置指定会话的二代唤醒配置：mode/无限期或有限时间/提前唤醒条件（@、名字、关键词、提问、拍一拍、概率、anyMessage、指定成员）。triggers.speakerIds 是可选的“指定群友发言唤醒”：填一个或多个群友 QQ 号后，只要其中任意一位在群里发言就会唤醒你；不设置则不启用。适合在等某个人回复、或某人反应慢怕错过时使用。triggers.poke 开启后，群里有人拍一拍（包括拍你或拍别人）会唤醒你。注意：每次设置潜水/下一次唤醒前需先用 qq_wait_for_messages(timeoutMs=300000) 完成一次沉睡前观察：5 分钟内没人说话可设置并沉睡；期间有人发新消息则先查看 newMessages，判断不需要你参与可直接设置并沉睡；若你参与了回复，则下次想睡需重新等待观察窗口。',
+  '设置指定会话的二代唤醒配置：mode/无限期或有限时间/提前唤醒条件（@、名字、关键词、提问、拍一拍、概率、anyMessage、指定成员）。triggers.speakerIds 是可选的“指定群友发言唤醒”：填一个或多个群友 QQ 号后，只要其中任意一位在群里发言就会唤醒你；不设置则不启用。适合在等某个人回复、或某人反应慢怕错过时使用。triggers.poke 开启后，群里有人拍一拍（包括拍你或拍别人）会唤醒你。注意：每次设置潜水/下一次唤醒前需先用 qq_wait_for_messages 完成一次沉睡前观察（timeoutMs 取后台 preSleepWaitMs，默认 300000、本机当前 180000，以返回里的 preSleepWaitMs 为准）：整个观察窗口内没人说话可设置并沉睡；期间有人发新消息则先查看 newMessages，判断不需要你参与可直接设置并沉睡；若你参与了回复，则下次想睡需重新等待观察窗口。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -680,7 +719,7 @@ server.tool(
       const data = await agentApi('/api/socialV2/wake-config', { method: 'POST', body: JSON.stringify({ key, config, throughSeq }), headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `设置唤醒配置失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `设置唤醒配置失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -722,7 +761,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `分条发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `分条发送失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -768,7 +807,32 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `发送失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_recall_message',
+  '撤回消息（QQ 只允许撤回自己近 2 分钟内发的消息；群管理可以撤群友的）。不传 messageId 就撤回自己刚发的最后一条，count 可以一次收掉连发的多条（1~10）；传 messageId（真实 id 或 qq_get_recent_messages 里的本地 seq）就撤那一条。发错话、发重复、手滑多按了一下，都用它收回来——比在群里道歉自然。撤回后本地记录会标记 recalled，不要再假装那条消息还在。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    messageId: z.union([z.number(), z.string()]).optional().describe('要撤回的消息 id（可为负数）或本地 seq；省略则撤回自己最近发的'),
+    count: z.number().optional().describe('不传 messageId 时撤回自己最近几条，默认 1，最大 10'),
+    dryRun: z.boolean().optional().describe('true=只列出将被撤回的目标、不真撤（不确定撤哪条时先用它看一眼）')
+  },
+  async ({ key, token, messageId, count, dryRun }) => {
+    try {
+      const data = await agentApi('/api/socialV2/recall-message', {
+        method: 'POST',
+        body: JSON.stringify({ key, messageId, count, dryRun: dryRun === true }),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 60000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `撤回失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -792,36 +856,77 @@ if (cfg.socialV2?.tools?.sendPoke !== false) {
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
-        return { content: [{ type: 'text', text: `拍一拍失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `拍一拍失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
 }
 
+/**
+ * 桥接侧比 timeoutMs 可能多跑的那一段。
+ *
+ * 为什么需要：/api/socialV2/wait 在 messages 用途下先等新消息，等到之后还要再跑一个
+ * quietMs 静默窗口，其上界是 `timeoutMs + maxQuietMs + 5000`，而 maxQuietMs 被夹在
+ * [minQuietAfterNewMs, min(120000, maxMs)] —— 也就是最多 t+125000ms。
+ * 客户端看门狗如果只算 `timeoutMs + quietMs + 20000`，在 timeoutMs=600000 时就是 630s、
+ * 而服务端要跑 725s：主轴先断、对端还在跑，模型只能重试，会话还被 activeWaits 占着。
+ */
+const SERVER_WAIT_GRACE_MS = 125000;
+
+/**
+ * DSH 单次工具调用的硬上限（`profiles/desktop/cordis.patch.yml` 的 toolCallTimeoutMs = 725000）。
+ * 越过它就不是「等待超时」这么体面的失败，而是整次工具调用被宿主掐掉、连错误文本都拿不到。
+ */
+const HOST_TOOL_CAP_MS = 725000;
+
+/** 留给序列化/回包的余量，避免看门狗和宿主上限撞在同一毫秒上。 */
+const WAIT_HOST_MARGIN_MS = 25000;
+
+/**
+ * 真正下发给桥接的 timeoutMs 上限。
+ * 推导：桥接最坏耗时 = timeoutMs + SERVER_WAIT_GRACE_MS，必须 < HOST_TOOL_CAP_MS - 余量。
+ * 725000 - 125000 - 25000 = 575000；再留 15000 的传输余量得 560000。
+ * 沉睡前观察（默认 300000 / 本机 180000）远在它之下，日常等待完全用不满。
+ */
+const MAX_WAIT_TIMEOUT_MS = 560000;
+
+
 server.tool(
   'qq_wait_for_messages',
-  '等待分两种用途。首答前已读消息、只想确认有没有补充：用 purpose="reply"，按最后来信时间补足 quietMs 静默，已安静足够就立即返回；读取/思考时新到的消息也会返回，新消息重算静默。timeoutMs 是最长预算，不要求等满；预算到但 quiet=false 不代表对方已说完。此用途绝不代替沉睡前观察。等对方继续说、等回复或睡前观察：用默认 purpose="messages"；先等新消息，收到后才按 quietMs 等静默，没有新消息会等到 timeoutMs，单传 quietMs 不会缩短总等待。静默下限由后台配置，默认 10000ms。**返回里的 canSleepNow / countsAsObservation / hint 直接告诉你现在能不能收尾、该用多大的 timeoutMs——照它做，不要反复试**：canSleepNow=true 就可以直接 mark_read / set_wake_config；false 时按 hint 给的 timeoutMs 一次等满（更短的等待不算沉睡前观察，满足不了闸门）。直接看 newMessages、unreadCount 和 readThroughSeq，返回消息无需重复查询；仍有未展示未读才补读。决定潜水/收尾时才用默认用途加 timeoutMs=300000 完成沉睡前观察，不能把 5 分钟观察放在首答之前；短等待不能代替。全程无人说话返回 preSleepWaitSatisfied=true；观察期间来了新消息返回 preSleepWaitObserved=true，读后不需参与可收尾，参与回复则下次收尾重新观察。',
+  '等待分两种用途。首答前已读消息、只想确认有没有补充：用 purpose="reply"，按最后来信时间补足 quietMs 静默，已安静足够就立即返回；读取/思考时新到的消息也会返回，新消息重算静默。timeoutMs 是最长预算，不要求等满；预算到但 quiet=false 不代表对方已说完。此用途绝不代替沉睡前观察。等对方继续说、等回复或睡前观察：用默认 purpose="messages"；先等新消息，收到后才按 quietMs 等静默，没有新消息会等到 timeoutMs，单传 quietMs 不会缩短总等待。静默下限由后台配置，默认 10000ms。**返回里的 canSleepNow / countsAsObservation / hint 直接告诉你现在能不能收尾、该用多大的 timeoutMs——照它做，不要反复试**：canSleepNow=true 就可以直接 mark_read / set_wake_config；false 时按 hint 给的 timeoutMs 一次等满（更短的等待不算沉睡前观察，满足不了闸门）。直接看 newMessages、unreadCount 和 readThroughSeq，返回消息无需重复查询；仍有未展示未读才补读。决定潜水/收尾时才用默认用途一次性等满「沉睡前观察窗口」：窗口长度以后台 preSleepWaitMs 为准（默认 300000ms，本机当前 180000ms），返回里的 preSleepWaitMs / preSleepWaitRemainingMs 就是权威值，别凭记忆写死；不能把观察放在首答之前，短等待也不能代替。全程无人说话返回 preSleepWaitSatisfied=true；观察期间来了新消息返回 preSleepWaitObserved=true，读后不需参与可收尾，参与回复则下次收尾重新观察。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     purpose: z.enum(['messages', 'reply']).optional().describe('默认 messages：等新消息/回复/睡前观察；reply：回复前短静默，计入最后来信后已过去的时间，绝不授予睡前观察资格'),
-    timeoutMs: z.number().optional().describe('等待预算毫秒数，默认 30000、最大 600000；reply 达到静默即返回，不必等满；沉睡前观察用 messages 并传 300000'),
+    timeoutMs: z.number().optional().describe('等待预算毫秒数，默认 30000、最大 560000（超过会被夹到 560000：宿主单次工具调用上限 725000ms，桥接侧最多再延 125000ms）；reply 达到静默即返回，不必等满；沉睡前观察用默认 messages 并传够后台的 preSleepWaitMs（默认 300000，本机当前 180000，以返回里的值为准）'),
     minNewMessages: z.number().optional().describe('仅 messages 用途：至少等到多少条新消息才进入静默窗口，默认 1；reply 用途会忽略它'),
     quietMs: z.number().optional().describe('静默窗口毫秒数，建议 10000~12000；reply 从最后来信开始计时，messages 只在等到新消息后计时；后台默认至少 10000')
   },
   async ({ key, token, purpose, timeoutMs, minNewMessages, quietMs }) => {
     try {
-      // 必须走长轮询通道：全局 fetch（undici）有 300s headersTimeout，
-      // 而沉睡前观察的预算就是 300s（见 agentApiLongPoll 的说明）。
+      // 必须走长轮询通道：全局 fetch（undici）有 300s headersTimeout，而沉睡前观察
+      // （本机 180s、默认 300s）和任何长等待都会超过它（见 agentApiLongPoll 的说明）。
+      const requestedTimeoutMs = Number(timeoutMs) || 30000;
+      // 夹住下发的预算：桥接在「等到新消息」后还会再跑一个静默窗口（上界 +125000ms），
+      // 而宿主对单次工具调用只有 725000ms（toolCallTimeoutMs）；两者相加越界时失败面是整次调用被掐，
+      // 连「等待超时」都读不到。所以先夹预算，再给看门狗留余量。
+      const effectiveTimeoutMs = Math.max(0, Math.min(Math.round(requestedTimeoutMs), MAX_WAIT_TIMEOUT_MS));
+      const clamped = effectiveTimeoutMs !== Math.round(requestedTimeoutMs);
       const data = await agentApiLongPoll('/api/socialV2/wait', {
         method: 'POST',
-        body: JSON.stringify({ key, purpose, timeoutMs, minNewMessages, quietMs }),
+        body: JSON.stringify({ key, purpose, timeoutMs: effectiveTimeoutMs, minNewMessages, quietMs }),
         headers: { 'x-agent-token': token },
-        timeoutMs: Math.min(725000, (Number(timeoutMs) || 30000) + Math.max(Number(quietMs) || 0, 10000) + 20000)
+        timeoutMs: Math.min(
+          HOST_TOOL_CAP_MS - WAIT_HOST_MARGIN_MS,
+          effectiveTimeoutMs + Math.max(Number(quietMs) || 0, 10000) + 20000 + SERVER_WAIT_GRACE_MS
+        )
       });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      const note = clamped
+        ? `\n（已把 timeoutMs 从 ${Math.round(requestedTimeoutMs)}ms 夹到 ${effectiveTimeoutMs}ms：宿主单次工具调用上限 ${HOST_TOOL_CAP_MS}ms，桥接侧最多再延 ${SERVER_WAIT_GRACE_MS}ms）`
+        : '';
+      return { content: [{ type: 'text', text: serializeModelData(data) + note }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `等待失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `等待失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -844,7 +949,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `反馈失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `反馈失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -862,7 +967,7 @@ server.tool(
       const data = await agentApi(`/api/socialV2/my-recent?key=${encodeURIComponent(key)}&limit=${limit ?? 10}`, { headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `获取自己消息失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `获取自己消息失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -880,7 +985,7 @@ server.tool(
       const data = await agentApi(`/api/socialV2/message-detail?key=${encodeURIComponent(key)}&messageId=${encodeURIComponent(String(messageId))}`, { headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `获取消息详情失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `获取消息详情失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -898,7 +1003,7 @@ server.tool(
       const data = await agentApi(`/api/socialV2/active-members?key=${encodeURIComponent(key)}&limit=${limit ?? 10}`, { headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `获取活跃成员失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `获取活跃成员失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -928,11 +1033,36 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `记忆写入失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `记忆写入失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
 
+server.tool(
+  'qq_study_note',
+  '学习笔记（永久存盘）：把自习或刷到的内容记成笔记，存在桥接磁盘上，会话重置/上下文满了都不会丢。action=add 记一条（topic 或 note 至少一个），list 看最近的，search 按关键词找。',
+  {
+    action: z.enum(['add', 'list', 'search']).describe('add 写 / list 看 / search 找'),
+    key: z.string().optional().describe('会话 key，可省略'),
+    topic: z.string().optional().describe('主题，一句话，例如 影之刃零发售'),
+    note: z.string().optional().describe('正文：是什么、为什么重要、能怎么用'),
+    source: z.string().optional().describe('来源链接或出处'),
+    tags: z.array(z.string()).optional().describe('标签，例如 游戏、新梗'),
+    query: z.string().optional().describe('search 关键词'),
+    limit: z.number().optional().describe('返回条数，默认 30')
+  },
+  async ({ action, key, topic, note, source, tags, query, limit }) => {
+    try {
+      const data = await agentApi('/api/study/note', {
+        method: 'POST',
+        body: JSON.stringify({ action, key, topic, note, source, tags, query, limit: limit || 30 })
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: '笔记操作失败：' + errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
 server.tool(
   'qq_memory_query',
   '查看当前会话的轻量记忆：进行中的话题、你想说但还没说的话、对群友的印象（只读）。',
@@ -948,7 +1078,7 @@ server.tool(
       const data = await agentApi(`/api/socialV2/memory?${q.toString()}`, { headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `记忆读取失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `记忆读取失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -972,7 +1102,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `记忆删除失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `记忆删除失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -994,7 +1124,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `记忆清空失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `记忆清空失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -1013,7 +1143,7 @@ server.tool(
       const data = await agentApi(`/api/socialV2/slang/query?key=${encodeURIComponent(key)}${query}`, { headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `查询黑话失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `查询黑话失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -1036,7 +1166,7 @@ server.tool(
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: `提交黑话失败：${error?.message ?? error}` }], isError: true };
+      return { content: [{ type: 'text', text: `提交黑话失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -1045,7 +1175,7 @@ server.tool(
 if (cfg.socialV2?.tools?.getImages !== false) {
   server.tool(
     'qq_get_message_images',
-    '获取指定 QQ 消息中的图片/表情，并直接以图像内容返回给模型（视觉模型可“看懂”）。当消息文本里出现 [图片]、[表情] 或 hasMedia=true 时调用。支持一条消息里的多张图片/表情；二代模式下必须携带会话令牌。**动图（GIF/动态表情）会被桥接抽帧拼成多格图再给你**：说明里会写「动图 N 帧/…s，已抽 X 帧拼成 A×B 网格，行优先 左上→右下」——按格子顺序理解动作即可，不要把它当成一张九宫格照片；没有这类说明就是静态图。体积过大的图会被自动缩放/重编码，说明里会给出原始尺寸与体积；如果真的压不到可用体积，返回里会直接写明原因（例如「超过上限」），此时如实告诉对方你看不到，不要编造画面。',
+    '获取指定 QQ 消息中的图片/表情/**视频**，并直接以图像内容返回给模型（视觉模型可“看懂”）。当消息文本里出现 [图片]、[表情]、[视频] 或 hasMedia=true 时调用。视频会被桥接下载后用 ffmpeg 抽帧拼成一张网格图（默认 9 帧 3×3，行优先 左上→右下），说明里会写「视频 Xs，抽 N 帧拼成 A×B 网格」——按格子顺序讲画面和时间顺序，不要当成一张九宫格照片；视频太长时只抽前若干秒。支持一条消息里的多张图片/表情/视频；二代模式下必须携带会话令牌。**动图（GIF/动态表情）同样会被抽帧拼图**，说明写法一样。体积过大的图会被自动缩放/重编码，说明里会给出原始尺寸与体积；如果真的压不到可用体积（或视频超过体积上限、ffmpeg 抽帧失败），返回里会直接写明原因，此时如实告诉对方你看不到，不要编造画面。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       messageId: z.union([z.number(), z.string()]).describe('要查看的消息 id（QQ 消息 id 可为负数；二代也可用本地 seq）'),
@@ -1064,12 +1194,13 @@ if (cfg.socialV2?.tools?.getImages !== false) {
         }
         const content = [];
         const textParts = [];
+        const mediaLabel = (img) => (img?.kind === 'face' ? '表情' : (img?.kind === 'video' ? '视频' : '图片'));
         for (const img of images) {
           if (img?.data && img?.mimeType) {
-            textParts.push(`[${img.kind === 'face' ? '表情' : '图片'}${img.index ?? ''}${img.text ? ' ' + img.text : ''}]`);
+            textParts.push(`[${mediaLabel(img)}${img.index ?? ''}${img.text ? ' ' + img.text : ''}]`);
             content.push({ type: 'image', mimeType: img.mimeType, data: img.data });
           } else {
-            textParts.push(`[${img.kind === 'face' ? '表情' : '图片'}${img.index ?? ''}${img.text ? ' ' + img.text : '（获取失败）'}]`);
+            textParts.push(`[${mediaLabel(img)}${img.index ?? ''}${img.text ? ' ' + img.text : '（获取失败）'}]`);
           }
         }
         if (textParts.length) {
@@ -1077,11 +1208,134 @@ if (cfg.socialV2?.tools?.getImages !== false) {
         }
         return { content };
       } catch (error) {
-        return { content: [{ type: 'text', text: `获取图片失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `获取图片失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
 }
+
+// ── 上网看：网页正文 + 外链视频抽帧（2026-10-28，B 计划） ─────────────────
+// 动机：模型手里只有 web_fetch（纯 HTTP），贴吧/小红书这类过不了 JS 验证页；
+// 也没有 shell 能自己 yt-dlp 抽帧。这两个工具把能力放在桥接侧：她只调名字。
+server.tool(
+  'qq_read_page',
+  '读取一个网页的正文纯文本。桥接侧用 headless 浏览器渲染，所以百度贴吧/小红书这类需要过 JS 验证页的站点也能读（纯 fetch 会拿到「百度安全验证」）。适合「去某个吧学语录」「看一篇长文/公告/攻略」这类要正文的活。返回标题 + 正文，默认截到 2 万字；正文太长就让它分段（加 &pn= 翻页或换帖）。内网/本机地址会被拒绝。',
+  {
+    url: z.string().describe('http/https 链接（内网/本机地址会被拒绝）'),
+    maxChars: z.number().optional().describe('正文上限，默认 20000，最大 200000'),
+    render: z.boolean().optional().describe('默认 true＝浏览器渲染（慢 5~20 秒但能过验证页）；false＝纯 HTTP（快，贴吧这类只会拿到验证页）'),
+    token: z.string().optional().describe('会话令牌（reserved2 下必填，见唤醒提示中的【会话令牌】）')
+  },
+  async ({ url, maxChars, render, token }) => {
+    try {
+      const data = await agentApi('/api/web/read', {
+        method: 'POST',
+        body: JSON.stringify({ url, maxChars, render }),
+        headers: token ? { 'x-agent-token': token } : {},
+        timeoutMs: 150000
+      });
+      const head = `【${data?.title || data?.url || url}】via=${data?.via ?? '?'}｜${data?.chars ?? 0} 字${data?.note ? '｜' + data.note : ''}`;
+      return { content: [{ type: 'text', text: `${head}\n\n${String(data?.text ?? '').slice(0, 60000)}` }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `读取网页失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
+function resolveBrowseUrl(target, keyword) {
+  const t = String(target || '').trim();
+  if (/^https?:/i.test(t)) return t;
+  const k = t.toLowerCase();
+  const kw = String(keyword || '').trim();
+  const enc = encodeURIComponent(kw);
+  if (k === 'douyin' || t === '抖音') return kw ? 'https://www.douyin.com/search/' + enc : 'https://www.douyin.com/discover';
+  if (k === 'xhs' || k === 'xiaohongshu' || t === '小红书') return kw ? 'https://www.xiaohongshu.com/search_result?keyword=' + enc : 'https://www.xiaohongshu.com/explore';
+  if (k === 'weibo' || t === '微博') return 'https://s.weibo.com/top/summary';
+  if (k === 'zhihu' || t === '知乎') return 'https://www.zhihu.com/hot';
+  if (k === 'tieba' || t === '贴吧') return kw ? 'https://tieba.baidu.com/f?kw=' + enc : 'https://tieba.baidu.com/index.html';
+  if (k === 'bilibili' || k === 'bili' || t === 'B站' || t === 'b站') return kw ? 'https://search.bilibili.com/all?keyword=' + enc : 'https://www.bilibili.com/v/popular/all';
+  return '';
+}
+
+server.tool(
+  'qq_browse',
+  '真去站上刷一刷（不是抓一页）：桥接开真浏览器、带上池子里的登录 cookie、真滚动好几屏，把页面自己请求到的数据全抓下来，再截图让你看见。返回条目清单（标题/作者/点赞/时长/热度）+ 页面上看到的字 + 截图。抖音/小红书/微博/知乎/贴吧/B站都能刷。想知道「最近大家在聊什么」「这个梗哪来的」「某个游戏或角色现在什么风评」，用它；只想拿一篇长文正文就用 qq_read_page 更省。',
+  {
+    target: z.string().describe('站点代号：douyin / xhs / weibo / zhihu / tieba / bilibili，也可以直接给 http(s) 链接'),
+    keyword: z.string().optional().describe('搜索词（xhs / tieba / bilibili / douyin 用；不给就看首页或热榜）'),
+    scrolls: z.number().optional().describe('刷几屏，默认 6，范围 1~20（越多越慢）'),
+    shots: z.number().optional().describe('回几张截图给你看，默认 2，0 表示不要图'),
+    token: z.string().optional().describe('会话令牌（reserved2 下必填，见唤醒提示中的【会话令牌】）')
+  },
+  async ({ target, keyword, scrolls, shots, token }) => {
+    try {
+      const url = resolveBrowseUrl(target, keyword);
+      if (!url) return { content: [{ type: 'text', text: 'target 只能是 douyin / xhs / weibo / zhihu / tieba / bilibili，或者直接给 http(s) 链接' }], isError: true };
+      const data = await agentApi('/api/web/browse', {
+        method: 'POST',
+        body: JSON.stringify({ url, scrolls: Math.max(1, Math.min(20, Number(scrolls) || 6)) }),
+        headers: token ? { 'x-agent-token': token } : {},
+        timeoutMs: 150000
+      });
+      const lines = [];
+      const list = Array.isArray(data && data.items) ? data.items : [];
+      lines.push('【' + String((data && data.title) || url) + '】' + String((data && data.secs) || '?') + 's｜' + String((data && data.apiCount) || 0) + ' 个接口｜' + list.length + ' 条');
+      for (const it of list.slice(0, 60)) {
+        let one = '- [' + String(it.site || '') + '] ' + String(it.title || '');
+        if (it.author) one += ' @' + it.author;
+        if (it.like) one += ' 赞' + it.like;
+        if (it.dur) one += ' ' + it.dur + '秒';
+        if (it.hot) one += ' 热度' + it.hot;
+        if (it.type) one += ' (' + it.type + ')';
+        lines.push(one);
+      }
+      const body = String((data && data.text) || '').replace(/\\s+/g, ' ').slice(0, 2500);
+      if (body) lines.push('', '── 页面上看到的字 ──', body);
+      const content = [{ type: 'text', text: lines.join(String.fromCharCode(10)) }];
+      const wantShots = Math.max(0, Math.min(4, Number(shots == null ? 2 : shots)));
+      for (const p of ((data && data.shots) || []).slice(0, wantShots)) {
+        try {
+          content.push({ type: 'image', data: fs.readFileSync(p).toString('base64'), mimeType: 'image/jpeg' });
+        } catch (error) { lines.push('（截图读不到：' + String(p) + '）'); }
+      }
+      return { content };
+    } catch (error) {
+      return { content: [{ type: 'text', text: '刷站失败：' + errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+server.tool(
+  'qq_watch_video',
+  '直接「看」一个网页视频（B站/抖音/YouTube 等公开链接）：桥接用 yt-dlp 取流、ffmpeg 抽帧拼成网格图返回给你，你能按格子顺序（行优先 左上→右下）讲画面和时间线。抖音这类需要登录态的站点可能失败，失败原因会原样返回（可用 cookiesFromBrowser 指定浏览器）。只想拿标题/简介/字幕就别用这个，用 platform_search 或 qq_read_page 更省。',
+  {
+    url: z.string().describe('视频页链接（http/https，必须公网）'),
+    frames: z.number().optional().describe('抽帧数，默认跟配置（12），范围 4~12'),
+    maxSeconds: z.number().optional().describe('只看前多少秒，默认跟配置（120）'),
+    cookiesFromBrowser: z.string().optional().describe('需要登录态时指定浏览器，例如 edge / chrome / firefox'),
+    token: z.string().optional().describe('会话令牌（reserved2 下必填，见唤醒提示中的【会话令牌】）')
+  },
+  async ({ url, frames, maxSeconds, cookiesFromBrowser, token }) => {
+    try {
+      const data = await agentApi('/api/media/video-frames', {
+        method: 'POST',
+        body: JSON.stringify({ url, frames, maxSeconds, cookiesFromBrowser }),
+        headers: token ? { 'x-agent-token': token } : {},
+        timeoutMs: 260000
+      });
+      if (!data?.image?.data) {
+        return { content: [{ type: 'text', text: `视频没有拿到画面：${data?.note || data?.error || '未知原因'}` }], isError: true };
+      }
+      return {
+        content: [
+          { type: 'text', text: `视频：${data.title || data.url}｜${data.note || ''}` },
+          { type: 'image', mimeType: data.image.mimeType || 'image/jpeg', data: data.image.data }
+        ]
+      };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `看视频失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
 
 // ── 表情包体系工具（二代仿真模式） ─────────────────────────────────────────
 if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.listStickers !== false) {
@@ -1107,7 +1361,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.listSticker
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
-        return { content: [{ type: 'text', text: `获取表情列表失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `获取表情列表失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
@@ -1135,7 +1389,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.getStickerI
         ];
         return { content };
       } catch (error) {
-        return { content: [{ type: 'text', text: `获取表情图片失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `获取表情图片失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
@@ -1162,7 +1416,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.sendSticker
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
-        return { content: [{ type: 'text', text: `发送表情失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `发送表情失败：${errorText(error, '未知错误').replace(/^发送表情失败：/, '')}` }], isError: true };
       }
     }
   );
@@ -1188,7 +1442,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.collectStic
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
-        return { content: [{ type: 'text', text: `收藏表情失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `收藏表情失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
@@ -1201,18 +1455,20 @@ if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !==
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-      voice: z.string().describe('语音库里的文件名（来自 qq_list_voices 的 name，可带子目录/可省略扩展名）'),
+      voice: z.string().optional().describe('语音库里的文件名（来自 qq_list_voices 的 name，可带子目录/可省略扩展名）。和 text 二选一。'),
+      text: z.string().optional().describe('直接给一句话，桥接会用本机中文语音现场合成再当语音发（不用准备音频文件，最多 200 字）。和 voice 二选一。'),
       label: z.string().optional().describe('可选：写进会话记录里的说明，如「说了句晚安」'),
       verify: z.boolean().optional().describe('是否回读校验语音已落地（默认 true，建议保持开启）'),
       readback: z.boolean().optional().describe('是否额外索取 QQ 转写文本（自己发的语音通常没有，默认 false）')
     },
-    async ({ key, token, voice, label, verify, readback }) => {
+    async ({ key, token, voice, text, label, verify, readback }) => {
       try {
         const data = await agentApi('/api/socialV2/send-voice', {
           method: 'POST',
           body: JSON.stringify({
             key,
-            voice: String(voice),
+            voice: voice ? String(voice) : '',
+            text: text ? String(text) : '',
             label: label || '',
             verify: verify !== false,
             readback: readback === true,
@@ -1223,7 +1479,7 @@ if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !==
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
-        return { content: [{ type: 'text', text: `发送语音失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `发送语音失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
@@ -1243,7 +1499,7 @@ if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !==
         const data = await agentApi(`/api/socialV2/voices?${q.toString()}`, { headers: { 'x-agent-token': token } });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
-        return { content: [{ type: 'text', text: `获取语音库失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `获取语音库失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
@@ -1271,7 +1527,7 @@ if (cfg.socialV2?.tools?.getSelfImage !== false) {
           ]
         };
       } catch (error) {
-        return { content: [{ type: 'text', text: `获取形象图片失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `获取形象图片失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
@@ -1302,7 +1558,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.stickerNote
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
-        return { content: [{ type: 'text', text: `记录表情备注失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `记录表情备注失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
@@ -1327,7 +1583,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.setStickerR
         });
         return { content: [{ type: 'text', text: serializeModelData(data) }] };
       } catch (error) {
-        return { content: [{ type: 'text', text: `修改表情备注失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `修改表情备注失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
@@ -1391,7 +1647,7 @@ if (cfg.socialV2?.tools?.getForwardMsg !== false) {
               }
             }
           } catch (error) {
-            imageTexts.push(`[转发内图片（批量获取失败：${error?.message ?? error}）]`);
+            imageTexts.push(`[转发内图片（批量获取失败：${errorText(error, '未知错误')}）]`);
           }
         }
         if (imageTexts.length) {
@@ -1399,10 +1655,414 @@ if (cfg.socialV2?.tools?.getForwardMsg !== false) {
         }
         return { content };
       } catch (error) {
-        return { content: [{ type: 'text', text: `查看合并转发失败：${error?.message ?? error}` }], isError: true };
+        return { content: [{ type: 'text', text: `查看合并转发失败：${errorText(error, '未知错误')}` }], isError: true };
       }
     }
   );
 }
+
+server.tool(
+  'qq_send_local_image',
+  '把一张图片发到当前 QQ 会话（群聊/私聊）。path 两种都行：① 本地文件的绝对路径（generate_image / edit_image 返回的保存路径）；② 网图的 https 直链（例如 image_search 返回的 imageUrl）——桥接会自己下载再发，20 秒超时、上限 12MB、只认真实图片（网页/防盗链会被拒）。reserved2 下必须携带会话令牌 token。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    path: z.string().describe('本地图片的绝对路径，或网图的 https 直链（两种都支持）')
+  },
+  async ({ key, token, path }) => {
+    try {
+      const data = await agentApi('/api/images/send-file', {
+        method: 'POST',
+        body: JSON.stringify({ key, path }),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 120000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+
+// 让模型自己知道装了哪些 LoRA（文件、训练输出名、底座、高频标签），
+// 新 LoRA 丢进 loras 目录后直接出现在清单里——不用等人改配置。
+server.tool(
+  'qq_list_loras',
+  '列出本机 loras 目录里所有可用的 LoRA（文件名、训练输出名、底座、高频标签、同角色重复组）。群友要某个角色而你不确定有没有 LoRA 时先调它（必须带会话令牌 key/token，否则被拒）：有对应文件就用 generate_image(provider="comfyui", workflow="角色-自装LoRA(Illustrious)", prompt="lora:文件名:0.8, 触发词/标签…")；清单里没有就走参考图流程或按外观描述画。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）')
+  },
+  async ({ key, token }) => {
+    try {
+      const data = await agentApi('/api/loras/list', {
+        method: 'GET',
+        headers: { 'x-agent-token': token, 'x-lora-key': key },
+        timeoutMs: 30000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+
+// 认图：给一张图反查"这是谁 / 哪部作品 / 原始出处 / 高清原图 / X 账号"。
+// 群里有人甩图问"这是谁"，或者你想确认素材库里的名字对不对，都用它。
+server.tool(
+  'qq_image_lookup',
+  '认图。给一张图反查这是谁、哪部作品、原始出处、更高清的原图、以及对应的 X(Twitter) 账号。两种入参：① url=图片 https 直链；② key + messageId=当前会话里某条消息（桥接自己去那条消息里捞图片直链）。约 10~15 秒返回。返回里 sites 是识别到的来源站（标题里常常直接写着人名），dups 是同图的高清副本（按像素降序，挑最大的发），handles 是反查到的 X 账号，bestImage 是最清晰的原图直链（可直接喂给 qq_send_local_image）。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    url: z.string().optional().describe('图片的 https 直链（有这个就不用 messageId）'),
+    messageId: z.string().optional().describe('当前会话里某条消息的 id 或 seq（消息里有图时用这个，桥接自己去取图片直链）')
+  },
+  async ({ key, token, url, messageId }) => {
+    try {
+      const payload = { key, ...(url ? { url } : {}), ...(messageId ? { messageId } : {}) };
+      const data = await agentApi('/api/image/lookup', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 90000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+
+// 带登录 cookie 真去 X 搜，拿真 handle / 真推文 / 真原图（不是国内资讯站的小图）。
+server.tool(
+  'qq_x_search',
+  '带登录态去 X(Twitter) 搜推文，返回真实结果：posts[].handle 是账号、posts[].url 是推文链接、posts[].images 是原图直链（已是 name=orig 最大图）。找鸡、找某个 coser 的官方账号、确认某个名字对应的 X 号，都用它。约 10 秒。搜不到时 ok=false 但不会报错，换个关键词再试。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    q: z.string().describe('搜索关键词（账号名、英文名、角色名都行）'),
+    media: z.boolean().optional().describe('只搜带图的推文（默认 true，找图时保持 true）')
+  },
+  async ({ key, token, q, media }) => {
+    try {
+      const data = await agentApi('/api/x/search', {
+        method: 'POST',
+        body: JSON.stringify({ q, media: media !== false }),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 90000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+
+// 克隆音色库：她自己列嗓子、换嗓子、学新嗓子（换完立刻生效，不用重启桥接）。
+server.tool(
+  'qq_voice_profiles',
+  '列出她现在拥有哪些嗓子（本地克隆音色库）以及正在用哪个。被问到「你会几种声音」「能换声音吗」时，或者想换嗓子之前，先调它看清楚有什么。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】'),
+  },
+  async ({ key, token }) => {
+    try {
+      const data = await agentApi('/api/socialV2/voice-profiles?key=' + encodeURIComponent(key), {
+        method: 'GET',
+        headers: { 'x-agent-token': token },
+        timeoutMs: 30000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_voice_switch',
+  '把自己的嗓子换成音色库里已有的某一个，几秒生效、下一句话就用它说（不用重启）。name 必须是 qq_voice_profiles 返回的名字；对方说「用某某的声音说话」就先看清单再切。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】'),
+    name: z.string().describe('音色名，取自 qq_voice_profiles 的 profiles[].name')
+  },
+  async ({ key, token, name }) => {
+    try {
+      const data = await agentApi('/api/socialV2/voice-switch?key=' + encodeURIComponent(key), {
+        method: 'POST',
+        body: JSON.stringify({ key, name }),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 60000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_voice_learn',
+  '从一段音频或视频学一个新嗓子，装好后立刻用它说话。source 可以是 B站/抖音/YouTube 链接、音频直链，或本机音频文件路径；name 是给它起的名字（中文/字母/数字，最多 24 字符）。内部自动：下载→挑最清楚的一段人声→分离伴奏→转写参考原话→装进音色库→切换。耗时 1~3 分钟，慢的话先告诉对方在学。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】'),
+    source: z.string().describe('素材来源：视频/音频链接或本机音频路径'),
+    name: z.string().optional().describe('给音色起的名字，不给就用文件名'),
+    separate: z.boolean().optional().describe('要不要先做一次人声分离（有背景音乐/游戏音就 true，默认 true）')
+  },
+  async ({ key, token, source, name, separate }) => {
+    try {
+      const data = await agentApi('/api/socialV2/voice-learn?key=' + encodeURIComponent(key), {
+        method: 'POST',
+        body: JSON.stringify({ key, source, name, separate }),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 600000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+server.tool(
+  'qq_sing_song',
+  '让她开嗓唱歌：整首完整歌（默认最多 5 分钟）换成她的嗓子清唱出来——旋律和原唱的气口都保留，只换音色，自动去伴奏、自动跳过前奏空白。唱完会自动切成每条 ≤60 秒的语音条依次发给对方，发完返回每条的 messageId，你不用再手动 qq_send_voice。也可以只唱一小段：传 maxSeconds。source 支持 http(s) 链接（B站/抖音/YouTube，自动抽音频）、本机音频路径、或语音库里的文件名。一分钟歌大约要跑 40~90 秒，长歌先跟对方说一声在录。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】'),
+    source: z.string().describe('歌的来源：链接、本机音频路径，或语音库文件名'),
+    name: z.string().optional().describe('唱完存成什么名字（不填自动生成）'),
+    voice: z.string().optional().describe('用哪个嗓子唱（同名音色库名字），不填用当前嗓子'),
+    separate: z.boolean().optional().describe('要不要先分离人声去伴奏（整首歌必须 true，纯干声可 false，默认 true）'),
+    maxSeconds: z.number().optional().describe('只唱前多少秒（不填=整首，最多 600）'),
+    segmentSeconds: z.number().optional().describe('每条语音条最长多少秒，默认 60'),
+    send: z.boolean().optional().describe('唱完要不要自动发出去（默认 true；只想生成文件不发就传 false）')
+  },
+  async ({ key, token, source, name, voice, separate, maxSeconds, segmentSeconds, send }) => {
+    try {
+      const data = await agentApi('/api/socialV2/sing?key=' + encodeURIComponent(key), {
+        method: 'POST',
+        body: JSON.stringify({ key, source, name, voice, separate, maxSeconds, segmentSeconds, send }),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 1500000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+// 帮群友下模型/资源：走国内镜像（魔搭→hf-mirror）、测速择优、慢自动换源，完成后桥接自己回群。
+server.tool(
+  'qq_download_model',
+  '帮群友下载模型或资源到 ComfyUI 的 models 目录（或通用资源）。内部走国内镜像并自动测速择优、慢就换源：hf:owner/repo/文件名 会自动尝试魔搭→hf-mirror→官方；gh:owner/repo/... 走 ghfast/gh-proxy。下载在后台跑，完成后桥接会自己往本会话发一条结果（成功/失败），你不用再汇报一遍。最多同时 2 个任务。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    type: z.enum(['checkpoints', 'loras', 'vae', 'text_encoders', 'diffusion_models', 'unet', 'clip', 'clip_vision', 'upscale_models', 'controlnet', 'embeddings', 'style_models', 'model_patches']).describe('放到哪个模型目录（LoRA 就是 loras，大模型是 checkpoints，文本编码器 text_encoders，VAE 是 vae）'),
+    source: z.string().describe('来源：hf:作者/仓库/文件名.safetensors 或 gh:作者/仓库/releases/download/... 或 http(s) 直链'),
+    filename: z.string().optional().describe('可选：落盘用的文件名（不给就从 source 末段猜）')
+  },
+  async ({ key, token, type, source, filename }) => {
+    try {
+      const data = await agentApi('/api/download/start', {
+        method: 'POST',
+        body: JSON.stringify({ key, type, source, filename: filename ?? '' }),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 60000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_download_status',
+  '查看最近/正在进行的下载任务（哪个在跑、哪个完成、哪个失败）。群友问“下好了吗”时用。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）')
+  },
+  async ({ token }) => {
+    try {
+      const data = await agentApi('/api/download/status', { method: 'GET', headers: { 'x-agent-token': token }, timeoutMs: 30000 });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+
+// 「照这张图的人物画」专用：把 QQ 消息里的图落到本地磁盘，返回绝对路径。
+// 模型只能在上下文里看见图片、拿不到文件路径，而 edit_image 的 source_path 必须是本地文件，
+// 所以缺了这一步就只能靠文字描述角色 → 出来必然换脸。
+server.tool(
+  'qq_save_message_image',
+  '把某条 QQ 消息里的图片保存成本地文件，返回绝对路径。群友引用/发了一张参考图并要“照这个角色画”时，先调它拿路径，再把路径传给 edit_image 的 source_path 做图生图（不要只靠文字描述角色，那样脸会变）。reserved2 下必须携带会话令牌 token。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    messageId: z.string().describe('那条带参考图的消息 id（来自 qq_get_recent_messages / 引用消息 / 快照）')
+  },
+  async ({ key, token, messageId }) => {
+    try {
+      const data = await agentApi('/api/images/save-message', {
+        method: 'POST',
+        body: JSON.stringify({ key, messageId }),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 120000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+
+// ── 语音/ASMR 能力（2026-10-31 新增）──────────────────────────────────────
+// 三件事：听懂群友发的语音条（含日语）、去 asmr.one 找素材、把某条音轨的语气学下来
+// 变成她说话的参数。注意：asmr_learn 会真的下载音频并切片，耗时 30~90 秒，别连续调。
+
+server.tool(
+  'qq_listen_voice',
+  '听懂一条 QQ 语音消息（转文字 + 语种 + 情绪）。QQ 语音是真 SILK 编码，扩展名常写成 .amr，桥接内部会先解码再送多语种识别。支持中/日/英/韩/粤自动判别。用法：给当前会话里带 [语音] 的那条消息的 messageId；或直接给语音直链 url。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().optional().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    messageId: z.string().optional().describe('那条语音消息的 id 或本地 seq'),
+    url: z.string().optional().describe('也可以直接给语音文件直链（https）'),
+    lang: z.string().optional().describe('识别语种：auto（默认）/ zh / ja / en / ko / yue')
+  },
+  async ({ key, token, messageId, url, lang }) => {
+    if (!messageId && !url) {
+      return { content: [{ type: 'text', text: '要给 messageId 或 url 其中一个' }], isError: true };
+    }
+    try {
+      const body = { key };
+      if (messageId) body.messageId = messageId;
+      if (url) body.url = url;
+      if (lang) body.lang = lang;
+      const data = await agentApi('/api/voice/listen', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        headers: token ? { 'x-agent-token': token } : {},
+        timeoutMs: 90000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `听语音失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_asmr_search',
+  '在本地 asmr.one 索引里搜作品（标题/社团/声优/标签，空格=同时满足）。索引是事先抓的，不联网。要日语娇喘素材就搜「耳舐め」「ささやき」「ASMR」这类词，lang 传 JPN 只留日语版。',
+  {
+    key: z.string().optional().describe('会话 key（可选，仅用于留痕）'),
+    token: z.string().optional().describe('会话令牌（可选）'),
+    q: z.string().optional().describe('搜索词，空格分词同时满足，例如「耳舐め ささやき」'),
+    tags: z.array(z.string()).optional().describe('标签过滤，例如 ["ASMR","バイノーラル"]'),
+    lang: z.string().optional().describe('语言版本过滤，例如 JPN / CHI / ENG'),
+    minSeconds: z.number().optional().describe('最短时长（秒），找长音轨用'),
+    limit: z.number().optional().describe('返回条数，默认 10，最多 30')
+  },
+  async ({ token, q, tags, lang, minSeconds, limit }) => {
+    try {
+      const data = await agentApi('/api/asmr/search', {
+        method: 'POST',
+        body: JSON.stringify({ q, tags, lang, minSeconds, limit }),
+        headers: token ? { 'x-agent-token': token } : {},
+        timeoutMs: 30000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `搜索失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_asmr_tracks',
+  '列出某个 asmr.one 作品的音轨（只返回音频节点，带 ext/时长/大小/直链）。学语气要挑 mp3：同样 10MB，mp3 能听十几分钟，flac 只有一分钟。',
+  {
+    key: z.string().optional().describe('会话 key（可选）'),
+    token: z.string().optional().describe('会话令牌（可选）'),
+    workId: z.number().describe('作品 id（从 qq_asmr_search 拿）'),
+    limit: z.number().optional().describe('返回多少条，默认 25，最多 60')
+  },
+  async ({ token, workId, limit }) => {
+    try {
+      const data = await agentApi('/api/asmr/tracks', {
+        method: 'POST',
+        body: JSON.stringify({ workId, limit }),
+        headers: token ? { 'x-agent-token': token } : {},
+        timeoutMs: 60000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `取音轨失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_asmr_learn',
+  '从某个作品的一条音轨里学语气：跳过开头报幕 → 均匀切 N 段候选 → 逐段转写+测声学画像（基频/气声比/停顿）→ 按「气声重、话少」打分留最好的几段 → 得出语速/温度/topK/断句参数存成模板。耗时 30~90 秒，一次只学一条音轨。',
+  {
+    key: z.string().optional().describe('会话 key（可选）'),
+    token: z.string().optional().describe('会话令牌（可选）'),
+    workId: z.number().describe('作品 id'),
+    trackIndex: z.number().optional().describe('池子里第几条音轨（池子=mp3 优先，默认 0）'),
+    clips: z.number().optional().describe('留几段样本，默认 3，最多 6'),
+    clipSeconds: z.number().optional().describe('每段多长，默认 8 秒'),
+    lang: z.string().optional().describe('转写语种，默认 ja'),
+    skipIntro: z.number().optional().describe('跳过开头多少秒的报幕，默认 60')
+  },
+  async ({ token, workId, trackIndex, clips, clipSeconds, lang, skipIntro }) => {
+    try {
+      const data = await agentApi('/api/asmr/learn', {
+        method: 'POST',
+        body: JSON.stringify({ workId, trackIndex, clips, clipSeconds, lang, skipIntro }),
+        headers: token ? { 'x-agent-token': token } : {},
+        timeoutMs: 600000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `学语气失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_asmr_styles',
+  '看已经学好的语气模板（含参数与被采样的台词片段）。把某个 id 写进 config.json 的 socialV2.voice.tts.cloneStyle，她之后就用这个节奏说话。',
+  {
+    key: z.string().optional().describe('会话 key（可选）'),
+    token: z.string().optional().describe('会话令牌（可选）'),
+    lang: z.string().optional().describe('只留某语种的模板'),
+    limit: z.number().optional().describe('返回条数，默认 20')
+  },
+  async ({ token, lang, limit }) => {
+    try {
+      const q = new URLSearchParams();
+      if (lang) q.set('lang', lang);
+      if (limit) q.set('limit', String(limit));
+      const data = await agentApi(`/api/asmr/styles${q.toString() ? '?' + q.toString() : ''}`, {
+        headers: token ? { 'x-agent-token': token } : {},
+        timeoutMs: 30000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `取语气模板失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
 
 await server.connect(new StdioServerTransport());

@@ -1,0 +1,1 @@
+Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' } | ForEach-Object { $cl = $_.CommandLine; if ($cl -like '*qq-bridge*') { "{0}|{1}|{2}" -f $_.ProcessId, $_.ParentProcessId, ($cl.Substring(0, [Math]::Min(160, $cl.Length))) } } | Out-String -Width 400

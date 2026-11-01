@@ -1,0 +1,218 @@
+// 网页正文抓取（给 QQ 桥接的智能体用）。
+//
+// 为什么需要它：mcp-web-search-safe 的 web_fetch 是纯 HTTP（undici），拿不到需要
+// JS 的页面 —— 百度贴吧就是典型：`tieba.baidu.com/f?kw=…` 与 `c.tieba.baidu.com/p/…`
+// 一律返回 403「百度安全验证」，r.jina.ai、rsshub 这些代理也全被挡（实测 2026-10-28）。
+// 而真实浏览器带同一份 profile 的时候：第一次是被挑战，第二次就 200 拿到完整 DOM
+// （实测 43632 字节验证页 → 808957 字节「抗压背锅吧吧-百度贴吧」）。
+//
+// 所以这里走「headless 浏览器优先、纯 HTTP 兜底」：
+//   1. 校验 URL（复用 safe-fetch 的内网/凭据拦截，绝不让它变成 SSRF 跳板）
+//   2. 用 Edge/Chrome 的 `--headless=new --dump-dom` 渲染，profile 持久化在 state 下
+//      （挑战页会写 cookie，第二次开始就过了）
+//   3. 命中验证页就重试一次；仍失败 or 没有浏览器 → 退回 safeFetch 纯文本
+//   4. HTML → 纯文本（去脚本、去标签、decode 实体、压空行），限长返回
+
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { safeFetch, validateFetchUrl } from './safe-fetch.js';
+import { renderWithCookies } from './web-read-cookies.js';
+
+
+const CHALLENGE_RE = /百度安全验证|Just a moment|Checking your browser|人机验证|请完成.*验证|安全验证|cf-browser-verification|challenge-platform/i;
+
+/** 候选浏览器（按顺序）。允许用环境变量覆盖，方便以后换 Chrome/Chromium。 */
+function browserCandidates() {
+  const list = [];
+  const fromEnv = String(process.env.WEB_READ_BROWSER || '').trim();
+  if (fromEnv) list.push(fromEnv);
+  list.push(
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe'
+  );
+  return list;
+}
+
+/** 找到第一个存在的浏览器可执行文件；没有返回 null（调用方退回纯 HTTP）。 */
+export function findBrowser() {
+  for (const candidate of browserCandidates()) {
+    try {
+      if (candidate && fs.existsSync(candidate)) return candidate;
+    } catch {}
+  }
+  return null;
+}
+
+function runDump(browserPath, url, { profileDir, timeoutMs = 35000, virtualTimeBudget = 9000 }) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(browserPath, [
+        '--headless=new',
+        '--disable-gpu',
+        '--disable-extensions',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-background-networking',
+        '--mute-audio',
+        `--user-data-dir=${profileDir}`,
+        `--virtual-time-budget=${virtualTimeBudget}`,
+        '--dump-dom',
+        url
+      ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      resolve({ ok: false, error: `浏览器启动失败：${error?.message ?? error}` });
+      return;
+    }
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill('SIGKILL'); } catch {}
+      resolve({ ok: false, error: `渲染超时（${Math.round(timeoutMs / 1000)}s）`, partial: stdout });
+    }, timeoutMs);
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+      if (stdout.length > 12 * 1024 * 1024) { try { child.kill('SIGKILL'); } catch {} }
+    });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: false, error: `浏览器异常：${error?.message ?? error}` });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!stdout.trim()) {
+        resolve({ ok: false, error: `浏览器未输出 DOM（exit=${code}）${stderr ? '：' + stderr.split('\n').filter(Boolean).slice(-2).join(' ').slice(-160) : ''}` });
+        return;
+      }
+      resolve({ ok: true, html: stdout });
+    });
+  });
+}
+
+const ENTITY_MAP = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ldquo: '“', rdquo: '”',
+  lsquo: '‘', rsquo: '’', hellip: '…', mdash: '—', ndash: '–', middot: '·', times: '×'
+};
+
+function decodeEntities(text) {
+  return String(text).replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (all, body) => {
+    if (body[0] === '#') {
+      const isHex = body[1] === 'x' || body[1] === 'X';
+      const code = parseInt(body.slice(isHex ? 2 : 1), isHex ? 16 : 10);
+      if (!Number.isFinite(code) || code < 1 || code > 0x10ffff) return all;
+      try { return String.fromCodePoint(code); } catch { return all; }
+    }
+    const key = body.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(ENTITY_MAP, key) ? ENTITY_MAP[key] : all;
+  });
+}
+
+/** HTML → 纯文本（够用就行：去掉不可见块，块级标签换行，压掉连续空白）。 */
+export function htmlToText(html) {
+  let s = String(html ?? '');
+  s = s.replace(/<!--[\s\S]*?-->/g, ' ');
+  s = s.replace(/<(script|style|noscript|svg|template|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+  s = s.replace(/<br\s*\/?>/gi, '\n');
+  s = s.replace(/<\/(p|div|li|tr|h[1-6]|section|article|header|footer|blockquote|dd|dt|pre)>/gi, '\n');
+  s = s.replace(/<(p|div|li|tr|h[1-6]|section|article|blockquote|dd|dt|pre)\b[^>]*>/gi, '\n');
+  s = s.replace(/<td\b[^>]*>/gi, ' ');
+  s = s.replace(/<[^>]+>/g, ' ');
+  s = decodeEntities(s);
+  s = s.replace(/\r/g, '');
+  s = s.replace(/[ \t\u00a0]+/g, ' ');
+  s = s.replace(/ *\n */g, '\n');
+  s = s.replace(/\n{3,}/g, '\n\n');
+  return s.trim();
+}
+
+/**
+ * 抓一页正文。
+ * @param {string} url http/https
+ * @param {object} [opts]
+ * @param {number} [opts.maxChars] 返回文本上限（默认 20000，模型侧别再自己截）
+ * @param {boolean} [opts.render] false = 强制走纯 HTTP（快，但贴吧这类会 403）
+ * @param {string} [opts.profileDir] 浏览器 profile 目录（默认 state/web-read-profile）
+ * @param {number} [opts.timeoutMs] 单次渲染上限
+ * @returns {Promise<{ok:boolean, url:string, via:string, title?:string, text?:string, chars?:number, bytes?:number, error?:string, note?:string}>}
+ */
+export async function readPage(url, opts = {}) {
+  const maxChars = Math.max(500, Math.min(200000, Number(opts.maxChars) || 20000));
+  // validateFetchUrl 返回 { url, ip, addresses }，被拒绝时是 throw —— 两件事都不能当成字符串/null。
+  let checked;
+  try {
+    checked = await validateFetchUrl(String(url ?? ''));
+  } catch (error) {
+    return { ok: false, url: String(url ?? ''), via: 'none', error: `URL 被拒绝：${error?.message ?? error}` };
+  }
+  const target = typeof checked === 'string' ? checked : String(checked?.url ?? '');
+  if (!target) return { ok: false, url: String(url ?? ''), via: 'none', error: 'URL 不合法或指向内网/本机地址（已拒绝）' };
+  // 必须换成正斜杠：Chromium 的 --user-data-dir 拿到含反斜杠的值会当成无效值丢掉，
+  // 退回用户默认 profile，被单实例锁抢走后只能 dump 出「新建标签页」。
+  const profileDir = String(opts.profileDir || path.join(os.tmpdir(), 'qqb-webread-profile')).replace(/\\/g, '/');
+  const render = opts.render !== false;
+  const browser = render ? findBrowser() : null;
+  const notes = [];
+
+  if (browser) {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+
+      const res = opts.cookiesFile
+        ? await renderWithCookies(browser, target, { profileDir, timeoutMs: opts.timeoutMs || 35000, cookiesFile: opts.cookiesFile })
+        : await runDump(browser, target, { profileDir, timeoutMs: opts.timeoutMs || 35000 });
+
+      if (!res.ok) { notes.push(`第${attempt}次渲染失败：${res.error}`); continue; }
+      if (CHALLENGE_RE.test(res.html.slice(0, 4000))) {
+        notes.push(`第${attempt}次命中验证页`);
+        continue; // 挑战页通常已写入 cookie，第二次多半就过
+      }
+      const text = htmlToText(res.html);
+      const title = (/<title[^>]*>([\s\S]*?)<\/title>/i.exec(res.html)?.[1] || '').trim();
+      if (!text) { notes.push(`第${attempt}次渲染无正文`); continue; }
+      return {
+        ok: true,
+        url: target,
+        via: 'browser',
+        title: decodeEntities(title),
+        text: text.slice(0, maxChars),
+        chars: Math.min(text.length, maxChars),
+        bytes: res.html.length,
+        note: notes.length ? notes.join('；') : undefined
+      };
+    }
+  } else if (render) {
+    notes.push('本机没有可用的 Edge/Chrome，退回纯 HTTP');
+  }
+
+  // 兜底：纯 HTTP（快、无需浏览器；贴吧/小红书这类会拿到验证页文本）
+  try {
+    const fetched = await safeFetch(target, maxChars);
+    const body = typeof fetched === 'string' ? fetched : String(fetched?.body ?? fetched?.text ?? '');
+    const text = /^\s*</.test(body) ? htmlToText(body) : body;
+    if (!text) {
+      return { ok: false, url: target, via: 'http', error: 'HTTP 抓取无正文', note: notes.join('；') || undefined };
+    }
+    return {
+      ok: true,
+      url: target,
+      via: 'http',
+      text: text.slice(0, maxChars),
+      chars: Math.min(text.length, maxChars),
+      bytes: body.length,
+      note: [...notes, CHALLENGE_RE.test(body.slice(0, 4000)) ? 'HTTP 路径命中验证页（内容可能不是正文）' : ''].filter(Boolean).join('；') || undefined
+    };
+  } catch (error) {
+    return { ok: false, url: target, via: 'http', error: `抓取失败：${error?.message ?? error}`, note: notes.join('；') || undefined };
+  }
+}

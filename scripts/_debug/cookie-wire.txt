@@ -1,0 +1,40 @@
+import { safeFetch, validateFetchUrl } from './safe-fetch.js';
+import { renderWithCookies } from './web-read-cookies.js';
+=====SPLIT=====
+      const res = opts.cookiesFile
+        ? await renderWithCookies(browser, target, { profileDir, timeoutMs: opts.timeoutMs || 35000, cookiesFile: opts.cookiesFile })
+        : await runDump(browser, target, { profileDir, timeoutMs: opts.timeoutMs || 35000 });
+=====SPLIT=====
+            profileDir: path.join(STATE_DIR, 'web-read-profile'),
+            cookiesFile: body?.cookiesFile || defaultCookiesFileFor(target)
+=====SPLIT=====
+  const COOKIE_FILE_ALIASES = [
+    ['douyin', ['douyin.txt']],
+    ['bilibili', ['bilibili.txt']],
+    ['kuaishou', ['kuaishou.txt']],
+    ['xiaohongshu', ['xiaohongshu.txt']],
+    ['youtube', ['youtube.txt']],
+    ['weibo', ['weibo.txt']],
+    ['zhihu', ['zhihu.txt']],
+    ['tieba', ['BaiduTieba.txt', 'tieba.txt']],
+    ['baidu', ['BaiduTieba.txt', 'tieba.txt']],
+  ];
+  function defaultCookiesFileFor(rawUrl) {
+    // [cookiesmap] 浏览器插件导出的文件名不统一（BaiduTieba.txt 这种），按域名关键词查别名表。
+    try {
+      const host = new URL(String(rawUrl || '')).hostname.toLowerCase();
+      const dir = path.join(STATE_DIR, 'cookies');
+      if (!fs.existsSync(dir)) return null;
+      const names = [];
+      for (const pair of COOKIE_FILE_ALIASES) {
+        if (!host.includes(pair[0])) continue;
+        for (const f of pair[1]) if (!names.includes(f)) names.push(f);
+      }
+      for (const f of [host + '.txt', 'default.txt']) if (!names.includes(f)) names.push(f);
+      for (const name of names) {
+        const file = path.join(dir, name);
+        if (fs.existsSync(file)) return file;
+      }
+      return null;
+    } catch { return null; }
+  }

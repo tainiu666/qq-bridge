@@ -1,0 +1,14 @@
+export function itemsFromText(text) {
+  const NOISE = ['备案', '许可证', '营业执照', '读屏', '版权', '举报电话', '公网安备', '增值电信', '信息网络传播', '广播电视节目', '关于我们', '用户协议', '隐私政策', '下载', '更多', '开启', '关闭', '登录', '注册', '客服', '帮助', '反馈', '我要', '首页', '推荐', '关注', '朋友', '消息', '通知', '设置'];
+  const out = [];
+  for (const raw of String(text || '').split(String.fromCharCode(10))) {
+    const t = raw.trim();
+    if (t.length < 6 || t.length > 80) continue;
+    let bad = false;
+    for (const w of NOISE) { if (t.indexOf(w) >= 0) { bad = true; break; } }
+    if (bad) continue;
+    out.push({ site: '正文', title: t });
+    if (out.length >= 50) break;
+  }
+  return out;
+}

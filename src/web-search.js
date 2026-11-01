@@ -28,6 +28,7 @@ import https from 'node:https';
 import { URL } from 'node:url';
 import YAML from 'js-yaml';
 import { resolveSafeAddresses, safeFetch } from './safe-fetch.js';
+import { cnMultiSearch } from './cn-search.js';
 
 const DEFAULT_BASE_URL = 'https://api.deepseek.com/anthropic/v1';
 const DEFAULT_MODEL = 'deepseek-v4-flash';
@@ -459,6 +460,12 @@ export async function webSearch(query, options = {}) {
     const results = await bingSearch(q, config);
     return { query: q, provider: 'bing', results };
   };
+  // 中文引擎优先于 Bing：实测 Bing 对中文多词查询会按单字切词，搜「菲比 鸣潮 角色」
+  // 返回「菲（有机化合物）」这类完全无关结果；搜狗/百度对整句中文明显更准。
+  const attemptCn = async () => {
+    const results = await cnMultiSearch(q, { maxResults: config.maxResults });
+    return { query: q, provider: 'cn', results };
+  };
 
   let value;
   if (wanted === 'deepseek') {
@@ -471,13 +478,18 @@ export async function webSearch(query, options = {}) {
     } catch (error) {
       const reason = error?.code === 'NO_KEY' ? '未配置 DeepSeek 搜索凭据' : `DeepSeek 搜索不可用：${error?.message ?? error}`;
       try {
-        value = await attemptBing();
-      } catch (bingError) {
-        // 两个后端都失败时把**两边**的原因都带出来，否则调用方只会看到 Bing 的错，
-        // 完全不知道 DeepSeek 这一路为什么不行（排查时最需要的信息）。
-        throw new Error(`${reason}；Bing 兜底也失败：${bingError?.message ?? bingError}`);
+        value = await attemptCn();
+        value = { ...value, fallbackFrom: 'deepseek', note: `${reason}，已改用搜狗+百度` };
+      } catch (cnError) {
+        try {
+          value = await attemptBing();
+        } catch (bingError) {
+          // 三个后端都失败时把**三家**的原因都带出来，否则调用方只会看到最后那个的错，
+          // 完全不知道前面两条路为什么不行（排查时最需要的信息）。
+          throw new Error(`${reason}；中文引擎失败：${cnError?.message ?? cnError}；Bing 兜底也失败：${bingError?.message ?? bingError}`);
+        }
+        value = { ...value, fallbackFrom: 'deepseek', note: `${reason}，中文引擎也失败，已回退 Bing` };
       }
-      value = { ...value, fallbackFrom: 'deepseek', note: `${reason}，已回退 Bing` };
     }
   }
   // 空结果必须显式说明：以前直接返回 `results: []`，模型分不清「真没搜到」和

@@ -1,0 +1,13 @@
+const fs = require('fs');
+const http = require('http');
+const cfgPath = 'E:/qq-bridge/config.json';
+const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+cfg.socialV2 = cfg.socialV2 || {};
+cfg.socialV2.tools = cfg.socialV2.tools || {};
+cfg.socialV2.voice = cfg.socialV2.voice || {};
+const before = { enabled: cfg.socialV2.voice.enabled, sendVoice: cfg.socialV2.tools.sendVoice };
+cfg.socialV2.voice.enabled = true;
+cfg.socialV2.tools.sendVoice = true;
+cfg.socialV2.voice.tts = Object.assign({ enabled: true, script: 'scripts/tts-winrt.ps1', voiceMatch: 'zh-CN', rate: 1, volume: 100, maxChars: 200, keep: 60 }, cfg.socialV2.voice.tts || {});
+fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
+console.log('CONFIG voice.enabled ' + before.enabled + ' -> true, tools.sendVoice ' + before.sendVoice + ' -> true');

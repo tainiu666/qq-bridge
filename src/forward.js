@@ -8,6 +8,7 @@
 // - 只格式化，不访问网络；调用方负责“id 必须来自当前会话已见消息”的校验
 
 import { truncateText } from './md-to-plain.js';
+import { looksLikeVideo } from './video-frames.js';
 
 export function sanitizeForwardId(value) {
   const s = String(value ?? '').trim();
@@ -144,10 +145,13 @@ function nodeContent(node) {
 function segmentMedia(seg) {
   if (!seg || typeof seg !== 'object') return null;
   const d = seg.data ?? {};
-  if (seg.type === 'image') {
+  if (seg.type === 'image' || seg.type === 'video') {
     const file = String(d.file ?? d.file_id ?? d.filename ?? '');
     const url = String(d.url ?? d.src ?? '');
-    if (file || url) return { kind: 'image', file: file || undefined, url: url || undefined };
+    if (!file && !url) return null;
+    // QQ 短视频会伪装成 image 段（file=*.mp4 / url 带 orgfmt=t264）——按内容判，别按段类型判。
+    const kind = (seg.type === 'video' || looksLikeVideo(file, url)) ? 'video' : 'image';
+    return { kind, file: file || undefined, url: url || undefined };
   }
   if (seg.type === 'face') {
     const faceId = String(d.id ?? d.face_id ?? '');
@@ -220,3 +224,43 @@ export function formatForwardResponse(data, options = {}) {
     messages
   };
 }
+
+/**
+ * 把 formatForwardResponse 的结果渲染成「模型直接能读」的一段文本。
+ * 唤醒路径会用它把聊天记录自动展开进提示词，让模型不必先调工具就能接话。
+ * @param {string} id 转发 id（只用于提示，方便模型需要时再查）
+ * @param {{messages?:Array,total?:number,truncated?:boolean}} formatted formatForwardResponse 的返回值
+ * @param {{mediaCount?:number,maxLines?:number}} options mediaCount=本次已经直接附上的图片数
+ */
+export function forwardPreviewText(id, formatted, options = {}) {
+  const messages = Array.isArray(formatted?.messages) ? formatted.messages : [];
+  const total = Number(formatted?.total) || messages.length;
+  const mediaCount = Math.max(0, Number(options.mediaCount) || 0);
+  const maxLines = Math.max(1, Math.min(100, Number(options.maxLines) || 20));
+  if (!messages.length) {
+    return `【群友转发的聊天记录（id=${id}）】读不出内容（可能已过期或没有权限）。`;
+  }
+  const head = `【群友转发的聊天记录（id=${id}，共 ${total} 条${formatted?.truncated ? '，这里只展开了前几条' : ''}）】`;
+  const lines = [head];
+  let count = 0;
+  for (const m of messages) {
+    if (count >= maxLines) break;
+    count += 1;
+    const body = String(m?.text ?? '').replace(/\s+/g, ' ').trim();
+    const mediaN = Array.isArray(m?.media) ? m.media.length : 0;
+    const mediaTail = mediaN ? `［${mediaN} 个媒体］` : '';
+    lines.push(`${m?.index ?? count}. ${m?.sender || '某人'}：${body || '（没写文字）'}${mediaTail}`);
+    const nested = Array.isArray(m?.nestedForwardIds) ? m.nestedForwardIds : [];
+    if (nested.length) {
+      lines.push(`   ↑ 这条里还套了一层聊天记录（id=${nested[0]}），需要时再调 qq_get_forward_msg 展开。`);
+    }
+  }
+  // 注意用 total 而不是 messages.length：格式化阶段可能已经按 maxMessages 截过，两者不相等。
+  const rest = Math.max(0, Math.max(total, messages.length) - count);
+  if (rest > 0) lines.push(`（后面还有 ${rest} 条没展开，需要时用 qq_get_forward_msg 看全部。）`);
+  if (mediaCount > 0) {
+    lines.push(`（里面 ${mediaCount} 张图片已经直接附在本次消息里：看得清就按你看到的接话，看不清就说看不清，别编。）`);
+  }
+  return lines.join('\n');
+}
+

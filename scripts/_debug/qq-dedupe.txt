@@ -1,0 +1,46 @@
+  // ── 复读护栏（2026-10-30）：近似重复就轻改 ───────────────────────────────
+  // 为什么需要：QQ 判重主要抓「几乎一样的字符串反复发」，同一句话连发几次比
+  // 频率更容易触发。这里在发送前拿近期发过的正文做相似度比较，撞车就换标点/加个语气词。
+  const recentSentTexts = new Map(); // key -> [归一化正文, ...]（最多 12 条）
+  function normalizeForDedupe(s) {
+    return String(s ?? '')
+      .replace(/[\s\u3000]/g, '')
+      .replace(/[，。！？、～~…—\-·,.!?;:；："'“”‘’（）()【】\[\]]/g, '')
+      .toLowerCase();
+  }
+  function levenshteinRatio(a, b) {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    if (Math.abs(a.length - b.length) > Math.max(12, b.length * 0.5)) return 0;
+    if (a.length * b.length > 40000) return 0.5; // 太长不比精细距离，免得拖住发送链
+    const lb = b.length;
+    let prev = new Array(lb + 1);
+    for (let j = 0; j <= lb; j++) prev[j] = j;
+    for (let i = 1; i <= a.length; i++) {
+      const cur = [i];
+      for (let j = 1; j <= lb; j++) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      }
+      prev = cur;
+    }
+    return 1 - prev[lb] / Math.max(a.length, lb);
+  }
+  function varyIfRepeated(key, part) {
+    const norm = normalizeForDedupe(part);
+    if (norm.length < 4) return part;
+    const hist = recentSentTexts.get(key) ?? [];
+    const dup = hist.some((old) => levenshteinRatio(norm, old) >= 0.88);
+    recentSentTexts.set(key, [norm, ...hist].slice(0, 12));
+    if (!dup) return part;
+    let out = String(part).replace(/[。！？～…，、\s]+$/, '');
+    const tails = ['～', '。', '…', '！', '，'];
+    out += tails[Math.floor(Math.random() * tails.length)];
+    if (Math.random() < 0.5 && !/^(欸|嗯|啊|唔|呃)[，,]/.test(out)) {
+      const heads = ['欸，', '嗯，', '啊，', '唔，', '呃，'];
+      out = heads[Math.floor(Math.random() * heads.length)] + out;
+    }
+    log(`[去重] 近似重复已换说法：${String(part).slice(0, 24)}… → ${out.slice(0, 24)}…`);
+    return out;
+  }
+

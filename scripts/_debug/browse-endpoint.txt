@@ -1,0 +1,49 @@
+        // ── 真人式刷站：真 Chrome + 真 cookie + 真滚动 + 抓它自己发的 XHR + 截图 ──
+        // 为什么不逆签名：a_bogus / x-s 都是页面自己的 JS 用你的 cookie 现场算的，
+        // CDP 的 Network.responseReceived 能看到它已经签好的响应体，白拿。
+        if (req.method === 'POST' && url.pathname === '/api/web/browse') {
+          const body = await readBody();
+          const target = String(body?.url ?? '').trim();
+          if (!target) { sendJson({ ok: false, error: 'url 不能为空' }, 400); return; }
+          const browser = findBrowser();
+          if (!browser) { sendJson({ ok: false, error: '没找到 Chrome/Edge，刷不了' }, 502); return; }
+          const scrolls = Math.max(1, Math.min(20, Number(body?.scrolls) || 6));
+          const result = await browseWithCookies(browser, target, {
+            cookiesFile: body?.cookiesFile || defaultCookiesFileFor(target),
+            profileDir: path.join(STATE_DIR, 'web-browse-profile'),
+            scrolls,
+            screenshot: true,
+            timeoutMs: 90000
+          });
+          if (!result.ok) {
+            log(`[browse] 失败 ${target.slice(0, 140)}：${result.error || '未知错误'}`);
+            sendJson({ ok: false, error: result.error || '刷站失败' }, 502);
+            return;
+          }
+          const shotDir = path.join(STATE_DIR, 'browse-shots');
+          const shots = [];
+          try {
+            fs.mkdirSync(shotDir, { recursive: true });
+            for (const b64 of result.shots || []) {
+              const file = path.join(shotDir, 'browse-' + Date.now() + '-' + shots.length + '.jpg');
+              fs.writeFileSync(file, Buffer.from(b64, 'base64'));
+              shots.push(file);
+            }
+          } catch (error) { log(`[browse] 截图落盘失败：${error?.message ?? error}`); }
+          let items = extractItems(result.apis || []);
+          if (items.length < 3) items = items.concat(itemsFromText(result.text));
+          log(`[browse] ${String(result.title).slice(0, 60)}｜${(result.apis || []).length} 接口｜${items.length} 条｜${shots.length} 图｜${result.secs}s`);
+          sendJson({
+            ok: true,
+            url: result.url,
+            title: result.title,
+            secs: result.secs,
+            injected: result.injected,
+            textLen: result.textLen,
+            apiCount: (result.apis || []).length,
+            text: String(result.text || '').slice(0, 8000),
+            items: items.slice(0, 120),
+            shots
+          });
+          return;
+        }

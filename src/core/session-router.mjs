@@ -142,7 +142,7 @@ function isPlainObject(v) {
  * Returns null for anything else so callers can fail closed explicitly.
  */
 export function canonicalConversationKey(key) {
-  const m = /^(group|private):(\d+)$/.exec(String(key ?? '').trim());
+  const m = /^(group|private):(\d+)$/.exec(String(key ?? '').trim().replace(/[.#:~](guest|study)$/i, ''));
   if (!m) return null;
   const id = Number(m[2]);
   if (!Number.isSafeInteger(id) || id <= 0) return null;

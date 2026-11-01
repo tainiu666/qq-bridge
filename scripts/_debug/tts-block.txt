@@ -1,0 +1,60 @@
+  // ── TTS：现场合成一句话再当语音发出去（Windows 内置中文语音，离线，不联网） ──
+  // 为什么放在桥接：语音文件必须落在语音库之内才允许外发，合成输出直接写进 audio/tts/
+  // 就天然满足这条约束；MCP 侧只传文本，不碰任何路径。
+  function ttsCfg() {
+    const v = voiceCfg();
+    const t = (v && v.tts) || {};
+    return {
+      enabled: t.enabled !== false,
+      script: t.script || 'scripts/tts-winrt.ps1',
+      voiceMatch: t.voiceMatch || 'zh-CN',
+      rate: Number(t.rate) || 1,
+      volume: Number(t.volume) || 100,
+      maxChars: Number(t.maxChars) || 200,
+      keep: Number(t.keep) || 60
+    };
+  }
+
+  async function synthesizeVoiceForV2(text) {
+    const tc = ttsCfg();
+    if (!tc.enabled) throw new Error('语音合成已关闭（socialV2.voice.tts.enabled=false）');
+    const plain = String(text == null ? '' : text).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!plain) throw new Error('text 不能为空');
+    if (plain.length > tc.maxChars) throw new Error('语音文本最多 ' + tc.maxChars + ' 字（现在 ' + plain.length + ' 字），说话要短');
+    const libDir = path.resolve(ROOT, voiceCfg().dir);
+    const outDir = path.join(libDir, 'tts');
+    fs.mkdirSync(outDir, { recursive: true });
+    const stamp = crypto.createHash('sha1').update(plain + '|' + tc.voiceMatch + '|' + tc.rate + '|' + tc.volume).digest('hex').slice(0, 16);
+    const rel = 'tts/' + stamp + '.mp3';
+    const outPath = path.join(outDir, stamp + '.mp3');
+    try { const st0 = fs.statSync(outPath); if (st0.size > 2000) return { path: outPath, rel: rel, cached: true }; } catch {}
+    const txtPath = path.join(outDir, stamp + '.txt');
+    fs.writeFileSync(txtPath, plain, 'utf8');
+    const scriptPath = path.resolve(ROOT, tc.script);
+    if (!fs.existsSync(scriptPath)) throw new Error('找不到合成脚本 ' + tc.script);
+    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-TextFile', txtPath, '-Out', outPath, '-VoiceMatch', tc.voiceMatch, '-Rate', String(tc.rate), '-Volume', String(tc.volume)];
+    const ff = voiceCfg().ffmpegPath;
+    if (ff) args.push('-Ffmpeg', ff);
+    await new Promise(function (resolve, reject) {
+      const ps = spawn('powershell.exe', args, { windowsHide: true });
+      let out = '';
+      let err = '';
+      ps.stdout.on('data', function (d) { out += d; });
+      ps.stderr.on('data', function (d) { err += d; });
+      ps.on('error', reject);
+      ps.on('close', function (code) {
+        if (code === 0) resolve(out);
+        else reject(new Error('合成脚本退出码 ' + code + '：' + String(err || out).slice(0, 300)));
+      });
+    });
+    try { fs.unlinkSync(txtPath); } catch {}
+    const st = fs.statSync(outPath);
+    if (!st.size || st.size < 1000) throw new Error('合成结果为空，检查 Windows 中文语音是否安装');
+    try {
+      const olds = fs.readdirSync(outDir).filter(function (n) { return n.endsWith('.mp3'); }).map(function (n) { return { n: n, t: fs.statSync(path.join(outDir, n)).mtimeMs }; }).sort(function (a, b) { return b.t - a.t; });
+      for (const o of olds.slice(tc.keep)) { try { fs.unlinkSync(path.join(outDir, o.n)); } catch {} }
+    } catch {}
+    log('[tts] 合成语音 ' + rel + '（' + plain.length + ' 字）');
+    return { path: outPath, rel: rel, cached: false };
+  }
+

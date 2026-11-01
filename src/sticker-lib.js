@@ -193,6 +193,24 @@ export function findSticker(entries, ref) {
   return (urlNormalized && list.find((e) => e && stickerUrlKey(e.url) === urlNormalized)) || null;
 }
 
+// 按「人话」找表情：模型经常把备注名（desc，如「无语」）当 stickerId 传进来，
+// findSticker 只认 id/md5/URL，于是每次都以「找不到表情 无语」收场——看起来像表情库坏了。
+// 这里补一层文本兜底：先精确比 desc/localNote，再退化成包含匹配；
+// 唯一命中就返回 entry，多个命中返回候选列表（让模型自己挑 id，别替它瞎选）。
+export function findStickerByText(entries, text) {
+  const raw = String(text ?? '').trim().toLowerCase();
+  if (!raw) return { entry: null, candidates: [] };
+  const list = (Array.isArray(entries) ? entries : []).map(normalizeStickerEntry).filter(Boolean);
+  const exact = list.filter((e) =>
+    [e.desc, e.localNote].some((v) => String(v ?? '').trim().toLowerCase() === raw)
+  );
+  if (exact.length === 1) return { entry: exact[0], candidates: exact };
+  const hay = (e) => [e.desc, e.localNote, e.usage, e.id, e.resId, ...(e.tags || [])].filter(Boolean).join(' ').toLowerCase();
+  const partial = exact.length > 1 ? exact : list.filter((e) => hay(e).includes(raw));
+  if (partial.length === 1) return { entry: partial[0], candidates: partial };
+  return { entry: null, candidates: partial.slice(0, 8) };
+}
+
 // 格式化给 AI 看的表情列表；query 会匹配 desc/localNote/tags/usage/id/md5。
 export function formatStickerList(entries, query = '', limit = 48) {
   const list = (Array.isArray(entries) ? entries : []).map(normalizeStickerEntry).filter(Boolean);
@@ -247,21 +265,21 @@ export function buildStickerContext(entries, max = 8) {
 
 // 二代仿真模式下的“真人发表情包”策略提示。
 // 这是软策略：AI 仍自主判断是否使用，桥接不强制。
-// 设计要点（对应实测里「别人回表情时 AI 不会接、斗图接不住」）：
-//   ① 回表情是互惠动作，不是装饰：别人用表情回你时大概率回一张；
-//   ② 「斗图」是真实存在的连续互动，允许表情作为唯一内容（旧文案写死了「别把表情当唯一回复」，正好压住它）；
-//   ③ 频率分档：普通闲聊稀疏、斗图可连续，但都别刷屏。
+// 2026-10-27 用户明确要求「想用就用，根据情况」，于是把原来的频率分档（3~5 轮一张）
+// 和「别把表情当唯一回复」的硬锁全部拆掉，只保留两条底线：
+//   ① 别刷屏（一轮别连发好几张）；② 严肃/敏感话题别硬塞。
+// 斗图、纯表情回应、主动发表情现在都放开了。
 export function buildStickerStrategyHint() {
   return [
-    '【表情包策略：像真人一样用，别当装饰】',
-    '- 什么时候发：接梗、吐槽、赞同、自嘲、安慰、无语、被戳中、赢了/输了、告别/晚安、别人先发表情——都可以自然来一张；严肃/正式/敏感话题不发。',
-    '- 回表情（最重要）：别人用表情回你、或明显是冲你发的表情时，你大概率也回一张（约七成），可以只发表情不配字；对不上语境就用文字接，别硬凑。',
-    '- 斗图：对方连续发表情、同主题来回、或明显在逗你/挑衅时，可以斗起来——一张接一张，偶尔配一句"就这？""来啊""认输"；一般 2~3 轮就收，对方停你也停，别无限刷屏。',
-    '- 频率：普通闲聊约 3~5 轮一张就够，热闹/玩梗可以更密；斗图时可以连续发，但不要每条都只发表情，也不要一轮连发多张。',
-    '- 选择：优先用备注（desc）和你的记忆（localNote/tags）能对上语境的；没备注/不确定的先用 qq_get_sticker_image 看图，别瞎发；别总用同一张。',
+    '【表情包策略：想用就用，看语境】',
+    '- 主动发：语境对得上就随手来一张，接梗、吐槽、赞同、自嘲、安慰、无语、被戳中、赢了/输了、告别/晚安都可以；不需要别人先发，也不用凑频率。',
+    '- 回表情：别人用表情回你、或明显是冲你发的表情，放心接一张，可以只发表情不配字。',
+    '- 斗图：对方连续发表情、同主题来回、或明显在逗你/挑衅时，就斗起来——一张接一张，偶尔配一句"就这？""来啊""认输"；对方停你也停。',
+    '- 频率：跟着感觉走，想发就发。唯一硬线是别刷屏——一轮别连着甩好几张，也别每条都只有表情没话。',
+    '- 选择：优先用备注（desc）和你的记忆（localNote/tags）能对上语境的；没备注/不确定的先用 qq_get_sticker_image 看图，别瞎发；尽量换着用。',
     '- 发送：qq_send_sticker 一条只能一张，不能在同一气泡里附带文字；想说的话先用 qq_send_message / qq_reply 单独发一句，再单独发表情；需要引用/点名时传 replyToMessageId / atUserId。',
     '- 学习：看到新表情不确定含义，先 qq_get_sticker_image 看图，再用 qq_sticker_note 记下自己的理解；别人的好图可以先 qq_collect_sticker 收藏（先看图，别频繁）。',
-    '- 不要：严肃话题硬塞、一轮连发好几张、把表情当唯一回复（斗图/纯表情回应除外）、文字和表情混在同一个气泡里。'
+    '- 唯一要收着点：严肃/正式/敏感话题里别硬塞表情，文字和表情别挤在同一个气泡里。'
   ].join('\n');
 }
 

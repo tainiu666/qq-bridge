@@ -67,8 +67,25 @@ async function gatewayInfo() {
     }
     return { reachable: true, online: false, retcode: body?.retcode, wording: body?.wording };
   } catch (error) {
-    return { reachable: false, error: String(error?.message ?? error) };
+    return { reachable: false, error: errorText(error, String(error)) };
   }
+}
+
+/**
+ * 把任意 error / 上游返回的 error 对象变成可读文本（避免 "[object Object]"）。
+ */
+function errorText(value, fallback) {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (value && typeof value === 'object') {
+    try {
+      const text = JSON.stringify(value);
+      if (text && text !== '{}') return text.slice(0, 500);
+    } catch {}
+    const message = value.message ?? value.msg ?? value.error;
+    if (typeof message === 'string' && message.trim()) return message.trim().slice(0, 500);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return fallback;
 }
 
 const server = new McpServer({ name: 'snowluma-host', version: '0.2.1-r1' });

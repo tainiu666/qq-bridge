@@ -42,6 +42,43 @@ const ffprobe = (args, t) => run(process.env.FFPROBE_PATH || 'ffprobe', args, t)
  * stdio:pipe 会被拒），而 `ametadata=file=...` 又会被 Windows 路径里的 `:` 破坏
  * filtergraph 语法。直接解析 WAV 的 PCM 数据最可靠，也完全是确定性的。
  */
+/**
+ * 读 WAV 头，算声道/位深/采样率与时长。
+ * 时长 = data 字节数 / 字节率，不依赖 ffprobe（本机不一定装）。
+ * @returns {{channels:number,bits:number,sampleRate:number,duration:number}|null}
+ */
+function wavInfo(file) {
+  try {
+    const buf = fs.readFileSync(file);
+    if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return null;
+    let offset = 12;
+    let fmt = null;
+    let dataBytes = null;
+    while (offset + 8 <= buf.length) {
+      const id = buf.toString('ascii', offset, offset + 4);
+      const size = buf.readUInt32LE(offset + 4);
+      const body = offset + 8;
+      if (id === 'fmt ') {
+        fmt = {
+          channels: buf.readUInt16LE(body + 2),
+          sampleRate: buf.readUInt32LE(body + 4),
+          bits: buf.readUInt16LE(body + 14),
+        };
+      } else if (id === 'data') {
+        dataBytes = Math.min(size, buf.length - body);
+        break;
+      }
+      offset = body + size + (size % 2);
+    }
+    if (!fmt || !dataBytes || !fmt.sampleRate || !fmt.channels) return null;
+    const bytesPerSec = fmt.sampleRate * fmt.channels * (fmt.bits / 8);
+    if (!bytesPerSec) return null;
+    return { ...fmt, duration: dataBytes / bytesPerSec };
+  } catch {
+    return null;
+  }
+}
+
 function wavRms(file) {
   try {
     const buf = fs.readFileSync(file);
@@ -76,8 +113,7 @@ function wavRms(file) {
   }
 }
 
-/** 用 volumedetect/astats 之类的滤镜跑一遍（统计默认写 stderr，这里只关心能否解码） */
-async function measure(file) {
+/** 用 volumedetect/astats 之类的滤镜跑一遍（统计默认写 stderr，这里只关心能否解码） */async function measure(file) {
   return ffmpeg(['-hide_banner', '-i', file, '-af', 'volumedetect', '-f', 'null', os.devNull], 30000);
 }
 
@@ -122,11 +158,17 @@ console.log('## 原样不加处理');
     const louder = await processAudioVolume(src, { volume: 3, tmpDir: tmp });
     ok(louder.converted === true && fs.existsSync(louder.path), 'volume=3 产出新文件', path.basename(louder.path));
     ok(louder.detail.includes('300%'), 'detail 标明 300%', louder.detail);
-    const probeJson = path.join(tmp, 'p.json');
-    const probe = await ffprobe(['-hide_banner', '-v', 'error', '-show_entries', 'format=duration', '-of', 'json', '-o', probeJson, '-i', louder.path]);
-    ok(probe.code === 0 && fs.existsSync(probeJson), '处理后的文件能被 ffprobe 正常解析（没写坏）');
-    const dur = probe.code === 0 ? JSON.parse(fs.readFileSync(probeJson, 'utf8')).format?.duration : null;
-    ok(dur !== null && Math.abs(Number(dur) - 1) < 0.15, '时长保持不变', `${dur}s`);
+    // 原来这里用 `ffprobe … -o p.json` 读时长。两个坑：
+    //   ① ffprobe 未必装了（本机只有 ffmpeg.exe，PATH 里没有 ffprobe）；
+    //   ② `-o` 是 ffmpeg 的参数，不是 ffprobe 的——即便装了也拿不到文件。
+    // 现在改成两条不靠 ffprobe 的硬证据：
+    //   · ffmpeg 能否把处理后的文件完整解码到 null（能解码 = 没写坏）
+    //   · 直接读 WAV 头算时长（字节数 / 字节率），确定性、无外部依赖
+    const decodable = await ffmpeg(['-hide_banner', '-v', 'error', '-i', louder.path, '-f', 'null', '-']);
+    ok(decodable.code === 0, '处理后的文件能被 ffmpeg 完整解码（没写坏）', `exit ${decodable.code}`);
+    const info = wavInfo(louder.path);
+    ok(info !== null, '处理后的文件仍是可解析的 WAV', info ? `${info.channels}ch/${info.bits}bit/${info.sampleRate}Hz` : '解析失败');
+    ok(info !== null && Math.abs(info.duration - 1) < 0.15, '时长保持不变', `${info ? info.duration.toFixed(3) : 'null'}s`);
 
     const quieter = await processAudioVolume(src, { volume: 0.3, tmpDir: tmp });
     ok(quieter.converted === true && fs.statSync(quieter.path).size > 0, 'volume=0.3 也产出有效文件');
