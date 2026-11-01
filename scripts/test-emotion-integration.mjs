@@ -213,6 +213,62 @@ await test('记仇记账会一路传到嗓子：名单里有人欠着，语音�
   } finally { await h.close(); }
 });
 
+await test('按人偏置：对着仇人冷、对着心尖上的人软，同一场子两副嗓子', async () => {
+  const now = Date.now();
+  const seeded = {
+    version: 2,
+    convs: { 'group:456': { mood: { joy: 0.24, anger: 0.02, hurt: 0.04, shy: 0.12, lust: 0.08, tired: 0.06, bored: 0.06, smug: 0.06 }, moodAt: now } },
+    users: {
+      'group:456::7006': { convKey: 'group:456', userId: '7006', name: '吴九', score: 6, firstAt: now, lastAt: now },
+      'group:456::7007': { convKey: 'group:456', userId: '7007', name: '{{PERSON_zu79yxrf}}', score: 0, affinity: 76, firstAt: now, lastAt: now }
+    }
+  };
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER }, files: { 'state/emotion.json': JSON.stringify(seeded) } });
+  try {
+    h.setMode('reserved2');
+    const enemy = h.emotionVoiceBiasV2('group:456', { targetUserId: '7006' });
+    assert.equal(enemy.grudgeHeat, 1, '对着仇人该满格冷：' + JSON.stringify(enemy));
+    assert.equal(enemy.mode, 'cold', '仇人面前不许甜：' + enemy.mode);
+    assert.ok(enemy.temperature < 0, '声音要压平：' + enemy.temperature);
+    const darling = h.emotionVoiceBiasV2('group:456', { targetUserId: '7007' });
+    assert.equal(darling.grudgeHeat, 0, '心尖上的人不该背别人的仇：' + JSON.stringify(darling));
+    assert.ok(darling.warmth > 0.8, '该是热的：' + darling.warmth);
+    assert.ok(darling.temperature > enemy.temperature, '对喜欢的人声音要更软：' + enemy.temperature + ' vs ' + darling.temperature);
+    // 不知道念给谁听：退回整场空气（这屋里有人欠她 6 分 → 满格）
+    const fallback = h.emotionVoiceBiasV2('group:456');
+    assert.equal(fallback.grudgeHeat, 1, '没有听者就该按整场空气算：' + JSON.stringify(fallback));
+    // 路由：@ 的人优先，其次引用那条的发言人，最后退回刚说话的人
+    await say(h, 7007, '欧鲸鲸晚上好呀', 71, '温暖的人');
+    assert.equal(h.resolveVoiceTargetV2('group:456', {}), '7007', '没给线索就该按刚说话的人');
+    assert.equal(h.resolveVoiceTargetV2('group:456', { atUserId: '7006' }), '7006', '@ 的人优先');
+    h.noteInboundSenderV2('group:456', 999, 7006);
+    assert.equal(h.resolveVoiceTargetV2('group:456', { replyToMessageId: 999 }), '7006', '引用那条的发言人');
+    assert.equal(h.resolveVoiceTargetV2('group:456', { atUserId: '7006', replyToMessageId: 999 }), '7006', '@ 和引用同一个人');
+  } finally { await h.close(); }
+});
+
+await test('按人偏置：膈应的人（没记仇）声音也凉一档，陌生人垫在中间', async () => {
+  const now = Date.now();
+  const seeded = {
+    version: 2,
+    convs: { 'group:456': { mood: { joy: 0.24, anger: 0.02, hurt: 0.04, shy: 0.12, lust: 0.08, tired: 0.06, bored: 0.06, smug: 0.06 }, moodAt: now } },
+    users: {
+      'group:456::7008': { convKey: 'group:456', userId: '7008', name: '郑十', score: 0, affinity: -30, firstAt: now, lastAt: now }
+    }
+  };
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER }, files: { 'state/emotion.json': JSON.stringify(seeded) } });
+  try {
+    h.setMode('reserved2');
+    const annoying = h.emotionVoiceBiasV2('group:456', { targetUserId: '7008' });
+    assert.equal(annoying.grudgeHeat, 0, '没骂过她就没有记仇热度：' + annoying.grudgeHeat);
+    assert.ok(annoying.chill > 0.4, '膈应该算出来：' + annoying.chill);
+    const stranger = h.emotionVoiceBiasV2('group:456', { targetUserId: '7777' });
+    assert.equal(stranger.chill, 0, '陌生人没有膈应');
+    assert.ok(annoying.temperature < stranger.temperature, '膈应的人声音该比陌生人更凉：' + annoying.temperature + ' vs ' + stranger.temperature);
+    assert.ok(annoying.speed > stranger.speed, '膈应的人该念得更快：' + annoying.speed + ' vs ' + stranger.speed);
+  } finally { await h.close(); }
+});
+
 if (failures > 0) {
   console.error('\n' + failures + ' 项失败');
   process.exit(1);

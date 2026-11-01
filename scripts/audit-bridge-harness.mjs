@@ -235,6 +235,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // observe / snapshotOf / describeEmotion 属于 emotion 模块，测试直接 import '../src/emotion.js'。
     emotionStore, saveEmotionStore, emotionCfgOf,
     recordEmotionV2, sootheEmotionV2, formatEmotionV2, emotionVoiceBiasV2,
+    // 按人偏置的路由：谁刚说了话 / 引用那条是谁发的 —— 语音合成只有 convKey，靠这两个把听者对上号
+    noteInboundSenderV2, resolveVoiceTargetV2,
     setMode(value) { currentMode = value; modeKnown = true; },
     setReady(value) { dshReady = value; },
     setPresets(value) { dshPresetIds = value; dshDefaultPreset = 'standard'; },

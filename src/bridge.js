@@ -19,7 +19,7 @@ import { GEN1_ROLE_LINE_RE, parseRoleSections, roleCharStats, roleSectionReport,
 import { activeWindowState, formatWait } from './active-window.js';
 import { describeAttitude, detectSoothe, listAttitude } from './attitude.js';
 // 情绪引擎：老 attitude.js 只留「认脏话/认哄/骂人分档」这三件小事，心情和关系全部搬到 emotion.js。
-import { describeEmotion, emptyEmotionStore, formatEmotionPrompt, forgive, grudgeHeatOf, migrateAttitudeStore, normalizeEmotionConfig, normalizeEmotionStore, noteSelfSpoke, observe, resetMood, snapshotOf, sootheMood, voiceToneParams } from './emotion.js';
+import { describeEmotion, emptyEmotionStore, formatEmotionPrompt, forgive, grudgeHeatOf, migrateAttitudeStore, personChillOf, personHeatOf, personWarmthOf, normalizeEmotionConfig, normalizeEmotionStore, noteSelfSpoke, observe, resetMood, snapshotOf, sootheMood, voiceToneParams } from './emotion.js';
 import { imageLookup, hotList } from './lookup.js';
 import { bingImageSearch, findCoserOnX, lookupImage, pickBestImage, xSearch } from './image-lookup.js';
 import { fileURLToPath } from 'node:url';
@@ -2485,16 +2485,63 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     return '';
   }
 
-  /** 语音情绪偏置：同一个 convKey 此刻什么心情，念这句话就该跟着变。关了情绪/没会话上下文返回 null。 */
-  function emotionVoiceBiasV2(convKey) {
+  // 谁说过的最后一句话：语音不知道回复对象时，按这个人算声音。
+  // 语音合成那一层只有 convKey，没有「这句念给谁听」；两处标记法调用（onebotSend）和
+  // /api/socialV2/send-voice 各自尽力给 target，给不出来就退回「刚说话那个人」。
+  const lastSpeakerV2 = new Map();
+  // convKey::messageId → 发言人。引用回复时能把「回的是谁」翻出来（只留最近 400 条）。
+  const msgSenderV2 = new Map();
+
+  function noteInboundSenderV2(convKey, messageId, userId) {
+    try {
+      if (!convKey || !userId) return;
+      lastSpeakerV2.set(convKey, String(userId));
+      const mid = String(messageId ?? '').trim();
+      if (!mid) return;
+      msgSenderV2.set(convKey + '::' + mid, { userId: String(userId), at: Date.now() });
+      while (msgSenderV2.size > 400) {
+        const oldest = msgSenderV2.keys().next().value;
+        if (oldest === undefined) break;
+        msgSenderV2.delete(oldest);
+      }
+    } catch { /* 记不下来不影响发消息 */ }
+  }
+
+  /** 这句语音是念给谁听的：@ 的人优先，其次引用那条的发言人，最后退回刚说话的人。 */
+  function resolveVoiceTargetV2(convKey, opts = {}) {
+    try {
+      if (!convKey) return '';
+      const at = String(opts?.atUserId ?? '').trim();
+      if (/^\d+$/.test(at)) return at;
+      const rid = String(opts?.replyToMessageId ?? '').trim();
+      if (rid) {
+        const hit = msgSenderV2.get(convKey + '::' + rid);
+        if (hit?.userId) return hit.userId;
+      }
+      return lastSpeakerV2.get(convKey) || '';
+    } catch { return ''; }
+  }
+
+  /** 语音情绪偏置：同一个 convKey 此刻什么心情，念这句话就该跟着变。关了情绪/没会话上下文返回 null。
+   *  opts.targetUserId = 这句念给谁听：给了就按那个人算（他对她欠多少、在不在她心尖上），
+   *  没给就退回整场空气的记仇热度。 */
+  function emotionVoiceBiasV2(convKey, opts = {}) {
     try {
       if (!convKey) return null;
       const eCfg = emotionCfgOf(cfg);
       if (!eCfg.enabled) return null;
       const now = Date.now();
-      // 心情管这一阵的语气，记仇管「这场子里有人还欠着她」——两个时间尺度都压进同一份偏置
-      const heat = grudgeHeatOf(emotionStore, convKey, eCfg, now);
-      return voiceToneParams(snapshotOf(emotionStore, convKey, eCfg, now), eCfg, { grudgeHeat: heat });
+      const target = String(opts?.targetUserId ?? '').trim();
+      // 心情管这一阵的语气；记仇/好感管「对面这个人值不值得给好脸」——两个时间尺度都压进同一份偏置
+      const heat = target
+        ? personHeatOf(emotionStore, convKey, target, eCfg, now)
+        : grudgeHeatOf(emotionStore, convKey, eCfg, now);
+      const warmth = target ? personWarmthOf(emotionStore, convKey, target, eCfg, now) : 0;
+      // 膈应：没到记仇的程度，但这个人让她提不起劲——声音凉一档，别等他再骂一句才降
+      const chill = target ? personChillOf(emotionStore, convKey, target, eCfg, now) : 0;
+      const bias = voiceToneParams(snapshotOf(emotionStore, convKey, eCfg, now), eCfg, { grudgeHeat: heat, warmth, chill });
+      bias.targetUserId = target || null;
+      return bias;
     } catch {
       return null;
     }
@@ -2516,9 +2563,10 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       : tc.cloneTextLang;
     // 心情偏置：同一句话，高兴和生气该念得不一样 —— 纯关键词规则永远到不了这一层。
     // 只有调用方给了会话 key 才生效（群聊/私聊都能给），否则完全退回老行为。
-    const moodBias = opts?.convKey ? emotionVoiceBiasV2(opts.convKey) : null;
+    const targetUserId = opts?.targetUserId || (opts?.convKey ? resolveVoiceTargetV2(opts.convKey, opts) : '');
+    const moodBias = opts?.convKey ? emotionVoiceBiasV2(opts.convKey, { targetUserId }) : null;
     // 调参也算进缓存指纹，否则改了参数还命中旧的合成结果
-    const stamp = crypto.createHash('sha1').update(plain + '|' + textLang + '|' + tc.engine + '|' + tc.voice + '|' + tc.edgeRate + '|' + tc.pitch + '|' + tc.voiceMatch + '|' + tc.rate + '|' + tc.volume + '|' + tc.cloneRef + '|' + tc.cloneTopK + '|' + tc.cloneTopP + '|' + tc.cloneTemperature + '|' + tc.cloneSpeed + '|' + tc.cloneRepPenalty + '|' + tc.clonePrompt + '|' + tc.cloneStyle + '|' + (moodBias ? moodBias.mode + ':' + moodBias.band + '@' + (moodBias.grudgeHeat || 0) : '-')).digest('hex').slice(0, 16);
+    const stamp = crypto.createHash('sha1').update(plain + '|' + textLang + '|' + tc.engine + '|' + tc.voice + '|' + tc.edgeRate + '|' + tc.pitch + '|' + tc.voiceMatch + '|' + tc.rate + '|' + tc.volume + '|' + tc.cloneRef + '|' + tc.cloneTopK + '|' + tc.cloneTopP + '|' + tc.cloneTemperature + '|' + tc.cloneSpeed + '|' + tc.cloneRepPenalty + '|' + tc.clonePrompt + '|' + tc.cloneStyle + '|' + (moodBias ? moodBias.mode + ':' + moodBias.band + '@' + (moodBias.grudgeHeat || 0) + '/' + (moodBias.warmth || 0) + '/' + (moodBias.chill || 0) + '/' + (moodBias.targetUserId || '-') : '-')).digest('hex').slice(0, 16);
     const ext = tc.engine === 'clone' ? '.wav' : '.mp3';
     let rel = 'tts/' + stamp + ext;
     let outPath = path.join(outDir, stamp + ext);
@@ -2597,7 +2645,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         };
         const japanese = textLang === 'ja';
         const ev = voiceEmotionParams(plain, tc);
-        if (moodBias) log('[语音] 情绪 ' + moodBias.mode + '/' + moodBias.band + '｜记仇热度 ' + moodBias.grudgeHeat + '｜speed ' + ev.speed_factor + ' temp ' + ev.temperature + ' topK ' + ev.top_k + ' rep ' + ev.repetition_penalty);
+        if (moodBias) log('[语音] 情绪 ' + moodBias.mode + '/' + moodBias.band + '｜听者 ' + (moodBias.targetUserId || '未知') + '｜记仇 ' + moodBias.grudgeHeat + ' 亲热 ' + moodBias.warmth + ' 膈应 ' + moodBias.chill + '｜speed ' + ev.speed_factor + ' temp ' + ev.temperature + ' topK ' + ev.top_k + ' rep ' + ev.repetition_penalty);
         const cloneBody = {
           text: plain,
           text_lang: textLang,
@@ -7425,7 +7473,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           let ttsRel = '';
           if (!body.voice && !body.file && body.text) {
             try {
-              const made = await synthesizeVoiceForV2(String(body.text), { convKey: kind + ':' + id });
+              const made = await synthesizeVoiceForV2(String(body.text), { convKey: kind + ':' + id, atUserId: body.atUserId, replyToMessageId: body.replyToMessageId });
               ttsRel = made.rel;
               log('[tts] 语音已就绪 ' + made.rel + (made.cached ? '（命中缓存）' : ''));
             } catch (error) {
@@ -10512,7 +10560,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     if (segments.length === 0 && stickerSplit.refs.length === 0 && voiceSplit.texts.length > 0) {
       for (const t of voiceSplit.texts.slice(0, 2)) {
         try {
-          const made = await synthesizeVoiceForV2(t, { convKey: kind + ':' + id });
+          const made = await synthesizeVoiceForV2(t, { convKey: kind + ':' + id, atUserId, replyToMessageId });
           await sendVoiceDirectV2(kind + ':' + id, made.path);
         } catch (e) { log('[voice] 标记语音发送失败: ' + (e?.message || e)); }
       }
@@ -10545,7 +10593,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     if (voiceSplit.texts.length > 0) {
       for (const t of voiceSplit.texts.slice(0, 2)) {
         try {
-          const made = await synthesizeVoiceForV2(t, { convKey: kind + ':' + id });
+          const made = await synthesizeVoiceForV2(t, { convKey: kind + ':' + id, atUserId, replyToMessageId });
           await sendVoiceDirectV2(kind + ':' + id, made.path);
         } catch (e) { log('[voice] 标记语音发送失败: ' + (e?.message || e)); }
       }
@@ -15789,6 +15837,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     const quoteTargetIsSelf = await isQuoteTargetSelf(event.message ?? [], kind, id, event.self_id);
     if (!isSessionAllowedInCurrentMode(key)) return;
     if (!plainContent && !quoteTargetIsSelf) return;
+    // 记下「谁刚说了话 / 哪条消息是谁发的」：语音合成只知道 convKey，要靠这个把听者对上号
+    noteInboundSenderV2(key, messageRef, event.user_id);
     const isOwner = String(event.user_id) === String(cfg.ownerQQ ?? '');
     const roleState = readRoleState();
 

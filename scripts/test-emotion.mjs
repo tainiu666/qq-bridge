@@ -4,6 +4,7 @@ import {
   BASELINE_MOOD, EMOTION_PRIMITIVES, appraise, arousalOf, baselineMood, decayMood,
   describeEmotion, emptyEmotionStore, formatEmotionPrompt,
   forgive, getRelation, grudgeHeatOf, listRelations, migrateAttitudeStore, normalizeEmotionConfig,
+  personChillOf, personHeatOf, personWarmthOf,
   normalizeEmotionStore, noteSelfSpoke, observe, relationTierOf,
   renderRelationPrompt, resetMood, snapshotOf, sootheMood, toneProfile, valenceOf,
   voiceToneParams
@@ -328,4 +329,60 @@ test('声音参数：记仇叠上去比光生气更冷，满格直接走冷脸',
   assert.equal(calm.grudgeHeat, 0);
   assert.equal(calm.mode, 'calm');
   assert.equal(calm.temperature, 0);
+});
+
+test('按人算账：说给谁听就按谁算，别人欠的不能连坐', () => {
+  const store = normalizeEmotionStore({
+    users: {
+      [`${CONV}::7002`]: { convKey: CONV, userId: '7002', name: '赵六', score: 6, lastAt: T0 },
+      [`${CONV}::7003`]: { convKey: CONV, userId: '7003', name: '孙七', score: 0, affinity: 75, lastAt: T0 },
+      [`${CONV}::7004`]: { convKey: CONV, userId: '7004', name: '周八', score: 0, affinity: 30, lastAt: T0 },
+      'group:999::7002': { convKey: 'group:999', userId: '7002', name: '赵六', score: 6, lastAt: T0 }
+    }
+  });
+  assert.equal(personHeatOf(store, CONV, '7002', CFG, T0), 1, '欠满 6 分的该是满格');
+  assert.equal(personHeatOf(store, CONV, '7003', CFG, T0), 0, '没记仇的人不能被别人的仇连坐');
+  assert.equal(personHeatOf(store, 'group:999', '7002', CFG, T0), 1, '同一个 QQ 在别的场子照样是仇人');
+  assert.equal(personHeatOf(store, CONV, '9999', CFG, T0), 0);
+  assert.equal(personHeatOf(store, CONV, '', CFG, T0), 0);
+  const heart = personWarmthOf(store, CONV, '7003', CFG, T0);
+  assert.ok(heart > 0.85 && heart <= 1, '75 好感该快满：' + heart);
+  const familiar = personWarmthOf(store, CONV, '7004', CFG, T0);
+  assert.ok(familiar > 0 && familiar < 0.3, '30 好感只是刚熟：' + familiar);
+  assert.equal(personWarmthOf(store, CONV, '7002', CFG, T0), 0, '没好感就不给软');
+});
+
+test('声音参数：对着心尖上的人，声音自己会软下来', () => {
+  const flat = voiceToneParams({ mood: mood({}) }, CFG);
+  const warm = voiceToneParams({ mood: mood({}) }, CFG, { warmth: 1 });
+  assert.ok(warm.temperature > flat.temperature, '好感要抬温度：' + flat.temperature + ' → ' + warm.temperature);
+  assert.ok(warm.speed < flat.speed, '好感要放慢：' + flat.speed + ' → ' + warm.speed);
+  assert.ok(warm.rep < flat.rep, '好感要少重复：' + flat.rep + ' → ' + warm.rep);
+  assert.equal(warm.warmth, 1);
+  // 又恨又亲：记仇优先，别把仇人哄甜了
+  const both = voiceToneParams({ mood: mood({}) }, CFG, { grudgeHeat: 1, warmth: 1 });
+  assert.equal(both.mode, 'cold', '记仇满格时不许走甜档');
+  assert.ok(both.temperature < 0, '记仇压过好感：' + both.temperature);
+});
+
+test('按人算账：膈应的人（没骂过她）也该冷一点，不是只有记仇才算', () => {
+  const store = normalizeEmotionStore({
+    users: {
+      'group:456::8001': { convKey: 'group:456', userId: '8001', name: '膈应', score: 0, affinity: -25, lastAt: T0 },
+      'group:456::8002': { convKey: 'group:456', userId: '8002', name: '仇人级', score: 0, affinity: -60, lastAt: T0 },
+      'group:456::8003': { convKey: 'group:456', userId: '8003', name: '普通人', score: 0, affinity: -5, lastAt: T0 },
+      'group:456::8004': { convKey: 'group:456', userId: '8004', name: '好人', score: 0, affinity: 40, lastAt: T0 }
+    }
+  });
+  assert.equal(personChillOf(store, 'group:456', '8001', CFG, T0), 0.38, '-25 好感该是膈应 0.38');
+  assert.equal(personChillOf(store, 'group:456', '8002', CFG, T0), 1, '-60 该满格膈应');
+  assert.equal(personChillOf(store, 'group:456', '8003', CFG, T0), 0, '-5 还没到膈应线');
+  assert.equal(personChillOf(store, 'group:456', '8004', CFG, T0), 0, '好人没有膈应');
+  assert.equal(personChillOf(store, 'group:456', '9999', CFG, T0), 0, '不认识的人不膈应');
+  const flat = voiceToneParams({ mood: mood({}) }, CFG);
+  const cold = voiceToneParams({ mood: mood({}) }, CFG, { chill: 1 });
+  assert.ok(cold.temperature < flat.temperature, '膈应要压温度：' + flat.temperature + ' → ' + cold.temperature);
+  assert.ok(cold.speed > flat.speed, '膈应要快一点：' + flat.speed + ' → ' + cold.speed);
+  assert.ok(cold.rep > flat.rep, '膈应要多重复：' + flat.rep + ' → ' + cold.rep);
+  assert.equal(cold.chill, 1);
 });

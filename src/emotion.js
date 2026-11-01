@@ -917,9 +917,8 @@ export function toneProfile(snapshot, cfg) {
 }
 
 /**
- * 记仇对声音的作用强度（0~1）：这场子里有人还欠着她，她开口就不该是同一个音色。
- * 为什么按「整个会话」而不是按人：TTS 那层拿不到「这句是说给谁听的」（synthesizeVoiceForV2 只有 convKey），
- * 按人偏置要动三处调用链；先把「有仇在场的空气」压冷，不改管线就能听出来。
+ * 整场空气的记仇热度（0~1）：这场子里还欠着她的最高那个人。
+ * 不知道这句是说给谁听的时候用它兜底；知道听者就用 personHeatOf。
  * thr 刚够一格 = 0.35，到 strongThreshold 就满。
  */
 export function grudgeHeatOf(store, convKey, cfg, nowMs) {
@@ -934,11 +933,56 @@ export function grudgeHeatOf(store, convKey, cfg, nowMs) {
     const s = decayedScore(u.score, u.lastAt, now, c.grudge.decayDays);
     if (s > worst) worst = s;
   }
-  if (worst < thr) return 0;
-  return r2(clamp(0.35 + 0.65 * (worst - thr) / (strong - thr), 0, 1));
+  return heatFromScore(worst, thr, strong);
 }
 
-/** TTS 用：把心情压成音色偏置。返回的是「加在原参数上的量」，不是绝对值。opts.grudgeHeat 把记仇也压进来。 */
+/** 这一个人自己欠她多少（0~1）：说给谁听，就按谁算，别人家的仇不连坐。 */
+export function personHeatOf(store, convKey, userId, cfg, nowMs) {
+  const c = cfg || DEFAULT_EMOTION;
+  const key = String(convKey || '');
+  const uid = String(userId || '');
+  if (!key || !uid) return 0;
+  const u = store?.users?.[emotionKey(key, uid)];
+  if (!u) return 0;
+  const thr = Math.max(0.1, num(c.grudge.threshold, 3));
+  const strong = Math.max(thr + 0.1, num(c.grudge.strongThreshold, 6));
+  const s = decayedScore(u.score, u.lastAt, num(nowMs, Date.now()), c.grudge.decayDays);
+  return heatFromScore(s, thr, strong);
+}
+
+/** 这一个人在不在她心尖上（0~1）：好感过 familiar 才起算，越亲越软。 */
+export function personWarmthOf(store, convKey, userId, cfg, nowMs) {
+  const c = cfg || DEFAULT_EMOTION;
+  const key = String(convKey || '');
+  const uid = String(userId || '');
+  if (!key || !uid) return 0;
+  const u = store?.users?.[emotionKey(key, uid)];
+  if (!u) return 0;
+  const aff = decayedAffinity(u.affinity, u.lastAt, num(nowMs, Date.now()), c.relationDecayDays);
+  return r2(clamp((aff - 20) / 60, 0, 1));
+}
+
+/** 这一个人让她膈应到什么程度（0~1）：好感掉进「膈应/仇人」区间才起算，跟记仇分各算各的。
+ *  记仇是「他骂过我」，膈应是「我懒得搭理他」——两种冷，声音上都该听得出。 */
+export function personChillOf(store, convKey, userId, cfg, nowMs) {
+  const c = cfg || DEFAULT_EMOTION;
+  const key = String(convKey || '');
+  const uid = String(userId || '');
+  if (!key || !uid) return 0;
+  const u = store?.users?.[emotionKey(key, uid)];
+  if (!u) return 0;
+  const aff = decayedAffinity(u.affinity, u.lastAt, num(nowMs, Date.now()), c.relationDecayDays);
+  // wary 门槛在 -10（RELATION_TIERS），-50 以下就是仇人级别的懒得理
+  return r2(clamp((-aff - 10) / 40, 0, 1));
+}
+
+function heatFromScore(score, thr, strong) {
+  if (!(score >= thr)) return 0;
+  return r2(clamp(0.35 + 0.65 * (score - thr) / (strong - thr), 0, 1));
+}
+
+/** TTS 用：把心情压成音色偏置。返回「加在原参数上的量」，不是绝对值。
+ *  opts.grudgeHeat = 这个人还欠她多少（冷）；opts.warmth = 这个人在不在她心尖上（软）。 */
 export function voiceToneParams(snapshot, cfg, opts = {}) {
   const c = cfg || DEFAULT_EMOTION;
   const m = snapshot?.mood || baselineMood(c);
@@ -953,22 +997,28 @@ export function voiceToneParams(snapshot, cfg, opts = {}) {
   const tiredUp = m.tired - b.tired;
   const boredUp = m.bored - b.bored;
   const smugUp = m.smug - b.smug;
-  // 记仇热度的四两：气还在的时候声音先冷半度（tip 快一点、平一点、词更少更重复）
+  // 记仇热度的四两：气还在的时候声音先冷半度（语速快一点、平一点、词更少更重复）
   const heat = clamp(num(opts?.grudgeHeat, 0), 0, 1);
+  // 亲热也进音色：在她心尖上的人，声音会自己软下来、慢下来、气声多一点
+  const warmth = clamp(num(opts?.warmth, 0), 0, 1);
+  // 膈应：没骂过她但让她烦的人，声音会凉一点、快一点、少绕弯
+  const chill = clamp(num(opts?.chill, 0), 0, 1);
   const speed = base.speed
     + joyUp * 0.1 + angerUp * 0.12 + lustUp * 0.05 + shyUp * -0.04
     - tiredUp * 0.16 - hurtUp * 0.06 - boredUp * 0.05 + smugUp * 0.04
-    + heat * 0.015;
+    + heat * 0.015 - warmth * 0.025 + chill * 0.012;
   const temp = base.temp
     + joyUp * 0.05 + lustUp * 0.12 + shyUp * 0.07 + smugUp * 0.03
     - angerUp * 0.1 - tiredUp * 0.14 - hurtUp * 0.05 - boredUp * 0.04
-    - heat * 0.09;
-  const topK = base.topK + Math.round(lustUp * 3 - tiredUp * 2 - angerUp * 2 - heat * 2);
-  const rep = base.rep + angerUp * 0.06 - lustUp * 0.05 + tiredUp * 0.05 + heat * 0.035;
+    - heat * 0.09 + warmth * 0.06 - chill * 0.045;
+  const topK = base.topK + Math.round(lustUp * 3 - tiredUp * 2 - angerUp * 2 - heat * 2 + warmth - chill);
+  const rep = base.rep + angerUp * 0.06 - lustUp * 0.05 + tiredUp * 0.05 + heat * 0.035 - warmth * 0.025 + chill * 0.02;
   return {
     mode: heat >= 0.8 ? 'cold' : tone.mode,
     band: tone.band,
     grudgeHeat: heat,
+    warmth,
+    chill,
     label: tone.label,
     speed: Math.round(clamp(speed, -0.2, 0.18) * 1000) / 1000,
     temperature: Math.round(clamp(temp, -0.2, 0.18) * 1000) / 1000,

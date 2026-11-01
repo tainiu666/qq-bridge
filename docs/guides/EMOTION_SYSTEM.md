@@ -36,7 +36,7 @@
 
 ## 声音跟着心情变
 
-`voiceToneParams(snapshot, cfg, opts)` 输出 `{mode, band, label, speed, temperature, topK, rep, grudgeHeat}`：
+`voiceToneParams(snapshot, cfg, opts)` 输出 `{mode, band, label, speed, temperature, topK, rep, grudgeHeat, warmth, chill}`：
 
 | 心情 | mode | 效果 |
 | --- | --- | --- |
@@ -52,9 +52,19 @@
 
 **记仇也进嗓子**（`opts.grudgeHeat`，由 `grudgeHeatOf(store, convKey, cfg, nowMs)` 算）：这场子里还欠着她的最高那个人，过 `threshold` 给 0.35，到 `strongThreshold` 给满 1。热度叠 `speed +1.5%`、`temperature -0.09`、`topK -2`、`rep +0.035`；热度 ≥0.8 直接压成 `cold`。所以气消了、账还在的时候，文字能回到温柔，嗓子依旧不给她好脸。
 
-为什么不按人算：`synthesizeVoiceForV2(text, opts)` 那一层只有 `convKey`，没有「这句是说给谁听的」，按人偏置得改三处调用链。现在记的是**整个场子的空气**，够用且不动管线。
+### 按人算：同一场子，两副嗓子
 
-偏置会写进语音缓存指纹（`mode:band@热度`），所以同一句话在不同心情、不同记仇热度下**都不会**命中旧音频。
+心情是「这一阵的空气」，那人是谁得单独算——不然她对骂过她的人和对心尖上的人只能共用一个音色。
+
+| 维度 | 函数 | 怎么算 | 声音上 |
+| --- | --- | --- | --- |
+| 记仇热度 | `personHeatOf(store, convKey, userId, cfg, now)` | 只查这一个人的 `decayedScore`，过 `threshold` 给 0.35，到 `strongThreshold` 满 1 | `speed +1.5%`、`temperature -0.09`、`topK -2`、`rep +0.035`；满 0.8 压成 `cold` |
+| 亲热 | `personWarmthOf(...)` | 好感 `aff`（21 天半衰）→ `clamp((aff-20)/60, 0, 1)`，好感 20 起算、80 满 | `speed -2.5%`、`temperature +0.06`、`topK +1`、`rep -0.025` |
+| 膈应 | `personChillOf(...)` | 好感掉进 wary 区（-10 以下）→ `clamp((-aff-10)/40, 0, 1)`，-50 满 | `speed +1.2%`、`temperature -0.045`、`topK -1`、`rep +0.02` |
+
+三种偏置同时叠（记仇优先压档，好感不会把仇人哄甜）。**「这句念给谁听」的解析顺序**（`resolveVoiceTargetV2`）：① 调用方直接给的 `targetUserId`（`@某人`）→ ② 引用回复那条消息的发言人（入站时 `noteInboundSenderV2` 记下 `convKey::messageId → userId`）→ ③ 这个会话里最后说话的人。三个都没有就退回整场空气的 `grudgeHeatOf`（老行为）。
+
+偏置会写进语音缓存指纹（`mode:band@热度/亲热/膈应/听者`），所以同一句话在不同心情、不同人面前**都不会**命中旧音频。日志里能直接看到：`[语音] 情绪 woeful/2｜听者 3341585897｜记仇 0 亲热 0 膈应 0.48｜speed …`。
 
 ## 管理命令（只有 owner 能用）
 
@@ -113,9 +123,9 @@ $NODE scripts/emotion-prune.mjs --apply                # 真写（自动备份 e
 ## 测试
 
 ```bash
-$NODE --test scripts/test-emotion.mjs              # 引擎单测 25 条
+$NODE --test scripts/test-emotion.mjs              # 引擎单测 28 条
 $NODE --test scripts/test-attitude-integration.mjs # 记仇闸门回归 7 条
-$NODE --test scripts/test-emotion-integration.mjs  # 端到端 9 条（提示词/记仇/哄/隔离/语音/迁移/不许冲数据/记仇进嗓子）
+$NODE --test scripts/test-emotion-integration.mjs  # 端到端 11 条（提示词/记仇/哄/隔离/语音/迁移/不许冲数据/记仇进嗓子/按人偏置/膈应）
 ```
 
 ## 坑

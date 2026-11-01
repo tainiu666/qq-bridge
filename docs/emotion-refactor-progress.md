@@ -84,3 +84,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/restart-bridge.p
 测试：`test-emotion.mjs` 23→25（记仇热度四断言 + 声音参数更冷）；`test-emotion-integration.mjs` 8→9（seed 6 分 → bias.mode==='cold' && grudgeHeat===1，别的会话不串味，`/原谅` 后热度归零）；`test-attitude-integration.mjs` 7 条仍全绿。
 
 桥接现状：PID 26736（09:50:10 guard 拉起，已加载新代码）。遗留：按人偏置（同一群对两个人两种音色）还没做。
+
+## 2026-11-01 10:2x 按人偏置（收尾）
+
+心情管「这一阵的空气」，人是谁单独算：同一个群里对骂过她的人冷、对心尖上的人软。
+
+- `src/emotion.js` 新增三个按人查询，全部只读 `store.users[emotionKey(convKey, userId)]`：
+  - `personHeatOf(store, convKey, userId, cfg, nowMs)`：这个人的 `decayedScore` 走 `heatFromScore`（过 `threshold` 0.35，到 `strongThreshold` 满 1）。`grudgeHeatOf` 现在也复用它。
+  - `personWarmthOf(...)`：`aff = decayedAffinity(...)`，`clamp((aff-20)/60, 0, 1)`。
+  - `personChillOf(...)`：膈应维度，`clamp((-aff-10)/40, 0, 1)`（-10 = wary 门槛，-50 = 仇人级）。真实数据现在没有活记仇（管理员 10:17 哄过一次，神 4→1.4、溯游虞 5→1.75、吃你个大辣椒 2→0，全在 thr=3 以下），只剩膈应，所以这一维必须有。
+- `voiceToneParams` 吃 `opts.{grudgeHeat, warmth, chill}`：speed `+heat*0.015 -warmth*0.025 +chill*0.012`；temp `-heat*0.09 +warmth*0.06 -chill*0.045`；topK `-heat*2 +warmth -chill`；rep `+heat*0.035 -warmth*0.025 +chill*0.02`；mode 仍只由 heat≥0.8 决定（好感哄不甜仇人）。
+- `src/bridge.js`：import 补 `personChillOf/personHeatOf/personWarmthOf`；新增 `lastSpeakerV2`/`msgSenderV2` 两个 Map 与 `noteInboundSenderV2(convKey, messageId, userId)`（`msgSenderV2` 超 400 条淘汰最早）、`resolveVoiceTargetV2(convKey, opts)`（`@` → 引用条发言人 → 最后说话的人）；`emotionVoiceBiasV2(convKey, opts)` 按 target 走 `person*`，没 target 退回 `grudgeHeatOf`；`synthesizeVoiceForV2` 自己解析 `targetUserId`；缓存指纹扩成 `mode:band@heat/warmth/chill/听者`；日志加 `听者 / 亲热 / 膈应`。入站处（`handleIncoming` 早退之后）调 `noteInboundSenderV2(key, messageRef, event.user_id)`。
+- 三个 TTS 调用点全带上线索：`/api/socialV2/send-voice` 用 `body.atUserId` / `body.replyToMessageId`；onebotSend 两处用自动回复上下文里的 `atUserId` / `replyToMessageId`。
+- 测试：`test-emotion.mjs` 25→28（按人算账、好感软、膈应冷）；`test-emotion-integration.mjs` 9→11（按人偏置 + 路由、膈应比陌生人更凉）；`test-attitude-integration.mjs` 7 条仍全绿。桥接 10:20:58 重启，PID 26276。
+- 真实数据算出来的偏置（group:780075412，心情 woeful/2 打底）：神（分1.4 好感-20.57）膈应 0.26 → temp −0.012；溯游虞（分1.75 好感-29.35）膈应 0.48 → temp −0.022；吃你个大辣椒（0/-11.35）0.03；其余 0（普通人原样）。private:2861213709 全 0。
+- 没做：`/心情` 视图里还不显示「按人」这三项；`emotion-prune` 与按人无关，未动。
