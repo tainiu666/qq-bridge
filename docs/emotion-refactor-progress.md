@@ -1,7 +1,7 @@
 # 情绪系统重构 · 进度存档（2026-10-31 21:2x 暂停，明天继续）
 
 ## 一句话现状
-统一情绪引擎 `src/emotion.js` 已上线并接到 bridge.js 全链路（提示词/语音/管理命令/落盘），三套测试全绿，线上情绪库已恢复成「4 个记仇用户 + 2 个会话」。桥接正跑新代码 PID 30396。
+统一情绪引擎 `src/emotion.js` 已上线并接到 bridge.js 全链路（提示词/语音/管理命令/落盘），三套测试全绿，线上情绪库已恢复成「4 个记仇用户 + 2 个会话」。桥接正跑新代码 PID 30396（2026-11-01 09:10 起为 PID 29972）。
 
 ## 已完成
 - `src/emotion.js`（1079 行）：8 维心情（joy/anger/hurt/shy/lust/tired/bored/smug）+ 事件表 + 关系好感(affinity) + 记仇分(score/strikes) + 半衰期衰减 + 疲劳/被冷落/冷场 + 说话模式 + 声音参数 `voiceToneParams` + 提示词渲染 `formatEmotionPrompt` + `/心情` 视图 `describeEmotion`。
@@ -47,3 +47,40 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/restart-bridge.p
 - 迁移日志要放 `main()` 开头（`const cfg = loadConfig();` 之后）：测试 harness 在 `bot.onPrivateMessage` 那行就 return，放文件末尾的日志在测试里根本不执行。
 - `listAttitude`/`describeAttitude` 在 `src/attitude.js`，不在 `emotion.js`。
 - `edit` 工具会把整份文件回显，只打印一行确认，别 JSON.stringify 结果。
+
+---
+
+## 2026-11-01 09:0x 收尾（本机实测）
+
+已结清：
+1. `scripts/attitude-prune.mjs` 删除；`emotion-prune.mjs` 判据修正（历史 strike 带 `via` 就保留，不再用 `detectTargeting` 翻案），干跑零误删后 `--apply`，记仇分规范成 Σweight：神 4 / 溯游虞 5 / 吃你个大辣椒 2；琛风（剩 0.8 已过期）与零分用户出名单。备份 `state/emotion.json.bak-2026-11-01T01-10-00-821Z`。
+2. `package.json` 新增 `emotion:preview` / `emotion:prune` 两个 script（:69-70）。
+3. 文档：新写 `docs/guides/EMOTION_SYSTEM.md`（7541 字节），并在 `docs/README.md` 的 guides 表格（:29）与「想找什么」（:83）各加一行。
+4. 有效性核查：`normalizeEmotionConfig({}, attitudeRaw)` → enabled=true / thr=3 / strong=6 / decayDays=7 / ownerExempt=true / gain=1；`voiceToneParams` 六种极端心情实测分档正确：暴怒→cold(+0.022/-0.2/-3/+0.086)、委屈→woeful(-0.134/-0.094/-1/+0.02)、开心→playful(+0.134/+0.096/+1/+0)、发骚→horny(+0.032/+0.18/+3/-0.05)、犯困→sleepy(-0.2/-0.2/-3/+0.08)、基线→calm(全 0)。（注意：手搓 store 测分档时 `moodAt` 必须给 `Date.now()`，否则按 1970 衰减到基线、全部落到 calm。）
+5. 测试复跑：`--check` 四个文件全过；`test-emotion` 23 / `test-attitude-integration` 7 / `test-emotion-integration` 8，全 0 fail。
+
+仍未做（都需要真人）：
+- SnowLuma 掉线：进程被拉起（PID 21188）但只开了 WebUI 5099，没登录 QQ（3000/3001 无监听，`/api/status` 401）。需在 http://127.0.0.1:5099 扫码/快速登录后 bridge 自动重连。
+- QQ 里手试 `/心情` `/心情重置` `/脾气` `/原谅` `/原谅 某人`。
+- 听一次真实语音，确认情绪偏置上耳（缓存指纹已含 `mode:band`，改心情不会命中旧音频）。
+
+桥接现状：PID 29972（09:10:14 guard 拉起），加载 3 人情绪库；SnowLuma 未登录期间每 30s 刷一条「首次连接失败（code=1006）」，属预期不崩。
+
+
+## 2026-11-01 09:5x 补刀：记仇分焊进嗓子（grudgeHeatOf）
+
+背景：m00726 那个问题「情绪和语音打通了吗」当时只能答「打通一半」——心情进语音，记仇只进提示词，于是第 3 天出现「文字还冷着、声音已经热了」。这一刀把缝焊上。
+
+改动：
+- `src/emotion.js:925` 新增 `grudgeHeatOf(store, convKey, cfg, nowMs)`：本会话里 decayedScore 最高的那个人，`< threshold` 给 0，否则 `0.35 + 0.65*(worst-thr)/(strong-thr)`，`strongThreshold` 满格 1。
+- `voiceToneParams(snapshot, cfg, opts)` 收 `opts.grudgeHeat`：`speed +1.5%`、`temperature -0.09`、`topK -2`、`rep +0.035`；热度 ≥0.8 直接压成 `cold`；返回值多一个 `grudgeHeat` 字段。向后兼容（describeEmotion / preview 仍传两参）。
+- `src/bridge.js:2489 emotionVoiceBiasV2` 同时取 snapshot 与 heat 传下去；缓存指纹（`:2520`）从 `mode:band` 扩成 `mode:band@heat`，热度变了必重合成；`:2600` 加一行 `[语音] 情绪 x/y｜记仇热度 z｜speed…`，以后从 bridge.log 就能看见这次语音拿的是什么参数。
+- 为什么不按人：`synthesizeVoiceForV2(text, opts)` 只有 convKey，没有「这句说给谁听」；按人偏置要改三处调用链（7443/10513/10545）并给 onebotSend 加 speakerId，留作下一步。
+
+实测（真实 state/emotion.json，2026-11-01 09:48）：
+- `private:2861213709` 热度 0，偏置全 0（管理员永远不在名单里）。
+- `group:780075412` 心情 woeful/2、热度 0.78（溯游虞 5 分最近记的）：只按心情 temp −0.092 / topK −1 / rep 0.032；叠记仇后 temp −0.162 / topK −3 / rep 0.06 / speed −0.065→−0.053。
+
+测试：`test-emotion.mjs` 23→25（记仇热度四断言 + 声音参数更冷）；`test-emotion-integration.mjs` 8→9（seed 6 分 → bias.mode==='cold' && grudgeHeat===1，别的会话不串味，`/原谅` 后热度归零）；`test-attitude-integration.mjs` 7 条仍全绿。
+
+桥接现状：PID 26736（09:50:10 guard 拉起，已加载新代码）。遗留：按人偏置（同一群对两个人两种音色）还没做。

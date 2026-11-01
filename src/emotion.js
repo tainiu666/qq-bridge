@@ -916,8 +916,30 @@ export function toneProfile(snapshot, cfg) {
   };
 }
 
-/** TTS 用：把心情压成音色偏置。返回的是「加在原参数上的量」，不是绝对值。 */
-export function voiceToneParams(snapshot, cfg) {
+/**
+ * 记仇对声音的作用强度（0~1）：这场子里有人还欠着她，她开口就不该是同一个音色。
+ * 为什么按「整个会话」而不是按人：TTS 那层拿不到「这句是说给谁听的」（synthesizeVoiceForV2 只有 convKey），
+ * 按人偏置要动三处调用链；先把「有仇在场的空气」压冷，不改管线就能听出来。
+ * thr 刚够一格 = 0.35，到 strongThreshold 就满。
+ */
+export function grudgeHeatOf(store, convKey, cfg, nowMs) {
+  const c = cfg || DEFAULT_EMOTION;
+  const now = num(nowMs, Date.now());
+  const key = String(convKey || '');
+  const thr = Math.max(0.1, num(c.grudge.threshold, 3));
+  const strong = Math.max(thr + 0.1, num(c.grudge.strongThreshold, 6));
+  let worst = 0;
+  for (const u of Object.values(store?.users || {})) {
+    if (!u || String(u.convKey || '') !== key) continue;
+    const s = decayedScore(u.score, u.lastAt, now, c.grudge.decayDays);
+    if (s > worst) worst = s;
+  }
+  if (worst < thr) return 0;
+  return r2(clamp(0.35 + 0.65 * (worst - thr) / (strong - thr), 0, 1));
+}
+
+/** TTS 用：把心情压成音色偏置。返回的是「加在原参数上的量」，不是绝对值。opts.grudgeHeat 把记仇也压进来。 */
+export function voiceToneParams(snapshot, cfg, opts = {}) {
   const c = cfg || DEFAULT_EMOTION;
   const m = snapshot?.mood || baselineMood(c);
   const b = c.baseline;
@@ -931,17 +953,22 @@ export function voiceToneParams(snapshot, cfg) {
   const tiredUp = m.tired - b.tired;
   const boredUp = m.bored - b.bored;
   const smugUp = m.smug - b.smug;
+  // 记仇热度的四两：气还在的时候声音先冷半度（tip 快一点、平一点、词更少更重复）
+  const heat = clamp(num(opts?.grudgeHeat, 0), 0, 1);
   const speed = base.speed
     + joyUp * 0.1 + angerUp * 0.12 + lustUp * 0.05 + shyUp * -0.04
-    - tiredUp * 0.16 - hurtUp * 0.06 - boredUp * 0.05 + smugUp * 0.04;
+    - tiredUp * 0.16 - hurtUp * 0.06 - boredUp * 0.05 + smugUp * 0.04
+    + heat * 0.015;
   const temp = base.temp
     + joyUp * 0.05 + lustUp * 0.12 + shyUp * 0.07 + smugUp * 0.03
-    - angerUp * 0.1 - tiredUp * 0.14 - hurtUp * 0.05 - boredUp * 0.04;
-  const topK = base.topK + Math.round(lustUp * 3 - tiredUp * 2 - angerUp * 2);
-  const rep = base.rep + angerUp * 0.06 - lustUp * 0.05 + tiredUp * 0.05;
+    - angerUp * 0.1 - tiredUp * 0.14 - hurtUp * 0.05 - boredUp * 0.04
+    - heat * 0.09;
+  const topK = base.topK + Math.round(lustUp * 3 - tiredUp * 2 - angerUp * 2 - heat * 2);
+  const rep = base.rep + angerUp * 0.06 - lustUp * 0.05 + tiredUp * 0.05 + heat * 0.035;
   return {
-    mode: tone.mode,
+    mode: heat >= 0.8 ? 'cold' : tone.mode,
     band: tone.band,
+    grudgeHeat: heat,
     label: tone.label,
     speed: Math.round(clamp(speed, -0.2, 0.18) * 1000) / 1000,
     temperature: Math.round(clamp(temp, -0.2, 0.18) * 1000) / 1000,

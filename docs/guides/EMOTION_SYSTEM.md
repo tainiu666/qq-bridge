@@ -36,16 +36,25 @@
 
 ## 声音跟着心情变
 
-`voiceToneParams(snapshot, cfg)` 输出 `{mode, band, label, speed, temperature, topK, rep}`：
+`voiceToneParams(snapshot, cfg, opts)` 输出 `{mode, band, label, speed, temperature, topK, rep, grudgeHeat}`：
 
 | 心情 | mode | 效果 |
 | --- | --- | --- |
-| 生气/膈应 | `cold` | 语速 +2% 左右、温度压平、音色更硬 |
-| 低落/委屈 | `woeful` | 语速 -7%、温度 -6%、更轻更慢 |
-| 开心/松快 | `bright` | 语速、温度都往上抬一点 |
-| 平常 | `neutral` | 不加偏置 |
+| 生气/膈应 | `cold` | 语速快一点、温度压平、音色更硬 |
+| 低落/委屈 | `woeful` | 更慢更轻，温度往下 |
+| 发骚/黏人 | `horny` | 温度 +0.18，软到黏 |
+| 害羞 | `shy` | 温度往上、语速略收 |
+| 开心 | `playful` / `sweet` | 语速和温度都抬 |
+| 困 | `sleepy` | 慢 20%，最平 |
+| 没劲 | `bored` | 慢、平、少起伏 |
+| 得意 | `proud` | 温度、语速略抬 |
+| 平常 | `calm` | 不加偏置 |
 
-偏置会写进语音缓存指纹（`mode:band`），所以同一句话在不同心情下**不会**命中旧音频。
+**记仇也进嗓子**（`opts.grudgeHeat`，由 `grudgeHeatOf(store, convKey, cfg, nowMs)` 算）：这场子里还欠着她的最高那个人，过 `threshold` 给 0.35，到 `strongThreshold` 给满 1。热度叠 `speed +1.5%`、`temperature -0.09`、`topK -2`、`rep +0.035`；热度 ≥0.8 直接压成 `cold`。所以气消了、账还在的时候，文字能回到温柔，嗓子依旧不给她好脸。
+
+为什么不按人算：`synthesizeVoiceForV2(text, opts)` 那一层只有 `convKey`，没有「这句是说给谁听的」，按人偏置得改三处调用链。现在记的是**整个场子的空气**，够用且不动管线。
+
+偏置会写进语音缓存指纹（`mode:band@热度`），所以同一句话在不同心情、不同记仇热度下**都不会**命中旧音频。
 
 ## 管理命令（只有 owner 能用）
 
@@ -104,9 +113,9 @@ $NODE scripts/emotion-prune.mjs --apply                # 真写（自动备份 e
 ## 测试
 
 ```bash
-$NODE --test scripts/test-emotion.mjs              # 引擎单测 23 条
+$NODE --test scripts/test-emotion.mjs              # 引擎单测 25 条
 $NODE --test scripts/test-attitude-integration.mjs # 记仇闸门回归 7 条
-$NODE --test scripts/test-emotion-integration.mjs  # 端到端 8 条（提示词/记仇/哄/隔离/语音/迁移/不许冲数据）
+$NODE --test scripts/test-emotion-integration.mjs  # 端到端 9 条（提示词/记仇/哄/隔离/语音/迁移/不许冲数据/记仇进嗓子）
 ```
 
 ## 坑

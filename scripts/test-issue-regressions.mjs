@@ -120,6 +120,44 @@ await test('#29 唤醒 prompt 必须写明机器人自己的昵称与 QQ 号', a
   } finally { await h.close(); }
 });
 
+await test('#角色卡注入：reserved2 唤醒提示必须带人格卡正文（旧实现只给角色名）', async () => {
+  const h = await bridgeHarness({
+    files: {
+      'roles/测试人格.md': '# 测试人格\n\n- 性格：偏执、只认一个称呼。\n- 称呼：叫他「宝宝」。\n',
+      'state/current-role.json': JSON.stringify({ role: '测试人格', mode: 'active' }),
+    },
+  });
+  try {
+    // 人格卡只在私聊（或 scopeInGroup=true 的管理员槽）生效：群聊一律群友人格「小鲸鱼」。
+    const OWNER_KEY = 'private:123';
+    const prompt = h.buildWakePromptV2(OWNER_KEY, 'atMention');
+    assert.match(prompt, /【当前角色】测试人格/);
+    assert.match(prompt, /叫他「宝宝」/, '人格卡正文必须进唤醒提示，否则模型只知道名字、按预设即兴发挥');
+    assert.doesNotMatch(
+      prompt,
+      /完整角色卡请调用 qq_get_prompt 查看/,
+      '不能只留「请调用 qq_get_prompt」——实测模型不会去调，人设等于没注入',
+    );
+
+    // 收尾提醒发生在同一回合内（刚看过全卡），按 #118 的节奏只点名角色、不重复整张卡；
+    // 「换卡/新会话必须重新全量」由 scripts/test-role-injection-cadence.mjs 覆盖。
+    const reminder = h.buildWakeReminderPromptV2(OWNER_KEY);
+    assert.match(reminder, /【当前角色】测试人格/, '收尾提醒仍须点名当前角色');
+    assert.doesNotMatch(reminder, /叫他「宝宝」/, '同一回合内不重复整张人格卡（省 token）');
+
+    // 没有启用角色时不得凭空注入空段落：群聊仍是群友人格「小鲸鱼」（只点名、不带卡），
+    // 私聊则连角色名都不出现。
+    const plain = await bridgeHarness({ files: { 'state/current-role.json': JSON.stringify({ role: null, mode: 'active' }) } });
+    try {
+      const groupPrompt = plain.buildWakePromptV2(KEY, 'atMention');
+      assert.doesNotMatch(groupPrompt, /【角色卡 ——/, '角色没启用时不得出现角色卡正文');
+      assert.doesNotMatch(groupPrompt, /【角色卡结束】/, '角色没启用时不得出现角色卡收尾标记');
+      assert.match(groupPrompt, /【当前角色】小鲸鱼/, '群聊一律群友人格');
+      assert.doesNotMatch(plain.buildWakePromptV2('private:123', 'atMention'), /【当前角色】/, '私聊且未启用角色时不点名');
+    } finally { await plain.close(); }
+  } finally { await h.close(); }
+});
+
 if (failures) {
   console.error(`\n${failures} 项失败`);
   process.exitCode = 1;

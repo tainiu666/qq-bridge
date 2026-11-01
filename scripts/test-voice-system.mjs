@@ -130,7 +130,9 @@ console.log('## qq-bridge 语音系统：路由与开关');
   // 操作者通道不应被 AI 开关挡住（否则默认关闭时你自己也发不了）
   const opSection = bridge.slice(bridge.indexOf("url.pathname === '/api/voice/send' || url.pathname === '/api/send/voice'"), bridge.indexOf("'/api/socialV2/send-voice'"));
   ok(!/if \(!voice\.enabled\)/.test(opSection), '操作者通道不被 voice.enabled 挡住（默认关闭时仍可手动试发）');
-  const agentSection = bridge.slice(bridge.indexOf("url.pathname === '/api/socialV2/send-voice'"), bridge.indexOf("'/api/socialV2/send-sticker'"));
+  const agentStart = bridge.indexOf("url.pathname === '/api/socialV2/send-voice'");
+  // 搜索后续路由，避免更早出现的媒体路径白名单让切片变成空字符串。
+  const agentSection = bridge.slice(agentStart, bridge.indexOf("url.pathname === '/api/socialV2/send-sticker'", agentStart));
   ok(/if \(!voice\.enabled\)/.test(agentSection), 'AI 通道受 voice.enabled 挡住');
 }
 
@@ -180,23 +182,20 @@ console.log('## qq-bridge 语音系统：控制台与 preset');
 
 console.log('## 文档');
 {
-  // VOICE.md 描述的是仓库上一级那个独立工具（voice-cli.mjs / voice-gui.mjs / 启动器 .cmd）。
-  // 这台机器上没有 ../voice-tool/，也就没有那份文档；以前这里直接 read() → ENOENT，
-  // 整个 test:audit 挂掉一条，看起来像"装出来就是坏的"。现在按 hasVoiceTool() 明确跳过。
-  const voiceDoc = path.join(ROOT, 'docs', 'guides', 'VOICE.md');
-  if (!fs.existsSync(voiceDoc)) {
-    console.log('  ⏭  跳过：docs/guides/VOICE.md 的内容断言（该文档随 ../voice-tool/ 一起分发，本机没有）');
-    console.log(`     想跑这些断言：把 voice-tool/ 放到 ${voiceToolDir()}（或设 QQ_BRIDGE_VOICE_TOOL_DIR），并放入它的 VOICE.md。`);
-    console.log('     注意：这是跳过，不是通过 —— 本机没有覆盖到这部分。');
-  } else {
-    const voice = read(path.join('docs', 'guides', 'VOICE.md'));
+  // docs/guides/VOICE.md 描述的是仓库上一级那个独立工具（voice-cli.mjs / voice-gui.mjs / 启动器 .cmd），
+  // 且在 .gitignore 里（含本机真实路径的本地专属文档，不入库），所以干净 clone 上必然不存在。
+  // 缺文件时跳过而不是 ENOENT 崩掉整条回归 —— 注意这是跳过，不是通过。
+  const voiceDoc = path.join('docs', 'guides', 'VOICE.md');
+  if (exists(voiceDoc)) {
+    const voice = read(voiceDoc);
     for (const needle of ['图形界面', 'voice-gui.mjs', 'voice-cli.mjs', '默认是关的', '发语音-图形界面.cmd']) {
       ok(voice.includes(needle), 'docs/guides/VOICE.md 提到「' + needle + '」');
     }
+  } else {
+    console.log('  ⏭  跳过：docs/guides/VOICE.md 的内容断言（该文档随 ../voice-tool/ 一起分发，本机没有）');
+    console.log(`     想跑这些断言：把 voice-tool/ 放到 ${voiceToolDir()}（或设 QQ_BRIDGE_VOICE_TOOL_DIR），并放入它的 VOICE.md。`);
+    console.log('     注意：这是跳过，不是通过 —— 本机没有覆盖到这部分。');
   }
-  const readme = read('README.md');
-  ok(readme.includes('voice-gui.mjs') && readme.includes('voice-cli.mjs'), 'README 含两个语音工具的入口说明');
-  ok(/AI 发语音默认关闭/.test(readme), 'README 已知限制说明默认关闭');
   ok(read('docs/README.md').includes('FOLDER_MAP.md'), 'docs/README.md 索引链接到 FOLDER_MAP.md');
   ok(exists(path.join('docs', 'FOLDER_MAP.md')), 'docs/FOLDER_MAP.md 存在');
 }

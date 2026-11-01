@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   BASELINE_MOOD, EMOTION_PRIMITIVES, appraise, arousalOf, baselineMood, decayMood,
   describeEmotion, emptyEmotionStore, formatEmotionPrompt,
-  forgive, getRelation, listRelations, migrateAttitudeStore, normalizeEmotionConfig,
+  forgive, getRelation, grudgeHeatOf, listRelations, migrateAttitudeStore, normalizeEmotionConfig,
   normalizeEmotionStore, noteSelfSpoke, observe, relationTierOf,
   renderRelationPrompt, resetMood, snapshotOf, sootheMood, toneProfile, valenceOf,
   voiceToneParams
@@ -282,4 +282,50 @@ test('关掉开关就彻底不动', () => {
   assert.equal(out.changed, false);
   assert.equal(out.reason, 'emotion-disabled');
   assert.equal(formatEmotionPrompt(store, CONV, off, { nowMs: T0 }), '');
+});
+
+test('记仇热度：名单里有人欠着，声音就跟着冷一格', () => {
+  const store = normalizeEmotionStore({
+    users: {
+      [`${CONV}::7001`]: { convKey: CONV, userId: '7001', name: '王五', score: 4, lastAt: T0 },
+      [`${CONV}::7002`]: { convKey: CONV, userId: '7002', name: '赵六', score: 6, lastAt: T0 },
+      'group:999::7003': { convKey: 'group:999', userId: '7003', name: '孙七', score: 9, lastAt: T0 }
+    }
+  });
+  // 取最欠的那个：6 分 = strong，满格
+  assert.equal(grudgeHeatOf(store, CONV, CFG, T0), 1);
+  // 别的场子不串味
+  assert.equal(grudgeHeatOf(store, 'group:123', CFG, T0), 0);
+  // 只有 4 分：刚过 thr 一点
+  const mild = normalizeEmotionStore({
+    users: { [`${CONV}::7001`]: { convKey: CONV, userId: '7001', name: '王五', score: 4, lastAt: T0 } }
+  });
+  const heat = grudgeHeatOf(mild, CONV, CFG, T0);
+  assert.ok(heat > 0.3 && heat < 0.6, '4 分该在中间档：' + heat);
+  // 没过 thr 就当没仇
+  const low = normalizeEmotionStore({
+    users: { [`${CONV}::7001`]: { convKey: CONV, userId: '7001', name: '王五', score: 2, lastAt: T0 } }
+  });
+  assert.equal(grudgeHeatOf(low, CONV, CFG, T0), 0);
+  // 老账会过期：7 天前记的 6 分，按 decayDays 衰减后不到 thr
+  const stale = normalizeEmotionStore({
+    users: { [`${CONV}::7002`]: { convKey: CONV, userId: '7002', name: '赵六', score: 6, lastAt: T0 - 14 * 86400000 } }
+  });
+  assert.equal(grudgeHeatOf(stale, CONV, CFG, T0), 0);
+  assert.doesNotThrow(() => grudgeHeatOf(null, CONV, CFG, T0));
+});
+
+test('声音参数：记仇叠上去比光生气更冷，满格直接走冷脸', () => {
+  const angry = voiceToneParams({ mood: mood({ anger: 0.8 }) }, CFG);
+  const hot = voiceToneParams({ mood: mood({ anger: 0.8 }) }, CFG, { grudgeHeat: 1 });
+  assert.ok(hot.temperature < angry.temperature, '记仇要更平：' + angry.temperature + ' → ' + hot.temperature);
+  assert.ok(hot.speed > angry.speed, '记仇要更快一点：' + angry.speed + ' → ' + hot.speed);
+  assert.ok(hot.rep > angry.rep, '记仇要更重复：' + angry.rep + ' → ' + hot.rep);
+  assert.equal(hot.mode, 'cold', '满格记仇不给甜的那档');
+  assert.equal(hot.grudgeHeat, 1);
+  // 没仇没气：还是基线那档，别乱动
+  const calm = voiceToneParams({ mood: mood({}) }, CFG);
+  assert.equal(calm.grudgeHeat, 0);
+  assert.equal(calm.mode, 'calm');
+  assert.equal(calm.temperature, 0);
 });

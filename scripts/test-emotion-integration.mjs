@@ -188,6 +188,31 @@ await test('迁移进来的记仇分不会被后来的保存冲掉（21:10 那�
   } finally { await h.close(); }
 });
 
+await test('记仇记账会一路传到嗓子：名单里有人欠着，语音偏置就变冷', async () => {
+  const now = Date.now();
+  const seeded = {
+    version: 2,
+    convs: { 'group:456': { mood: { joy: 0.24, anger: 0.02, hurt: 0.04, shy: 0.12, lust: 0.08, tired: 0.06, bored: 0.06, smug: 0.06 }, moodAt: now } },
+    users: { 'group:456::7006': { convKey: 'group:456', userId: '7006', name: '吴九', score: 6, firstAt: now, lastAt: now } }
+  };
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER }, files: { 'state/emotion.json': JSON.stringify(seeded) } });
+  try {
+    h.setMode('reserved2');
+    const bias = h.emotionVoiceBiasV2('group:456');
+    assert.ok(bias, '要有偏置');
+    assert.equal(bias.grudgeHeat, 1, '6 分记仇该是满格热度，实际：' + bias.grudgeHeat);
+    assert.equal(bias.mode, 'cold', '满格记仇不许走甜档，实际：' + bias.mode);
+    assert.ok(bias.temperature < 0, '声音要压平：' + bias.temperature);
+    // 同一个球场的另一个人没被记仇，别串味
+    const other = h.emotionVoiceBiasV2('group:789');
+    assert.ok(!other || other.grudgeHeat === 0, '别人家的仇不能算到她头上：' + JSON.stringify(other));
+    // 管理员原谅之后热度要掉下来
+    await say(h, OWNER, '/原谅', 61, '爸爸');
+    const after = h.emotionVoiceBiasV2('group:456');
+    assert.ok(!after || after.grudgeHeat === 0, '原谅完不该还冷着：' + JSON.stringify(after));
+  } finally { await h.close(); }
+});
+
 if (failures > 0) {
   console.error('\n' + failures + ' 项失败');
   process.exit(1);
