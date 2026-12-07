@@ -70,3 +70,14 @@ docs/guides/VOICE.md
 audio/
 
 tools/*.exe
+
+# ── 2026-12-07 补：本机运行产物 / 大素材（体积原因，不入库）──────────────────
+# refs/ 412MB（anime 191MB / depth 125MB / out 66MB / pick 20MB），wardrobe 是工作区外软链
+/refs/
+# 派工与审计临时目录（每单清理，绝不入库）
+.dispatch-tmp/
+# 控制台截图与一次性核对稿
+/work/
+# Python 字节码
+__pycache__/
+*.pyc
