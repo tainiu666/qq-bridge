@@ -72,9 +72,17 @@ export function trustedSelfKeyOf(exec) {
   return decodeSelfKey(id);
 }
 
-/** 归一化 QQ 会话 key（与桥接 canonicalV2Key 同口径：去掉前导零、校验正整数）。 */
+/**
+ * 归一化 QQ 会话 key（与桥接 canonicalV2Key 同口径：去掉前导零、校验正整数）。
+ *
+ * 槽后缀必须先剥：桥接的会话 key 分 `group:123` / `group:123.guest`（群友槽），
+ * 而 encodeSelfKey 编进 sessionId 的永远是**剥过后缀**的基础 key。不剥就会出现
+ * 「工具传 group:123.guest、可信身份算出 group:123」→ 永远不相等 → 那一槽所有
+ * 带 key 的工具被判「该会话不可用」，模型拿不到任何真实数据。
+ */
 export function canonicalKeyOf(value) {
-  const m = /^(group|private):(\d{1,20})$/.exec(String(value ?? '').trim());
+  const bare = String(value ?? '').trim().replace(/[.#:~]guest$/i, '');
+  const m = /^(group|private):(\d{1,20})$/.exec(bare);
   if (!m) return '';
   const id = Number(m[2]);
   if (!Number.isSafeInteger(id) || id <= 0) return '';
@@ -83,7 +91,26 @@ export function canonicalKeyOf(value) {
 
 // 只有这些既有只读工具无需 key。发送工具必须从真实目标参数派生身份；
 // 新 QQ 工具默认要求可信会话，不能因模型省略 key 而跳过守卫。
-const QQ_TOOLS_WITHOUT_SESSION_KEY = new Set(['qq_status', 'qq_list_groups', 'qq_get_group_history']);
+//
+// ⚠️ 与 schema 的一致性要求：下面这两个集合必须覆盖「schema 里声明了 key 的工具」的
+// 全部豁免项。回归测试 test-issue-followup-mcp 会把 mcp-snowluma-safe.js 里**实际注册**
+// 的工具逐个拿来比对：凡是声明 key 却不属于豁免集，就会被判「省略 key 也放行」。
+// 2026-11-01 之前这两份清单漂了 —— 7 个公开读取工具 schema 里都带 key，豁免集却
+// 只当成「它们没有 key 参数」来处理，于是回归测试一直红着（等于这道闸没在守）。
+export const QQ_PUBLIC_READ_TOOLS = new Set([
+  // 纯公开网页/媒体读取：读的是站上的公开内容，不碰任何 QQ 会话数据，也不返回
+  // 别的群的正文，所以**省略 key 也放行**（不传 key 也能刷）。
+  // 但一旦模型确实传了 key，仍然要走通用比对：传别人的 key 一样判「该会话不可用」。
+  'qq_browse', 'qq_read_page', 'qq_watch_video', 'qq_x_search',
+  'qq_asmr_search', 'qq_asmr_tracks', 'qq_asmr_styles'
+]);
+// 无 key 字段的全局工具兼容旧调用。学习笔记现在携带当前会话 key 和 token。
+const QQ_LOCAL_STORE_TOOLS = new Set(['qq_meme_add']);
+const QQ_TOOLS_WITHOUT_SESSION_KEY = new Set([
+  'qq_status', 'qq_list_groups', 'qq_get_group_history',
+  ...QQ_PUBLIC_READ_TOOLS,
+  ...QQ_LOCAL_STORE_TOOLS
+]);
 const QQ_LEGACY_SEND_TARGETS = {
   qq_send_group_message: ['group', 'groupId'], qq_reply: ['group', 'groupId'],
   qq_send_private_message: ['private', 'userId'], qq_send_burst: ['group', 'groupId']
