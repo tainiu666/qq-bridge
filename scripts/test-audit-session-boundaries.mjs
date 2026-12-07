@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
-import { bridgeHarness } from './audit-bridge-harness.mjs';
+import { bridgeHarness, startFixtureQqTurn } from './audit-bridge-harness.mjs';
 
 const KEY = 'group:456';
 const OTHER = 'group:789';
@@ -159,7 +159,7 @@ for (const change of ['pause', 'disable', 'mode', 'reset']) {
   try {
     if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
     h.setMode('reserved2');
-    await h.ensureSession(KEY);
+    await startFixtureQqTurn(h, KEY);
     const token = h.getSocialV2State(KEY).agentToken;
     let entered;
     const started = new Promise((resolve) => { entered = resolve; });
@@ -171,7 +171,10 @@ for (const change of ['pause', 'disable', 'mode', 'reset']) {
     let sent = 0;
     h.bot.raw = async () => { sent++; return {}; };
     const response = call(server, '/api/socialV2/send-poke', token, { key: KEY, targetUserId: '111' });
-    await started;
+    await Promise.race([
+      started,
+      response.then(result => { throw new Error('成员校验前发送请求已结束：' + JSON.stringify(result)); })
+    ]);
     if (change === 'pause') h.socialV2.paused = true;
     if (change === 'disable') h.cfg.socialV2.enabled = false;
     if (change === 'mode') h.setMode('chat');

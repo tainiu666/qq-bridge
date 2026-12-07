@@ -25,6 +25,22 @@ await test('unavailable preset catalogue fails closed for QQ and learner session
   await assert.rejects(h.ensureSlangLearnerSession());
   assert.equal(h.calls.created.length, 0);
 });
+await test('public QQ selects its protocol preset even when a privileged preset is configured', async (h) => {
+  h.setPresets(['standard', 'qq-chat', 'qq-chat-v2', 'qq-chat-v2-owner']);
+  h.setMode('reserved2');
+  h.cfg.socialV2.agentPreset = 'qq-chat-v2-owner';
+  await h.ensureSession('group:456');
+  assert.equal(h.calls.created.at(-1).agentPreset, 'qq-chat-v2');
+  await h.ensureSession('private:123');
+  assert.equal(h.calls.created.at(-1).agentPreset, 'qq-chat-v2-owner');
+
+  h.setMode('chat');
+  h.cfg.agentPreset = 'standard';
+  await h.ensureSession('group:456');
+  assert.equal(h.calls.created.at(-1).agentPreset, 'qq-chat');
+  h.setPresets(['standard', 'qq-chat-v2-owner']);
+  await assert.rejects(h.ensureSession('group:456'));
+});
 await test('session creation crossing a mode change never accepts stale permissions', async (h) => {
   h.setMode('closed-agent');
   let release;

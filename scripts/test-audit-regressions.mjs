@@ -67,11 +67,231 @@ async function withServer(h, run) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+await test('群友外号回执只带本次记录，锁定条目可由控制台原子改名', async () => {
+  const h = await bridgeHarness({
+    config: { allow: { groups: ['456', '789'], private: ['123'] } },
+    files: { 'state/member-aliases.json': { aliases: [
+      { name: '群友甲', alias: '甲的叫法', group: '456', locked: true },
+      { name: '群友乙', alias: '乙的叫法', group: '456' },
+      { name: '隔壁群成员', alias: '隔壁群叫法', group: '789' },
+    ] } },
+  });
+  try {
+    h.setMode('reserved2');
+    const key = 'group:456';
+    const token = h.getSocialV2State(key).agentToken;
+    await withServer(h, async (port) => {
+      const alias = (body, token) => call(port, '/api/socialV2/alias', { method: 'POST', body, token });
+      const added = await alias({ key, name: '群友丙', alias: '丙的叫法' }, token);
+      assert.equal(added.status, 200);
+      assert.deepEqual(Object.keys(added.json).sort(), ['entry', 'ok']);
+      assert.equal(added.json.entry.group, '456');
+      assert.equal(added.json.entry.name, '群友丙');
+      assert.equal((await alias({ key, name: '群友甲', alias: '另一叫法' }, token)).status, 403);
+
+      const rename = { action: 'rename', group: '456', previousName: '群友甲', alias: '甲的叫法' };
+      assert.equal((await alias({ ...rename, name: '群友乙' })).status, 409);
+      const unchanged = (await alias({ action: 'list' })).json.aliases;
+      assert.ok(unchanged.some((x) => x.name === '群友甲' && x.locked && x.alias === '甲的叫法'));
+      assert.ok(unchanged.some((x) => x.name === '群友乙' && x.alias === '乙的叫法'));
+
+      const renamed = await alias({ ...rename, name: '甲的新名字' });
+      assert.equal(renamed.status, 200);
+      assert.ok(renamed.json.aliases.some((x) => x.name === '甲的新名字' && x.locked && x.group === '456'));
+      assert.ok(!renamed.json.aliases.some((x) => x.name === '群友甲'));
+      assert.match(h.buildWakePromptV2(key, 'message'), /甲的新名字 → 甲的叫法/);
+      assert.doesNotMatch(h.buildWakePromptV2(key, 'message'), /隔壁群叫法/);
+    });
+  } finally { await h.close(); }
+});
+
+await test('群友关系按群隔离，控制台只收到记账读数和时间', async () => {
+  const at = Date.now();
+  const makeRow = (convKey, userId, name, extra = {}) => ({
+    convKey, userId, name, affinity: 10, score: 0, events: 5, lastAt: at, ...extra
+  });
+  const state = { version: 2, convs: {}, users: {
+    'group:456::123': makeRow('group:456', '123', '主人'),
+    'group:456::789': makeRow('group:456', '789', '群友甲', {
+      affinity: -28, score: 4, strikes: [{ at, weight: 1, text: '夹具私密原话' }]
+    }),
+    'group:777::789': makeRow('group:777', '789', '另一个群'),
+    'group:888::222': makeRow('group:888', '222', '未开放的群'),
+    'private:123::123': makeRow('private:123', '123', '私聊')
+  } };
+  const h = await bridgeHarness({
+    config: { allow: { groups: ['456', '777'], private: ['123'] } },
+    files: { 'state/emotion.json': JSON.stringify(state) }
+  });
+  try {
+    h.setMode('reserved2');
+    const token = h.getSocialV2State('group:456').agentToken;
+    await withServer(h, async (port) => {
+      const endpoint = '/api/socialV2/relations';
+      assert.equal((await call(port, endpoint, { token })).status, 403);
+      assert.equal((await call(port, endpoint, { headers: { 'x-agent-call': '1' } })).status, 403);
+      assert.equal((await call(port, endpoint + '?key=group:888')).status, 400);
+      assert.equal((await call(port, endpoint + '?key=private:123')).status, 400);
+      const { json } = await call(port, endpoint + '?key=group:456');
+      assert.deepEqual(json.groups, ['group:456', 'group:777']);
+      const row = json.members.find(member => member.userId === '789');
+      assert.equal(row.affinity, -28);
+      assert.equal(row.grudge, 4);
+      assert.equal(row.grudgeLabel, '冷脸');
+      assert.equal(row.interactions, 5);
+      assert.equal(row.lastStrikeAt, at);
+      assert.equal(json.members.find(member => member.isOwner).userId, '123');
+      assert.doesNotMatch(JSON.stringify(json), /夹具私密原话|另一个群|未开放的群/);
+      const { json: other } = await call(port, endpoint + '?key=group:777');
+      assert.equal(other.members[0].name, '另一个群');
+      assert.equal(other.members[0].grudge, 0);
+    });
+  } finally { await h.close(); }
+});
+
+await test('群聊情绪回放只有管理员能读，试算沿用原快照且不修改状态', async () => {
+  const h = await bridgeHarness({ config: { allow: { groups: ['456', '789'], private: ['123'] } } });
+  try {
+    h.setMode('reserved2');
+    const key = 'group:456';
+    const st = h.getSocialV2State(key);
+    await h.handleIncoming('group', '456', {
+      self_id: 3333333333, user_id: 789, message_id: 101, sender: { nickname: '测试群友' },
+      message: [{ type: 'at', data: { qq: 3333333333 } }, { type: 'text', data: { text: '谢谢你，夹具正文' } }]
+    }, h.cfg);
+    const original = JSON.stringify(h.emotionStore);
+    const endpoint = '/api/socialV2/emotion-replay';
+    await withServer(h, async (port) => {
+      assert.equal((await call(port, endpoint, { headers: { 'x-console-token': '' } })).status, 401);
+      assert.equal((await call(port, endpoint, { token: st.agentToken })).status, 403);
+      assert.equal((await call(port, endpoint, { headers: { 'x-agent-call': '1' } })).status, 403);
+      const moods = '/api/socialV2/moods';
+      assert.equal((await call(port, moods, { token: st.agentToken })).status, 403);
+      assert.equal((await call(port, moods, { headers: { 'x-agent-call': '1' } })).status, 403);
+      const { json: moodList } = await call(port, moods);
+      assert.deepEqual(moodList.groups.map(row => row.key), [key, 'group:789']);
+      const [active, quiet] = moodList.groups;
+      assert.ok(active.mood.joy > quiet.mood.joy);
+      assert.equal(active.recent.labels[0], '被道谢');
+      assert.equal(active.replayAvailable, true);
+      assert.equal(quiet.recent, null);
+      assert.equal(quiet.lastMessageAt, 0);
+      assert.deepEqual((await call(port, endpoint)).json.keys, [key]);
+      const query = endpoint + '?key=' + encodeURIComponent(key);
+      const { json: { entries: [row] } } = await call(port, query);
+      assert.equal(row.seq, 1);
+      assert.equal(row.events[0].id, 'thanks');
+      // 正文与原始入参不外泄；发信人身份（昵称 + QQ）是控制台分辨群友用的，明确暴露。
+      assert.doesNotMatch(JSON.stringify(row), /夹具正文|targetText/);
+      assert.deepEqual(row.sender, { id: '789', name: '测试群友' });
+      assert.equal((await call(port, query + '&eventId=' + row.id + '&gain=99')).status, 400);
+      const { json } = await call(port, query + '&eventId=' + row.id + '&gain=0.3');
+      assert.deepEqual(json.recorded.before, json.replayed.before);
+      assert.ok(json.replayed.events[0].weight < json.recorded.events[0].weight);
+      assert.equal(JSON.stringify(h.emotionStore), original);
+
+      for (let i = 2; i <= 9; i++) {
+        h.recordEmotionV2(h.cfg, key, { seq: i, userId: '789', hasMedia: true });
+      }
+      h.recordEmotionV2(h.cfg, key, { seq: 10, userId: '789', addressedToSelf: true, text: '谢谢你，夹具正文' });
+      const { json: { entries: [latest] } } = await call(port, query);
+      const { json: windows } = await call(port, query + '&eventId=' + latest.id + '&window=recent-eight');
+      assert.ok(windows.recorded.events[0].fatigue < 1);
+      assert.equal(windows.replayed.events[0].fatigue, 1);
+
+      h.handleRecallNotice({ notice_type: 'group_recall', group_id: 456, message_id: 101 });
+      assert.equal((await call(port, query + '&eventId=' + row.id)).status, 404);
+    });
+  } finally { await h.close(); }
+});
+
+await test('群聊同批文字回复固定消息对象，QQ 线上内容不附加引用', async () => {
+  const h = await bridgeHarness();
+  try {
+    h.setMode('reserved2');
+    const key = 'group:456';
+    h.appendSocialV2Message(key, '主人', '问第一句', '问第一句', false, true, '9901', [], '123');
+    const st = h.getSocialV2State(key);
+    const targetSeq = st.lastUnreadSeq;
+    h.appendSocialV2Message(key, '群友', '中途插话', '中途插话', false, false, '9902', [], '789');
+    await startRoutingTurn(h, key);
+    await withServer(h, async (port) => {
+      const response = await call(port, '/api/socialV2/send-message', {
+        method: 'POST', token: st.agentToken, body: { key, targetSeq, messages: ['第一句回复', '第二句回复'], gapMode: 'fixed', gapMs: 0 }
+      });
+      assert.equal(response.status, 200, response.body);
+      assert.equal(response.json.sent, 2);
+    });
+    const replies = h.emotionReplay.list(key);
+    assert.equal(replies.length, 2);
+    assert.ok(replies.every(row => row.audience === 'owner' && row.seq === targetSeq && row.channel === 'text'));
+    const outbound = h.calls.http.filter(entry => entry.url.endsWith('/send_group_msg'));
+    assert.equal(outbound.length, 2);
+    assert.ok(outbound.every(entry => entry.body.message.every(segment => segment.type === 'text')));
+  } finally { await h.close(); }
+});
+
+await test('原始配置拒绝错误结构并备份，保存后持续提示需重启的字段', async () => {
+  const h = await bridgeHarness({ config: { socialV2: { enabled: true } } });
+  try {
+    const configPath = path.join(h.temp, 'config.json');
+    const original = fs.readFileSync(configPath, 'utf8');
+    await withServer(h, async (port) => {
+      const { json: { config } } = await call(port, '/api/config/raw');
+      const save = (next) => call(port, '/api/config/raw', { method: 'POST', body: { config: next } });
+      assert.equal((await save({ ...config, socialV2: [] })).status, 400);
+      assert.equal((await save({ ...config, consolePort: 99999 })).status, 400);
+      assert.equal(fs.readFileSync(configPath, 'utf8'), original);
+
+      const next = { ...config, consolePort: 3198, socialV2: { enabled: false } };
+      const saved = await save(next);
+      assert.equal(saved.status, 200, saved.body);
+      assert.deepEqual(saved.json.needRestart, ['consolePort']);
+      assert.equal(h.cfg.consolePort, 0, '保存配置不能改变当前 HTTP 监听');
+      assert.equal(h.cfg.socialV2.enabled, false);
+      assert.ok(h.cfg.socialV2.tools, '热更新保留缺省子段');
+      const reread = await call(port, '/api/config/raw');
+      assert.deepEqual(reread.json.config, next);
+      assert.deepEqual(reread.json.needRestart, ['consolePort']);
+      const backups = fs.readdirSync(h.temp).filter((name) => /^config\.json\.bak-\d{8}-\d{4}$/.test(name));
+      assert.equal(backups.length, 1);
+      assert.equal(fs.readFileSync(path.join(h.temp, backups[0]), 'utf8'), original);
+      assert.deepEqual((await save(next)).json.needRestart, ['consolePort']);
+      assert.deepEqual((await save(config)).json.needRestart, []);
+      assert.equal(fs.readFileSync(path.join(h.temp, backups[0]), 'utf8'), original);
+    });
+  } finally { await h.close(); }
+});
+
+await test('语音关闭时纯语音标记必须报错，正文仍可发送且不泄漏标记', async () => {
+  const h = await bridgeHarness({ config: { socialV2: { voice: { enabled: false } } } });
+  try {
+    h.setMode('closed-agent');
+    h.appendSocialV2Message('private:123', '管理员', '原消息', '原消息', false, true, '501', [], '123');
+    await withServer(h, async (port) => {
+      const send = (message) => call(port, '/api/send/private', {
+        method: 'POST', body: { userId: '123', message, replyToMessageId: '1' },
+      });
+      const failed = await send('[voice:这条语音没有发出]');
+      assert.equal(failed.status, 500);
+      assert.equal(failed.json.ok, false);
+      assert.match(fs.readFileSync(path.join(h.temp, 'state/bridge.log'), 'utf8'), /语音发送已关闭/);
+      assert.equal(h.calls.http.filter(({ url }) => url.endsWith('/send_private_msg')).length, 0, failed.body);
+
+      const mixed = await send('这段正文保留[voice:这段语音关掉]');
+      assert.equal(mixed.status, 200, mixed.body);
+      const sent = h.calls.http.find(({ url }) => url.endsWith('/send_private_msg'));
+      assert.deepEqual(sent.body.message, [{ type: 'reply', data: { id: '501' } }, { type: 'text', data: { text: '这段正文保留' } }]);
+    });
+  } finally { await h.close(); }
+});
+
 // ── R1. 无令牌智能体调用（closed-agent 的发送面） ────────────────────────────
 await test('R1 无令牌智能体调用：closed-agent 可发送/探测，v2 面仍拒绝', async () => {
   const h = await bridgeHarness();
   try {
     h.setMode('closed-agent');
+    await startRoutingTurn(h, 'private:123');
     await withServer(h, async (port) => {
       // 状态探测（legacyReadToolAllowed 走这条），必须回最小对象且不含管理字段
       const status = await call(port, '/api/status', { headers: { 'x-agent-call': '1' } });
@@ -109,6 +329,7 @@ await test('R17 拆成两条发送的会话令牌同样被拦截', async () => {
   const h = await bridgeHarness();
   try {
     h.setMode('reserved2');
+    await startRoutingTurn(h, 'group:456');
     const st = h.getSocialV2State('group:456');
     const token = String(st.agentToken);
     assert.ok(token.length >= 24, `夹具令牌应当够长，实得 ${token.length}`);
@@ -118,21 +339,23 @@ await test('R17 拆成两条发送的会话令牌同样被拦截', async () => {
       const whole = await call(port, '/api/socialV2/send-message', {
         method: 'POST', token, body: { key: 'group:456', messages: [token] }
       });
-      assert.equal(whole.status, 500, '整串令牌必须被拦');
+      // 2026-11-18：入口加了「整批拼接判定」，令牌在 send-json 之前就被 403 拦下；
+      // 旧路径是绕过入口、靠 onebotSend 抛错得到 500。两种都算「拦住」，断言盯语义不盯码。
+      assert.ok([403, 500].includes(whole.status), `整串令牌必须被拦，实际 ${whole.status} ${JSON.stringify(whole.body).slice(0, 120)}`);
 
       // 拆两半：这是本次修复的目标。
       const half = Math.ceil(token.length / 2);
       const split = await call(port, '/api/socialV2/send-message', {
         method: 'POST', token, body: { key: 'group:456', messages: [token.slice(0, half), token.slice(half)] }
       });
-      assert.equal(split.status, 500, `拆两半的令牌必须同样被拦，实际 ${split.status} ${split.body}`);
+      assert.ok([403, 500].includes(split.status), `拆两半的令牌必须同样被拦，实际 ${split.status} ${JSON.stringify(split.body).slice(0, 160)}`);
 
       // 三段 + 中间插字符：片段匹配必须仍然命中。
       const pieces = [token.slice(0, 10), token.slice(10, 20), token.slice(20)];
       const spaced = await call(port, '/api/socialV2/send-message', {
         method: 'POST', token, body: { key: 'group:456', messages: pieces }
       });
-      assert.equal(spaced.status, 500, `分段发送的令牌必须被拦，实际 ${spaced.status} ${spaced.body}`);
+      assert.ok([403, 500].includes(spaced.status), `分段发送的令牌必须被拦，实际 ${spaced.status} ${JSON.stringify(spaced.body).slice(0, 160)}`);
     });
 
     // 出站侧也确认：没有任何一条真的发到了 QQ。
@@ -620,8 +843,9 @@ await test('R29 不传 batchWindowMs 时跟随全局值，显式传入时仍以�
     const key = 'group:456';
     const st = h.getSocialV2State(key);
     st.wakeConfig.batchWindowMs = 12000; // 模拟历史会话里的旧值
-    // 沉睡前观察窗口不是这条测试的对象：把「最后来信」推到 10 分钟前，闸门自然放行。
-    st.lastIncomingAt = Date.now() - 10 * 60 * 1000;
+    // 沉睡前观察窗口不是这条测试的对象：模拟模型已完成一轮观察。
+    st.lastIncomingAt = Date.now() - 200000;
+    st.preSleepWaitSatisfiedAt = Date.now();
     await withServer(h, async (port) => {
       const res = await call(port, '/api/socialV2/wake-config', {
         method: 'POST', token: st.agentToken, body: { key, config: { mode: 'diving', infinite: true } }
@@ -630,6 +854,7 @@ await test('R29 不传 batchWindowMs 时跟随全局值，显式传入时仍以�
     });
     assert.equal(st.wakeConfig.batchWindowMs, 5000, '不传时应跟随全局 5000，而不是沿用 12000');
 
+    st.preSleepWaitSatisfiedAt = Date.now(); // 第一次提交已消费观察状态；第二次独立验证显式覆盖。
     await withServer(h, async (port) => {
       const res = await call(port, '/api/socialV2/wake-config', {
         method: 'POST', token: st.agentToken, body: { key, config: { batchWindowMs: 9000 } }
@@ -641,6 +866,63 @@ await test('R29 不传 batchWindowMs 时跟随全局值，显式传入时仍以�
 });
 
 // ── R2. 分条发送失败：错误必须可读，且预占额度要回滚 ─────────────────────────
+async function startRoutingTurn(h, key, { fromQQ = true } = {}) {
+  const sid = h.state.sessions[key] || `routing-fixture-${key}`;
+  h.state.sessions[key] = sid;
+  h.state.sessionPolicies[key] = h.sessionPolicy(key);
+  h.reverse.set(sid, key);
+  if (fromQQ) await h.submitBridgePrompt(sid, [{ type: 'text', text: 'QQ 输入' }]);
+  const rpcId = fromQQ ? h.calls.prompts.at(-1).requestId : 'desktop-fixture';
+  h.replyOrigins.observe(sid, { type: 'turn/start', data: { turn: h.calls.prompts.length + 1 } });
+  h.replyOrigins.observe(sid, { type: 'user/message', data: { source: { kind: 'user', rpcId } } });
+  return sid;
+}
+
+await test('桌面轮即使有 QQ 排队或旧 force 参数也禁发，QQ 回合与控制台可发', async () => {
+  const h = await bridgeHarness();
+  try {
+    h.setMode('reserved2');
+    const desktop = await startRoutingTurn(h, 'private:123', { fromQQ: false });
+    await h.submitBridgePrompt(desktop, [{ type: 'text', text: '稍后才处理的 QQ 消息' }]);
+    await startRoutingTurn(h, 'group:456');
+    const desktopToken = h.getSocialV2State('private:123').agentToken;
+    const qqToken = h.getSocialV2State('group:456').agentToken;
+    await withServer(h, async (port) => {
+      // ① 桌面轮、不带 force：必须按「未确认来自 QQ」拦（原有的回归点，不许松）。
+      const blocked = await call(port, '/api/socialV2/send-message', {
+        method: 'POST', token: desktopToken, body: { key: 'private:123', messages: ['桌面内容'] }
+      });
+      assert.equal(blocked.status, 403, String(blocked.body));
+      assert.match(blocked.json.error, /未确认来自 QQ/);
+      // ② 同一会话里的 QQ 轮照常可发。
+      const sent = await call(port, '/api/socialV2/send-message', {
+        method: 'POST', token: qqToken, body: { key: 'group:456', messages: ['QQ 回复'] }
+      });
+      assert.equal(sent.status, 200, sent.body);
+      assert.equal(sent.json.sent, 1);
+      // MCP 同时携带控制台令牌，旧 force 字段仍必须走 QQ 回合来源判定。
+      const forced = await call(port, '/api/socialV2/send-message', {
+        method: 'POST', token: desktopToken, headers: { 'x-agent-call': '1' },
+        body: { key: 'private:123', messages: ['桌面内容'], force: true }
+      });
+      assert.equal(forced.status, 403, String(forced.body));
+      assert.match(forced.json.error, /未确认来自 QQ/);
+      const manual = await call(port, '/api/test-send', {
+        method: 'POST', body: { kind: 'private', id: 123, message: '控制台手动发送' }
+      });
+      assert.equal(manual.status, 200, manual.body);
+      assert.equal(manual.json.ok, true);
+      const outbound = h.calls.http.filter((c) => /\/send_(group|private)_msg$/.test(c.url));
+      assert.equal(outbound.length, 1, '仅 QQ 回合走智能体发送工具');
+      assert.match(outbound[0].url, /\/send_group_msg$/);
+      assert.match(JSON.stringify(outbound[0].body), /QQ 回复/);
+      assert.equal(h.calls.sent.length, 1, '控制台手动发送走独立入口');
+      assert.equal(h.calls.sent[0].kind, 'private');
+      assert.match(JSON.stringify(h.calls.sent[0].text), /控制台手动发送/);
+    });
+  } finally { await h.close(); }
+});
+
 await test('R2 send-burst 失败路径不再抛 ReferenceError，并回滚发送额度', async () => {
   const h = await bridgeHarness({
     globals: {
@@ -649,6 +931,7 @@ await test('R2 send-burst 失败路径不再抛 ReferenceError，并回滚发送
   });
   try {
     h.setMode('reserved2');
+    await startRoutingTurn(h, 'group:456');
     const st = h.getSocialV2State('group:456');
     const before = st.sendTimes.length;
     await withServer(h, async (port) => {
@@ -674,9 +957,7 @@ await test('R3 命中唤醒限频时安排延后重试，不丢这一枪', async
     const before = h.calls.prompts.length;
     await h.sendWakePromptV2('group:456', 'timeout');
     assert.equal(h.calls.prompts.length, before, '限频期间不得立即投递');
-    assert.ok(st.rateLimitRetryTimer, '必须安排延后重试（直接丢弃会让 timeout 唤醒永久消失）');
-    clearTimeout(st.rateLimitRetryTimer);
-    st.rateLimitRetryTimer = null;
+    assert.ok(st.rateLimitRetries.get('ordinary:guest')?.timer, '必须安排延后重试（直接丢弃会让 timeout 唤醒永久消失）');
   } finally { await h.close(); }
 });
 
@@ -687,6 +968,7 @@ await test('R4 timeout/replyCheck 类暂存唤醒按定时器语义补发', asyn
     h.setMode('reserved2');
     const st = h.getSocialV2State('group:456');
     // 模拟「回合结束、未读已全部标读」，队列里留着一条到期的 timeout 与一条已经处理过的 @
+    st.bootstrapSent = true;
     st.unread = [];
     st.lastUnreadSeq = 1;
     st.pendingWakeReasons = [{ reason: 'timeout', seq: 1 }, { reason: 'atMention', seq: 1 }];
@@ -944,6 +1226,7 @@ await test('R15 /api/send/* 失败路径不抛作用域错误，并回滚发送�
   try {
     // closed-agent = 管理员私聊通道：这条路径不需要会话令牌（正是旧工具的使用方式）。
     h.setMode('closed-agent');
+    await startRoutingTurn(h, 'private:123');
     const st = h.getSocialV2State('private:123');
     const before = st.sendTimes.length;
     await withServer(h, async (port) => {

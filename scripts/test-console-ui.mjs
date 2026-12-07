@@ -14,7 +14,7 @@ const args = process.argv.slice(2);
 const original = args.includes('--original');
 const record = args.includes('--record-baseline');
 const artifacts = args.find(x => x.startsWith('--artifacts='))?.slice('--artifacts='.length);
-const views = ['overview', 'sessions', 'persona', 'social-v2', 'social-v1', 'slang', 'usage', 'access', 'operations', 'reference'];
+const views = ['overview', 'sessions', 'persona', 'social-v2', 'social-v1', 'slang', 'member-aliases', 'lora-roles', 'usage', 'access', 'operations', 'reference', 'raw-config'];
 const legacyIds = JSON.parse((await readFile(join(here, 'console-ui-legacy-ids.json'), 'utf8')).replace(/^\uFEFF/, ''));
 const baselinePath = join(here, 'console-ui-contracts.json');
 if (record && !original) throw new Error('--record-baseline requires --original; only the pre-redesign console can define the baseline.');
@@ -33,6 +33,18 @@ const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || [
   join(process.env['PROGRAMFILES(X86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
 ].find(x => existsSync(x));
 const fixture = await startConsoleFixture({ original });
+// 记录我们主动注入过故障的路径：只有这些路径的 Chrome "Failed to load resource"
+// 才算预期噪音；真实页面异常（以及其它路径的资源错误）仍然判失败。
+const expectedFailurePaths = new Set();
+fixture.state.failures = new Proxy({}, {
+  set(target, key, value) {
+    if (Number(value)) expectedFailurePaths.add(String(key));
+    target[key] = value;
+    return true;
+  },
+  deleteProperty(target, key) { delete target[key]; return true; },
+});
+const resourceErrors = [];
 let browser;
 const results = [];
 const errors = [];
@@ -56,7 +68,17 @@ try {
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
   page.on('pageerror', error => errors.push(error.message));
-  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+  page.on('console', message => {
+    if (message.type() !== 'error') return;
+    const text = message.text();
+    if (/Failed to load resource/i.test(text)) {
+      let path = '';
+      try { path = new URL(message.location()?.url || '').pathname; } catch { path = ''; }
+      resourceErrors.push({ text, path });
+      return;
+    }
+    errors.push(text);
+  });
   page.on('dialog', dialog => dialog.accept());
   await page.goto(fixture.url);
   await page.waitForFunction(() => document.getElementById('v2AgentPreset')?.value === 'qq-chat-v2' && document.getElementById('wlGroups')?.value.includes('123456789'));
@@ -100,7 +122,7 @@ try {
     assert.equal(new Set(ids).size, ids.length, 'Duplicate DOM IDs detected');
   });
 
-  if (!original) await test('All ten navigation destinations work and preserve unsaved form values across polling', async () => {
+  if (!original) await test('All navigation destinations work and preserve unsaved form values across polling', async () => {
     for (const view of views) {
       await navigate(view);
       const visiblePages = await page.locator('[data-page]').evaluateAll(nodes => nodes.filter(x => x.getClientRects().length && getComputedStyle(x).visibility !== 'hidden').map(x => x.dataset.page));
@@ -138,33 +160,16 @@ try {
   });
 
   await test('Whitelist numeric parsing and security contracts', async () => {
-    for (const [id, value] of Object.entries({ wlGroups: '123456789，100003', wlPrivate: '100001 100002', dnGroups: '800001,800002', dnPrivate: '900001', ownerQQ: '100001' })) await fill(id, value);
+    if (!original) {
+      const writesBefore = fixture.requests.length;
+      await fill('wlGroups', '123456789、号码有误');
+      await (await reveal('#wlSave')).click();
+      assert.equal(fixture.requests.length, writesBefore, 'Invalid paste must not submit any change');
+    }
+    for (const [id, value] of Object.entries({ wlGroups: original ? '123456789，100003' : '123456789、100003', wlPrivate: '100001 100002', dnGroups: '800001,800002', dnPrivate: '900001', ownerQQ: '100001' })) await fill(id, value);
     assert.deepEqual(await clickWrite('#wlSave', '/api/whitelist'), { allow: { private: [100001, 100002], groups: [123456789, 100003] }, deny: { private: [900001], groups: [800001, 800002] }, ownerQQ: '100001' });
     await check('secInterceptNotify', false);
     assert.deepEqual(await clickWrite('#secSave', '/api/security'), { interceptNotify: false });
-  });
-
-  // state/ 的 ACL 收紧需要管理员权限，未提权时桥接会明确报告 hardened:false。
-  // 控制台必须把这件事**显式**呈现（含可复制的提权命令），而不是让用户以为已经安全；
-  // 用户按提示处理后点「重新检测」应当转为成功态。
-  await test('Unhardened state directory surfaces a warning with the exact command', async () => {
-    await navigate('access');
-    await page.waitForFunction(() => document.getElementById('stateDirWarn')?.style.display !== 'none');
-    const shown = await page.evaluate(() => ({
-      path: document.getElementById('stateDirPath').textContent,
-      cmd: document.getElementById('stateDirCmd').textContent,
-    }));
-    assert.match(shown.path, /state/, '应当显示 state 目录路径');
-    assert.match(shown.cmd, /icacls/, '应当给出可复制的提权命令');
-    // 只验证按钮确实发起「重新检测」请求，**不**写进/触发 baseline 的写载荷契约
-    // （baseline 记录的是改版前控制台的表单写载荷，这条不算表单写）。
-    await page.waitForFunction(() => document.getElementById('stateDirReharden') !== null);
-    const [request] = await Promise.all([
-      page.waitForRequest(r => new URL(r.url()).pathname === '/api/security' && r.method() === 'POST'),
-      page.click('#stateDirReharden'),
-    ]);
-    assert.deepEqual(JSON.parse(request.postData() || '{}'), { rehardenStateDir: true });
-    await page.waitForFunction(() => document.getElementById('stateDirWarn')?.style.display === 'none');
   });
 
   await test('Second-generation complete save payload, units, zero values and tool switches', async () => {
@@ -250,7 +255,350 @@ try {
     console.log(`Recorded original API contracts: ${baselinePath}`);
   } else await test('All submitted payloads exactly match the pre-redesign console baseline', async () => {
     const expected = JSON.parse(await readFile(baselinePath, 'utf8'));
+    if (!original) {
+      // Current forms add these four settings to the original v2 payload.
+      for (const req of expected.filter(req => req.path === '/api/socialV2/config')) {
+        req.body.slangLevel = 80;
+        Object.assign(req.body.tools, { getGroupMembers: true, recallMessage: true, sendVoice: true });
+      }
+    }
     assert.deepEqual(fixture.requests, expected);
+  });
+
+  if (!original) await test('Saving another setting preserves a 90-second pre-sleep wait', async () => {
+    fixture.state.v2.wake = { ...fixture.state.v2.wake, preSleepWaitMs: 90000 };
+    await page.reload();
+    await page.waitForFunction(() => document.getElementById('v2PreSleepWaitMin').value === '1.5');
+    await fill('v2RecProb', '0.2');
+    const config = await clickWrite('#v2ConfigSaveTop', '/api/socialV2/config');
+    assert.equal(config.wake.preSleepWaitMs, 90000);
+    assert.equal(config.wake.recommendedProbability, 0.2);
+  });
+
+  if (!original) await test('Renaming a locked nickname submits one rename and keeps its lock', async () => {
+    await navigate('member-aliases');
+    const row = page.locator('#maBody tr[data-idx]').first();
+    await row.locator('[data-f="name"]').fill('改名后的群友');
+    const count = fixture.requests.length;
+    assert.deepEqual(await clickWrite('#maBody [data-act="save"]', '/api/socialV2/alias'), {
+      action: 'rename', previousName: '演示群友', name: '改名后的群友', alias: '小鲸', note: '演示备注', group: '123456789',
+    });
+    assert.equal(fixture.requests.length, count + 1);
+    await page.waitForFunction(() => document.querySelector('#maBody [data-f="name"]')?.value === '改名后的群友'
+      && document.getElementById('maMsg').textContent.includes('已保存'));
+    assert.equal(await row.locator('.ma-lock').textContent(), '锁定');
+  });
+
+  if (!original) await test('Nickname import, scoped member matches and filtered drafts survive normal use', async () => {
+    const firstGroup = '123456789', secondGroup = '987654321';
+    fixture.state.memberGroups['group:' + firstGroup] = [
+      ...Array.from({ length: 149 }, (_, i) => ({ userId: String(11000 + i), nickname: `成员${i}` })),
+      { userId: '11222', nickname: '核对用群友' }
+    ];
+    fixture.state.memberGroups['group:' + secondGroup] = [
+      { userId: '22001', nickname: '核对用群友' }, { userId: '22002', card: '核对用群友' }
+    ];
+    const aliases = [
+      { name: '核对用群友', alias: '甲', group: firstGroup, locked: true, at: 2 },
+      { name: '核对用群友', alias: '乙', group: secondGroup, locked: false, at: 1 }
+    ];
+    await navigate('member-aliases');
+    await page.locator('#maImportFile').setInputFiles({
+      name: 'aliases.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({ aliases }))
+    });
+    await page.waitForFunction(() => document.querySelector('#maMsg').textContent.includes('成功 2 条'));
+    assert.deepEqual(fixture.requests.at(-1)?.body, { action: 'import', aliases });
+    const a = page.locator('#maBody tr').filter({ hasText: '群 ' + firstGroup }).filter({ has: page.locator('[data-f="name"][value="核对用群友"]') });
+    const b = page.locator('#maBody tr').filter({ hasText: '群 ' + secondGroup });
+    await fill('maGroupId', firstGroup);
+    await page.locator('#maFetchMembers').click();
+    await page.waitForFunction(() => document.querySelector('#maMsg').textContent.includes('150 位'));
+    assert.equal(await a.locator('.ma-qq').textContent(), '11222');
+    assert.equal(await b.locator('.ma-qq').textContent(), '—');
+    await a.locator('[data-f="alias"]').fill('未保存称呼');
+    await fill('maSearch', '找不到的名字');
+    assert.equal(await a.count(), 0);
+    await fill('maSearch', '核对用群友');
+    assert.equal(await a.locator('[data-f="alias"]').inputValue(), '未保存称呼');
+    await fill('maGroupId', secondGroup);
+    await page.locator('#maFetchMembers').click();
+    await page.waitForFunction(() => document.querySelector('#maMsg').textContent.includes('2 位'));
+    assert.equal(await b.locator('.ma-badge').textContent(), '重名 ×2');
+    assert.equal(await b.locator('.ma-qq').textContent(), '—');
+    assert.equal(await a.locator('[data-f="alias"]').inputValue(), '未保存称呼');
+  });
+
+  if (!original) await test('LoRA calls can be copied in table view and rejected writes report failure', async () => {
+    const usage = 'comfy_draw({"base":"illustrious","prompt":"样本"})';
+    fixture.state.loras = [{ file: 'sample.safetensors', cn: '角色·样本', baseKind: 'illustrious', trigger: 'sample', usage }];
+    await navigate('lora-roles');
+    await page.locator('#loraRolesCards [data-lora-file]').waitFor();
+    await page.locator('#loraRolesView').click();
+    const copy = page.locator('#loraRolesBody [data-lora-file]');
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => { throw new Error('blocked'); } } });
+      document.execCommand = () => false;
+    });
+    try {
+      await copy.click();
+      await page.waitForFunction(() => document.body.innerText.includes('复制失败'));
+      await page.evaluate(() => {
+        navigator.clipboard.writeText = async (text) => { window.qaCopied = text; };
+      });
+      await copy.click();
+      assert.equal(await page.evaluate(() => window.qaCopied), usage);
+    } finally {
+      await page.evaluate(() => {
+        delete navigator.clipboard;
+        delete document.execCommand;
+        delete window.qaCopied;
+      });
+    }
+  });
+
+  if (!original) await test('Raw configuration: masked by default but editable, keeps unfinished drafts, and shows the restart notice', async () => {
+    const realToken = fixture.state.rawConfig.consoleToken;
+    await navigate('raw-config');
+    await page.waitForFunction(() => document.getElementById('rawConfigText').value.length > 10);
+    // 新的默认安全行为：默认脱敏，但不再只读。
+    assert.equal(await page.locator('#rawConfigMask').isChecked(), true, '默认应勾选脱敏');
+    assert.equal(await page.locator('#rawConfigText').getAttribute('readonly'), null, '默认脱敏不应把编辑锁死');
+    const masked = await page.locator('#rawConfigText').inputValue();
+    assert.equal(masked.includes(realToken), false, '脱敏视图不得出现真实令牌');
+    assert.ok(masked.includes('（已脱敏）'), '脱敏视图应有占位符');
+
+    // 未写完的草稿：勾回脱敏不能把可能含真实令牌的原文伪装成「已遮盖」
+    await page.locator('#rawConfigMask').click();
+    await page.waitForFunction(() => document.getElementById('rawConfigMask').checked === false);
+    assert.ok((await page.locator('#rawConfigText').inputValue()).includes(realToken), '解锁后应能看到真实令牌');
+    const partial = '{"consoleToken":"' + realToken + '",';
+    await page.locator('#rawConfigText').fill(partial);
+    assert.match(await page.locator('#rawConfigStatus').textContent(), /未保存/);
+    await page.locator('#rawConfigMask').click();
+    await page.waitForFunction(() => document.getElementById('rawConfigMask').checked === false);
+    assert.equal(await page.locator('#rawConfigText').inputValue(), partial, '无效草稿不得被替换成假遮盖');
+    assert.match(await page.locator('#rawConfigStatus').textContent(), /仍未隐藏/);
+
+    // 改回合法 JSON，重新遮盖后直接保存：占位符必须还原成真实令牌
+    const config = JSON.parse(JSON.stringify(fixture.state.rawConfig));
+    config.consolePort = 3198;
+    await page.locator('#rawConfigText').fill(JSON.stringify(config, null, 2));
+    await page.locator('#rawConfigMask').click();
+    await page.waitForFunction(() => document.getElementById('rawConfigMask').checked === true);
+    assert.equal((await page.locator('#rawConfigText').inputValue()).includes(realToken), false, '重新遮盖后不得回显真实令牌');
+    await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === '/api/config/raw' && r.request().method() === 'POST'),
+      page.locator('#rawConfigSave').click(),
+    ]);
+    assert.equal(fixture.state.rawConfig.consolePort, 3198, '草稿里的普通改动应落盘');
+    assert.equal(fixture.state.rawConfig.consoleToken, realToken, '占位符必须还原成真实令牌');
+    await page.waitForFunction(() => /重启桥接后生效/.test(document.getElementById('rawConfigStatus').textContent));
+    assert.match(await page.locator('#rawConfigStatus').textContent(), /consolePort/);
+
+    // 重新读取后仍提示需要重启，说明栏仍在
+    await page.locator('#rawConfigReload').click();
+    await page.waitForFunction(() => /重启桥接后生效|已读取/.test(document.getElementById('rawConfigStatus').textContent));
+    assert.match(await page.locator('#rawConfigDocs').textContent(), /consolePort/);
+
+    // 复原夹具状态，避免影响后续用例
+    config.consolePort = 3100;
+    fixture.state.rawConfig = config;
+  });
+
+  // state/ 的 ACL 收紧需要管理员权限，未提权时桥接会明确报告 hardened:false。
+  // 控制台必须把这件事**显式**呈现（含可复制的提权命令），而不是让用户以为已经安全；
+  // 用户按提示处理后点「重新检测」应当转为成功态。
+  if (!original) await test('Unhardened state directory surfaces a warning with the exact command', async () => {
+    await navigate('access');
+    await page.waitForFunction(() => document.getElementById('stateDirWarn')?.style.display !== 'none');
+    const shown = await page.evaluate(() => ({
+      path: document.getElementById('stateDirPath').textContent,
+      cmd: document.getElementById('stateDirCmd').textContent,
+    }));
+    assert.match(shown.path, /state/, '应当显示 state 目录路径');
+    assert.match(shown.cmd, /icacls/, '应当给出可复制的提权命令');
+    // 只验证按钮确实发起「重新检测」请求，**不**写进/触发 baseline 的写载荷契约
+    // （baseline 记录的是改版前控制台的表单写载荷，这条不算表单写）。
+    await page.waitForFunction(() => document.getElementById('stateDirReharden') !== null);
+    const [request] = await Promise.all([
+      page.waitForRequest(r => new URL(r.url()).pathname === '/api/security' && r.method() === 'POST'),
+      page.click('#stateDirReharden'),
+    ]);
+    assert.deepEqual(JSON.parse(request.postData() || '{}'), { rehardenStateDir: true });
+    await page.waitForFunction(() => document.getElementById('stateDirWarn')?.style.display === 'none');
+  });
+
+  if (!original) await test('Per-session drafts survive a switch and a late load', async () => {
+    await reveal('#v2SessionSelect');
+    const select = page.locator('#v2SessionSelect');
+    const groupA = 'group:123456789';
+    const groupB = 'group:100003';
+    await select.selectOption(groupA);
+    const field = await reveal('#v2InitPromptText');
+    await field.fill('A 群的草稿');
+    let release;
+    const hold = new Promise(resolve => { release = resolve; });
+    const routePattern = '**/initial-prompt?key=' + encodeURIComponent(groupB);
+    await page.route(routePattern, async route => {
+      await hold;
+      await route.fulfill({ json: { ok: true, writable: true, exists: true, text: 'B 群原文' } });
+    });
+    try {
+      const loading = page.waitForRequest(routePattern);
+      await select.selectOption(groupB);
+      await loading;
+      assert.equal(await page.locator('#v2InitPromptSave').isDisabled(), true);
+      await select.selectOption(groupA);
+      await page.waitForFunction(() => document.getElementById('v2InitPromptText').value === 'A 群的草稿');
+      const finished = page.waitForResponse(routePattern);
+      release();
+      await finished;
+      assert.deepEqual(await clickWrite('#v2InitPromptSave', '/api/socialV2/initial-prompt'), { key: groupA, text: 'A 群的草稿' });
+    } finally {
+      release();
+      await page.unroute(routePattern);
+    }
+  });
+
+  if (!original) await test('Slang selection distinguishes displayed and matching entries', async () => {
+    const rows = Array.from({ length: 55 }, (_, i) => ({ id: 'selection-' + i, status: 'candidate', content: '词条' + i }));
+    await page.route('**/api/slang', route => route.fulfill({ json: { entries: rows } }));
+    try {
+      await navigate('slang');
+      await (await reveal('.slang-tab[data-slang-tab="candidate"]')).click();
+      await page.evaluate(() => refreshSlang());
+      await page.selectOption('#slangLimitCand', '50');
+      await page.check('#slangCandidateSelectAll');
+      assert.match(await page.textContent('#slangCandidateSelection'), /已选 50 条，其中未显示 0 条/);
+      await page.click('[data-slang-select-matches="candidate"]');
+      assert.match(await page.textContent('#slangCandidateSelection'), /已选 55 条，其中未显示 5 条/);
+      await fill('slangSearchCand', '词条54');
+      assert.match(await page.textContent('#slangCandidateSelection'), /已选 0 条/);
+    } finally {
+      await page.unroute('**/api/slang');
+      await page.evaluate(() => refreshSlang());
+    }
+  });
+
+  if (!original) await test('Emotion replay groups inbound events and compares trial sensitivity without writes', async () => {
+    const mood = { label: '平静', valence: 0.2 };
+    const inbound = {
+      kind: 'incoming', id: 1, seq: 12, at: Date.now(), addressed: 'self',
+      sender: { id: '456', name: '阿明' },
+      replayable: true, before: mood, after: mood,
+      events: [{ label: '被道谢', weight: 0.72, fatigue: 1 }], affinityChange: 1, grudgeChange: 0
+    };
+    const reply = { kind: 'reply', seq: 12, at: inbound.at, channel: 'voice', audience: 'owner', voice: mood };
+    const pattern = '**/api/socialV2/emotion-replay*';
+    const requests = [];
+    await page.route(pattern, route => {
+      const search = new URL(route.request().url()).searchParams;
+      requests.push({ method: route.request().method(), gain: search.get('gain'), window: search.get('window') });
+      if (search.has('eventId')) return route.fulfill({ json: {
+        ok: true, recorded: inbound, replayed: { ...inbound, events: [{ label: '被道谢', weight: 0.36, fatigue: 1 }] }
+      } });
+      return route.fulfill({ json: { ok: true, keys: ['group:123456789'], entries: [reply, inbound] } });
+    });
+    try {
+      await navigate('social-v2');
+      await page.locator('#emotionReplayPanel summary').click();
+      await page.locator('#emotionReplayRows button').waitFor();
+      assert.match(await page.textContent('#emotionReplayRows'), /语音 · #12.*主人 · 平静/);
+      assert.match(await page.textContent('#emotionReplayRows'), /入站 · 群友 · #12/);
+      assert.match(await page.textContent('#emotionReplayRows'), /阿明 · QQ 456/);
+      assert.match(await page.textContent('#emotionReplayRows'), /被道谢/);
+      await page.fill('#emotionReplayGain', '0.5');
+      await page.selectOption('#emotionReplayWindow', 'recent-eight');
+      await page.locator('#emotionReplayRows button').click();
+      await page.waitForFunction(() => document.getElementById('emotionReplayComparison').textContent.includes('0.36'));
+      assert.match(await page.textContent('#emotionReplayComparison'), /当时计分.*0\.72[\s\S]*本次试算.*0\.36/);
+      assert.deepEqual(requests.at(-1), { method: 'GET', gain: '0.5', window: 'recent-eight' });
+    } finally {
+      await page.unroute(pattern);
+    }
+  });
+
+  if (!original) await test('Mood list expands, refreshes, keeps place and opens the selected group replay', async () => {
+    const key = 'group:123456789';
+    const other = 'group:987654321';
+    const moodPattern = '**/api/socialV2/moods';
+    const replayPattern = '**/api/socialV2/emotion-replay*';
+    let fail = false;
+    await page.route(moodPattern, route => {
+      const at = Date.now();
+      return route.fulfill({ json: fail ? { ok:false, error:'夹具断开' } : { ok:true, enabled:true, at, groups:[
+        { key, label:'有点不爽', mode:'cold', band:0, valence:-0.26, lastMessageAt:at-100000,
+          mood:{ joy:.22, anger:.34 }, recent:{ labels:['被骂'], delta:-.38 }, replayAvailable:true },
+        { key:other, label:'平静', mode:'calm', band:0, valence:.12, lastMessageAt:0, mood:{ joy:.24 }, replayAvailable:false }
+      ] } });
+    });
+    await page.route(replayPattern, route => route.fulfill({ json:{ ok:true, keys:[other,key], entries:[] } }));
+    try {
+      await navigate('overview');
+      await navigate('social-v2');
+      const rows = page.locator('#moodListRows .mood-row');
+      await rows.first().locator(':scope > summary').waitFor();
+      assert.equal(await rows.count(), 2);
+      await rows.first().locator(':scope > summary').click();
+      assert.match(await rows.first().textContent(), /有点不爽[\s\S]+-0\.26[\s\S]+被骂/);
+      assert.equal(await rows.first().locator('progress').count(), 8);
+      const listResponse = page.waitForResponse(response => response.url().endsWith('/api/socialV2/moods'));
+      await page.click('#moodListRefresh');
+      await listResponse;
+      await page.waitForFunction(() => document.getElementById('moodListStatus').textContent.includes('更新于'));
+      assert.equal(await rows.first().getAttribute('open'), '');
+      await rows.first().locator('button[data-mood-replay]').click();
+      await page.waitForFunction(() => document.getElementById('emotionReplayStatus').textContent.includes('还没有回放记录'));
+      assert.equal(await page.locator('#emotionReplayGroup').inputValue(), key);
+      await page.locator('#emotionReplayPanel summary').click();
+      fail = true;
+      await page.click('#moodListRefresh');
+      await page.waitForFunction(() => document.getElementById('moodListStatus').textContent.includes('上次读数'));
+      assert.equal(await rows.count(), 2);
+    } finally {
+      await page.unroute(moodPattern);
+      await page.unroute(replayPattern);
+    }
+  });
+
+  if (!original) await test('Relation list sorts and searches recorded members within the selected group', async () => {
+    const key = 'group:123456789';
+    const empty = 'group:987654321';
+    const at = Date.now();
+    const pattern = '**/api/socialV2/relations*';
+    const member = (userId, name, affinity, grudge, extra = {}) => ({
+      userId, name, affinity, grudge, relation: '普通', grudgeLabel: grudge ? '冷脸' : '没记',
+      gainToday: 2.5, interactions: 12, lastAt: at, recentStrikes: 0, lastStrikeAt: 0, ...extra
+    });
+    await page.route(pattern, route => {
+      const group = new URL(route.request().url()).searchParams.get('key') || key;
+      return route.fulfill({ json: { ok:true, at, enabled:true, groups:[key,empty], key:group,
+        dailyGainCap:8, strongThreshold:6,
+        members:group === key ? [
+          member('553001', '蓝湾', 67, 0, { relation:'亲得不行', goodwill:true }),
+          member('553002', '白港', -26, 4, { relation:'膈应', recentStrikes:2, lastStrikeAt:at })
+        ] : [] } });
+    });
+    try {
+      await navigate('social-v2');
+      await page.locator('#relationListPanel summary').first().click();
+      const rows = page.locator('#relationListRows .relation-row');
+      await rows.first().waitFor();
+      assert.equal(await rows.count(), 2);
+      assert.match(await rows.first().locator('summary').textContent(), /蓝湾[\s\S]*好脾气名单[\s\S]*\+67\.00/);
+      await page.selectOption('#relationListSort', 'grudge');
+      assert.match(await rows.first().locator('summary').textContent(), /白港[\s\S]*冷脸[\s\S]*4\.0/);
+      await page.fill('#relationListSearch', '553001');
+      assert.equal(await rows.count(), 1);
+      await rows.first().locator('summary').click();
+      assert.match(await rows.first().locator('dl').textContent(), /2\.50 \/ 8[\s\S]*12 次/);
+      await page.selectOption('#relationListGroup', empty);
+      await page.waitForFunction(() => document.getElementById('relationListStatus').textContent.includes('还没有群友关系记录'));
+      assert.equal(await rows.count(), 0);
+      await page.locator('#relationListPanel > summary').click();
+    } finally {
+      await page.unroute(pattern);
+    }
   });
 
   if (!original) await test('Token usage panel renders totals, per-conversation and per-turn cost', async () => {
@@ -530,13 +878,13 @@ try {
     await page.waitForFunction(() => document.getElementById('roleInjectMaxMsg').textContent.includes('6000'));
   });
 
-  if (!original) await test('思考强度：档位来自 DSH、默认 max、可切换并明示全局副作用', async () => {
+  if (!original) await test('思考强度：档位来自 DSH、默认 max、可切换且只作用于 QQ 会话', async () => {
     await navigate('overview');
     await page.waitForFunction(() => document.getElementById('dshEffortSelect').options.length > 0);
     const options = await page.locator('#dshEffortSelect option').evaluateAll((nodes) => nodes.map((n) => n.value));
     assert.deepEqual(options, ['low', 'high', 'max'], `档位应来自 DSH 公布的能力，实际 ${options.join(',')}`);
     assert.equal(await page.locator('#dshEffortSelect').inputValue(), 'max', '默认应为 max');
-    assert.match(await page.locator('#dshEffortSideEffect').textContent(), /全局默认/, '必须说明会连带改 DSH 全局默认');
+    assert.match(await page.locator('#dshEffortSideEffect').textContent(), /只作用于 QQ/, '必须说明只改 QQ 会话、不动 DSH 全局默认');
     await page.locator('#dshEffortSelect').selectOption('high');
     const [saved] = await Promise.all([
       page.waitForResponse(r => new URL(r.url()).pathname === '/api/dsh/effort' && r.request().method() === 'POST'),
@@ -544,11 +892,285 @@ try {
     ]);
     assert.equal(saved.status(), 200);
     assert.equal((await saved.json()).reasoningEffort, 'high');
+    // 响应先于 DOM 更新返回，直接读会偶发竞态；等提示真正落地再断言。
+    await page.waitForFunction(() => /high/.test(document.getElementById('dshEffortMsg').textContent));
     assert.match(await page.locator('#dshEffortMsg').textContent(), /high/);
     // 改回默认，避免影响后续断言
     await page.locator('#dshEffortSelect').selectOption('max');
     await page.locator('#dshEffortSave').click();
     await page.waitForFunction(() => document.getElementById('dshEffortSelect').value === 'max');
+  });
+
+  // ── 2026-12-06：取数故障、脱敏保存、手机外号、自检与投递面板 ─────────────
+  if (!original) await test('状态 503：保留最后成功数据、标记过期、可重试并在恢复后清除', async () => {
+    await navigate('overview');
+    await page.waitForFunction(() => /状态同步于/.test(document.getElementById('lastUpdated').textContent));
+    const syncedAt = await page.locator('#lastUpdated').textContent();
+    const modeText = await page.locator('#metricMode').textContent();
+    const dshText = await page.locator('#metricDsh').textContent();
+    fixture.state.failures['/api/status'] = 503;
+    await page.waitForFunction(() => /过期/.test(document.getElementById('statusText').textContent), null, { timeout: 15000 });
+    assert.equal(await page.locator('#lastUpdated').textContent(), syncedAt, '失败时不得更新总览时间');
+    assert.equal(await page.locator('#metricMode').textContent(), modeText, '失败时不得更新运行模式');
+    assert.equal(await page.locator('#metricDsh').textContent(), dshText, '失败时应保留上次 DSH 结论，而不是抹成连接中断');
+    assert.ok(await page.locator('#connectionAlert').isVisible(), '过期时必须显示提示条');
+    assert.match(await page.locator('#connectionAlert').textContent(), /最后成功数据/);
+    assert.ok(await page.locator('#connectionAlert button.retry').count(), '提示条要有重试按钮');
+    delete fixture.state.failures['/api/status'];
+    await page.waitForFunction(() => document.getElementById('connectionAlert').hidden === true, null, { timeout: 15000 });
+    assert.match(await page.locator('#statusText').textContent(), /DSH 已连接/, '恢复后应回到正常状态');
+  });
+
+  if (!original) await test('会话 503：不清空既有表格，过期标记带最后成功时间', async () => {
+    await navigate('sessions');
+    await page.waitForFunction(() => document.querySelectorAll('#sessionList [data-reset-key]').length > 0);
+    const rowsBefore = await page.locator('#sessionList [data-reset-key]').count();
+    fixture.state.failures['/api/sessions'] = 503;
+    await page.waitForFunction(() => {
+      const el = document.getElementById('sessionListState');
+      return el && !el.hidden && /更新失败/.test(el.textContent);
+    }, null, { timeout: 15000 });
+    assert.equal(await page.locator('#sessionList [data-reset-key]').count(), rowsBefore, '失败时不得清空最后成功数据');
+    assert.match(await page.locator('#sessionListState').textContent(), /最后成功数据/);
+    delete fixture.state.failures['/api/sessions'];
+    await page.waitForFunction(() => document.getElementById('sessionListState').hidden === true, null, { timeout: 15000 });
+  });
+
+  if (!original) await test('会话空列表如实显示，随后 503 不得伪装成「没有会话」', async () => {
+    await navigate('sessions');
+    const originalSessions = fixture.state.sessions.slice();
+    fixture.state.sessions = [];
+    await page.waitForFunction(() => /还没有会话/.test(document.getElementById('sessionList').textContent), null, { timeout: 15000 });
+    fixture.state.failures['/api/sessions'] = 503;
+    await page.waitForFunction(() => /更新失败/.test(document.getElementById('sessionListState').textContent), null, { timeout: 15000 });
+    assert.match(await page.locator('#sessionList').textContent(), /还没有会话/, '应保留上次真实的空态，而不是换成失败空壳');
+    delete fixture.state.failures['/api/sessions'];
+    fixture.state.sessions = originalSessions;
+    await page.waitForFunction((count) => document.querySelectorAll('#sessionList [data-reset-key]').length === count, originalSessions.length, { timeout: 15000 });
+  });
+
+  if (!original) await test('首次读取就失败：显示未知而不是 0 或空', async () => {
+    fixture.state.failures['/api/status'] = 503;
+    fixture.state.failures['/api/sessions'] = 503;
+    fixture.state.failures['/api/pending'] = 503;
+    await page.reload();
+    await page.waitForFunction(() => /无法连接/.test(document.getElementById('statusText').textContent), null, { timeout: 15000 });
+    assert.equal(await page.locator('#metricDsh').textContent(), '未知');
+    assert.equal(await page.locator('#metricSessions').textContent(), '—', '从未成功过时不得臆造 0');
+    assert.equal(await page.locator('#metricPending').textContent(), '—');
+    assert.match(await page.locator('#sessionList').textContent(), /读取失败/);
+    assert.match(await page.locator('#pendingList').textContent(), /读取失败/);
+    await navigate('sessions');
+    assert.match(await page.locator('#sessionListState').textContent(), /首次读取失败/);
+    delete fixture.state.failures['/api/status'];
+    delete fixture.state.failures['/api/sessions'];
+    delete fixture.state.failures['/api/pending'];
+    await page.reload();
+    await page.waitForFunction(() => /DSH 已连接/.test(document.getElementById('statusText').textContent), null, { timeout: 15000 });
+    await page.waitForFunction(() => document.querySelectorAll('#sessionList [data-reset-key]').length > 0, null, { timeout: 15000 });
+  });
+
+  if (!original) await test('会话数据变化时保住仍在按钮的焦点与滚动位置', async () => {
+    await navigate('sessions');
+    await page.waitForFunction(() => document.querySelectorAll('#sessionList [data-reset-key]').length > 1);
+    const target = page.locator('#sessionList [data-reset-key]').nth(1);
+    const key = await target.getAttribute('data-reset-key');
+    await target.focus();
+    await page.evaluate(() => window.scrollTo(0, 120));
+    const before = await page.evaluate(() => window.scrollY);
+    fixture.state.sessions = fixture.state.sessions.map((row, index) => (index === 0 ? { ...row, role: '焦点校验角色' } : row));
+    await page.waitForFunction(() => /焦点校验角色/.test(document.getElementById('sessionList').textContent), null, { timeout: 15000 });
+    const activeKey = await page.evaluate(() => document.activeElement?.dataset?.resetKey || '');
+    assert.equal(activeKey, key, '重画后焦点应回到同一个按钮');
+    const after = await page.evaluate(() => window.scrollY);
+    assert.ok(Math.abs(after - before) <= 2, '滚动位置不应跳动（' + before + ' → ' + after + '）');
+  });
+
+  if (!original) await test('侧栏「全部页面」能直达每个页面并标出当前项', async () => {
+    const links = page.locator('#navAllList a');
+    assert.equal(await links.count(), views.length, '全部页面应覆盖每个视图');
+    await page.locator('#navAll').evaluate((el) => { el.open = true; });
+    const target = page.locator('#navAllList a[data-nav-all="usage"]');
+    await target.click();
+    await page.waitForFunction(() => !document.getElementById('section-usage').hidden);
+    assert.equal(await target.getAttribute('aria-current'), 'page', '当前项应可见地标出');
+    await navigate('overview');
+  });
+
+  if (!original) await test('全部设置默认脱敏，保存时按同路径还原真实令牌，草稿提示保留', async () => {
+    await navigate('raw-config');
+    await page.waitForFunction(() => document.getElementById('rawConfigText').value.length > 10);
+    assert.equal(await page.locator('#rawConfigMask').isChecked(), true, '默认应勾选脱敏');
+    const masked = await page.locator('#rawConfigText').inputValue();
+    assert.ok(masked.includes('（已脱敏）'), '脱敏视图应出现占位符');
+    const realToken = fixture.state.rawConfig.consoleToken;
+    assert.ok(realToken, '夹具应带一个令牌');
+    assert.equal(masked.includes(realToken), false, '脱敏视图不得包含真实令牌');
+    const draft = JSON.parse(masked);
+    draft.socialV2 = { ...(draft.socialV2 || {}), keepDraftProbe: 'kept' };
+    await page.locator('#rawConfigText').fill(JSON.stringify(draft, null, 2));
+    assert.match(await page.locator('#rawConfigStatus').textContent(), /未保存/);
+    await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === '/api/config/raw' && r.request().method() === 'POST'),
+      page.locator('#rawConfigSave').click(),
+    ]);
+    const posted = fixture.state.rawConfig;
+    assert.equal(posted.consoleToken, realToken, '保存时必须还原真实令牌，不能把占位符落盘');
+    assert.equal(posted.socialV2.keepDraftProbe, 'kept', '普通字段修改应保留');
+    assert.equal(await page.locator('#rawConfigMask').isChecked(), true, '保存后应继续脱敏');
+    const after = await page.locator('#rawConfigText').inputValue();
+    assert.equal(after.includes(realToken), false, '保存后视图仍不得出现真实令牌');
+    // 占位符被搬到非敏感位置时必须拦下，且不发保存请求
+    const moved = JSON.parse(after);
+    moved.socialV2.misplaced = '（已脱敏）';
+    await page.locator('#rawConfigText').fill(JSON.stringify(moved, null, 2));
+    const postCount = fixture.requests.filter((r) => r.path === '/api/config/raw' && r.method === 'POST').length;
+    await page.locator('#rawConfigSave').click();
+    await page.waitForFunction(() => /不能移动或新增/.test(document.getElementById('rawConfigStatus').textContent), null, { timeout: 8000 });
+    assert.equal(fixture.requests.filter((r) => r.path === '/api/config/raw' && r.method === 'POST').length, postCount, '占位符位置不对时不得发保存请求');
+  });
+
+  if (!original) await test('手机 390px：外号按条堆叠，名字/外号/备注与保存都可见可编辑', async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await navigate('member-aliases');
+    await page.waitForFunction(() => document.querySelectorAll('#maBody tr[data-idx]').length > 0);
+    const row = page.locator('#maBody tr[data-idx]').first();
+    assert.equal(await row.evaluate((el) => getComputedStyle(el).display), 'block', '窄屏应逐条堆叠');
+    assert.equal(await row.locator('input[data-f]').count(), 3, '同一条只有一套可编辑输入');
+    for (const name of ['name', 'alias', 'note']) {
+      assert.ok(await row.locator('input[data-f="' + name + '"]').isVisible(), name + ' 输入应可见');
+    }
+    assert.ok(await row.locator('[data-act="save"]').isVisible(), '保存按钮应可见');
+    assert.equal(await row.locator('td[data-label="外号"]').count(), 1, '外号单元格应带手机端标签');
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await navigate('overview');
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('#maBody tr[data-idx]')).display === 'table-row', null, { timeout: 8000 });
+  });
+
+  if (!original) await test('运行自检：按真实报告展示逐项状态、原因、建议与未启用项，失败保留上次结果', async () => {
+    await navigate('operations');
+    await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === '/api/selfcheck'),
+      page.locator('#selfcheckRun').click(),
+    ]);
+    await page.waitForFunction(() => document.querySelectorAll('#selfcheckList .check-row').length === 4);
+    const text = await page.locator('#selfcheckList').textContent();
+    assert.match(text, /语音克隆端口/);
+    assert.match(text, /原因：/);
+    assert.match(text, /建议：/);
+    assert.match(text, /未启用/, 'standby 项应显示为未启用');
+    assert.match(await page.locator('#selfcheckSummary').textContent(), /检查时间/);
+    fixture.state.failures['/api/selfcheck'] = 503;
+    await page.locator('#selfcheckRun').click();
+    await page.waitForFunction(() => /本次自检失败/.test(document.getElementById('selfcheckMsg').textContent), null, { timeout: 10000 });
+    assert.equal(await page.locator('#selfcheckList .check-row').count(), 4, '失败时保留上次结果');
+    delete fixture.state.failures['/api/selfcheck'];
+  });
+
+  if (!original) await test('最近视频投递：展示会话/来源/状态/脱敏原因/时间，不泄漏 URL 与指纹', async () => {
+    await navigate('operations');
+    await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === '/api/operations/video-deliveries'),
+      page.locator('#videoDeliveriesRefresh').click(),
+    ]);
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 5);
+    const text = await page.locator('#videoDeliveriesList').textContent();
+    for (const label of ['已发送', '去重命中', '替代预览', '明确失败', '已排队']) {
+      assert.ok(text.includes(label), label + ' 应显示');
+    }
+    assert.match(text, /group:123456789/);
+    assert.match(text, /B站/);
+    assert.equal(/https?:\/\//.test(text), false, '面板不得出现来源 URL');
+    assert.equal(/[0-9a-f]{32,}/.test(text), false, '面板不得出现指纹');
+    assert.match(await page.locator('#videoDeliveriesSummary').textContent(), /事件保留 120 分钟/);
+  });
+
+  if (!original) await test('慢响应但成功：4 秒的 /api/status 不被 3 秒轮询判成永久过期', async () => {
+    await navigate('overview');
+    await page.waitForFunction(() => /状态同步于/.test(document.getElementById('lastUpdated').textContent));
+    const before = await page.locator('#lastUpdated').textContent();
+    const previousRole = fixture.state.role;
+    fixture.state.delays['/api/status'] = 4000;
+    fixture.state.role = '慢响应角色';
+    try {
+      await page.waitForFunction(() => /慢响应角色/.test(document.getElementById('roleText').textContent), null, { timeout: 25000 });
+      assert.notEqual(await page.locator('#lastUpdated').textContent(), before, '慢响应成功后总览时间必须随之更新');
+      assert.match(await page.locator('#statusText').textContent(), /DSH 已连接/);
+    } finally {
+      delete fixture.state.delays['/api/status'];
+      fixture.state.role = previousRole;
+    }
+    await page.waitForFunction((role) => document.getElementById('roleText').textContent === role, previousRole || '无', { timeout: 20000 });
+  });
+
+  if (!original) await test('慢响应的会话：计数与列表共用同一次结果，旧返回不覆盖新数据', async () => {
+    await navigate('sessions');
+    await page.waitForFunction(() => document.querySelectorAll('#sessionList [data-reset-key]').length > 0);
+    fixture.state.delays['/api/sessions'] = 4000;
+    fixture.state.sessions = fixture.state.sessions.map((row, index) => (index === 0 ? { ...row, role: '慢会话角色' } : row));
+    await page.waitForFunction(() => /慢会话角色/.test(document.getElementById('sessionList').textContent), null, { timeout: 25000 });
+    assert.equal(Number(await page.locator('#metricSessions').textContent()), fixture.state.sessions.length, '计数与列表必须来自同一份数据');
+    assert.equal(await page.locator('#sessionListState').isHidden(), true, '慢但成功时不应显示过期标记');
+    delete fixture.state.delays['/api/sessions'];
+  });
+
+  if (!original) await test('脱敏边界：真实值替换后重新遮盖仍保留新值，占位符任何模式都不落盘', async () => {
+    const originalRaw = JSON.parse(JSON.stringify(fixture.state.rawConfig));
+    fixture.state.rawConfig.apiTokens = ['token-a-1111', 'token-b-2222'];
+    await navigate('raw-config');
+    await page.reload();
+    await page.waitForFunction(() => document.getElementById('rawConfigText').value.length > 10);
+    assert.equal(await page.locator('#rawConfigMask').isChecked(), true, '默认脱敏');
+
+    // 1) 数组里多个敏感项：删掉一项后无法确定映射，必须拦下且不发保存请求
+    const masked = JSON.parse(await page.locator('#rawConfigText').inputValue());
+    assert.equal(masked.apiTokens.length, 2);
+    assert.ok(masked.apiTokens.every((value) => value === '（已脱敏）'), '令牌数组应整体遮盖');
+    const ambiguous = { ...masked, apiTokens: [masked.apiTokens[0]] };
+    await page.locator('#rawConfigText').fill(JSON.stringify(ambiguous, null, 2));
+    const postsBefore = fixture.requests.filter((r) => r.path === '/api/config/raw' && r.method === 'POST').length;
+    await page.locator('#rawConfigSave').click();
+    await page.waitForFunction(() => /无法确定哪一项对应哪一项/.test(document.getElementById('rawConfigStatus').textContent), null, { timeout: 8000 });
+    assert.equal(fixture.requests.filter((r) => r.path === '/api/config/raw' && r.method === 'POST').length, postsBefore, '无法确定映射时不得发保存请求');
+
+    // 2) 无效 JSON 勾回脱敏：复原勾选并明确仍未隐藏，绝不能把原文标成已遮盖
+    await page.locator('#rawConfigMask').click();
+    await page.waitForFunction(() => document.getElementById('rawConfigMask').checked === false);
+    const visibleToken = fixture.state.rawConfig.consoleToken;
+    assert.ok((await page.locator('#rawConfigText').inputValue()).includes(visibleToken), '解锁后应能看到真实令牌');
+    const broken = '{ "consoleToken": "token-a-1111", ';
+    await page.locator('#rawConfigText').fill(broken);
+    await page.locator('#rawConfigMask').click();
+    await page.waitForFunction(() => document.getElementById('rawConfigMask').checked === false);
+    assert.equal(await page.locator('#rawConfigText').inputValue(), broken, '无效 JSON 时不得把原文替换成「已遮盖」的假象');
+    assert.match(await page.locator('#rawConfigStatus').textContent(), /仍未隐藏/);
+
+    // 3) 解锁换令牌 → 重新遮盖 → 改普通字段 → 保存必须沿用新令牌
+    await page.reload();
+    await page.waitForFunction(() => document.getElementById('rawConfigText').value.length > 10);
+    await page.locator('#rawConfigMask').click();
+    await page.waitForFunction(() => document.getElementById('rawConfigMask').checked === false);
+    const realToken = fixture.state.rawConfig.consoleToken;
+    const unmasked = JSON.parse(await page.locator('#rawConfigText').inputValue());
+    assert.equal(unmasked.consoleToken, realToken, '解锁后应看到真实令牌');
+    const newToken = 'demo-replaced-token-20261206';
+    unmasked.consoleToken = newToken;
+    await page.locator('#rawConfigText').fill(JSON.stringify(unmasked, null, 2));
+    await page.locator('#rawConfigMask').click();
+    await page.waitForFunction(() => document.getElementById('rawConfigMask').checked === true);
+    const remasked = await page.locator('#rawConfigText').inputValue();
+    assert.equal(remasked.includes(newToken), false, '重新遮盖后不得回显新令牌');
+    const draft = JSON.parse(remasked);
+    draft.socialV2 = { ...(draft.socialV2 || {}), afterMaskProbe: 'kept' };
+    await page.locator('#rawConfigText').fill(JSON.stringify(draft, null, 2));
+    await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === '/api/config/raw' && r.request().method() === 'POST'),
+      page.locator('#rawConfigSave').click(),
+    ]);
+    assert.equal(fixture.state.rawConfig.consoleToken, newToken, '重新遮盖后保存必须沿用刚替换的新令牌');
+    assert.equal(fixture.state.rawConfig.socialV2.afterMaskProbe, 'kept');
+    assert.equal(JSON.stringify(fixture.state.rawConfig).includes('（已脱敏）'), false, '占位符绝不能落盘');
+    fixture.state.rawConfig = originalRaw;
   });
 
   if (artifacts) {
@@ -573,6 +1195,9 @@ try {
   }
   await test('No JavaScript errors, unknown API routes or external requests', async () => {
     assert.deepEqual(errors, []);
+    // 故意注入 503 时 Chrome 会打 Failed to load resource；只放行这些已知路径。
+    const unexpectedResources = resourceErrors.filter((entry) => !expectedFailurePaths.has(entry.path));
+    assert.deepEqual(unexpectedResources, [], '出现了非模拟故障期间的资源错误：' + JSON.stringify(unexpectedResources));
     assert.deepEqual(fixture.unknownRequests, []);
     assert.deepEqual(blockedRequests, []);
   });

@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
+import { imageSearch } from '../src/image-view.js';
 import {
   bingSearch,
   clearSearchCache,
@@ -35,6 +36,27 @@ async function test(name, run) {
   try { await run(); console.log('PASS', name); }
   catch (error) { failures++; console.error('FAIL', name, '—', error?.stack ?? error); }
 }
+
+await test('图片搜索按 limit 截取后端多给的结果', async () => {
+  const originalFetch = globalThis.fetch;
+  const list = Array.from({ length: 6 }, (_, i) => ({
+    title: `图库结果 ${i}`, img: `https://example.test/${i}.png`
+  }));
+  globalThis.fetch = async (url) => {
+    const request = new URL(url);
+    assert.equal(request.hostname, 'image.so.com');
+    assert.equal(request.searchParams.get('pn'), '3');
+    return { status: 200, text: async () => JSON.stringify({ list }) };
+  };
+  try {
+    const result = await imageSearch('图库样本', { engine: '360', limit: 3 });
+    assert.equal(result.ok, true);
+    assert.equal(result.count, 3);
+    assert.deepEqual(result.results.map((row) => row.imageUrl), list.slice(0, 3).map((row) => row.img));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 // 1×1 GIF / PNG / WebP（足够通过签名与尺寸解析）
 const GIF = Buffer.from('47494638396101000100800000ffffff00000021f90401000000002c00000000010001000002024401003b', 'hex');

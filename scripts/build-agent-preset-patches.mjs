@@ -24,7 +24,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '..');
 
 /** 由桥接托管的两个 preset（顺序即 patch 层顺序）。 */
-export const PRESETS = ['qq-chat', 'qq-chat-v2'];
+export const PRESETS = ['qq-chat-v2', 'qq-chat-v2-owner'];
 
 /** preset 行 id：与 config.id（桥接解析的 preset 名）区分开，方便在 profile patch 里按行定位。 */
 export function presetRowId(name) {
@@ -43,8 +43,33 @@ export function presetRowId(name) {
 export const GUARD_SPECIFIER = 'qq-agent-presets/qq-tool-restrict.mjs';
 
 /** 源里允许出现的相对行名 → 新机制下的等价引用。其它相对名一律报错（避免静默装不上）。 */
+// 2026-11-10 清理：本表只保留**当前在用的两份实现**。lean / lean2 / lean3 / lean4 / minimal
+// 五个历史副本连同登记项一并删除——留着它们只会让 preset 不小心指回带缺陷的旧规则
+// （lean2 在 MCP 未就绪时会把工具面摘成 0；lean4 的注册期保留名单与执行期白名单不一致）。
+// 换实现的唯一手法：新文件名 + 本表登记 + ALLOWED_GUARD_SPECIFIERS 登记（绕开 ESM URL 缓存）。
 const RELATIVE_ROW_REWRITES = new Map([
+  // 兼容转发壳：test-agent-preset-patches.mjs 等旧引用仍按这个名字 import，内部转发到 fullpower。
   ['./qq-tool-restrict.mjs', GUARD_SPECIFIER],
+  // 完全体：只给主人私聊（qq-chat-v2-owner）。DSH 的 ESM 缓存按 URL 命中，
+  // 所以实现必须独占文件名，否则热重载仍执行旧代码。
+  ['./qq-tool-restrict-fullpower.mjs', 'qq-agent-presets/qq-tool-restrict-fullpower.mjs'],
+  // 精干版：群聊（qq-chat-v2）与一代（qq-chat）共用这一份。
+  // 2026-11-10：① mcp__snowluma-host__ 进保留前缀（否则 snowluma_status 在群里报 unknown tool）；
+  // ② isKept() 纳入 SAFE_EXACT（注册期保留 ⊆ 执行期允许，避免「guard 允许、schema 里没有」）。
+  // 2026-12-07：SAFE_EXACT 里那批死名（mnemon_* / search_meme_wiki / platform_search / research
+  // 等）已整批清掉，isKept 的这层兜底继续留着，防止以后再加名字时两边又不一致。
+  ['./qq-tool-restrict-lean5.mjs', 'qq-agent-presets/qq-tool-restrict-lean5.mjs'],
+  // 2026-11-15：画图改成自己拼节点图，群聊要能调 mcp__comfy__ 的 comfy_draw / comfy_graph。
+  // lean5 仍在清单里（老 preset / 测试仍按旧名引用），但群聊 preset 已指向 lean6。
+  ['./qq-tool-restrict-lean6.mjs', 'qq-agent-presets/qq-tool-restrict-lean6.mjs'],
+]);
+
+/** 守卫行允许指向的实现（构建期断言，防止改成未登记的实现或写错名后边界静默消失）。 */
+const ALLOWED_GUARD_SPECIFIERS = new Set([
+  'qq-agent-presets/qq-tool-restrict.mjs',
+  'qq-agent-presets/qq-tool-restrict-fullpower.mjs',
+  'qq-agent-presets/qq-tool-restrict-lean5.mjs',
+  'qq-agent-presets/qq-tool-restrict-lean6.mjs',
 ]);
 
 export const BUNDLE_DIR = path.join(REPO_ROOT, 'plugins', 'qq-agent-presets');
@@ -103,8 +128,19 @@ function normalizeRows(rows, preset) {
     return next;
   });
   const normalized = walk(rows, 'plugins');
-  for (const required of ['persona', 'qq-tool-restrict']) {
+  // 2026-11-14 事故加固：QQ 预设的 MCP 段曾被整段削掉（只剩注释+空行），
+  // 而构建照旧成功，直接把「没有 qq_* 工具」的 patch 装给 DSH，她在群/私聊一起哑。
+  // 这四行是 QQ 侧的命门（发送/已读/唤醒条件/搜图全在 snowluma 下），缺一个就不许出产物。
+  // 2026-12-07：'mcp-snowluma-host' 从必选清单移除 —— 它只为 snowluma_status 一个工具单开进程，
+  // 探活已由 qq_status / qq_selfcheck 覆盖；文件（src/mcp-host-server.js）保留，脚本可单独起。
+  for (const required of ['persona', 'qq-tool-restrict', 'mcp-snowluma', 'mcp-web-search-safe', 'mcp-refs']) {
     if (!seen.has(required)) throw new Error(`${preset}: 行列表缺少 ${required} 行（安全/人格边界不允许缺失）`);
+  }
+  const guardRow = normalized.find((row) => row && row.id === 'qq-tool-restrict');
+  const guardName = guardRow && typeof guardRow.name === 'string' ? guardRow.name : '';
+  if (!ALLOWED_GUARD_SPECIFIERS.has(guardName)) {
+    throw new Error(`${preset}: qq-tool-restrict 指向 ${JSON.stringify(guardName)}，不在允许的守卫实现清单内`
+      + '（改错文件名会让执行期白名单静默失效）。请先登记到 ALLOWED_GUARD_SPECIFIERS。');
   }
   return normalized;
 }
@@ -161,10 +197,50 @@ export function buildPatches({ check = false, log = () => {} } = {}) {
   return results;
 }
 
+/**
+ * 让 bundle 的 package.json 里 dsh.bundle.patch 与 PRESETS 保持一致。
+ * 【2026-12-06 加】删预设时只删了 patch 文件、漏改这里：DSH 校验安装包时去读那行已不存在的
+ * overlay（presets/qq-chat.patch.yml）→ ENOENT → 整个 qq-agent-presets bundle 被判定不可信、
+ * 启动时被拒，于是 qq-chat-v2 与 owner 两份预设对 QQ 侧一起消失（桥接日志表现为「不在 DSH 可用清单」）。
+ * 以后加/删预设只改 PRESETS，manifest 由这里自动对齐。
+ */
+export function syncBundleManifest({ check = false, log = () => {} } = {}) {
+  const file = path.join(BUNDLE_DIR, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const want = PRESETS.map((n) => `./presets/${n}.patch.yml`);
+  const cur = pkg?.dsh?.bundle?.patch ?? [];
+  const same = cur.length === want.length && cur.every((v, i) => v === want[i]);
+  if (same) { log('· bundle manifest 已是最新'); return { file, changed: false }; }
+  if (check) { log('✗ bundle manifest 需同步'); return { file, changed: true }; }
+  pkg.dsh = pkg.dsh || {};
+  pkg.dsh.bundle = pkg.dsh.bundle || {};
+  pkg.dsh.bundle.patch = want;
+  fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+  log('✓ bundle manifest 已同步');
+  return { file, changed: true };
+}
+
+/** 删掉 presets/ 下不属于 PRESETS 的残留 patch（同样的漏改会让 DSH 读到多余 overlay）。 */
+export function pruneStalePatches({ check = false, log = () => {} } = {}) {
+  const dir = path.join(BUNDLE_DIR, 'presets');
+  if (!fs.existsSync(dir)) return [];
+  const keep = new Set(PRESETS.map((n) => `${n}.patch.yml`));
+  const stale = fs.readdirSync(dir).filter((f) => f.endsWith('.patch.yml') && !keep.has(f));
+  for (const f of stale) {
+    if (check) log(`✗ 残留 patch 需删除 ${f}`);
+    else { fs.rmSync(path.join(dir, f), { force: true }); log(`✓ 已删除残留 patch ${f}`); }
+  }
+  return stale;
+}
+
 // 直接执行时：默认生成，--check 只校验。
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const check = process.argv.includes('--check');
   const results = buildPatches({ check, log: (line) => console.log(`[preset-patches] ${line}`) });
+  results.push(syncBundleManifest({ check, log: (line) => console.log(`[preset-patches] ${line}`) }));
+  for (const f of pruneStalePatches({ check, log: (line) => console.log(`[preset-patches] ${line}`) })) {
+    results.push({ file: f, changed: true });
+  }
   const stale = results.filter((r) => r.changed);
   if (check && stale.length > 0) {
     console.error(`[preset-patches] ERROR: ${stale.length} 个 patch 文件与源不一致；请运行 node scripts/build-agent-preset-patches.mjs`);

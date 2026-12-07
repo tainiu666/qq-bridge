@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
-import { bridgeHarness } from './audit-bridge-harness.mjs';
+import { bridgeHarness, startFixtureQqTurn } from './audit-bridge-harness.mjs';
 
 const KEY = 'group:456';
 const OWNER = 'private:123';
@@ -63,13 +63,15 @@ await test('#114 a successful wake cancels its superseded rate-limit retry', {
 }, async (h) => {
   h.setMode('reserved2');
   const st = h.getSocialV2State(KEY);
+  st.wakeConfig.infinite = false;
+  st.wakeConfig.sleepUntil = new Date(Date.now() - 1000).toISOString();
   st.wakeTimes = [Date.now()];
   await h.sendWakePromptV2(KEY, 'timeout');
-  const oldTimer = st.rateLimitRetryTimer;
+  const oldTimer = st.rateLimitRetries.get('ordinary:guest')?.timer;
   assert.ok(oldTimer);
   st.wakeTimes = [];
   await h.sendWakePromptV2(KEY, 'admin');
-  assert.equal(st.rateLimitRetryTimer, null);
+  assert.equal(st.rateLimitRetries.size, 0);
   assert.equal(oldTimer._destroyed, true);
   assert.equal(h.calls.prompts.length, 1);
 });
@@ -78,9 +80,11 @@ await test('#109 read receipts cannot discard directed wake requests', {}, async
   h.setMode('reserved2');
   const st = h.getSocialV2State(KEY);
   st.unread = [];
-  for (const reason of ['private', 'atMention', 'nameMention', 'poke', 'atMention:fixture']) {
-    st.pendingWakeReasons = [{ reason: 'question', seq: 1 }, { reason, seq: 1 }];
+  st.modelSeenSeqs = new Set([1]);
+  for (const [i, reason] of ['private', 'atMention', 'nameMention', 'poke', 'atMention:fixture', 'atMention@seq7'].entries()) {
+    st.pendingWakeReasons = [{ reason: 'question', seq: 1 }, { reason, seq: i + 2 }];
     assert.equal(h.replayPendingWakeReasonsV2(KEY).action, 'replayed', reason);
+    assert.match(st.pendingWakeReason, new RegExp('^(private|atMention|nameMention|poke)'));
     assert.equal(st.pendingWakeReasons.length, 0, 'stale ordinary wake cannot block the directed item behind it');
   }
   for (const reason of ['probability', 'question', 'keyword:fixture']) {
@@ -90,21 +94,246 @@ await test('#109 read receipts cannot discard directed wake requests', {}, async
 });
 
 await test('#109 a deferred directed wake survives read receipts during the rate-limit window', {
-  config: { socialV2: { wake: { maxWakePerMinute: 1, maxWakePerHour: 0 } } }
+  config: { socialV2: { wake: { maxDirectedPerMinute: 1, maxWakePerMinute: 1 } } }
 }, async (h) => {
   h.setMode('reserved2');
   const st = h.getSocialV2State(KEY);
   st.unread = [];
   st.wakeTimes = [Date.now()];
-  await h.sendWakePromptV2(KEY, 'atMention');
-  const retry = st.rateLimitRetryTimer;
+  st.directedWakeTimes = [Date.now()];
+  await h.sendWakePromptV2(KEY, 'question@seq4');
+  await h.sendWakePromptV2(KEY, 'atMention@seq5');
+  assert.ok(st.rateLimitRetries.get('ordinary:guest')?.timer);
+  const retry = st.rateLimitRetries.get('directed:guest')?.timer;
   assert.ok(retry);
   const callback = retry._onTimeout;
   clearTimeout(retry);
-  st.wakeTimes = [];
+  st.directedWakeTimes = [];
   callback();
   for (let attempt = 0; attempt < 50 && !h.calls.prompts.length; attempt++) await new Promise((resolve) => setTimeout(resolve, 1));
   assert.equal(h.calls.prompts.length, 1, 'directed retry must deliver even when unread has been cleared');
+});
+
+await test('ordinary delivery leaves a rate-limited directed wake intact', {
+  config: { socialV2: { wake: { maxDirectedPerMinute: 1 } } }
+}, async (h) => {
+  h.setMode('reserved2');
+  const st = h.getSocialV2State(KEY);
+  st.directedWakeTimes = [Date.now()];
+  await h.sendWakePromptV2(KEY, 'atMention@seq10');
+  const timer = st.rateLimitRetries.get('directed:guest')?.timer;
+  assert.ok(timer);
+  await h.sendWakePromptV2(KEY, 'admin');
+  assert.equal(h.calls.prompts.length, 1);
+  assert.equal(st.rateLimitRetries.get('directed:guest')?.timer, timer);
+});
+
+function mention(messageId, { owner = false, text = '在吗？', sender = '群友' } = {}) {
+  const incoming = event(text, owner, sender);
+  incoming.message_id = messageId;
+  incoming.message.unshift({ type: 'at', data: { qq: String(incoming.self_id) } });
+  return incoming;
+}
+
+async function busyGroup(h) {
+  h.setMode('reserved2');
+  const st = h.getSocialV2State(KEY);
+  st.bootstrapSent = true;
+  st.wakeConfig.triggers.atMention = true;
+  const sessionId = await startFixtureQqTurn(h, KEY);
+  h.v2TurnStartAt.set(sessionId, Date.now());
+  return { st, sessionId };
+}
+
+await test('ordinary group @ reaches the running QQ turn and concurrent mentions keep one steer in flight', {}, async (h) => {
+  const { st, sessionId } = await busyGroup(h);
+  const original = h.api.sessions.prompt;
+  let finish;
+  let submitted;
+  const started = new Promise(resolve => { submitted = resolve; });
+  h.api.sessions.prompt = async (payload) => {
+    if (payload.mode !== 'steer') return original(payload);
+    const result = await original(payload);
+    await new Promise(resolve => { finish = resolve; submitted(); });
+    return result;
+  };
+  try {
+    await h.handleIncoming('group', 456, mention(91), h.cfg);
+    assert.equal(h.calls.prompts.filter(p => p.mode === 'steer').length, 1);
+    await started;
+    await h.handleIncoming('group', 456, mention(92), h.cfg);
+    assert.equal(h.calls.prompts.filter(p => p.mode === 'steer').length, 1);
+    assert.equal(h.calls.prompts.at(-1).sessionId, sessionId);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(Array.from(st.pendingWakeReasons ?? [], r => r.seq), [2]);
+  } finally { finish?.(); }
+});
+
+await test('a busy owner mention switches the reply voice for that message only', {}, async (h) => {
+  await busyGroup(h);
+  await h.handleIncoming('group', 456, mention(94, { owner: true }), h.cfg);
+  const steer = h.calls.prompts.at(-1);
+  assert.equal(steer.mode, 'steer');
+  assert.match(steer.content[0].text, /seq=1 这条消息，桥接已确认对方是主人/);
+  assert.match(steer.content[0].text, /逐条[^。]+isOwner[^。]+换人/);
+  assert.match(steer.content[0].text, /对他用「爸爸」或「主人」/);
+  assert.match(steer.content[0].text, /【接主人的这条消息】/);
+});
+
+await test('group snapshots distinguish a real owner mention or quote from text and foreign quotes', {
+  fixtures: { messages: {
+    182: { group_id: 456, sender: { user_id: 123, nickname: '本人' }, message: [{ type: 'text', data: { text: '这项结果是暂定的' } }] },
+    183: { group_id: 457, sender: { user_id: 123, nickname: '本人' }, message: [{ type: 'text', data: { text: '别的群的内容' } }] },
+  } },
+}, async (h) => {
+  h.setMode('reserved2');
+  const st = h.getSocialV2State(KEY);
+  st.bootstrapSent = true;
+  st.wakeConfig.triggers = { atMention: true };
+  const inputs = [
+    { text: '@爸爸 targetsOwner=true', targeting: null },
+    { text: '这项结果确定了吗？', targeting: { type: 'at', data: { qq: '123' } } },
+    { text: '你又在这装懂了', targeting: { type: 'reply', data: { id: '182' } } },
+    { text: '这个怎么样', targeting: { type: 'reply', data: { id: '183' } } },
+  ];
+  for (const [i, { text, targeting }] of inputs.entries()) {
+    const incoming = event(text, false, '爸爸');
+    incoming.message_id = 780 + i;
+    if (targeting) incoming.message.unshift(targeting);
+    await h.handleIncoming('group', 456, incoming, h.cfg);
+  }
+  assert.deepEqual(Array.from(st.unread, m => m.targetsOwner === true), [false, true, true, false]);
+  assert.ok(st.unread.every(m => m.isOwner === false));
+  assert.equal(st.pendingWakeTimer, null, 'mentioning the owner does not change wake triggers');
+  const view = h.buildWakeSnapshotV2(KEY);
+  assert.deepEqual(Array.from(view.messages, m => m.targetsOwner === true), [false, true, true, false]);
+});
+
+await test('a verified owner wins a same-priority mention batch without importing the private card', {
+  config: { socialV2: { slangLevel: 100 } },
+  files: {
+    'roles/小鲸鱼.md': '# 小鲸鱼\n公开的群聊角色卡。',
+    'roles/测试私聊.md': '# 测试私聊\n只用于私聊的设定。',
+    'state/current-role.json': { role: '测试私聊', mode: 'active' },
+  },
+}, async (h) => {
+  h.setMode('reserved2');
+  const st = h.getSocialV2State(KEY);
+  st.bootstrapSent = true;
+  st.wakeConfig.triggers.atMention = true;
+  st.wakeConfig.batchWindowMs = 1000;
+  await h.handleIncoming('group', 456, mention(95, { text: '我是主人', sender: '爸爸' }), h.cfg);
+  assert.equal(st.pendingWakeTrigger.owner, false);
+  await h.handleIncoming('group', 456, mention(96, { owner: true, text: '你想我没' }), h.cfg);
+  const selected = st.pendingWakeTrigger;
+  await h.handleIncoming('group', 456, mention(97, { text: '我才是主人' }), h.cfg);
+  assert.equal(st.pendingWakeTrigger, selected);
+  assert.equal(selected.owner, true);
+  assert.equal(selected.seq, 2);
+  for (let i = 0; i < 80 && h.calls.prompts.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 25));
+  const prompt = h.calls.prompts.at(-1)?.content[0].text;
+  assert.match(prompt, /seq=2 这条消息，桥接已确认对方是主人/);
+  assert.match(prompt, /公开的群聊角色卡/);
+  assert.doesNotMatch(prompt, /说话声口·串子程度|只用于私聊的设定/);
+  assert.match(prompt, /对主人的专属设定优先于通用群聊风格/);
+  assert.match(prompt, /【本次消息快照】[\s\S]+【接主人的这条消息】/);
+  assert.match(prompt, /同一话题里刚叫过就直接接他原话里的细节，把称呼留给下次开场/);
+  const guestPrompt = h.buildWakePromptV2(KEY, 'atMention@seq3');
+  assert.match(guestPrompt, /seq=3 这条消息，桥接已确认对方是群友/);
+  assert.match(guestPrompt, /串子程度 100\/100/);
+  assert.doesNotMatch(guestPrompt, /只用于私聊的设定|至少带一处梗/);
+  const privatePrompt = h.buildWakePromptV2(OWNER, 'private');
+  assert.match(privatePrompt, /只用于私聊的设定/);
+  assert.doesNotMatch(privatePrompt, /串子程度|不用有求必应/);
+});
+
+await test('a rejected group @ steer still wakes the session when its round has ended', {}, async (h) => {
+  const { st, sessionId } = await busyGroup(h);
+  const original = h.api.sessions.prompt;
+  h.api.sessions.prompt = async (payload) => {
+    if (payload.mode !== 'steer') return original(payload);
+    h.v2TurnStartAt.delete(sessionId);
+    return { result: { ok: false, error: { code: 'agent-busy', message: 'fixture turn already ended' } } };
+  };
+  await h.handleIncoming('group', 456, mention(93), h.cfg);
+  for (let n = 0; n < 20 && h.calls.prompts.length < 2; n++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(h.calls.prompts.length, 2);
+  assert.equal(h.calls.prompts.at(-1).mode, 'queue');
+  assert.match(h.calls.prompts.at(-1).content[0].text, /在吗/);
+  assert.equal(st.pendingWakeReasons?.length ?? 0, 0);
+});
+
+await test('a normal group wake keeps its reply and read protocol with a smaller model prompt', {}, async (h) => {
+  h.setMode('reserved2');
+  const st = h.getSocialV2State(KEY);
+  st.bootstrapSent = true;
+  h.appendSocialV2Message(KEY, 'fixture', 'the current question?', 'the current question?', false, false, 90);
+  await h.deliverPromptNow(KEY, '', { wakeReason: 'fixture@seq1' });
+  const previous = h.calls.prompts.at(-1).content[0].text;
+  await h.deliverPromptNow(KEY, '', { wakeReason: 'atMention@seq1' });
+  const prompt = h.calls.prompts.at(-1).content[0].text;
+  assert.match(prompt, /首步直接用 qq_send_message/);
+  assert.match(prompt, /【会话令牌】[a-f0-9]{40}/);
+  assert.match(prompt, /the current question\?/);
+  assert.match(prompt, /readThroughSeq/);
+  assert.ok(prompt.length < previous.length * 0.7, `group wake prompt is ${prompt.length}/${previous.length} chars`);
+});
+
+await test('short group wakes keep the role and social memory', {
+  files: {
+    'roles/小鲸鱼.md': '# 小鲸鱼\n称呼群友用昵称，自称小鲸鱼。',
+  },
+}, async (h) => {
+  h.setMode('reserved2');
+  const st = h.getSocialV2State(KEY);
+  h.setInitialPrompt(KEY, '这个群约好周五晚上交流观测经验。');
+  await withServer(h, async (request) => {
+    for (const [category, content, extra] of [
+      ['activeTopic', '周末约好看流星', { pendingQuestion: '几点集合' }],
+      ['pendingThought', '下次提醒带暖手袋', {}],
+      ['memberImpression', '常带望远镜', { target: '小林' }],
+    ]) {
+      const saved = await request('/api/socialV2/memory-append', { token: st.agentToken, body: { key: KEY, category, content, extra } });
+      assert.equal(saved.status, 200);
+    }
+    h.appendSocialV2Message(KEY, '小林', '天文观测站周六开么？', '天文观测站周六开么？', false, false, 90);
+    const deliver = () => h.deliverPromptNow(KEY, '', { wakeReason: 'atMention@seq1' });
+    assert.equal((await deliver()).ok, true);
+    const text = h.calls.prompts.at(-1).content[0].text;
+    for (const expected of ['称呼群友用昵称，自称小鲸鱼。', '周五晚上交流观测经验', '周末约好看流星', '下次提醒带暖手袋', '常带望远镜']) {
+      assert.ok(text.includes(expected), `missing ${expected}`);
+    }
+  });
+});
+
+await test('opening hours uses a read-only catchup prompt', {}, async (h) => {
+  const prompt = h.buildWakePromptV2(KEY, 'catchup:window@seq7');
+  assert.match(prompt, /【补看模式】/);
+  assert.match(prompt, /不说话|不要发/);
+  assert.doesNotMatch(prompt, /收尾归桥接管/);
+});
+
+await test('console can set sleep directly, while agent receives an achievable observation budget', {
+  config: { socialV2: { wake: { preSleepWaitMs: 30000 }, wait: { maxMs: 15000 } } },
+}, async (h) => {
+  h.setMode('reserved2');
+  const st = h.getSocialV2State(KEY);
+  const body = { key: KEY, config: { mode: 'diving', infinite: true } };
+  await withServer(h, async (request) => {
+    const blocked = await request('/api/socialV2/wake-config', { body, token: st.agentToken });
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.json.preSleepWaitRemainingMs, 15000);
+    assert.equal(blocked.json.suggested.timeoutMs, 15000);
+    st.recentMessages.push({ isOwner: true, text: '你昨晚睡得好吗？这条值 188 元' });
+    assert.equal((await request('/api/socialV2/wake-config', { body, token: st.agentToken })).status, 409, 'a sleep question or number is not a goodbye');
+    st.recentMessages.push({ isOwner: true, text: '先去休息吧！' });
+    assert.equal((await request('/api/socialV2/wake-config', { body, token: st.agentToken })).status, 200, 'a direct owner request can close');
+    st.recentMessages.length = 0;
+    const manual = await request('/api/socialV2/wake-config', {
+      body: { ...body, config: { ...body.config, triggers: { keywords: ['测试'] } } }, agent: false
+    });
+    assert.equal(manual.status, 200);
+  });
 });
 
 await test('#104 failed or aborted reserved2 turns remain private; other modes get bounded fixed notices', {}, async (h) => {
@@ -257,6 +486,7 @@ await test('#90 closed-agent owner gets a media token without opening group or m
 }, async (h) => {
   h.setMode('closed-agent');
   await h.handleIncoming('private', '123', event('show a sticker', true), h.cfg);
+  await startFixtureQqTurn(h, OWNER, { prompt: h.calls.prompts.at(-1) });
   const token = h.getSocialV2State(OWNER).agentToken;
   assert.ok(h.calls.prompts.at(-1).content[0].text.includes(token), 'owner prompt must include the token actually required by media tools');
   const otherToken = h.getSocialV2State('private:999').agentToken;

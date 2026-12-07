@@ -1,5 +1,0 @@
-function cleanProfile(dir) {
-  for (let i = 0; i < 6; i += 1) {
-    try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch {}
-  }
-}

@@ -1,2 +1,0 @@
-  let profileDir = stripNL(opts.profileDir || '');
-  if (opts.profileUnique && profileDir) profileDir = profileDir + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);

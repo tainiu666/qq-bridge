@@ -1,1 +1,0 @@
-    try { await send('Network.setCacheDisabled', { cacheDisabled: true }); } catch {}

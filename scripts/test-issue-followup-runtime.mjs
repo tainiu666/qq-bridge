@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import { NodeApiClient, unwrap } from '../src/dsh-client.js';
 import { probeDshBaseUrl } from '../src/dsh-endpoint.js';
 import { discoverSnowLumaConnection } from '../src/snowluma-conn.js';
+import { findEgoExe } from '../src/ego-executable.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qqb-runtime-issues-'));
 const previousHome = process.env.DSH_HOME;
@@ -48,6 +49,26 @@ function fakeAcl(run) {
 }
 
 try {
+  await test('Ego uses its active installation before scanning installed versions', () => {
+    const user = path.join(tmp, 'ego-user');
+    const active = path.join(user, '.local', 'share', 'ego', 'active_version_dir', 'ego-browser.exe');
+    const bin = path.join(tmp, 'bin');
+    const onPath = path.join(bin, 'ego-browser.exe');
+    const legacy = path.join(tmp, 'ego-installed');
+    const old = path.join(legacy, '0.6.4.28', 'ego-browser.exe');
+    const newest = path.join(legacy, '0.6.4.31', 'ego-browser.exe');
+    for (const file of [active, onPath, old, newest]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'fixture');
+    }
+    const env = { USERPROFILE: user, PATH: bin };
+    assert.equal(findEgoExe({ ...env, EGO_BROWSER_EXE: old }, [legacy]), old);
+    assert.equal(findEgoExe(env, [legacy]), active);
+    fs.unlinkSync(active);
+    assert.equal(findEgoExe(env, [legacy]), onPath);
+    assert.equal(findEgoExe({ USERPROFILE: user }, [legacy]), newest);
+  });
+
   await test('#110 initial missing credentials recover without restarting the client', async () => {
     const client = new NodeApiClient('http://127.0.0.1:3080', 1000, {});
     await assert.rejects(client.ensureAuth(), /DSH 鉴权不可用/);
@@ -122,10 +143,14 @@ try {
     const end = source.indexOf('\n  async function ensureSession(', start);
     assert.ok(start >= 0 && end > start);
     const requests = [];
+    const restores = [];
+    const originalModel = { provider: 'desktop-provider', model: 'desktop-model', reasoningEffort: 'high' };
     const context = {
       modelAppliedSessions: new Map(), modelSelectionEpoch: 1,
       cfg: { dsh: { provider: 'fixture-provider', model: 'fixture-model', reasoningEffort: 'max' } },
       REASONING_EFFORT_DEFAULT: 'max', unwrap, log() {}, sleep: async () => {},
+      readDshDefaultModel: async () => originalModel,
+      restoreDshDefaultModel: async (snapshot, selection) => restores.push({ snapshot, selection: { ...selection } }),
       api: { sessions: { selectModel: async (payload) => {
         requests.push(payload);
         if (payload.reasoningEffort) return { result: { ok: false, error: {
@@ -139,9 +164,11 @@ try {
     assert.ok(requests.some((r) => r.reasoningEffort === 'max'));
     assert.equal(Object.hasOwn(requests.at(-1), 'reasoningEffort'), false);
     assert.ok(requests.every((r) => r.provider === 'fixture-provider' && r.model === 'fixture-model'));
+    assert.deepEqual(restores, [{ snapshot: originalModel, selection: { provider: 'fixture-provider', model: 'fixture-model', reasoningEffort: '' } }]);
     const count = requests.length;
     assert.equal(await ensure('fixture-session'), 'applied');
     assert.equal(requests.length, count);
+    assert.equal(restores.length, 1);
   });
 
   await test('#54 directory ACL grants access before removing inheritance, with verification at each step', () => {

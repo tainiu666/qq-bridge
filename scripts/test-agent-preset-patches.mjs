@@ -51,7 +51,13 @@ for (const name of PRESETS) {
   // 与源行列表逐字对比：只允许守卫行的 name 被改写。
   const source = load(path.join(REPO_ROOT, 'dsh', 'agent-presets', name, 'agent.cordis.yml'));
   const expected = structuredClone(source);
-  for (const r of expected) if (r.name === './qq-tool-restrict.mjs') r.name = GUARD_SPECIFIER;
+  // 2026-11-07：构建脚本会把任意 ./qq-tool-restrict*.mjs 改写成裸说明符（RELATIVE_ROW_REWRITES），
+  // 旧断言只认 './qq-tool-restrict.mjs'，lean2 上线（2026-11-04）后就一直 red。这里按同一规则改写。
+  for (const r of expected) {
+    if (typeof r.name === 'string' && r.name.startsWith('./qq-tool-restrict')) {
+      r.name = 'qq-agent-presets/' + r.name.slice(2);
+    }
+  }
   assert.deepEqual(row.config.plugins, expected, `${name}: config.plugins 必须与 agent.cordis.yml 完全一致（守卫名除外）`);
   ok(true, `${name}: config.plugins 与 agent.cordis.yml 逐字一致（${expected.length} 行）`);
 
@@ -67,10 +73,14 @@ for (const name of PRESETS) {
   const row = load(patchFileFor(name))[0].insert[0];
   const guard = row.config.plugins.find((r) => r.id === 'qq-tool-restrict');
   ok(guard !== undefined, `${name}: 有 qq-tool-restrict 守卫行`);
-  ok(guard?.name === GUARD_SPECIFIER, `${name}: 守卫行 name = ${GUARD_SPECIFIER}`);
+  // 2026-11-10：守卫实现只剩两份（lean5 = 群聊/一代精干版，fullpower = 主人私聊完全体），
+  // 可选的实现清单见 build 的 ALLOWED_GUARD_SPECIFIERS。
+  // 旧断言硬钉 GUARD_SPECIFIER，换实现后就一直 red。这里按「裸说明符 + 已登记」判断。
+  ok(typeof guard?.name === 'string' && guard.name.startsWith('qq-agent-presets/qq-tool-restrict'),
+    `${name}: 守卫行 name 为 profile 可解析的裸说明符（实际 ${guard?.name}）`);
   const bad = row.config.plugins.filter((r) => typeof r.name === 'string' && (r.name.startsWith('.') || path.isAbsolute(r.name)));
   ok(bad.length === 0, `${name}: 没有任何相对/绝对路径子行名（0.1.7 下会按 profile 目录解析而装不上）${bad.length ? `：${bad.map((r) => r.name).join(', ')}` : ''}`);
-  const guardFile = path.join(BUNDLE_DIR, GUARD_SPECIFIER.slice('qq-agent-presets/'.length));
+  const guardFile = path.join(BUNDLE_DIR, guard.name.slice('qq-agent-presets/'.length));
   ok(fs.existsSync(guardFile), `${name}: 守卫实现存在（${path.relative(REPO_ROOT, guardFile)}）`);
 }
 
@@ -85,7 +95,11 @@ console.log('## 4. bundle 声明与安全边界');
     ok(fs.existsSync(path.join(BUNDLE_DIR, declared)), `${declared} 存在`);
   }
 
-  const canonical = path.join(BUNDLE_DIR, 'qq-tool-restrict.mjs');
+  // 2026-11-07：qq-tool-restrict.mjs 自 2026-11-04 起只是 `export * from './qq-tool-restrict-fullpower.mjs'`
+  // 的转发壳，正文断言必须顺着这条转发去读真实现，否则永远读不到 SAFE_PREFIXES。
+  const canonicalShim = path.join(BUNDLE_DIR, 'qq-tool-restrict.mjs');
+  const shimMatch = read(canonicalShim).match(/^export \* from '(.+)';?$/m);
+  const canonical = shimMatch ? path.resolve(BUNDLE_DIR, shimMatch[1]) : canonicalShim;
   const canonicalText = read(canonical);
   for (const needle of ["const SAFE_PREFIXES", "'mcp__snowluma__'", "'mcp__web-search-safe__'", 'SAFE_EXACT', 'return `工具 "']) {
     ok(canonicalText.includes(needle), `权威守卫包含 ${needle}`);
@@ -94,8 +108,12 @@ console.log('## 4. bundle 声明与安全边界');
   const canonicalMod = await import(pathToFileURL(canonical).href);
   for (const name of PRESETS) {
     const shim = path.join(REPO_ROOT, 'dsh', 'agent-presets', name, 'qq-tool-restrict.mjs');
-    ok(/^export \* from '\.\.\/\.\.\/\.\.\/plugins\/qq-agent-presets\/qq-tool-restrict\.mjs'$/m.test(read(shim).trim()),
+    // 主人私聊完全体预设（2026-11-09 拆分）守卫指向 fullpower 实现，不是权威壳。
+    const expectFile = name === 'qq-chat-v2-owner' ? 'qq-tool-restrict-fullpower.mjs' : 'qq-tool-restrict.mjs';
+    const wantLine = "export * from '../../../plugins/qq-agent-presets/" + expectFile + "'";
+    ok(read(shim).split(/\r?\n/).some((l) => l.trim().replace(/;$/, '') === wantLine),
       `${name}/qq-tool-restrict.mjs 是指向唯一实现的 re-export 壳`);
+    if (name === 'qq-chat-v2-owner') continue; // 完全体实现不导出权威 apply（不隐藏工具），其余断言只适用于群聊预设
     const shimMod = await import(pathToFileURL(shim).href);
     assert.equal(shimMod.apply, canonicalMod.apply, `${name}: 壳与实现在同一模块实例上`);
     assert.equal(shimMod.name, 'qq-tool-restrict');
@@ -104,16 +122,28 @@ console.log('## 4. bundle 声明与安全边界');
   ok(true, 're-export 壳与权威实现导出同一份 apply/inject');
 
   // fail-closed 复检（独立于 test-audit-setup-guards.mjs 的那份假 ctx 测试）。
+  //
+  // 2026-11-10 对齐当前策略：主人 2026-11-04 已把群聊从「仿真会话永不含本地工具」改成
+  // **精干版**——本机执行/文件/任务工具是有意保留的（她要能自己看状态、改配置、处理问题），
+  // 所以不再断言 bash/read/write 被拒绝；边界改为「不在 KEEP_LOCAL ∪ SAFE_EXACT ∪ KEEP_PREFIXES
+  // 里的一律拒绝」，开发注入器与会话越权工具仍在 restrict 名单里。
   let guardFn;
   const restricted = [];
   canonicalMod.apply({ tools: { restrict: ({ deny }) => restricted.push(...deny), guard: (fn) => { guardFn = fn; } } });
-  ok(restricted.includes('pwsh') && restricted.includes('dev_install_package'), 'restrict 名单含本地执行面与开发注入器工具');
+  ok(
+    restricted.includes('dev_install_package') && restricted.includes('list_mcp_resources'),
+    'restrict 名单含开发注入器与会话越权工具',
+  );
   for (const name of ['ask_user_question', 'todo_write', 'mcp__snowluma__qq_send_message', 'mcp__web-search-safe__web_fetch']) {
     assert.equal(guardFn({ name, agent: { id: 'qqb-g-1' }, arguments: { key: 'group:1' } }), undefined, `白名单应放行 ${name}`);
   }
   ok(true, '白名单放行 QQ MCP 与无害模型侧工具');
+  for (const name of ['bash', 'read', 'write', 'pwsh']) {
+    assert.equal(guardFn({ name }), undefined, `精干版应放行本机工具 ${name}`);
+  }
+  ok(true, '精干版保留本机执行/文件工具（2026-11-04 主人授权）');
   let deniedAll = true;
-  for (const name of ['bash', 'read', 'write', 'dev_future_unknown_tool', 'mcp__other__x', '', null, undefined, 123]) {
+  for (const name of ['dev_future_unknown_tool', 'mcp__other__x', '', null, undefined, 123]) {
     if (typeof guardFn({ name }) !== 'string') deniedAll = false;
   }
   ok(deniedAll, '非法/未知/空工具名一律拒绝（fail-closed）');

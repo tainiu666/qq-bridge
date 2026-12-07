@@ -187,3 +187,27 @@ test('端点自愈可关，且默认保持「跟随」（向后兼容）', () =>
   );
   assert.equal(typeof example.snowluma?.silenceWarnMs, 'number', '示例配置应记录静默告警阈值');
 });
+
+test('依赖冻结：@snowluma/* 精确锁 1.14.22 且双 lockfile 一致（防止漂移）', () => {
+  // SnowLuma 上游仓库已删、包随时可能不再更新：把 1.14.22 精确锁死，任何一处漂移都要红灯。
+  const FROZEN = '1.14.22';
+  const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
+  const yl = fs.readFileSync(path.join(ROOT, 'pnpm-lock.yaml'), 'utf8');
+  for (const name of ['@snowluma/sdk', '@snowluma/mcp']) {
+    assert.equal(pkg.dependencies?.[name], FROZEN, name + ' 必须在 package.json 精确锁 ' + FROZEN + '（去掉 ^ 漂移）');
+    const rootDep = lock.packages?.['']?.dependencies?.[name];
+    assert.equal(rootDep, FROZEN, name + ' package-lock 顶部声明必须为 ' + FROZEN);
+    const lockedVer = lock.packages?.['node_modules/' + name]?.version;
+    assert.equal(lockedVer, FROZEN, name + ' package-lock 锁定 version 必须为 ' + FROZEN);
+    assert.ok(yl.includes(name + '@' + FROZEN), name + ' pnpm-lock 必须含 ' + name + '@' + FROZEN);
+  }
+  assert.ok((yl.match(/specifier: 1\.14\.22/g) || []).length >= 2, 'pnpm-lock 两个 @snowluma 包的 specifier 都应为 1.14.22');
+});
+
+test('桥接集成了钩子看门狗（lastChatAt 接线 + startHookWatchdog 启动）', () => {
+  assert.match(bridgeCode, /snowluma-hook-watchdog/, '桥接应引入 snowluma-hook-watchdog 模块');
+  assert.match(bridgeCode, /lastChatAt/, '桥接应维护 snowlumaHealth.lastChatAt（收到他人消息时更新）');
+  assert.match(bridgeCode, /startHookWatchdog\(\)/, '桥接启动时应调用 startHookWatchdog()');
+  assert.match(bridgeCode, /hookWatchdog:\s*hookWatchdogRef/, '/api/status 应暴露 hookWatchdog 快照');
+});
+

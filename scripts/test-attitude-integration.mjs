@@ -97,7 +97,8 @@ await test('管理员抱一下说别气了 → 记恨降档（不再记恨）', 
     }
     assert.ok(h.buildWakePromptV2('group:456', 'message').includes('王五（记恨）'), '先得是记恨档');
     await h.handleIncoming('group', '456', groupEvent({ userId: OWNER, text: '抱抱，别气了', messageId: 50, name: '爸爸' }), h.cfg);
-    const prompt = h.buildWakePromptV2('group:456', 'message');
+    assert.doesNotMatch(h.buildWakePromptV2('group:456', 'message', true), /脾气·记仇名单/);
+    const prompt = h.buildWakePromptV2('group:456', 'message', false);
     assert.ok(!prompt.includes('王五（记恨）'), '被哄过就不该还记恨');
     assert.ok(prompt.includes('王五（介意）'), '应该降成介意档，实际：' + prompt.slice(0, 300));
   } finally { await h.close(); }
@@ -111,9 +112,10 @@ await test('点名「原谅王五」→ 名单里直接没这人', async () => {
     await h.handleIncoming('group', '456', groupEvent({ userId: 7006, text: '你废物', messageId: 61, name: '李四' }), h.cfg);
     assert.ok(h.buildWakePromptV2('group:456', 'message').includes('王五'), '先得记上王五');
     await h.handleIncoming('group', '456', groupEvent({ userId: OWNER, text: '算了，原谅王五', messageId: 62, name: '爸爸' }), h.cfg);
-    const prompt = h.buildWakePromptV2('group:456', 'message');
+    assert.doesNotMatch(h.buildWakePromptV2('group:456', 'message', true), /脾气·记仇名单/);
+    const prompt = h.buildWakePromptV2('group:456', 'message', false);
     assert.ok(!/王五（(介意|冷脸|记恨)）/.test(prompt), '王五应该被赦免');
-    assert.ok(prompt.includes('李四'), '别人不能跟着被赦免');
+    assert.match(prompt, /李四（(?:介意|冷脸|记恨)）/, '别人不能跟着被赦免');
   } finally { await h.close(); }
 });
 

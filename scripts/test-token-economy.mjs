@@ -10,6 +10,13 @@ const ACTIVE = { mode: 'active' };
 const DIVING = { mode: 'diving', infinite: true, triggers: { atMention: true, anyMessage: false } };
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const seqs = (messages) => Array.from(messages, (message) => message.seq);
+async function assertClamped(request, requested, applied, markedCount = 0) {
+  const result = await request('mark-read', { body: { throughSeq: requested } });
+  assert.equal(result.status, 200);
+  assert.equal(result.data.readClamp?.requested, requested);
+  assert.equal(result.data.readClamp?.applied, applied);
+  assert.equal(result.data.markedCount, markedCount);
+}
 let failures = 0;
 let tests = 0;
 
@@ -101,8 +108,7 @@ await test('a late slice cannot authorize clearing an earlier unseen message', a
   const latest = await request('unread', { query: '&limit=1' });
   assert.deepEqual(seqs(latest.data.messages), [2]);
   assert.equal(latest.data.readThroughSeq, 0);
-  const denied = await request('mark-read', { body: { throughSeq: 2 } });
-  assert.equal(denied.status, 400);
+  await assertClamped(request, 2, 0);
   assert.deepEqual(seqs(st.unread), [1, 2]);
   const older = await request('recent', { query: '&limit=1&offset=1' });
   assert.deepEqual(seqs(older.data.messages), [1]);
@@ -117,8 +123,10 @@ await test('console browsing does not authorize the agent to acknowledge unseen 
   append('console-only read');
   const read = await request('unread', { admin: true });
   assert.equal(read.status, 200);
-  const denied = await request('wake-config', { body: { throughSeq: 1, config: ACTIVE } });
-  assert.equal(denied.status, 400);
+  const close = await request('wake-config', { body: { throughSeq: 1, config: ACTIVE } });
+  assert.equal(close.status, 200);
+  assert.equal(close.data.markedCount, 0);
+  assert.equal(close.data.readThroughSeq, 0);
   assert.deepEqual(seqs(st.unread), [1]);
 });
 
@@ -129,7 +137,7 @@ await test('my-recent returns an existing safe cursor without authorizing unrela
   assert.equal(mine.status, 200);
   assert.equal(mine.data.messages.length, 1);
   assert.equal(mine.data.readThroughSeq, 0);
-  assert.equal((await request('mark-read', { body: { throughSeq: 1 } })).status, 400);
+  await assertClamped(request, 1, 0);
   await request('unread');
   assert.equal((await request('my-recent')).data.readThroughSeq, 1);
   assert.deepEqual(seqs(st.unread), [1]);
@@ -141,7 +149,8 @@ await test('combined close cannot bypass the pre-sleep observation guard', async
   const before = plain(st.wakeConfig);
   for (const route of ['mark-read', 'wake-config']) {
     const result = await request(route, { body: { throughSeq: read.data.readThroughSeq, config: DIVING } });
-    assert.equal(result.status, 400);
+    assert.equal(result.status, 409);
+    assert.equal(result.data.needWait, true);
     assert.ok(result.data.preSleepWaitRemainingMs > 0);
     assert.deepEqual(seqs(st.unread), [1]);
     assert.deepEqual(plain(st.wakeConfig), before);
@@ -197,15 +206,20 @@ await test('another conversation token, pause, mode and allowlist guards still r
   assert.deepEqual(seqs(st.unread), [1]);
 });
 
-await test('legacy mark-read still clears all unread and legacy wake-config preserves unread', async ({ st, request, append }) => {
+await test('cursorless tools keep unseen messages; only the console can clear them', async ({ st, request, append }) => {
   append('legacy message');
   const config = await request('wake-config', { body: { config: ACTIVE } });
   assert.equal(config.status, 200);
   assert.deepEqual(seqs(st.unread), [1]);
   append('legacy second message');
+  const read = await request('unread', { query: '&afterSeq=0&limit=1' });
+  assert.equal(read.data.readThroughSeq, 1);
   const marked = await request('mark-read', { body: {} });
   assert.equal(marked.status, 200);
-  assert.equal(marked.data.markedCount, 2);
+  assert.equal(marked.data.markedCount, 1);
+  assert.deepEqual(seqs(st.unread), [2]);
+  const cleared = await request('mark-read', { body: {}, admin: true });
+  assert.equal(cleared.status, 200);
   assert.deepEqual(seqs(st.unread), []);
 });
 
@@ -231,7 +245,7 @@ await test('zero and repeated watermarks never acknowledge a later unseen arriva
   append('later unseen');
   assert.equal((await request('mark-read', { body: { throughSeq: 1 } })).data.markedCount, 0);
   assert.deepEqual(seqs(st.unread), [2]);
-  assert.equal((await request('mark-read', { body: { throughSeq: 2 } })).status, 400);
+  await assertClamped(request, 2, 1);
 });
 
 await test('combined close respects the separate mark-read and wake-config tool flags', async ({ h, st, request, append }) => {
@@ -256,19 +270,19 @@ await test('an in-flight wait cannot authorize new messages after its session to
   await h.ensureSession(KEY);
   append('before wait');
   const oldToken = st.agentToken;
-  const waiting = request('wait', { body: { timeoutMs: 1000, quietMs: 0 }, token: oldToken });
+  const waiting = request('wait', { body: { timeoutMs: 1000, minNewMessages: 2, quietMs: 0 }, token: oldToken });
   const timer = setTimeout(() => { h.retireSession(KEY); append('arrived after token retirement'); }, 60);
   let result;
   try { result = await waiting; } finally { clearTimeout(timer); }
   assert.equal(result.status, 403);
   assert.notEqual(st.agentToken, oldToken);
   assert.equal(st.preSleepWaitObservedAt, 0);
-  assert.equal((await request('mark-read', { body: { throughSeq: 2 }, token: st.agentToken })).status, 400);
+  assert.equal((await request('unread', { admin: true })).data.readThroughSeq, 0);
 }, { observe: true });
 
 await test('an in-flight wait cannot write observation into a replaced conversation state', async ({ h, st, request, append }) => {
   append('old state');
-  const waiting = request('wait', { body: { timeoutMs: 100, quietMs: 0 } });
+  const waiting = request('wait', { body: { timeoutMs: 250, minNewMessages: 2, quietMs: 0 } });
   const timer = setTimeout(() => {
     h.socialV2.conversations.delete(KEY);
     append('new conversation state');
@@ -279,12 +293,12 @@ await test('an in-flight wait cannot write observation into a replaced conversat
   assert.equal(st.preSleepWaitSatisfiedAt, 0);
   const replacement = h.getSocialV2State(KEY);
   assert.equal(replacement.preSleepWaitSatisfiedAt, 0);
-  assert.equal((await request('mark-read', { body: { throughSeq: 1 }, token: replacement.agentToken })).status, 400);
+  assert.equal((await request('unread', { admin: true })).data.readThroughSeq, 0);
 }, { observe: true });
 
 await test('an in-flight wait rechecks mode permission before exposing a new arrival', async ({ h, request, append }) => {
   append('before mode change');
-  const waiting = request('wait', { body: { timeoutMs: 1000, quietMs: 0 } });
+  const waiting = request('wait', { body: { timeoutMs: 1000, minNewMessages: 2, quietMs: 0 } });
   const timer = setTimeout(() => { h.setMode('chat'); append('after mode change'); }, 60);
   let result;
   try { result = await waiting; } finally { clearTimeout(timer); }
@@ -292,18 +306,20 @@ await test('an in-flight wait rechecks mode permission before exposing a new arr
   assert.equal(result.data.newMessages, undefined);
 });
 
-await test('building a budgeted snapshot preserves whole oldest messages without granting a receipt', async ({ h, st, request, append }) => {
+await test('building a budgeted catchup snapshot preserves whole oldest messages without granting a receipt', async ({ h, st, request, append }) => {
   h.cfg.socialV2.context.wakeMessageLimit = 2;
   h.cfg.socialV2.context.wakeRecentLimit = 0;
   append('first'); append('second'); append('third');
-  const snapshot = h.buildWakeSnapshotV2(KEY);
+  const snapshot = h.buildWakeSnapshotV2(KEY, 'catchup');
   assert.deepEqual(seqs(snapshot.messages), [1, 2]);
   assert.equal(snapshot.includedUnreadCount, 2);
   assert.equal(snapshot.unreadCount, 3);
   assert.equal(snapshot.partial, true);
   assert.equal(snapshot.readThroughSeq, 2);
   assert.ok(JSON.stringify(snapshot).length <= h.cfg.socialV2.context.wakeMaxChars);
-  assert.equal((await request('mark-read', { body: { throughSeq: 2 } })).status, 400);
+  const mark = await request('mark-read', { body: { throughSeq: 2 } });
+  assert.equal(mark.status, 200);
+  assert.equal(mark.data.markedCount, 0);
   assert.deepEqual(seqs(st.unread), [1, 2, 3]);
 });
 
@@ -319,7 +335,7 @@ await test('an in-flight wait rechecks paused, feature, tool and allowlist permi
     observedAt: st.preSleepWaitObservedAt, satisfiedAt: st.preSleepWaitSatisfiedAt });
   for (const [label, revoke, restore] of cases) {
     const snapshot = before();
-    const waiting = request('wait', { body: { timeoutMs: 100, quietMs: 0 } });
+    const waiting = request('wait', { body: { timeoutMs: 200, minNewMessages: 2, quietMs: 0 } });
     const timer = setTimeout(revoke, 60);
     let result;
     try { result = await waiting; } finally { clearTimeout(timer); restore(); }
@@ -348,7 +364,7 @@ await test('oversized first stored unread remains intact and cannot be skipped b
 
 await test('snapshot recent history stays chronological and does not duplicate unread', async ({ h, request, append }) => {
   append('history 1'); append('history 2'); append('history 3');
-  await request('mark-read', { body: {} });
+  await request('mark-read', { body: {}, admin: true });
   append('current unread');
   h.cfg.socialV2.context.wakeRecentLimit = 2;
   const snapshot = h.buildWakeSnapshotV2(KEY);
@@ -360,7 +376,7 @@ await test('snapshot recent history stays chronological and does not duplicate u
 
 await test('snapshot feature and tool flags cannot be bypassed through inline recent history', async ({ h, request, append }) => {
   append('authorized old history');
-  await request('mark-read', { body: {} });
+  await request('mark-read', { body: {}, admin: true });
   append('unread requiring getUnread');
   h.cfg.socialV2.tools.getUnread = false;
   let snapshot = h.buildWakeSnapshotV2(KEY);
@@ -424,7 +440,7 @@ await test('a rejected prompt does not authorize the undelivered snapshot', asyn
   };
   await h.sendWakePromptV2(KEY, 'question');
   assert.equal(h.calls.prompts.length, 1);
-  assert.equal((await request('mark-read', { body: { throughSeq: 1 } })).status, 400);
+  await assertClamped(request, 1, 0);
   assert.deepEqual(seqs(st.unread), [1]);
 });
 
@@ -436,7 +452,7 @@ await test('a new arrival during prompt acceptance is not implicitly part of the
     return { result: { ok: true, value: {} } };
   };
   await h.sendWakePromptV2(KEY, 'question');
-  assert.equal((await request('mark-read', { body: { throughSeq: 2 } })).status, 400);
+  await assertClamped(request, 2, 1, 1);
   assert.equal((await request('wake-config', { body: { throughSeq: 1, config: ACTIVE } })).status, 200);
   assert.deepEqual(seqs(st.unread), [2]);
 });
@@ -449,7 +465,7 @@ await test('a retired prompt session cannot grant a receipt when its old accepta
     return { result: { ok: true, value: {} } };
   };
   await h.sendWakePromptV2(KEY, 'question');
-  assert.equal((await request('mark-read', { body: { throughSeq: 1 }, token: st.agentToken })).status, 400);
+  await assertClamped(request, 1, 0);
   assert.deepEqual(seqs(st.unread), [1]);
 });
 
@@ -460,7 +476,7 @@ await test('offline wake replay builds a fresh snapshot with the current session
   h.setReady(false);
   await h.sendWakePromptV2(KEY, 'question');
   assert.equal(h.calls.prompts.length, 0);
-  assert.equal((await request('mark-read', { body: { throughSeq: 1 } })).status, 400);
+  await assertClamped(request, 1, 0);
   h.retireSession(KEY);
   append('queued later message');
   h.setReady(true);
@@ -563,7 +579,11 @@ await test('an evicted unread window cannot drag the acknowledged watermark back
   const after = await request('unread', { query: '&limit=5&afterSeq=5' });
   assert.ok(after.data.readThroughSeq >= 5, `watermark regressed to ${after.data.readThroughSeq}`);
   assert.equal(after.data.messages.length, 5, `afterSeq returned ${JSON.stringify(seqs(after.data.messages))}`);
-  assert.equal(after.data.readThroughSeq, 11, `newly displayed messages must extend the watermark from its floor (got ${after.data.readThroughSeq})`);
+  assert.deepEqual(seqs(after.data.messages), [6, 7, 8, 9, 10], 'the evicted message stays available for paging');
+  assert.equal(after.data.readThroughSeq, 10);
+  const last = await request('unread', { query: '&afterSeq=10' });
+  assert.deepEqual(seqs(last.data.messages), [11]);
+  assert.equal(last.data.readThroughSeq, 11);
   const again = await request('mark-read', { body: { throughSeq: 11 } });
   assert.equal(again.status, 200, 'a cursor earned by the model must stay acceptable after eviction');
   assert.deepEqual(seqs(st.unread), []);
@@ -603,8 +623,8 @@ await test('a displayed page extends the watermark across an eviction gap it can
   assert.deepEqual(seqs(st.unread), [3, 4, 5, 6], 'nothing was evicted yet');
   // seq 3 is still pending: a cursor for it must not become acceptable just because a
   // later page was displayed.
-  assert.equal((await request('mark-read', { body: { throughSeq: 4 } })).status, 400);
-  assert.equal((await request('mark-read', { body: { throughSeq: 6 } })).status, 400);
+  await assertClamped(request, 4, 2);
+  await assertClamped(request, 6, 2);
   const page = await request('unread', { query: '&limit=2&afterSeq=2' });
   assert.deepEqual(seqs(page.data.messages), [3, 4]);
   assert.equal(page.data.messages.some((m) => m.seq === 3), true);

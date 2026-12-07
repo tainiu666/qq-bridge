@@ -45,7 +45,7 @@ async function fixture(run, cfg = {}) {
     req.setTimeout(5000, () => req.destroy(new Error('Fixture request timed out')));
     req.end();
   });
-  const append = text => h.appendSocialV2Message(key, 'fixture-person', text, text, false, false, `fixture-${st.lastUnreadSeq + 1}`, [], '789', []);
+  const append = (text, isOwner = false) => h.appendSocialV2Message(key, 'fixture-person', text, text, false, isOwner, `fixture-${st.lastUnreadSeq + 1}`, [], isOwner ? '123' : '789', []);
   try { await run({ h, key, st, request, get, append }); }
   finally { await new Promise(resolve => server.close(resolve)); await h.close(); }
 }
@@ -75,6 +75,24 @@ test('reply waits only for the remaining quiet time after model reading', () => 
   assert.ok(result.data.waitedMs >= 100 && result.data.waitedMs < 600, `remaining wait was ${result.data.waitedMs}ms`);
 }));
 
+test('a group reply check is short even while another caller is waiting for messages', () => fixture(async ({ st, request, append }) => {
+  append('a completed question');
+  await request('unread');
+  st.lastIncomingAt = Date.now() - 6000;
+  const waiting = request('wait', { purpose: 'messages', timeoutMs: 1500, quietMs: 0 });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const started = Date.now();
+    const result = await request('wait', { purpose: 'reply', timeoutMs: 100000, quietMs: 90000, minNewMessages: 40 });
+    assert.equal(result.status, 200);
+    assert.equal(result.data.purpose, 'reply');
+    assert.equal(result.data.quietMs, 4000);
+    assert.equal(result.data.quiet, true);
+    assert.equal(result.data.joined, undefined);
+    assert.ok(Date.now() - started < 800);
+  } finally { await waiting; }
+}));
+
 test('a message between snapshot and wait is returned without duplicate snapshot content', () => fixture(async ({ h, key, st, request, append }) => {
   append('in snapshot');
   await h.sendWakePromptV2(key, 'question');
@@ -86,6 +104,21 @@ test('a message between snapshot and wait is returned without duplicate snapshot
   assert.deepEqual(result.data.newMessages.map(m => m.seq), [2]);
   assert.equal(result.data.readThroughSeq, 2);
   assert.equal(st.unread.length, 2, 'visibility never acknowledges messages');
+}));
+
+test('group wait keeps the reply style tied to each message when the owner joins mid-turn', () => fixture(async ({ h, key, st, request, append }) => {
+  append('initial guest message');
+  await h.sendWakePromptV2(key, 'question');
+  append('owner follow-up', true);
+  append('another guest message');
+  st.lastIncomingAt = Date.now() - 1000;
+
+  const { status, data } = await request('wait', { purpose: 'messages', timeoutMs: 1200, quietMs: 0 });
+  assert.equal(status, 200);
+  assert.deepEqual(data.newMessages.map(m => [m.seq, m.isOwner]), [[2, true], [3, false]]);
+  assert.match(data.replyStyle, /逐条看你要回的那条消息的 isOwner/);
+  assert.match(data.replyStyle, /回主人先接住原话/);
+  assert.match(data.replyStyle, /回群友用普通群聊语气/);
 }));
 
 test('each supplement restarts quiet from its actual arrival, and appears exactly once', () => fixture(async ({ st, request, append }) => {

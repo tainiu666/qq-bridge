@@ -1,1 +1,0 @@
-    if (opts.profileUnique && profileDir && profileDir !== stripNL(opts.profileDir || '')) { cleanProfile(profileDir); }

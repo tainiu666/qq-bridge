@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let failures = 0;
-for (const preset of ['qq-chat', 'qq-chat-v2']) {
+for (const preset of ['qq-chat-v2']) {  // 一代 qq-chat 已于 2026-12-06 删除
   const { apply } = await import(pathToFileURL(path.join(root, 'dsh/agent-presets', preset, 'qq-tool-restrict.mjs')).href);
   let guard;
   const restricted = [];
@@ -15,11 +15,16 @@ for (const preset of ['qq-chat', 'qq-chat-v2']) {
   } });
   assert.equal(typeof guard, 'function');
   assert.ok(restricted.includes('dev_install_package'));
+  // 【2026-11-11 修·P1】口径对齐：2026-11-04 已授权精干版放行本机执行/文件工具
+  // （test-agent-preset-patches 里就有这条断言），但这里仍断言「必须拒 bash」，两套测试
+  // 钉着完全相反的契约 —— 结果这份测试长期是红的，红着的测试等于没人信，真回归抓不到。
+  // 现在按 11-04 的授权口径：本机工具放行，未知工具名 / 未受信前缀 / 空值一律必拒。
   for (const name of ['ask_user_question', 'todo_write', 'mcp__snowluma__qq_send_message',
-    'mcp__snowluma-host__snowluma_status', 'mcp__web-search-safe__web_fetch']) {
+    'mcp__snowluma-host__snowluma_status', 'mcp__web-search-safe__web_fetch',
+    'bash']) {
     assert.equal(guard({ name, agent: { id: 'qqb-g-1' }, arguments: { key: 'group:1' } }), undefined, `${preset}: expected allowed ${name}`);
   }
-  for (const name of ['web_fetch', 'web_search', 'bash', 'read_file', 'dev_future_tool',
+  for (const name of ['web_fetch', 'web_search', 'read_file', 'dev_future_tool',
     'mcp__untrusted__web_fetch', '', null, undefined]) {
     try { assert.equal(typeof guard({ name }), 'string', `${preset}: must reject ${String(name)}`); }
     catch (error) { failures++; console.error(`FAIL ${error.message}`); }

@@ -45,4 +45,40 @@ for (const pkg of TARGETS) {
   console.log(`[patch-snowluma] ${pkg}: 修补了 ${patched} 个文件`);
   total += patched;
 }
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-11-05 审计修复：WebSocket 客户端的「迟到 close」会把新连接打掉。
+//
+// SDK 的 connect() 在 open 之前给 socket 挂了 close 监听，回调里无条件
+// `this.socket = null` 然后 handleClose()。而 bridge 的 token 自愈会
+// `bot.close()` → `bot.connect()` 立刻换一条新连接；旧 socket 的 close 事件
+// 往往在新 socket 已经赋值之后才送达，于是 `this.socket = null` 把**新**连接
+// 的引用清掉 —— isConnected 变 false、request() 报 "not open"、close 回调再
+// 触发一次 scheduleReconnect，形成两路重连互相打断（日志里表现为连续 1006）。
+//
+// 修法：close 回调先确认「这个 socket 还是当前 socket」，否则直接返回。
+const SOCKET_GUARD_MARK = 'qq-bridge patch: 迟到的旧 socket close';
+const SOCKET_GUARD = `if (this.socket && this.socket !== socket) return; // ${SOCKET_GUARD_MARK}`;
+const SDK_CLIENT = path.join(ROOT, 'node_modules', '@snowluma', 'sdk', 'dist', 'client', 'websocket-client.js');
+if (fs.existsSync(SDK_CLIENT)) {
+  let src = fs.readFileSync(SDK_CLIENT, 'utf8');
+  if (src.includes(SOCKET_GUARD_MARK)) {
+    console.log('[patch-snowluma] sdk: socket 代际守卫已存在');
+  } else {
+    // 精确锚点：connect() 里给 socket 挂 close 监听的那三行
+    const anchor = "addSocketListener(socket, 'close', (...args) => {\n";
+    const idx = src.indexOf(anchor);
+    if (idx < 0) {
+      console.log('[patch-snowluma] sdk: 找不到 close 监听锚点，跳过 socket 守卫（SDK 版本可能已变）');
+    } else {
+      const insertAt = idx + anchor.length;
+      const indent = ' '.repeat(20);
+      src = src.slice(0, insertAt) + indent + SOCKET_GUARD + '\n' + src.slice(insertAt);
+      fs.writeFileSync(SDK_CLIENT, src);
+      console.log('[patch-snowluma] sdk: 已注入 socket 代际守卫');
+    }
+  }
+} else {
+  console.log('[patch-snowluma] sdk: websocket-client.js 不存在，跳过 socket 守卫');
+}
+
 console.log(`[patch-snowluma] 合计 ${total} 个文件`);

@@ -2,4 +2,4 @@
 Dim sh
 Set sh = CreateObject("WScript.Shell")
 sh.CurrentDirectory = "E:\qq-bridge"
-sh.Run "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""E:\qq-bridge\scripts\gsv-server.ps1""", 0, False
+sh.Run "pwsh.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""E:\qq-bridge\scripts\gsv-server.ps1""", 0, False

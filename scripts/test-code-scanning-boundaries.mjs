@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import vm from 'node:vm';
-import { bridgeHarness } from './audit-bridge-harness.mjs';
+import { bridgeHarness, startFixtureQqTurn } from './audit-bridge-harness.mjs';
+import { acquireProfile } from '../src/web-browse.js';
 
 const source = fs.readFileSync(new URL('../src/bridge.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const section = (from, to) => {
@@ -25,12 +26,18 @@ function timerFixture(random = 0) {
     cfg: { socialV2: { proactive: {} } },
     currentMode: 'reserved2', socialV2: { paused: false },
     social: { pendingTimers: new Map() },
+    // scheduleWakeV2 用它在重复排程时先撤掉上一次的 armer（见 bridge.js 的
+    // `const pendingWakeArmers = new Map()`）。它声明在闭包里、不在被截取的 section 内，
+    // 所以夹具必须自己提供一个同语义的空 Map —— 否则这一整段用例直接 ReferenceError，
+    // 「代码边界扫描」长期挂红，等于这道闸从来没真正拦过东西。
+    pendingWakeArmers: new Map(),
     getSocialV2State: () => st,
     isSessionAllowedInCurrentMode: () => true,
     isConversationBusyV2: () => false,
     cancelReplyCheckV2: () => {},
     ensureWakeableV2: () => {},
     wakePriorityV2: () => 1,
+    isDirectedWakeReason: (reason) => ['atMention', 'nameMention', 'poke', 'private'].includes(reason),
     // scheduleWakeV2 里还有一道本地作息窗口闸（src/active-window.js）：本用例只测定时行为，
     // 给它一个恒开的窗口桩，别让窗口判定混进定时断言。
     activeWindowState: () => ({ active: true, label: '测试窗口', untilNextChangeMs: 0 }),
@@ -58,6 +65,7 @@ function timerFixture(random = 0) {
       timers.push(timer);
       return timer;
     },
+    clearTimeout(timer) { if (timer) timer.cleared = true; },
   });
   vm.runInContext([
     section('function boundedTimerDelay(', 'const convKey ='),
@@ -77,10 +85,11 @@ const runTimerCases = () => {
   assert.equal(latestDelay(defaults), 300);
   defaults.scheduleSocialReply('group:456', 'fixture', 2000, 8000, 'fixture');
   assert.equal(latestDelay(defaults), 2000);
+  defaults.st.recentMessages = [{ isSelf: false, time: Date.now() }];
   defaults.scheduleReplyCheckV2('group:456');
   assert.equal(latestDelay(defaults), 30000);
   defaults.st.replyCheckTimer = null;
-  defaults.scheduleWakeV2('group:456', 'atMention');
+  defaults.scheduleWakeV2('group:456', 'question');
   assert.equal(latestDelay(defaults), 8000);
   defaults.scheduleProactiveCheckV2('group:456');
   assert.equal(latestDelay(defaults), 1800000);
@@ -88,18 +97,38 @@ const runTimerCases = () => {
 
   for (const zero of [0, '0']) {
     const h = timerFixture(0.5);
+    h.st.recentMessages = [{ isSelf: false, time: Date.now() }];
     h.cfg.socialV2.autoReplyCheckMs = zero;
     h.scheduleReplyCheckV2('group:456');
     assert.equal(latestDelay(h), 30000, 'zero reply-check delay must retain its default meaning');
     h.st.replyCheckTimer = null;
     h.st.wakeConfig.batchWindowMs = zero;
-    h.scheduleWakeV2('group:456', 'atMention');
+    h.scheduleWakeV2('group:456', 'question');
     assert.equal(latestDelay(h), 8000, 'zero batching delay must retain its default meaning');
     h.cfg.socialV2.proactive = { checkIntervalMinMs: zero, checkIntervalMaxMs: zero };
     h.scheduleProactiveCheckV2('group:456');
     assert.equal(latestDelay(h), 3600000, 'zero proactive min/max must retain the default 30–90 minute range');
   }
   console.log('PASS numeric and string zero preserve the original default intervals');
+
+  const mentioned = timerFixture();
+  mentioned.st.wakeConfig.batchWindowMs = 10000;
+  mentioned.scheduleWakeV2('group:456', 'question');
+  const ordinaryTimer = mentioned.st.pendingWakeTimer;
+  assert.equal(ordinaryTimer.ms, 10000);
+  mentioned.scheduleWakeV2('group:456', 'atMention', { seq: 3 });
+  assert.equal(ordinaryTimer.cleared, true);
+  const mentionTimer = mentioned.st.pendingWakeTimer;
+  assert.equal(mentionTimer.ms, 2000);
+  mentioned.scheduleWakeV2('group:456', 'anyMessage', { seq: 4 });
+  mentioned.scheduleWakeV2('group:456', 'atMention', { seq: 5 });
+  assert.equal(mentioned.st.pendingWakeTimer, mentionTimer);
+  assert.equal(mentioned.st.pendingWakeReason, 'atMention');
+  assert.equal(mentioned.st.pendingWakeTrigger.seq, 3);
+  const idle = timerFixture();
+  idle.scheduleWakeV2('group:456', 'nameMention');
+  assert.equal(latestDelay(idle), 2000);
+  console.log('PASS directed group wakes shorten the batch and later chatter does not extend it');
 
   for (const value of [NaN, Infinity, -Infinity, Number.MAX_VALUE, 2 ** 31, -1, 0, 'Infinity', 'bad']) {
     const h = timerFixture();
@@ -109,16 +138,18 @@ const runTimerCases = () => {
     assert.ok(Number.isFinite(latestDelay(h)) && latestDelay(h) >= 0 && latestDelay(h) <= 86400000);
     h.cfg.socialV2.autoReplyCheckMs = value;
     // 两次回复检查加成也不能把已限幅的数值再次推到上界之外。
-    h.st.recentMessages = Array.from({ length: 3 }, () => ({ isSelf: true, time: Date.now(), text: '?' }));
+    h.st.recentMessages = Array.from({ length: 3 }, () => ({ isSelf: true, time: Date.now() - 20, text: '?' }));
+    h.st.recentMessages.push({ isSelf: false, time: Date.now() });
     h.scheduleReplyCheckV2('group:456');
     assert.ok(Number.isFinite(latestDelay(h)) && latestDelay(h) >= 1000 && latestDelay(h) <= 86400000);
     h.st.replyCheckTimer = null;
     h.st.wakeConfig.batchWindowMs = value;
-    h.scheduleWakeV2('group:456', 'atMention');
+    h.scheduleWakeV2('group:456', 'question');
     assert.ok(Number.isFinite(latestDelay(h)) && latestDelay(h) >= 1000 && latestDelay(h) <= 3600000);
-    const count = h.timers.length;
-    h.scheduleWakeV2('group:456', 'atMention');
-    assert.equal(h.timers.length, count, 'a pending wake must be coalesced');
+    const previous = h.st.pendingWakeTimer;
+    h.scheduleWakeV2('group:456', 'question');
+    assert.equal(previous.cleared, true, 'the sliding window must replace its prior timer');
+    assert.ok(h.st.pendingWakeTimer.ms <= 3600000, 'the replacement must remain bounded');
     h.cfg.socialV2.proactive = { checkIntervalMinMs: value, checkIntervalMaxMs: value };
     h.scheduleProactiveCheckV2('group:456');
     assert.ok(Number.isFinite(latestDelay(h)) && latestDelay(h) >= 60000 && latestDelay(h) <= 86400000);
@@ -146,6 +177,15 @@ function request(port, pathname, body, { method = 'POST', headers = {} } = {}) {
 }
 
 runTimerCases();
+const leaveProfile = await acquireProfile('test-browse-profile');
+try {
+  assert.equal(await acquireProfile('test-browse-profile', 5), null, 'a timed-out caller must not acquire the profile');
+  assert.equal(await acquireProfile('test-browse-profile', 5), null, 'timed-out callers must not break the lock for later callers');
+} finally { leaveProfile(); }
+const nextProfile = await acquireProfile('test-browse-profile', 50);
+assert.equal(typeof nextProfile, 'function');
+nextProfile();
+console.log('PASS profile timeout does not steal the active browser lock');
 const trustedFfmpeg = 'fixture-local-ffmpeg';
 const h = await bridgeHarness({
   config: { socialV2: { voice: { ffmpegPath: trustedFfmpeg, defaultVolume: 1 } } },
@@ -169,6 +209,7 @@ try {
   console.log('PASS HTTP voice settings cannot select executables and preserve local executable configuration');
 
   const secret = `Error: private failure at ${path.join(h.temp, 'private.txt')}\n    at privateFunction (private.js:42:1)`;
+  const prompt = h.api.sessions.prompt;
   h.api.sessions.prompt = async () => { throw new Error(secret); };
   const failed = await request(port, '/api/console/notify-ai', { key: 'group:456', message: 'fixture' });
   assert.equal(failed.status, 500);
@@ -188,6 +229,7 @@ try {
 
   h.setMode('reserved2');
   h.setReady(true);
+  h.api.sessions.prompt = prompt;
   const st = h.getSocialV2State('group:456');
   st.recentMessages.push({ forwardIds: ['fixture-top-forward'] });
   h.bot.raw = async (action, { id }) => {
@@ -212,10 +254,11 @@ try {
   // 本机在 OneBot 出口加了「QQ 风控节流」：语音之间默认隔 6~14 秒（qqPacing.voiceGap*）。
   // 这一段验证的是配额 429，不是节流，所以关掉节流否则第二条会等十几秒（夹具请求 5 秒超时）。
   h.cfg.socialV2.qqPacing = { enabled: false };
+  await startFixtureQqTurn(h, 'group:456');
   fs.mkdirSync(path.join(h.temp, 'audio'), { recursive: true });
   fs.writeFileSync(path.join(h.temp, 'audio/budget.mp3'), Buffer.alloc(512, 1));
   for (const [pathname, body, headers] of [
-    ['/api/voice/send', { target: 'group:456', file: 'budget.mp3', verify: false }, {}],
+    ['/api/voice/send', { target: 'private:123', file: 'budget.mp3', verify: false }, {}],
     ['/api/socialV2/send-voice', { key: 'group:456', voice: 'budget.mp3', verify: false }, { 'x-agent-token': st.agentToken }],
   ]) {
     const sent = await request(port, pathname, body, { headers });

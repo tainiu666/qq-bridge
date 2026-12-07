@@ -10,6 +10,9 @@ const preset = yaml.load(fs.readFileSync(
 ));
 const persona = preset.find((row) => row.id === 'persona');
 const prefix = persona?.config?.prefix ?? '';
+const ownerPrefix = yaml.load(fs.readFileSync(
+  new URL('../dsh/agent-presets/qq-chat-v2-owner/agent.cordis.yml', import.meta.url), 'utf8',
+)).find((row) => row.id === 'persona').config.prefix;
 
 test('reserved2 YAML resolves to the expected persona and template variables', () => {
   assert.equal(persona?.name, '@deepseek-ai/dsh-persona');
@@ -25,18 +28,27 @@ test('reserved2 YAML resolves to the expected persona and template variables', (
 test('local/admin tool restrictions and existing compaction budgets stay intact', () => {
   // yesha-armor 是桌面破甲插件，在 QQ 这个 preset 里必须 disabled：否则群里的
   // 「大肥鱼」会跟着桌面助手的口气走（自称、标题锚点、骚话风格全串味）。
+  // QQ 的 MCP 随预设启动；仍不应挂载 shell、文件或任务插件。
   assert.deepEqual(preset.map((row) => row.id), [
-    'persona', 'yesha-armor', 'tool-web', 'tool-ask-user', 'tool-todo', 'qq-tool-restrict', 'compaction',
+    'persona', 'yesha-armor',
+    'tool-fs', 'tool-fs-search', 'tool-pwsh', 'tool-jobs',
+    // 2026-12-07：image-gen 行已从上表删除（provider 无密钥、工作流为空，工具调不通；
+    // 出图统一走 mcp__comfy__ 的 comfy_draw）。这里跟着去掉，否则断言按旧表红。
+    'tool-todo', 'qq-tool-restrict', 'compaction',
+    // 2026-12-07：mcp-snowluma-host 卸载（只为 snowluma_status 一个工具单开一个进程，
+    // 探活已由 qq_status / qq_selfcheck 覆盖）。文件仍保留，脚本/冒烟测试照样能单独起它。
+    'mcp-snowluma', 'mcp-web-search-safe', 'mcp-refs', 'mcp-comfy',
   ]);
   assert.equal(preset.find((row) => row.id === 'yesha-armor').disabled, true);
-  assert.deepEqual(preset.find((row) => row.id === 'tool-web').config, { search: false, fetch: false });
-  assert.equal(preset.find((row) => row.id === 'qq-tool-restrict').name, './qq-tool-restrict.mjs');
+  assert.equal(preset.some((row) => row.id === 'tool-web'), false, 'tool-web 行已删除（search/fetch 全关，插件白加载）');
+  assert.equal(preset.find((row) => row.id === 'qq-tool-restrict').name, './qq-tool-restrict-lean6.mjs');
   const compaction = preset.find((row) => row.id === 'compaction');
   assert.deepEqual(compaction.isolate, { compaction: true, toolResultPruner: true });
   assert.deepEqual(compaction.config.find((row) => row.id === 'tool-result-pruner').config, {
-    thresholdChars: 50000, headChars: 45000, tailChars: 2000,
+    thresholdChars: 20000, headChars: 18000, tailChars: 1500,
   });
-  for (const text of ['你没有本地工具', '群友没有管理权限', 'API 令牌', '角色由桥接注入']) {
+  // 2026-11-09：群聊预设收回完全体（主人定：完全体只给主人私聊 qq-chat-v2-owner）。
+  for (const text of ['本地能力：你可以读写本机文件', '群友没有管理权限']) {
     assert.ok(prefix.includes(text), `missing safety rule: ${text}`);
   }
 });
@@ -53,7 +65,7 @@ test('one closing action can acknowledge the read watermark after the full obser
   assert.match(prefix, /qq_mark_read\(throughSeq=/);
   assert.match(prefix, /qq_set_wake_config\(config=[^)]*throughSeq=/);
   assert.match(prefix, /不需先 mark_read/);
-  assert.match(prefix, /qq_wait_for_messages\(timeoutMs=300000\)/);
+  assert.match(prefix, /qq_wait_for_messages\(purpose="messages", timeoutMs=会话推荐的观察时长\)/);
   assert.match(prefix, /短等待不能代替/);
   assert.match(prefix, /preSleepWaitRemainingMs[^。]*继续等待/);
   assert.match(prefix, /若你参与回复[^。]*重新观察/);
@@ -61,36 +73,50 @@ test('one closing action can acknowledge the read watermark after the full obser
 
 test('pre-reply quiet checks, waiting for replies and pre-sleep observation have distinct instructions', () => {
   assert.match(prefix, /先理解并处理当前消息/);
-  assert.match(prefix, /【首答前】[^\n]*qq_wait_for_messages\(purpose="reply", quietMs=10000\)/);
-  assert.match(prefix, /读取和思考花掉的时间也算，已安静足够就立即返回/);
-  assert.match(prefix, /不要再重开一次普通长等待/);
-  assert.match(prefix, /预算到但 quiet=false 不等于对方说完/);
-  assert.match(prefix, /【等下文】[^\n]*purpose="messages", timeoutMs=60000~120000/);
-  assert.match(prefix, /【回复后】[^\n]*qq_wait_for_messages\(purpose="messages"\)/);
+  for (const prompt of [prefix, ownerPrefix]) {
+    assert.match(prompt, /【首答前】[^\n]*qq_wait_for_messages\(purpose="reply"\)[^\n]*replyTiming/);
+    assert.match(prompt, /读取和思考花掉的时间也算，已安静足够就立即返回/);
+    assert.doesNotMatch(prompt, /quietMs=10000|quietMs=12000|timeoutMs=60000~120000/);
+    assert.match(prompt, /【等下文】[^\n]*先用一次 purpose="reply"/);
+    assert.match(prompt, /【回复后】[^\n]*直接做下面那一次沉睡前观察/);
+  }
   assert.match(prefix, /短静默不算沉睡前观察/);
-  assert.match(prefix, /5 分钟观察不是回复的前置条件/);
-  assert.match(prefix, /只有准备收尾时[^。]*preSleepWaitRemainingMs/);
+  assert.match(prefix, /沉睡前观察放在收尾，首答不用先等这轮/);
+  assert.match(prefix, /preSleepWaitRemainingMs 或 needWait[^。]*继续等待/);
+  assert.match(prefix, /桥接不会代等/);
 });
 
 test('social autonomy and visual, forwarding, sticker and web capabilities remain described', () => {
   for (const text of [
-    '【反 AI 味：拒绝有求必应】', '【保持主体性】', '【学习群友策略】',
+    '【自然接话】', '【保持主体性】', '【学习群友策略】',
     '【不要当群管家/主持人】', '普通对话默认 1 条，最多 2 条', '不要用空格断句',
-    '不会自动发送到 QQ', 'qq_get_message_images', 'qq_get_forward_msg', 'nestedForwardIds',
+    '简短正文也可能作为回复发出', 'qq_get_message_images', 'qq_get_forward_msg', 'nestedForwardIds',
     'qq_send_poke', 'qq_list_stickers', 'qq_get_sticker_image', 'qq_send_sticker',
     'qq_collect_sticker', 'qq_sticker_note', 'qq_get_self_image',
     'qq_set_sticker_remark', '只有管理端明确开启后才能用',
     'qq_list_voices', 'qq_send_voice', 'verified=true 才代表这条语音确实落地',
-    '语音**默认是关闭的**', '不要假装发了语音',
+    // 2026-12-07：语音改成整组默认关闭（sendVoice=false，工具不注册），文案随之改口。
+  '这一组**默认关闭**', '不要假装发了语音',
     'mcp__web-search-safe__web_search', 'mcp__web-search-safe__web_fetch',
   ]) assert.ok(prefix.includes(text), `missing capability or voice rule: ${text}`);
+});
+
+test('reply destinations, legitimate quotes, and the owner style are explicit in both presets', () => {
+  for (const prompt of [prefix, ownerPrefix]) {
+    assert.match(prompt, /正常发言用 qq_send_message。要明确引用时，传 replyToMessageId 或使用 qq_reply/);
+    assert.match(prompt, /DSH 手打的对话和任务，回复、进度与结果都留在 DSH/);
+    assert.doesNotMatch(prompt, /force: true|装唐装傻|给一个离谱\/没用的答案|你的文本只是思考/);
+  }
+  assert.match(prefix, /明确针对主人的人身攻击[^\n]+照角色卡护他/);
+  assert.match(ownerPrefix, /先按当前角色卡里对主人的设定/);
+  assert.match(ownerPrefix, /完全体只用于已绑定的主人私聊/);
 });
 
 test('autonomy limits and the observation escape hatch stay described', () => {
   // These rules were previously unguarded: deleting any of them left every test green.
   for (const text of [
-    // 沉睡前观察唯一的逃生口：明确结束语可以跳过 5 分钟等待。
-    '除非对方明确“不聊了/晚安/下了/拜拜”等结束语',
+    // 明确结束语可以跳过沉睡前观察。
+    '对方明确说不聊了、晚安、下了或拜拜时可直接收尾',
     // [SILENT] 是桥接的退出标记，误用会静默吞掉回复。
     '不要用 [SILENT]',
     // 记忆面

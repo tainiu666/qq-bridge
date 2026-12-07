@@ -20,7 +20,8 @@ test('重骂 2 分，轻骂 1 分，普通聊天 0 分', () => {
   assert.equal(detectDisrespect('傻逼').weight, 2);
   assert.equal(detectDisrespect('闭嘴').weight, 2);
   assert.equal(detectDisrespect('傻逼闭嘴').weight, 3, '一条消息最多 3 分，防止一句话刷穿阈值');
-  assert.equal(detectDisrespect('你好笨啊').weight, 1);
+  assert.equal(detectDisrespect('别烦').weight, 1);
+  assert.equal(detectDisrespect('你好笨啊').weight, 0);
   assert.equal(detectDisrespect('今天群里真热闹').weight, 0);
   assert.equal(detectDisrespect('').weight, 0);
 });
@@ -42,7 +43,7 @@ test('管理员永远豁免，不进名单', () => {
 
 test('骂够次数就进档：介意 → 冷脸 → 记恨', () => {
   const store = fresh();
-  let r = recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '你好笨', cfg: CFG, addressedToSelf: true, nowMs: T0 });
+  let r = recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '别烦', cfg: CFG, addressedToSelf: true, nowMs: T0 });
   assert.equal(r.tierAfter, 1);
   r = recordDisrespect(store, { convKey: CONV, userId: '111', name: '张三', text: '傻逼', cfg: CFG, addressedToSelf: true, nowMs: T0 + 1000 });
   assert.equal(r.tierAfter, 2);
@@ -79,6 +80,25 @@ test('提示词段落带上名字、档位和硬规矩；空名单返回空串',
   assert.ok(text.includes('不许撒娇'));
   assert.ok(text.includes('照旧'));
   assert.ok(!/^$/.test(text));
+});
+
+test('明确 @ 别人时，名字/第二人称不能替她认领；没有结构化收件人时兜底照旧', () => {
+  const blocked = fresh();
+  const blockedOut = recordDisrespect(blocked, {
+    convKey: CONV, userId: '111', name: '张三', text: '欧鲸鲸你这傻逼',
+    targetText: '@李四 欧鲸鲸你这傻逼', addressedToOther: true,
+    cfg: CFG, nowMs: T0
+  });
+  assert.equal(blockedOut.changed, false);
+  assert.equal(blockedOut.reason, 'not-targeted');
+  assert.equal(Object.keys(blocked.users).length, 0);
+
+  const implicit = fresh();
+  const implicitOut = recordDisrespect(implicit, {
+    convKey: CONV, userId: '111', name: '张三', text: '欧鲸鲸你这傻逼',
+    cfg: CFG, nowMs: T0
+  });
+  assert.equal(implicitOut.changed, true, '没有 @ 别人时，原有的名字兜底仍要记账');
 });
 
 test('管理员可以按名字/QQ 号/全清赦免', () => {
@@ -151,6 +171,29 @@ test('点名原谅：只清那一个人，别人照样记着', () => {
   assert.equal(res.affected.length, 1);
   assert.equal(listAttitude(store, CONV, { cfg: CFG, nowMs: T0 }).length, 1);
   assert.ok(listAttitude(store, CONV, { cfg: CFG, nowMs: T0 })[0].name === '李四');
+});
+
+test('记仇用独立 scoreAt：旧账不会被后来的好感/哄人刷新时钟', () => {
+  const store = normalizeAttitudeStore({
+    users: {
+      'group:1::9': {
+        convKey: 'group:1', userId: '9', name: '王五', score: 8,
+        scoreAt: T0 - 7 * 86400000, lastAt: T0
+      }
+    }
+  });
+  const old = listAttitude(store, 'group:1', { cfg: CFG, nowMs: T0 });
+  assert.equal(old.length, 1);
+  assert.ok(Math.abs(old[0].score - 4) < 0.2, '衰减看 scoreAt，不看被好感刷新过的 lastAt：' + old[0].score);
+  const legacy = normalizeAttitudeStore({
+    users: { 'group:1::10': { convKey: 'group:1', userId: '10', name: '老档', score: 8, lastAt: T0 - 7 * 86400000 } }
+  });
+  const fallback = listAttitude(legacy, 'group:1', { cfg: CFG, nowMs: T0 });
+  assert.ok(Math.abs(fallback[0].score - 4) < 0.2, '老记录没有 scoreAt 时用 lastAt 兜底：' + fallback[0].score);
+  const beforeLastAt = legacy.users['group:1::10'].lastAt;
+  sootheAttitude(legacy, 'group:1', { cfg: CFG, nowMs: T0 });
+  assert.equal(legacy.users['group:1::10'].lastAt, beforeLastAt, '哄人只动 scoreAt，不给 lastAt 续命');
+  assert.equal(legacy.users['group:1::10'].scoreAt, T0);
 });
 
 test('管理员清单文本能读', () => {

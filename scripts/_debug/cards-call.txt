@@ -1,7 +1,0 @@
-    let cards = [];
-    try {
-      const out = await send('Runtime.evaluate', { expression: DOM_CARDS_EXPR, returnByValue: true });
-      const v = out && out.result ? out.result.value : null;
-      if (Array.isArray(v)) cards = v.slice(0, 90);
-    } catch {}
-    let title = '';

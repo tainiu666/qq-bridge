@@ -7,6 +7,8 @@
 //       无起始时间的残留 collector 不再判忙；collector 保留，迟到回复照常 flush。
 //   #29 被 @ 了不理人 —— 机器人昵称/QQ 号必须写进唤醒 prompt（否则 agent 把 @自己 当 @别人）。
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
 
 let failures = 0;
@@ -145,16 +147,111 @@ await test('#角色卡注入：reserved2 唤醒提示必须带人格卡正文（
     assert.match(reminder, /【当前角色】测试人格/, '收尾提醒仍须点名当前角色');
     assert.doesNotMatch(reminder, /叫他「宝宝」/, '同一回合内不重复整张人格卡（省 token）');
 
-    // 没有启用角色时不得凭空注入空段落：群聊仍是群友人格「小鲸鱼」（只点名、不带卡），
-    // 私聊则连角色名都不出现。
+    // 清除所选角色后，群聊保留默认人格，私聊不注入角色卡。
     const plain = await bridgeHarness({ files: { 'state/current-role.json': JSON.stringify({ role: null, mode: 'active' }) } });
     try {
       const groupPrompt = plain.buildWakePromptV2(KEY, 'atMention');
-      assert.doesNotMatch(groupPrompt, /【角色卡 ——/, '角色没启用时不得出现角色卡正文');
-      assert.doesNotMatch(groupPrompt, /【角色卡结束】/, '角色没启用时不得出现角色卡收尾标记');
+      assert.doesNotMatch(groupPrompt, /测试人格|叫他「宝宝」/, '群聊不使用已清除的自定义卡');
       assert.match(groupPrompt, /【当前角色】小鲸鱼/, '群聊一律群友人格');
-      assert.doesNotMatch(plain.buildWakePromptV2('private:123', 'atMention'), /【当前角色】/, '私聊且未启用角色时不点名');
+      assert.doesNotMatch(plain.buildWakePromptV2('private:123', 'atMention'), /【当前角色】|【角色卡 ——|【角色卡结束】/, '私聊且未启用角色时不注入卡');
     } finally { await plain.close(); }
+  } finally { await h.close(); }
+});
+
+await test('保存视频的三个下载分支均先校验，只落盘；名单校验失败保留原设置', async () => {
+  let bytes = 320 * 1024;
+  function video(dir, name) {
+    const file = path.join(dir, name + '.mp4');
+    fs.writeFileSync(file, Buffer.alloc(bytes));
+    return { ok: true, file, bytes };
+  }
+  const h = await bridgeHarness({ globals: {
+    downloadDouyinVideo: async () => ({ ok: true, buffer: Buffer.alloc(bytes) }),
+    downloadWithYtDlp: async (url, { dir }) => url.endsWith('fallback') ? { ok: false } : video(dir, 'regular'),
+    fetchVideoViaEgo: async (_url, { dir }) => video(dir, 'fallback')
+  } });
+  const server = h.startConsoleServer();
+  try {
+    if (!server.listening) await new Promise(resolve => server.once('listening', resolve));
+    const base = 'http://127.0.0.1:' + server.address().port;
+    const post = (route, body) => fetch(base + route, { method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-token': 'fixture-console-token' },
+      body: JSON.stringify(body) });
+    h.setMode('chat');
+    for (const url of ['https://www.douyin.com/video/123', 'https://example.invalid/video', 'https://example.invalid/fallback']) {
+      const save = () => post('/api/media/save', { key: 'group:456', kind: 'video', url });
+      bytes = 320 * 1024;
+      const good = await (await save()).json();
+      assert.equal(good.saved, true, JSON.stringify(good));
+      assert.equal(good.sent, false);
+      assert.ok(fs.existsSync(good.path));
+      bytes = 200;
+      assert.equal((await save()).status, 400);
+    }
+    assert.equal(h.calls.http.some(call => /send_(group|private)_msg/.test(call.url)), false);
+    const invalid = await post('/api/whitelist', { allow: { groups: ['oops', '456'] } });
+    assert.equal(invalid.status, 400);
+    assert.deepEqual(Array.from(h.cfg.allow.groups).map(Number), [456]);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await h.close();
+  }
+});
+
+await test('/role 无参数只查询；/status 区分运行模式和发言状态', async () => {
+  const h = await bridgeHarness({ files: { 'state/current-role.json': JSON.stringify({ role: '测试角色', mode: 'active' }), 'roles/测试角色.md': '测试角色' } });
+  try {
+    h.setMode('reserved2');
+    let id = 10;
+    const command = async (text) => {
+      await h.handleIncoming('group', '456', { self_id: 999, user_id: 123, message_id: ++id,
+        raw_message: text, message: [{ type: 'text', data: { text } }], sender: { nickname: '测试管理员' } }, h.cfg);
+      return JSON.stringify(h.calls.sent.at(-1));
+    };
+    assert.match(await command('/role'), /全局管理员角色 测试角色/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(h.temp, 'state/current-role.json'))).role, '测试角色');
+    assert.match(await command('/status'), /二代仿真 · 全局发言 正常/);
+    assert.match(await command('/role off'), /已清除/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(h.temp, 'state/current-role.json'))).role, null);
+  } finally { await h.close(); }
+});
+
+await test('同群两人各自换图，冷却有回执', async () => {
+  let now = Date.now();
+  const buffer = Buffer.from('fixture image');
+  const picked = [];
+  const clock = class extends Date { static now() { return now; } };
+  const h = await bridgeHarness({ config: { sendDelayMs: 0 }, globals: {
+    Date: clock,
+    findCoserAnywhere: async name => ({
+      ok: true, attempts: [], best: { image: name + '-1' }, imageBuffer: buffer, candidates: [{ image: name + '-2' }]
+    }),
+    selectCoserImage: async candidates => {
+      picked.push(candidates[0].image);
+      return { candidate: candidates[0], buffer };
+    }
+  } });
+  try {
+    h.setMode('chat');
+    let messageId = 0;
+    const say = async (user, text) => {
+      await h.handleIncoming('group', '456', { user_id: user, self_id: 999, message_id: ++messageId, raw_message: text,
+        message: [{ type: 'text', data: { text } }], sender: { nickname: '测试' } }, h.cfg);
+      const deadline = Date.now() + 3000;
+      while (h.findChickenRunning.has('group:456')) {
+        assert.ok(Date.now() < deadline, '模拟找图超时');
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      await h.sendChainFor('group:456');
+    };
+    await say(111, '/找鸡 A');
+    await say(222, '/找鸡 B');
+    assert.match(JSON.stringify(h.calls.sent), /冷却中/);
+    now += 46000;
+    await say(222, '/找鸡 B');
+    await say(111, '换一张');
+    await say(222, '换一张');
+    assert.deepEqual(picked, ['A-2', 'B-2']);
   } finally { await h.close(); }
 });
 

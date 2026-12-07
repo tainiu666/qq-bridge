@@ -234,12 +234,19 @@ await test('手动唤醒在会话未 bootstrap 时必须走 bootstrap（否则�
     await withServer(h, async (port) => {
       const first = await call(port, '/api/socialV2/wake', { method: 'POST', headers: ADMIN, body: { key: 'group:456', reason: 'admin' } });
       assert.equal(first.status, 200);
+      assert.equal(first.json.status, 'delivered');
       assert.equal(first.json.reason, 'bootstrap', '首次唤醒必须走 bootstrap');
       assert.equal(first.json.firstWake, true);
       assert.equal(first.json.requestedReason, 'admin', '仍回显操作者请求的原因');
 
+      for (let i = 0; i < 50 && !h.getSocialV2State('group:456').bootstrapSent; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.equal(h.getSocialV2State('group:456').bootstrapSent, true, 'DSH 接受后再标记首次唤醒完成');
+
       const second = await call(port, '/api/socialV2/wake', { method: 'POST', headers: ADMIN, body: { key: 'group:456', reason: 'admin' } });
       assert.equal(second.status, 200);
+      assert.equal(second.json.status, 'queued');
       assert.equal(second.json.reason, 'admin', '已 bootstrap 过则保持原原因');
       assert.equal(second.json.firstWake, false);
     });
@@ -250,6 +257,19 @@ await test('手动唤醒在会话未 bootstrap 时必须走 bootstrap（否则�
       .map((p) => (Array.isArray(p.content) ? p.content.map((c) => String(c?.text ?? '')).join('\n') : String(p.text ?? p.prompt ?? '')))
       .join('\n---\n');
     assert.ok(delivered.includes(ENV_TEXT), 'bootstrap 投递给 DSH 的 prompt 必须包含环境说明');
+  } finally { await h.close(); }
+});
+
+await test('停用二代仿真时手动唤醒返回跳过', async () => {
+  const h = await bridgeHarness({ config: { socialV2: { enabled: false } } });
+  try {
+    h.setMode('reserved2');
+    await withServer(h, async (port) => {
+      const res = await call(port, '/api/socialV2/wake', { method: 'POST', headers: ADMIN, body: { key: 'group:456' } });
+      assert.equal(res.status, 409);
+      assert.equal(res.json.status, 'skipped');
+      assert.equal(h.calls.prompts.length, 0);
+    });
   } finally { await h.close(); }
 });
 

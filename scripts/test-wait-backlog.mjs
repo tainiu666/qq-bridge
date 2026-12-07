@@ -29,13 +29,13 @@ async function withBridge(run, config = {}) {
   const st = h.getSocialV2State(KEY);
   const server = h.startConsoleServer();
   if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
-  const request = (route, { body, token = st.agentToken, key = KEY, query = '' } = {}) => new Promise((resolve, reject) => {
+  const request = (route, { body, token = st.agentToken, key = KEY, query = '', signal } = {}) => new Promise((resolve, reject) => {
     const headers = { 'x-console-token': 'fixture-console-token' };
     if (token) headers['x-agent-token'] = token;
     if (body !== undefined) headers['content-type'] = 'application/json';
     const req = http.request({ hostname: '127.0.0.1', port: server.address().port,
       path: `${route.startsWith('/') ? route : `/api/socialV2/${route}`}?key=${encodeURIComponent(key)}${query}`,
-      method: body === undefined ? 'GET' : 'POST', headers,
+      method: body === undefined ? 'GET' : 'POST', headers, signal,
     }, (res) => {
       let data = '';
       res.setEncoding('utf8');
@@ -77,8 +77,8 @@ await test('思考期间到达的消息不再漏：等待返回从水位起连�
     // 模型在思考/发消息期间，群友又说了两句（seq 3、4）—— 这两条以前会永远消失
     append('思考期间来的A'); append('思考期间来的B');
 
-    // 模型开始等待，等待期间再来一句（seq 5）才触发 arrived
-    const waiting = request('wait', { body: { purpose: 'messages', timeoutMs: 800, quietMs: 0, minNewMessages: 1 } });
+    // 两条积压已够普通的单条等待；要求第三条，确保连接确实跨过请求体结束。
+    const waiting = request('wait', { body: { purpose: 'messages', timeoutMs: 800, quietMs: 0, minNewMessages: 3 } });
     await sleep(60);
     append('等待期间来的C');
     const result = await waiting;
@@ -104,7 +104,7 @@ await test('反复出现「思考期间到达」也不会把水位钉死', async
     assert.equal(lastThrough, 1);
     for (let round = 1; round <= 3; round += 1) {
       append(`思考期-${round}`);
-      const waiting = request('wait', { body: { purpose: 'messages', timeoutMs: 800, quietMs: 0, minNewMessages: 1 } });
+      const waiting = request('wait', { body: { purpose: 'messages', timeoutMs: 800, quietMs: 0, minNewMessages: 2 } });
       await sleep(50);
       append(`等待期-${round}`);
       const result = await waiting;
@@ -114,6 +114,39 @@ await test('反复出现「思考期间到达」也不会把水位钉死', async
       lastThrough = result.data.readThroughSeq;
     }
   });
+});
+
+await test('等待开始前的群聊积压不需要凑够 40 条', async () => {
+  await withBridge(async ({ st, request, append }) => {
+    append('已展示');
+    await request('unread');
+    append('等之前就到了');
+    st.lastIncomingAt = Date.now() - 6000;
+    const result = await request('wait', { body: { timeoutMs: 100000, quietMs: 90000, minNewMessages: 40 } });
+    assert.equal(result.status, 200);
+    assert.equal(result.data.arrived, true);
+    assert.deepEqual(seqs(result.data.newMessages), [2]);
+    assert.equal(result.data.readThroughSeq, 2);
+    assert.ok(result.data.waitedMs < 1000, `等了 ${result.data.waitedMs}ms`);
+  });
+});
+
+await test('活跃群等到新消息后只合一小批，持续发言也不能让等待拖到原预算', async () => {
+  await withBridge(async ({ request, append }) => {
+    const waiting = request('wait', { body: { purpose: 'messages', timeoutMs: 100000, quietMs: 90000, minNewMessages: 40 } });
+    const timer = setInterval(() => append('群聊新消息'), 300);
+    try {
+      const result = await waiting;
+      const returned = seqs(result.data.newMessages);
+      assert.equal(result.status, 200);
+      assert.equal(result.data.arrived, true);
+      assert.equal(result.data.quiet, false);
+      assert.ok(returned.length > 1 && returned.length < 40);
+      assert.deepEqual(returned, Array.from({ length: returned.length }, (_, i) => i + 1));
+      assert.equal(result.data.readThroughSeq, returned.at(-1));
+      assert.ok(result.data.waitedMs < 5200, `等了 ${result.data.waitedMs}ms`);
+    } finally { clearInterval(timer); }
+  }, { wait: { minMs: 100, maxMs: 120000, minQuietAfterNewMs: 4000 } });
 });
 
 // ── 3. reply 用途同样不该漏 ─────────────────────────────────────────────────
@@ -132,9 +165,7 @@ await test('reply 用途也把未进水位的消息带上（只是不算沉睡�
 
 // ── 4. 上限与 partial：一次别倒太多，但不能跳着给 ──────────────────────────
 await test('积压超过上限时从最老开始给，并标记 partial', async () => {
-  // 说明：普通等待的补发来源是 st.recentMessages（按 context.recentLimit 截，默认 100），
-  // 上限是 waitCap = min(100, max(12, unreadLimit))（2026-10-25 从 50 提到 100）。
-  // 所以要真踩到截断分支：recentLimit 与 unreadLimit 都开到 300，积压造 150 条。
+  // 上限是 waitCap = min(100, max(12, unreadLimit))。
   await withBridge(async ({ h, st, request, append, sleep }) => {
     h.cfg.socialV2.context.unreadLimit = 300;
     h.cfg.socialV2.context.recentLimit = 300;
@@ -165,27 +196,70 @@ await test('积压超过上限时从最老开始给，并标记 partial', async 
 // ── 5. 收尾闸门的状态直接告诉模型（别让它靠猜，更别用短等待去凑）─────────────
 await test('短等待不算沉睡前观察：canSleepNow=false 且 hint 给出正确的 timeoutMs', async () => {
   await withBridge(async ({ request }) => {
-    // 沉睡前观察默认要 180s；这里故意用 300ms 的短等待去"凑"，闸门不该认
+    // 夹具最多只能等 2 秒，观察要求应压到可执行的 2 秒；300ms 的短等仍不能充数。
     const result = await request('wait', { body: { purpose: 'messages', timeoutMs: 300, quietMs: 0, minNewMessages: 1 } });
     assert.equal(result.status, 200);
     assert.equal(result.data.canSleepNow, false, '刚发过消息不可能立刻放行');
     assert.equal(result.data.countsAsObservation, false, 'timeoutMs < 观察窗口 ⇒ 不算观察');
-    assert.match(result.data.hint, /qq_wait_for_messages\(timeoutMs=180000\)/, '必须给出该发的准确参数');
-    assert.match(result.data.hint, /不达标/, '要点明本次不达标');
-    assert.match(result.data.hint, /还需约 \d+ 秒/, '要给出还差多少秒');
+    assert.match(result.data.hint, /qq_mark_read/, '必须给出能直接照抄的收尾动作');
+    assert.equal(result.data.preSleepWaitRemainingMs, 2000);
+    assert.match(result.data.hint, /qq_wait_for_messages.*timeoutMs=2000/, '提示必须给出等待工具能实际执行的时长');
+    assert.match(result.data.hint, /还需安静约 \d+ 秒/, '要给出还差多少秒');
   }, { wake: { preSleepWaitEnabled: true, preSleepWaitMs: 180000 } });
 });
 
 await test('闸门放行时明确说「可以直接收尾」', async () => {
   await withBridge(async ({ request, append, sleep }) => {
     append('一句话');
-    await sleep(260); // 观察窗口配成 200ms，安静够了
+    await request('unread'); // 已展示的消息不触发立即返回。
     const result = await request('wait', { body: { purpose: 'messages', timeoutMs: 200, quietMs: 0, minNewMessages: 1 } });
     assert.equal(result.status, 200);
     assert.equal(result.data.canSleepNow, true, `安静满窗口后应放行：${JSON.stringify(result.data.hint)}`);
     assert.match(result.data.hint, /可以直接收尾/);
     assert.doesNotMatch(result.data.hint, /还不能收尾/);
   }, { wake: { preSleepWaitEnabled: true, preSleepWaitMs: 200 } });
+});
+
+await test('两种等待都能取到已滚出最近和普通未读缓冲的正文', async () => {
+  for (const purpose of ['messages', 'reply']) {
+    await withBridge(async ({ h, st, request, append }) => {
+      h.cfg.socialV2.tools.getRecent = false;
+      append('最早的消息');
+      append('最新消息');
+      assert.deepEqual(seqs(st.recentMessages), [2]);
+      assert.deepEqual(seqs(st.unread), [2]);
+      const result = await request('wait', { body: { purpose, timeoutMs: 500, quietMs: 0 } });
+      assert.equal(result.status, 200);
+      assert.equal(result.data.arrived, true);
+      assert.deepEqual(seqs(result.data.newMessages), [1, 2]);
+      assert.equal(result.data.readThroughSeq, 2);
+      h.cfg.socialV2.tools.getUnread = false;
+      append('工具关闭之后的消息');
+      const hidden = await request('wait', { body: { purpose, timeoutMs: 100, quietMs: 0 } });
+      assert.equal(hidden.data.arrived, false);
+      assert.deepEqual(hidden.data.newMessages, []);
+      assert.equal(hidden.data.readThroughSeq, 2);
+    }, { context: { unreadLimit: 1, recentLimit: 1 } });
+  }
+});
+
+await test('客户端真断开不授予已读回执，并且下一次等待可正常接管', async () => {
+  await withBridge(async ({ st, request, append, sleep }) => {
+    const controller = new AbortController();
+    const pending = request('wait', { body: { timeoutMs: 900, minNewMessages: 2, quietMs: 0 }, signal: controller.signal });
+    const cancelled = assert.rejects(pending, { code: 'ABORT_ERR' });
+    await sleep(60);
+    controller.abort();
+    await cancelled;
+    append('断开后到达');
+    await sleep(60);
+    assert.equal(st.preSleepWaitObservedAt, 0);
+    assert.equal(st.modelSeenSeqs.size, 0);
+    const result = await request('wait', { body: { timeoutMs: 500, quietMs: 0 } });
+    assert.equal(result.status, 200);
+    assert.equal(result.data.joined, undefined);
+    assert.deepEqual(seqs(result.data.newMessages), [1]);
+  });
 });
 
 await test('purpose=reply 不带收尾闸门字段（免得误导首答前就去睡）', async () => {

@@ -61,7 +61,7 @@ function elevateAndRetry() {
     '  exit 0',
     '} catch { exit 2 }'
   ].join(' ');
-  const res = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+  const res = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', ps], {
     encoding: 'utf8',
     timeout: 120000,
     windowsHide: true,

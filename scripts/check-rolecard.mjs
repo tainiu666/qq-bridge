@@ -4,7 +4,8 @@ import path from 'node:path';
 import { selectRoleText } from 'file:///E:/qq-bridge/src/role-card.js';
 import { truncateText } from 'file:///E:/qq-bridge/src/md-to-plain.js';
 const ROLES_DIR = 'E:/qq-bridge/roles';
-const MAX = 8000;
+let MAX = 6000;
+try { MAX = Number(JSON.parse(fs.readFileSync('E:/qq-bridge/config.json','utf8'))?.role?.maxInjectChars) || 6000; } catch {}
 function sanitize(n){return String(n??'').replace(/[^\w\u4e00-\u9fff-]/g,'');}
 function roleCardByName(name, mode){
   try{

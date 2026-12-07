@@ -12,9 +12,10 @@ import { PassThrough } from 'node:stream';
 import { McpServer as RealMcpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { compactModelMessage, serializeModelData } from '../src/qq-model-view.js';
-import { sessionBindingDenial, SESSION_UNAVAILABLE } from '../plugins/qq-agent-presets/qq-self-key.mjs';
+import { fixtureHttp } from './mcp-http-fixture.mjs';
+import { sessionBindingDenial, SESSION_UNAVAILABLE, QQ_PUBLIC_READ_TOOLS } from '../plugins/qq-agent-presets/qq-self-key.mjs';
 
-function loadTools({ selfKey = 'group:123' } = {}) {
+function loadTools({ selfKey = 'group:123', respond = () => Response.json({ ok: true }) } = {}) {
   let server;
   const calls = [];
   class McpServer extends RealMcpServer {
@@ -33,13 +34,14 @@ function loadTools({ selfKey = 'group:123' } = {}) {
       throw new Error(`Unexpected fixture file: ${name}`);
     },
   };
+  const request = async (url, init) => { calls.push({ url, init }); return respond(url, init); };
   vm.runInNewContext(source, {
     McpServer, StdioServerTransport: class {}, z, path, fs: fixtureFs,
     URL, URLSearchParams, AbortSignal, Buffer, setTimeout, clearTimeout,
     process: { env: { QQ_BRIDGE_SELF_KEY: selfKey }, argv: [], cwd: () => '/fixture' },
-    console: { error() {} }, http: { request() { throw new Error('Unexpected long poll'); } },
+    console: { error() {} }, http: fixtureHttp(request), https: fixtureHttp(request),
     SENSITIVE_RE: { test: () => false }, serializeModelData: JSON.stringify,
-    fetch: async (url, init) => { calls.push({ url, init }); return Response.json({ ok: true }); },
+    fetch: request,
   });
   return {
     calls,
@@ -58,6 +60,19 @@ function loadTools({ selfKey = 'group:123' } = {}) {
 }
 
 const auth = { key: 'group:123', token: 'fixture-session-only' };
+
+test('the actual MCP tools relay a pre-sleep conflict with its next step', async () => {
+  const h = loadTools({ respond: () => Response.json({
+    ok: false, needWait: true, message: '先完成观察。', nextAction: 'qq_wait_for_messages',
+    suggested: { purpose: 'messages', timeoutMs: 120000 },
+  }, { status: 409 }) });
+  for (const [tool, extra] of [['qq_mark_read', { throughSeq: 2 }], ['qq_set_wake_config', { config: { mode: 'diving' } }]]) {
+    const out = await h.call(tool, { ...auth, ...extra });
+    assert.equal(out.isError, true);
+    assert.match(out.content[0].text, /先完成观察.*qq_wait_for_messages\(purpose="messages", timeoutMs=120000\)/);
+    assert.doesNotMatch(out.content[0].text, /HTTP 409/);
+  }
+});
 
 test('#66 unknown root arguments fail before any request and never echo token values', async () => {
   const h = loadTools();
@@ -151,12 +166,30 @@ test('#66 preset execution guard binds canonical and alias arguments before MCP 
 test('every registered tool declaring key rejects a missing, unbound or foreign session key', () => {
   const h = loadTools();
   assert.ok(h.keyTools.length > 20);
+  let publicCovered = 0;
   for (const tool of h.keyTools) {
     const exec = { name: `mcp__snowluma__${tool}`, agent: { id: 'qqb-g-123' } };
+    // 公开读取类工具（qq_read_page / qq_browse / qq_x_search / asmr_*）schema 里带 key
+    // 只是为了「可选绑定」：省略 key 必须放行（不传 key 也要能刷），
+    // 但**传了不属于自己的 key 仍然必须拒绝** —— 这条才是真正的安全边界。
+    if (QQ_PUBLIC_READ_TOOLS.has(tool)) {
+      publicCovered += 1;
+      assert.equal(sessionBindingDenial(exec, {}), '', `${tool}: public read must work without key`);
+      assert.equal(sessionBindingDenial(exec, { key: 'group:456' }), SESSION_UNAVAILABLE, `${tool}: foreign key`);
+      assert.equal(sessionBindingDenial({ name: exec.name }, { key: 'group:123' }), SESSION_UNAVAILABLE, `${tool}: key in unbound session`);
+      assert.equal(sessionBindingDenial(exec, { key: 'group:123' }), '', `${tool}: current key`);
+      continue;
+    }
     assert.equal(sessionBindingDenial(exec, {}), SESSION_UNAVAILABLE, `${tool}: missing key`);
     assert.equal(sessionBindingDenial(exec, { key: 'group:456' }), SESSION_UNAVAILABLE, `${tool}: foreign key`);
     assert.equal(sessionBindingDenial({ name: exec.name }, { key: 'group:123' }), SESSION_UNAVAILABLE, `${tool}: unbound`);
     assert.equal(sessionBindingDenial(exec, { key: 'group:123' }), '', `${tool}: current key`);
+  }
+  // 豁免清单不许悄悄膨胀到把普通工具也放过去：它必须只覆盖公开读取类，
+  // 且真的在本次被逐个验过（否则「豁免」就成了没人检查的空档）。
+  assert.ok(publicCovered > 0, 'public read exemption must be exercised by this test');
+  for (const name of ['qq_send_message', 'qq_get_unread_messages', 'qq_mark_read', 'qq_send_voice']) {
+    assert.equal(QQ_PUBLIC_READ_TOOLS.has(name), false, `${name} must not be exempted from key binding`);
   }
 });
 

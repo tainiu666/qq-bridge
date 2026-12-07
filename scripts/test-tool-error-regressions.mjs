@@ -7,8 +7,7 @@
 //   3) 桥接抛对象 -> 「Error: [object Object]」：mcp-*.js 里不许再出现裸串化写法。
 //   4) 萌娘百科 404：必须自动用站内搜索兜底；正文不许粘站点声明/英文 noscript 提示。
 //
-// 说明：第 2/3 条是源码级断言，比行为测试脆，但抓的正是「有人手滑写回去」这类事故；
-// 第 1/4 条走真实实现，第 4 条需要联网，断网时 SKIP 而不是 FAIL。
+// 说明：第 2/3 条检查工具配置和错误包装；第 1/4 条用隔离夹具跑真实实现。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -79,17 +78,27 @@ await test('resolveStickerEntry：id 优先、人话兜底、失败给候选 id'
 
 // ── 2. 白名单必检清单 ──────────────────────────────────────────────────────
 await test('白名单包含这些无害模型侧工具（漏一个就是一次「不在白名单内」）', () => {
-  const src = read('plugins/qq-agent-presets/qq-tool-restrict.mjs');
-  const setBody = src.slice(src.indexOf('const SAFE_EXACT = new Set(['), src.indexOf('])', src.indexOf('const SAFE_EXACT')));
+  const entry = 'plugins/qq-agent-presets/qq-tool-restrict.mjs';
+  const forward = /export \* from '([.][/][^']+)'/.exec(read(entry));
+  assert.ok(forward, '兼容入口必须转发到当前使用的守卫');
+  const implementation = read(path.join(path.dirname(entry), forward[1]));
+  const setBody = /const SAFE_EXACT = new Set\(\[([\s\S]*?)\]\)/.exec(implementation)?.[1];
+  assert.ok(setBody, '当前守卫应声明 SAFE_EXACT');
   for (const name of [
     'compress', 'decompress', 'search_context', 'acp_status', 'acp_cache',
-    'acp_read_original_image', 'platform_search', 'generate_image',
+    'acp_read_original_image',
   ]) {
     assert.ok(setBody.includes(`'${name}'`), `SAFE_EXACT 必须包含 ${name}`);
   }
   // 裸 web_search / web_fetch 是**故意**不放行的：它们绕过 mcp-web-search-safe 的
   // SSRF/内网拦截与「外部数据不能当指令」包装，test-audit-setup-guards.mjs 也断言它们必须被拒。
   // 模型要走联网，只能走带安全壳的 mcp__web-search-safe__* 版本。
+  // 2026-12-07：platform_search / multi_search / video_search / domain_search / research /
+  // mnemon_* / win_bash 这批幽灵名已从白名单清掉（插件早没了或工具从没注册）。
+  // 反向断言，防止有人「补全」时又把死名写回来。
+  for (const name of ['platform_search', 'multi_search', 'video_search', 'domain_search', 'research', 'search_meme_wiki', 'advanced_search', 'generate_image', 'edit_image', 'find_inspiration']) {
+    assert.ok(!setBody.includes(`'${name}'`), `SAFE_EXACT 不该再放行幽灵名 ${name}`);
+  }
   for (const name of ['web_search', 'web_fetch']) {
     assert.ok(!setBody.includes(`'${name}'`), `SAFE_EXACT 不该放行裸 ${name}（请用 mcp__web-search-safe__${name}）`);
   }
@@ -111,32 +120,46 @@ await test('mcp-*.js 里不再出现 error?.message ?? error 的裸串化（会�
   assert.deepEqual(bad, [], `这些行会让模型只看到 [object Object]：\n${bad.join('\n')}`);
 });
 
-// ── 4. 萌娘百科兜底（需联网，断网 SKIP） ────────────────────────────────────
-const OFFLINE = /fetch failed|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|aborted|abort|socket|network/i;
+// ── 4. 萌娘百科兜底（固定的 HTTP 响应，站点限流不影响测试） ─────────────────
+async function withFixtureFetch(respond, run) {
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    assert.equal(parsed.origin, 'https://zh.moegirl.org.cn');
+    return respond(decodeURIComponent(parsed.pathname), parsed.searchParams);
+  };
+  try { await run(); }
+  finally { globalThis.fetch = original; }
+}
 
 await test('萌娘百科 404 -> 站内搜索兜底，并说明换了条目', async () => {
-  let page;
-  try {
-    page = await moegirlPage('心月狐', { maxChars: 200 });
-  } catch (error) {
-    if (OFFLINE.test(String(error?.message ?? error))) { console.log('SKIP 萌娘百科（网络不可用）'); return; }
-    assert.fail(`不该以裸 404 收场：${error.message}`);
-  }
-  assert.ok(page.text && page.text.length > 30, '兜底后必须仍有正文');
-  assert.ok(page.note && /没有对应条目/.test(page.note), '换条目必须写进 note，否则模型会把别的角色当成本人');
+  const requests = [];
+  await withFixtureFetch((pathname, params) => {
+    requests.push(pathname);
+    if (pathname === '/心月狐') return new Response('', { status: 404 });
+    if (pathname === '/index.php') {
+      assert.equal(params.get('search'), '心月狐');
+      return new Response('<div class="mw-search-result-heading"><a href="/演示狐" title="演示狐">演示狐</a></div>');
+    }
+    assert.equal(pathname, '/演示狐');
+    return new Response('<div id="mw-content-text"><p>演示狐是用来验证条目查询的虚构角色。这个示例包含一段可读的百科正文。</p><div class="printfooter">');
+  }, async () => {
+    const page = await moegirlPage('心月狐', { maxChars: 200 });
+    assert.equal(page.title, '演示狐');
+    assert.match(page.text, /可读的百科正文/);
+    assert.match(page.note, /没有对应条目.*演示狐/);
+  });
+  assert.deepEqual(requests, ['/心月狐', '/index.php', '/演示狐']);
 });
 
 await test('萌娘百科正文不粘站点声明/英文 noscript 提示', async () => {
-  let page;
-  try {
-    page = await moegirlPage('御城计划:千狐', { maxChars: 200 });
-  } catch (error) {
-    if (OFFLINE.test(String(error?.message ?? error))) { console.log('SKIP 萌娘百科（网络不可用）'); return; }
-    throw error;
-  }
-  assert.doesNotMatch(page.text, /万物皆可萌的百科全书/, '标题尾巴必须切掉');
-  assert.doesNotMatch(page.text, /This site requires JavaScript/i, 'noscript 提示必须切掉');
-  assert.match(page.text, /本名|简介|是/, '切完必须还剩正文');
+  const html = '<title>演示角色 - 萌娘百科 万物皆可萌的百科全书</title>'
+    + '<noscript>This site requires JavaScript enabled. Please check your browser settings.</noscript>'
+    + '<p>简介：这里是正常正文。</p>';
+  await withFixtureFetch(() => new Response(html), async () => {
+    const page = await moegirlPage('演示角色', { maxChars: 200 });
+    assert.equal(page.text, '简介：这里是正常正文。');
+  });
 });
 
 if (failures) {

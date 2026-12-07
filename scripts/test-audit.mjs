@@ -23,6 +23,9 @@ const tests = [
   'test-md-to-plain.mjs', 'test-slang-learn.mjs', 'test-mux-reconnect.mjs',
   // restart.bat 只能停止经锁/PID 验证的本实例，不能按全机进程名误杀其他项目。
   'test-restart-instance.mjs',
+  // 一键安全重启全部服务：停干净→等端口释放→按依赖序启动→逐个探活，
+  // 单服务失败不得中断整批；锁防连点；退出码语义 0 ok / 1 failed / 2 degraded / 3 busy。
+  'test-restart-all.mjs', 'test-guard-lock.mjs',
   'test-token-economy.mjs', 'test-qq-model-view.mjs', 'test-qq-preset-contract.mjs',
   'test-reply-wait.mjs', 'test-preset-prompt.mjs', 'test-installed-preset-sync.mjs', 'test-role-card.mjs',
   // 角色卡注入节奏：首次/换卡/新会话必须全量，其余只给一行提醒（#118）。

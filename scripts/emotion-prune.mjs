@@ -1,90 +1,197 @@
-// 维护脚本：按「只记冲她来的」这条新规则重判情绪库里的历史记仇，顺手清掉过期的会话。
+// 维护脚本：清掉情绪库里已经没有任何意义的旧行，顺手裁掉过期会话。
 //
-// 为什么需要它：emotion.js 接管记仇之后，strike 是 observe() 写进来的；
-// 但更早那批 attitude.json 里的历史 strike 是旧规则记下的，迁移只搬了分数没搬证据。
-// 这个脚本把每一笔重新过一遍词表，把「早就没人这么骂了」「词表改过之后不再算脏字」的误记清掉，
-// 顺手把分数按「Σ weight」重算成规范值、把过期的人踢出名单。
+// 硬规矩（2026-11 修订）：
+//   1) **分数以现存的 live score 为准**。strike 只是历史证据，绝不能拿 Σweight 重新算分，
+//      更不能把已经原谅（score=0）的人从旧 strike 里「复活」。
+//   2) **好感原样保留**，不因为 prune 被重算/清零。
+//   3) 一行只有在「有效好感仍然有意义」或「有效记仇仍然有意义」时才保留；否则删行。
+//   4) 删除行/裁剪会话时**不刷新 lastAt**，否则等于给记仇/好感续命。
+//   5) 默认干跑；--apply 才会写，写之前备份为 emotion.json.bak-YYYYMMDD-HHMM，再原子替换。
+//   6) 干跑日志不回显 strike 里的聊天原文。
 //
-// 关键：**不能用 targeting 去推翻历史 strike**。历史条目里带 via 的（via=addressed / via=name:欧鲸鲸）
-// 说明当年就是冲她去的，拿现在的正则再判一次会有假阴性（比如「扣一下自己的骚逼」「滚你妈的」
-// 单看文本认不出对象），照删就把真仇放跑了。所以 via 在 = 留；只有 via 缺失并且文本里
-// 连脏字都不剩的才删。
-//
-// 默认是干跑：只打印，不动文件。要写回必须显式 --apply。
-//   node scripts/emotion-prune.mjs            # 看看会删什么
-//   node scripts/emotion-prune.mjs --apply    # 真写（自动备份 state/emotion.json.bak-*）
+// 可用参数（便于在隔离 fixture 里回归，不碰线上状态）：
+//   node scripts/emotion-prune.mjs
+//   node scripts/emotion-prune.mjs --file <emotion.json> --config <config.json>
+//   node scripts/emotion-prune.mjs --file <emotion.json> --config <config.json> --apply
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decayedScore, detectDisrespect, detectTargeting, DEFAULT_SELF_NAMES } from '../src/attitude.js';
-import { normalizeEmotionConfig, normalizeEmotionStore } from '../src/emotion.js';
+import { decayedScore } from '../src/attitude.js';
+import { decayedAffinity, normalizeEmotionConfig, normalizeEmotionStore } from '../src/emotion.js';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const FILE = path.join(ROOT, 'state', 'emotion.json');
-const APPLY = process.argv.includes('--apply');
-const now = Date.now();
+const SELF_FILE = fileURLToPath(import.meta.url);
+const ROOT = path.resolve(path.dirname(SELF_FILE), '..');
 
-const cfg = normalizeEmotionConfig(
-  JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'))?.socialV2?.emotion,
-  JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'))?.socialV2?.attitude
-);
+// 与 listRelations / 唤醒提示词保持一致：好感绝对值 < 6 不展示，记仇 < 1 不算账。
+const AFFINITY_RELEVANT = 6;
+const GRUDGE_RELEVANT = 1;
 
-if (!fs.existsSync(FILE)) {
-  console.log('没有 ' + FILE + '：还没跑过带情绪的桥接，或者早就删了。没东西可清。');
-  process.exit(0);
+function argValue(flag) {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === flag) return argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : '';
+    if (arg.startsWith(flag + '=')) return arg.slice(flag.length + 1);
+  }
+  return '';
 }
 
-const raw = JSON.parse(fs.readFileSync(FILE, 'utf8'));
-const store = normalizeEmotionStore(raw);
-const before = JSON.stringify(store);
-const users = Object.entries(store.users || {});
-console.log((APPLY ? '[apply] ' : '[dry-run] ') + '情绪库 ' + users.length + ' 人 / ' + Object.keys(store.convs || {}).length + ' 个会话');
+function readJsonFile(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
 
-let droppedStrikes = 0;
-let droppedUsers = 0;
-for (const [id, entry] of users) {
-  const keep = [];
-  for (const s of Array.isArray(entry.strikes) ? entry.strikes : []) {
-    const text = String(s?.text ?? '');
-    const t = detectTargeting(text, { selfNames: DEFAULT_SELF_NAMES });
-    const d = detectDisrespect(text);
-    const legacyConfirmed = Boolean(s?.via);
-    const ok = d.weight > 0 && (legacyConfirmed || t.targeted);
-    if (!ok) {
-      droppedStrikes++;
-      console.log('  ✗ 删 ' + entry.name + ' 「' + text.slice(0, 30) + '」via=' + (s?.via || t.via || 'none') + ' w=' + d.weight);
+function readConfig(file) {
+  try {
+    if (!file || !fs.existsSync(file)) return {};
+    return readJsonFile(file);
+  } catch {
+    // 配置缺失/坏掉时用默认值，别让维护脚本连纯数据清理都跑不了。
+    return {};
+  }
+}
+
+function backupStamp(date) {
+  const d = date instanceof Date ? date : new Date(date);
+  const p = (n) => String(n).padStart(2, '0');
+  return String(d.getFullYear()) + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes());
+}
+
+function makeBackup(file) {
+  const base = file + '.bak-' + backupStamp(new Date());
+  let candidate = base;
+  let n = 1;
+  while (fs.existsSync(candidate)) {
+    candidate = base + '-' + n;
+    n += 1;
+  }
+  fs.copyFileSync(file, candidate);
+  return candidate;
+}
+
+/**
+ * 纯数据清理：只决定「留行/删行」和「裁会话」，不改 score、affinity、strikes、lastAt。
+ * @returns {{droppedUsers:number, droppedConvs:number, retained:Array, usersBefore:number, convsBefore:number}}
+ */
+export function pruneEmotionStore(store, cfg, nowMs) {
+  const c = cfg || normalizeEmotionConfig();
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const usersBefore = Object.keys(store?.users || {}).length;
+  const convsBefore = Object.keys(store?.convs || {}).length;
+  const retained = [];
+  let droppedUsers = 0;
+
+  for (const [key, entry] of Object.entries(store?.users || {})) {
+    if (!entry || typeof entry !== 'object') {
+      delete store.users[key];
+      droppedUsers += 1;
       continue;
     }
-    keep.push({ ...s, weight: d.weight, hits: Array.isArray(d.hits) ? d.hits.slice(0, 4) : [] });
+    const affinity = decayedAffinity(entry.affinity, entry.lastAt, now, c.relationDecayDays);
+    // 记仇用独立衰减钟；老记录没有 scoreAt 时回落到 lastAt。
+    const scoreAt = entry.scoreAt ?? entry.lastAt;
+    const grudge = decayedScore(entry.score, scoreAt, now, c.grudge.decayDays);
+    const keep = Math.abs(affinity) >= AFFINITY_RELEVANT || grudge >= GRUDGE_RELEVANT;
+    if (!keep) {
+      delete store.users[key];
+      droppedUsers += 1;
+      continue;
+    }
+    retained.push({
+      key,
+      name: entry.name || '某个群友',
+      userId: String(entry.userId || ''),
+      affinity,
+      grudge,
+      score: entry.score,
+      lastAt: entry.lastAt
+    });
   }
-  const score = Math.round(keep.reduce((a, s) => a + (Number(s.weight) || 0), 0) * 10) / 10;
-  const live = decayedScore(score, entry.lastAt, now, cfg.grudge.decayDays);
-  console.log('· ' + entry.name + ' ' + (entry.score ?? 0) + ' → ' + score + '（剩 ' + live.toFixed(1) + '，' + keep.length + ' 笔 / 原 ' + (entry.strikes || []).length + ' 笔）' + (live < 1 ? ' ⇒ 出名单' : ''));
-  if (live < 1) { delete store.users[id]; droppedUsers++; continue; }
-  entry.score = score;
-  entry.strikes = keep;
+
+  let droppedConvs = 0;
+  const convKeys = Object.keys(store?.convs || {});
+  if (convKeys.length > c.maxConvs) {
+    convKeys.sort((a, b) => Number(store.convs?.[a]?.lastMessageAt || 0) - Number(store.convs?.[b]?.lastMessageAt || 0));
+    for (const key of convKeys.slice(0, convKeys.length - c.maxConvs)) {
+      delete store.convs[key];
+      droppedConvs += 1;
+    }
+  }
+
+  return { droppedUsers, droppedConvs, retained, usersBefore, convsBefore };
 }
 
-// 会话上限：按最后说话时间留最新的那批，跟 observe() 里的裁剪规则一致。
-const convKeys = Object.keys(store.convs || {});
-if (convKeys.length > cfg.maxConvs) {
-  convKeys.sort((a, b) => Number(store.convs[a]?.lastMessageAt || 0) - Number(store.convs[b]?.lastMessageAt || 0));
-  for (const k of convKeys.slice(0, convKeys.length - cfg.maxConvs)) delete store.convs[k];
-  console.log('· 会话裁剪 ' + convKeys.length + ' → ' + cfg.maxConvs);
+/** 干跑/写回共用的摘要；刻意只输出名字和 userId，不回显 strike 原文。 */
+export function formatPruneReport(summary) {
+  const lines = [];
+  for (const row of summary.retained || []) {
+    lines.push('· ' + row.name + '（' + row.userId + '）保留：有效记仇 ' + Number(row.grudge || 0).toFixed(1) +
+      ' / 有效好感 ' + Number(row.affinity || 0).toFixed(1));
+  }
+  lines.push('合计：清出名单 ' + summary.droppedUsers + ' 人，会话裁剪 ' + summary.droppedConvs + ' 个');
+  return lines.join('\n');
 }
 
-console.log('合计：删 ' + droppedStrikes + ' 笔误记，清出名单 ' + droppedUsers + ' 人');
+/**
+ * 读文件 → 清理 →（可选）安全写回。
+ * opts: { file, configFile, apply, nowMs }
+ */
+export function runEmotionPrune(opts = {}) {
+  const file = path.resolve(opts.file || path.join(ROOT, 'state', 'emotion.json'));
+  const configFile = path.resolve(opts.configFile || path.join(ROOT, 'config.json'));
+  const apply = !!opts.apply;
+  if (!fs.existsSync(file)) {
+    return { skipped: true, file, reason: 'missing-file', wrote: false, changed: false };
+  }
+  const configRaw = readConfig(configFile);
+  const cfg = normalizeEmotionConfig(configRaw?.socialV2?.emotion, configRaw?.socialV2?.attitude);
+  const raw = readJsonFile(file);
+  const store = normalizeEmotionStore(raw);
+  const before = JSON.stringify(store);
+  const summary = pruneEmotionStore(store, cfg, opts.nowMs);
+  const changed = JSON.stringify(store) !== before;
+  const result = { ...summary, file, configFile, apply, changed, wrote: false, backup: '' };
 
-if (JSON.stringify(store) === before) {
-  console.log('没有任何变化，不写文件。');
-  process.exit(0);
+  if (!changed) return result;
+  if (!apply) return result;
+
+  // 先备份，再写临时文件，最后原子替换；任何一步失败都不会留下半截 JSON。
+  const backup = makeBackup(file);
+  const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* 临时文件清理失败不掩盖原错误 */ }
+    throw error;
+  }
+  result.wrote = true;
+  result.backup = backup;
+  return result;
 }
-if (!APPLY) {
-  console.log('干跑结束。要写回加 --apply。');
-  process.exit(0);
+
+function main() {
+  const apply = process.argv.includes('--apply');
+  const file = path.resolve(argValue('--file') || path.join(ROOT, 'state', 'emotion.json'));
+  const configFile = path.resolve(argValue('--config') || path.join(ROOT, 'config.json'));
+  const result = runEmotionPrune({ file, configFile, apply });
+
+  if (result.skipped) {
+    console.log('没有 ' + file + '：还没跑过带情绪的桥接，或者早就删了。没东西可清。');
+    return;
+  }
+
+  console.log((apply ? '[apply] ' : '[dry-run] ') + '情绪库 ' + result.usersBefore + ' 人 / ' + result.convsBefore + ' 个会话');
+  console.log(formatPruneReport(result));
+  if (!result.changed) {
+    console.log('没有任何变化，不写文件。');
+    return;
+  }
+  if (!apply) {
+    console.log('干跑结束。要写回加 --apply。');
+    return;
+  }
+  console.log('已写回 ' + file + '（备份 ' + path.basename(result.backup) + '）');
 }
-const backup = FILE + '.bak-' + new Date().toISOString().replace(/[:.]/g, '-');
-fs.copyFileSync(FILE, backup);
-fs.writeFileSync(FILE + '.tmp', JSON.stringify(store, null, 2));
-fs.renameSync(FILE + '.tmp', FILE);
-console.log('已写回 ' + FILE + '（备份 ' + path.basename(backup) + '）');
+
+const invokedDirectly = process.argv[1] && path.resolve(process.argv[1]) === SELF_FILE;
+if (invokedDirectly) main();

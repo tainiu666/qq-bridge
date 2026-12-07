@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { roleCharStats, roleSectionReport } from '../src/role-card.js';
 import { pickBucketMs } from '../src/token-ledger.js';
 import { manualDirCommand } from '../src/state-acl.mjs';
+import { CONFIG_DOCS } from '../src/config-docs.js';
 
 export const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const timestamp = '2026-09-20T08:30:00.000Z';
@@ -299,6 +300,12 @@ export function makeFixtureState() {
     },
     roleInjectMax: 8000,
     dshEffort: 'max',
+    rawConfig: {
+      consolePort: 3100, consoleToken: 'demo-console-token-for-offline-preview',
+      dsh: { baseUrl: 'http://127.0.0.1:4444' },
+      allow: { groups: ['123456789'], private: ['100001'] },
+      socialV2: { enabled: true },
+    },
     whitelist: { allow: { groups: [123456789, 100003], private: [100001] }, deny: { groups: [], private: [] }, ownerQQ: '100001' },
     sessions: [
       { key: 'group:123456789', sessionId: 'demo-community-20260920', owner: false },
@@ -319,6 +326,11 @@ export function makeFixtureState() {
     },
     socialStates: { 'group:123456789': { phase: 'active' }, 'group:100003': { phase: 'idle' } },
     v2: { enabled: true, agentPreset: 'qq-chat-v2', provideRecommendations: true, tools: {} },
+    aliases: [
+      { name: '演示群友', alias: '小鲸', note: '演示备注', group: '123456789', locked: true, at: timestamp },
+    ],
+    memberGroups: {},
+    loras: [],
     // 会话初始提示词（离线示例）：整段内容都是虚构的演示文本。
     initPrompt: '离线示例：这是一个演示用的群聊环境说明，不会写进任何真实配置。',
     slangConfig: { enabled: true, extractMinMessages: 10, extractCooldownMs: 300000, inferenceThresholds: [2, 4, 8], injectMax: 8, learnerPreset: 'qq-chat', workspaceTitle: 'QQ 黑话学习', autoResearch: true },
@@ -344,6 +356,12 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
   const file = htmlPath || resolve(projectRoot, original ? 'scripts/fixtures/console.before.html' : 'public/console.html');
   await readFile(file); // Fail early rather than displaying a broken preview.
   const state = makeFixtureState();
+  // 测试可控的故障注入：failures[path] = HTTP 状态码；payloadOverrides[path] = 200 但内容异常。
+  // 都只活在这个一次性夹具进程里，不触碰任何真实服务。
+  state.failures = {};
+  state.payloadOverrides = {};
+  // 慢响应注入：delays[path] = 毫秒。用来复现「响应比轮询还慢」的真实场景。
+  state.delays = {};
   const requests = [];
   const unknownRequests = [];
   const server = http.createServer(async (req, res) => {
@@ -371,13 +389,27 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
         body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-        requests.push({ method, path, body });
-        if (logWrites) console.log(`[mock write] ${method} ${path} ${JSON.stringify(body)}`);
+        if (!(path === '/api/socialV2/alias' && body.action === 'list')) {
+          requests.push({ method, path, body });
+          if (logWrites) console.log(`[mock write] ${method} ${path} ${JSON.stringify(body)}`);
+        }
       }
+      const injectedDelay = Number(state.delays?.[path] || 0);
+      if (injectedDelay > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, injectedDelay));
+      const injectedStatus = Number(state.failures?.[path] || 0);
+      if (injectedStatus) return json({ ok: false, error: '示例故障：' + path + ' 暂不可用' }, injectedStatus);
+      if (Object.hasOwn(state.payloadOverrides || {}, path)) return json(state.payloadOverrides[path]);
       if (method === 'GET') {
         switch (path) {
           case '/api/status': return json({ ok: true, dshReady: true, mode: state.mode, role: state.role, roleMode: state.roleMode, closedAgentPreset: state.closedAgentPreset, ownerQQ: state.whitelist.ownerQQ, allowGroups: state.whitelist.allow.groups, allowPrivate: state.whitelist.allow.private, activity: '[08:30:00] 演示桥接已连接\n[08:30:12] group:123456789 · 已处理一条消息\n[08:30:20] 二代社交助手正在运行\n以上均为离线模拟数据。' });
           case '/api/presets': return json({ presets: [{ id: 'qq-chat-v2', trust: 'user' }, { id: 'qq-chat', trust: 'user' }] });
+          case '/api/loras/list': return json({ ok: true, count: state.loras.length, loras: state.loras });
+          case '/api/socialV2/group-members': {
+            const all = state.memberGroups[url.searchParams.get('key')] || [];
+            const members = url.searchParams.get('all') === '1' ? all : all.slice(0, 100);
+            return json({ ok: true, count: all.length, returned: members.length, truncated: all.length > members.length, members });
+          }
+          case '/api/avatar': { res.writeHead(200, { 'content-type': 'image/png' }); res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+k3ioAAAAASUVORK5CYII=', 'base64')); return; }
           case '/api/roles': return json({
             roles: state.roles.slice(),
             summaries: state.roles.map((name) => {
@@ -444,18 +476,60 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
             default: 'max',
             providerDefault: 'high',
             catalogSource: 'dsh',
-            globalSideEffect: true,
+            globalSideEffect: false,
           });
           case '/api/whitelist': return json(state.whitelist);
+          case '/api/config/docs': return json({ ok: true, docs: CONFIG_DOCS });
+          case '/api/config/raw': return json({ ok: true, file: 'config.json', config: state.rawConfig, needRestart: state.rawConfig.consolePort === 3100 ? [] : ['consolePort'] });
           case '/api/sessions': return json({ sessions: state.sessions });
           case '/api/pending': return json({ pending: [{ key: 'group:123456789', kind: 'approval', toolName: '演示工具', reason: '等待管理员确认（离线示例）' }] });
+          case '/api/selfcheck': return json({
+            healthy: false,
+            at: Date.parse(timestamp),
+            summary: '2/4 项不通：语音克隆端口、state 目录权限',
+            checks: [
+              { id: 'dsh', label: 'DSH 运行时', ok: true, detail: '已连接 127.0.0.1', hint: '' },
+              { id: 'voice-clone', label: '语音克隆端口', ok: false, detail: '127.0.0.1:15080 未监听', hint: '先启动 GPT-SoVITS 服务再复检' },
+              { id: 'voice-config', label: '配置项：语音克隆', ok: true, standby: true, detail: '配置未启用，本项不参与判定', hint: '' },
+              { id: 'state-acl', label: 'state 目录权限', ok: false, detail: 'ACL 未收紧', hint: '按页面提示执行权限收紧后复检' },
+            ],
+          });
+          case '/api/operations/video-deliveries': return json({
+            ok: true,
+            at: Date.parse(timestamp),
+            retentionMs: 7_200_000,
+            maxEvents: 240,
+            counts: { sent: 1, deduped: 1, fallback: 1, failed: 1, queued: 1 },
+            events: [
+              { at: Date.parse(timestamp), status: 'sent', scope: 'group:123456789', source: 'B站', note: '' },
+              { at: Date.parse(timestamp) - 1000, status: 'deduped', scope: 'private:100001', source: '本地文件', note: '重复命中（发送前占用；原状态：未确认）' },
+              { at: Date.parse(timestamp) - 2000, status: 'fallback', scope: 'group:123456789', source: 'X/Twitter', note: '已发出替代预览' },
+              { at: Date.parse(timestamp) - 3000, status: 'failed', scope: 'group:999888777', source: '网页视频', note: '视频与替代预览均未发出' },
+              { at: Date.parse(timestamp) - 4000, status: 'queued', scope: 'group:123456789', source: 'B站', note: '' },
+            ],
+          });
           case '/api/social': return json({ config: state.social, states: state.socialStates, pendingSummaries: { 'group:123456789': 2 } });
           case '/api/socialV2/config': return json({ ok: true, config: state.v2 });
           case '/api/socialV2/activity': return json({ ok: true, paused: state.paused });
           case '/api/socialV2/tool-log': return json({ ok: true, entries: state.toolLog });
+          case '/api/socialV2/moods': return json({ ok: true, enabled: true, at: Date.now(), groups: [] });
+          case '/api/socialV2/relations': return json({ ok: true, at: Date.now(), groups: [], key: null, enabled: true, dailyGainCap: 8, strongThreshold: 6, members: [] });
           case '/api/socialV2/feedback': return json({ ok: true, entries: state.feedback });
           case '/api/socialV2/memory': return json({ ok: true, raw: { activeTopics: [{ text: '周末的阅读计划', pendingQuestion: '有没有推荐的书？' }], pendingThoughts: [{ text: '分享一张风景照片', motivation: '轻松交流' }], memberImpressions: { 演示群友: { traits: ['友善', '喜欢技术'], interactionCount: 6 } } } });
           case '/api/socialV2/state': return json({ ok: true, key: url.searchParams.get('key'), wakeConfig: { mode: 'diving', infinite: false, sleepUntil: '2026-09-20T09:00:00.000Z', triggers: { atMention: true, keywords: ['小鲸鱼'] }, wakeCount: 4 }, wakeSafety: { guaranteed: true }, unreadCount: 2, lastWakeReason: 'atMention' });
+          // 群聊情绪回放在新版消息列里展示发信人（昵称 + QQ）与序号，离线示例同时覆盖入站与回复两种行。
+          case '/api/socialV2/emotion-replay': {
+            const keys = ['group:123456789'];
+            if (url.searchParams.get('eventId')) return json({ ok: false, error: '离线示例不支持试算' }, 404);
+            if (!url.searchParams.get('key')) return json({ ok: true, keys });
+            const at = Date.now();
+            return json({ ok: true, keys, entries: [
+              { kind: 'reply', id: 2, at: at - 1200, channel: 'voice', seq: 13, audience: 'owner', source: 'message', sender: { id: '10001' }, voice: { label: '平静', mode: 'calm', band: 0 } },
+              { kind: 'incoming', id: 1, at: at - 5200, seq: 12, owner: false, addressed: 'self', sender: { id: '456789123', name: '演示群友' }, replayable: true,
+                before: { label: '平静', valence: 0.2 }, after: { label: '开心', valence: 0.34 },
+                events: [{ id: 'thanks', label: '被道谢', weight: 0.72, fatigue: 1 }], affinityChange: 1, grudgeChange: 0 }
+            ] });
+          }
           case '/api/socialV2/states': return json({ ok: true, conversations: state.sessions.map(x => ({ key: x.key, phase: 'diving', unreadCount: 2 })) });
           case '/api/socialV2/initial-prompt': {
             const key = url.searchParams.get('key') || '';
@@ -505,10 +579,36 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           case '/api/tokens/series': return json(usageSeriesFixture(url.searchParams.get('hours')));
           case '/api/tokens/turns': return json(usageTurnsFixture(url.searchParams.get('key')));
           case '/api/tokens/recent': return json({ ok: true, symbol: '¥', entries: usageRecentFixture() });
+          // 安全重启的进度快照（离线固定值，不含任何真实运行状态）。
+          case '/api/services/restart-all/status': return json({
+            ok: true, running: false,
+            report: {
+              ok: true, phase: 'done', result: 'ok', trigger: 'console',
+              startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:01:12.000Z',
+              durationMs: 72_000, stopMs: 9_500, releaseMs: 6_200,
+              release: { ok: true, waitedMs: 6_200, ports: [] },
+              startScript: { ok: true, pid: 4321, script: 'scripts/start-all.mjs' },
+              forced: [], warnings: [],
+              stopped: [3100, 15080, 3000, 3001, 5099],
+              services: [
+                { key: 'snowluma', label: 'SnowLuma WebUI', port: 5099, severity: 'required', stop: 'closed', start: 'ready', readyInMs: 18_400, detail: '' },
+                { key: 'onebotHttp', label: '小肥鱼 HTTP', port: 3000, severity: 'degraded', stop: 'closed', start: 'ready', readyInMs: 31_200, detail: '' },
+                { key: 'bridge', label: '桥接 3100', port: 3100, severity: 'required', stop: 'forced', start: 'ready', readyInMs: 2_100, detail: '强杀兜底' }
+              ],
+              notManaged: [{ port: 7799, why: '控制台自己，重启期间必须保持在线' }, { port: 3010, why: '备用账号 1，按需手动启动' }]
+            }
+          });
         }
       }
       if (method === 'POST') {
         switch (path) {
+          case '/api/config/raw': {
+            const next = body.config;
+            if (!next || typeof next !== 'object' || Array.isArray(next)) return json({ ok: false, error: 'config 必须是 JSON 对象' }, 400);
+            state.rawConfig = next;
+            const needRestart = next.consolePort === 3100 ? [] : ['consolePort'];
+            return json({ ok: true, needRestart, note: needRestart.length ? '已写入。重启桥接后生效的字段：consolePort' : '已写入并同步到运行时' });
+          }
           case '/api/mode': state.mode = body.mode; state.closedAgentPreset = body.closedAgentPreset; return json({ ok: true, dshSynced: true });
           case '/api/role': state.role = body.role; return json({ ok: true });
           case '/api/roles/create': state.roles.push(body.name); state.roleContents[body.name] = body.content ?? ''; return json({ ok: true, role: body.name, warnings: [] });
@@ -547,6 +647,22 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           case '/api/social': state.social = body; return json({ ok: true });
           case '/api/social/state': state.socialStates[body.key] = { phase: body.phase }; return json({ ok: true });
           case '/api/socialV2/config': state.v2 = body; return json({ ok: true });
+          case '/api/socialV2/alias': {
+            if (body.action === 'list') return json({ ok: true, aliases: state.aliases });
+            if (body.action === 'import') {
+              for (const row of body.aliases) {
+                const i = state.aliases.findIndex((x) => x.name === row.name && (x.group || '') === (row.group || ''));
+                if (i === -1) state.aliases.push(row);
+                else state.aliases[i] = { ...state.aliases[i], ...row };
+              }
+              return json({ ok: true, imported: body.aliases.length, aliases: state.aliases });
+            }
+            if (body.action !== 'rename') return json({ ok: false, error: '演示仅支持外号改名' }, 400);
+            const old = state.aliases.find((row) => row.name === body.previousName && row.group === body.group);
+            if (!old) return json({ ok: false, error: '没有这个外号条目' }, 404);
+            Object.assign(old, { name: body.name, alias: body.alias, note: body.note });
+            return json({ ok: true, aliases: state.aliases });
+          }
           case '/api/socialV2/activity': state.paused = body.paused; return json({ ok: true });
           case '/api/socialV2/tool-log/clear': state.toolLog = []; return json({ ok: true });
           case '/api/socialV2/feedback-clear': state.feedback = []; return json({ ok: true });
@@ -577,6 +693,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
             : { ok: true, target: body.target, file: body.file, detail: '2秒 · 20.0 KB · mp3', messageId: 9001, verified: true, limits: { maxSeconds: 300, maxBytes: 20971520, maxPerMinute: 2, maxPerHour: 10 } });
           case '/api/console/notify-ai': return json({ ok: true, sessionId: 'mock-dsh-session' });
           case '/api/restart': return json({ ok: true, message: '离线预览：已模拟重启，实际服务未改变。' });
+          case '/api/services/restart-all': return json({ ok: true, message: '离线预览：已模拟安全重启全部服务（先停→等端口→按序启动→探活），实际进程未改动。' });
           case '/api/workspace/reset': state.sessions = []; return json({ ok: true, archivedCount: 3 });
           case '/api/session/reset': state.sessions = state.sessions.filter(x => x.key !== body.key); return json({ ok: true });
           case '/api/slang/extract': return json({ ok: true });

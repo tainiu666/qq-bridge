@@ -1,0 +1,10 @@
+import { readInlineJson, getDouyinStructured } from '../src/ego-structured.js';
+const D = 'https://www.douyin.com/video/7695290215321405035';
+const out = {};
+const a = await readInlineJson(D, { full: true, waitMs: 1500 });
+const s0 = (a.sources || [])[0] || {};
+out.full = { ok: a.ok, bytes: s0.bytes, parsed: s0.parsed, hasData: !!s0.data, dataType: typeof s0.data, sampleKeys: s0.data ? Object.keys(s0.data).slice(0, 6) : null };
+const b = await getDouyinStructured(D, { detailApi: false, waitMs: 1500 });
+out.noApi = { ok: b.ok, source: b.source, sourcesUsed: b.sourcesUsed, aweme_id: b.aweme_id, desc: b.desc, play_addr: (b.video && b.video.play_addr || '').slice(0, 80), digg: b.stats && b.stats.digg_count, elapsedMs: b.elapsedMs };
+console.log(JSON.stringify(out, null, 2));
+process.exitCode = out.full.ok && out.full.hasData && out.noApi.ok ? 0 : 1;

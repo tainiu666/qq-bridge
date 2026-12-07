@@ -9,13 +9,13 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NODE = process.execPath;
 
 const SERVERS = [
-  { serverName: 'snowluma', script: 'src/mcp-snowluma-safe.js' },
+  { serverName: 'snowluma', script: 'src/mcp-snowluma-safe.js', required: ['qq_get_group_members', 'qq_selfcheck'] },
   { serverName: 'snowluma-host', script: 'src/mcp-host-server.js' },
   { serverName: 'web-search-safe', script: 'src/mcp-web-search-safe.js' },
 ];
 
 let failures = 0;
-for (const { serverName, script } of SERVERS) {
+for (const { serverName, script, required = [] } of SERVERS) {
   const transport = new StdioClientTransport({
     command: NODE,
     args: [path.join(ROOT, script)],
@@ -27,6 +27,8 @@ for (const { serverName, script } of SERVERS) {
     await client.connect(transport);
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
+    const missing = required.filter((name) => !names.includes(name));
+    if (missing.length) throw new Error(`缺少工具：${missing.join(', ')}`);
     console.log(`✅ ${serverName}: ${names.length} tools`);
     console.log(`   ${names.join(', ')}`);
     // 校验 DSH 的命名契约：mcp__<serverName>__<rawName>

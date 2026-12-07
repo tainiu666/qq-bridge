@@ -9,7 +9,9 @@ const rounds = Number(process.argv[2] || 4);
 const t0 = Date.now();
 function alive() {
   try {
-    const pid = Number(fs.readFileSync(path.join(STATE, 'bridge.lock'), 'utf8').trim());
+    const raw = fs.readFileSync(path.join(STATE, 'bridge.lock'), 'utf8').trim();
+    const pid = raw.startsWith('{') ? Number(JSON.parse(raw)?.pid) : Number(raw);
+    if (!Number.isInteger(pid) || pid <= 0) return 0;
     process.kill(pid, 0);
     return pid;
   } catch { return 0; }

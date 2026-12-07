@@ -39,13 +39,16 @@ test('每代内置预设都满足自己那一代的安全不变量', () => {
 test('一代与二代的硬性不变量清单确实不同（防止又合并成一份）', () => {
   assert.notDeepEqual(presetBlockingSubstrings('v1'), presetBlockingSubstrings('v2'));
   // 二代的工具面不变量不应该出现在一代清单里
-  assert.ok(!presetBlockingSubstrings('v1').includes('你没有本地工具'));
+  assert.ok(!presetBlockingSubstrings('v1').includes('本地能力：你可以读写本机文件'));
 });
 
 test('真实预设能定位到 persona 的 prefix 块', () => {
   const loc = locatePresetPromptBlock(source);
   assert.ok(loc, '应能定位 prefix 块');
-  assert.equal(loc.lines[loc.keyLine].trim(), 'prefix: >-');
+  // 【2026-11-26】不钉死标量风格：renderPresetPromptYaml 有意统一写成字面量块（|-），
+  // 与原文的折叠标量（>-）在 strip 语义下等价；控制台保存/还原一次就会变成 |-。
+  // 原来断言写死 '>-', 等于「改过一次预设，这条测试就永久红」。
+  assert.match(loc.lines[loc.keyLine].trim(), /^prefix: [>|]-$/);
   assert.ok(loc.blockEnd > loc.keyLine + 1, 'prefix 块应包含内容行');
   assert.ok(loc.entryEnd > loc.blockEnd, 'persona 条目应在 prefix 块之后还有内容');
 });
@@ -188,6 +191,12 @@ test('只含空格/Tab 的行也能安全往返（不会被当成空行读丢）
     '\t',
     ' 带前后空格的正文 ',
     '正常一行',
+    // 【2026-11-26】样本必须越过 PRESET_MIN_BODY_CHARS(500)：原来这段只有 377 字符，
+    // 靠上面那条前置断言长期为红，才没暴露出它其实会被「正文过短」保护挡住。
+    '填充行一：这条样本需要超过正文下限，否则会被过短保护挡住，测不到空白行往返。',
+    '填充行二：空白行与只含空格的行必须逐字保留，读回时不能被当成空行吞掉。',
+    '填充行三：本行不承载语义，只为把样本长度顶过 PRESET_MIN_BODY_CHARS 门槛。',
+    '填充行四：如果后续有人删掉这些行，上面那条前置断言会先报错提示原因。',
   ].join('\n');
   const next = renderPresetPromptYaml(source, spaced);
   assert.equal(extractPresetPrefix(next), spaced, '空白行必须原样保留');
@@ -195,7 +204,7 @@ test('只含空格/Tab 的行也能安全往返（不会被当成空行读丢）
 
 test('缺少安全基线段落时给出警告（但不阻断保存）', () => {
   assert.deepEqual(presetPromptWarnings(originalPrefix), [], '内置提示词不应有警告');
-  const stripped = originalPrefix.replace(/【二代仿真模式 —— 安全规则[^\n]*\n/, '');
+  const stripped = originalPrefix.replace(/【安全规则】[^\n]*\n/, '');
   const warnings = presetPromptWarnings(stripped);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /安全规则/);

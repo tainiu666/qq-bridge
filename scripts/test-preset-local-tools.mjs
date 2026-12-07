@@ -30,7 +30,9 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const PRESETS_DIR = path.join(ROOT, 'dsh', 'agent-presets');
 
 /** 仿真模式使用的 preset（不允许有任何本地执行能力）。 */
-const SIMULATION_PRESETS = ['qq-chat', 'qq-chat-v2'];
+// 2026-12-07：一代 qq-chat 已于 2026-12-06 删除，这里只剩 v2（旧名单会让整组断言
+// 因为「preset 目录不存在」直接红，与守卫本身无关，属于测例滞后）。
+const SIMULATION_PRESETS = ['qq-chat-v2'];
 
 /** 封闭 agent 的 preset：按设计**允许**完整本地工具面。 */
 const CLOSED_AGENT_PRESETS = ['qsh-closed'];
@@ -152,9 +154,11 @@ test('模拟会话的 preset 都挂了工具守卫（否则 L7 没有任何载�
     );
     // 源文件里仍是 preset 目录内的相对名；DSH 0.1.7 下真正装进 DSH 的是 bundle patch
     // （scripts/build-agent-preset-patches.mjs 生成），那里会把它改写成从 profile 目录
-    // 可解析的 `qq-agent-presets/qq-tool-restrict.mjs`——这条断言钉的是"源里必须有守卫行"，
+    // 可解析的 `qq-agent-presets/qq-tool-restrict-lean5.mjs`——这条断言钉的是"源里必须有守卫行"，
     // 改写结果由 test-agent-preset-patches.mjs 钉住。
-    assert.match(yml, /\.\/qq-tool-restrict\.mjs/, `${id} 的守卫要指向本目录的 .mjs`);
+    //
+    // 2026-11-10：守卫实现统一到 lean5（lean/lean2/lean3/lean4/minimal 旧副本已删）。
+    assert.match(yml, /\.\/qq-tool-restrict-lean6\.mjs/, `${id} 的守卫要指向当前精干版 lean6`);
   }
 });
 
@@ -162,13 +166,32 @@ test('模拟会话的 preset 不得挂载 tool-web 的 search/fetch', () => {
   for (const id of SIMULATION_PRESETS) {
     const { yml } = readPreset(id);
     const webRow = /id:\s*tool-web[\s\S]{0,200}/.exec(yml);
-    assert.ok(webRow, `${id} 应有 tool-web 条目`);
+    // 【2026-11-26】qq-chat-v2 已整行删除 tool-web：search/fetch 全 false 时插件照样加载、
+    // 却一个工具都不注册，属于白占插件位。整行删掉比留着更彻底，同样满足「不得挂载 search/fetch」；
+    // 一代预设仍保留该行，照旧逐条校验。
+    if (!webRow) continue;
     assert.match(webRow[0], /search:\s*false/, `${id}: tool-web.search 必须为 false`);
     assert.match(webRow[0], /fetch:\s*false/, `${id}: tool-web.fetch 必须为 false`);
   }
 });
 
-test('守卫的 restrict 名单覆盖每一个已知本地执行工具', async () => {
+/**
+ * 2026-11-04 主人授权「精干版」之后，这些本机工具是**有意保留**的（群聊要能看状态、读日志、
+ * 改配置、跑命令、管进程）。它们既是 KEEP_LOCAL 的成员，也被执行期 guard 放行——
+ * 旧版测试要求「仿真会话永不含本地工具」(L7)，与这次授权直接冲突，已按当前策略重写。
+ */
+const KEPT_BY_LEAN = new Set([
+  // 2026-12-07：win_bash 跟守卫一起摘了（宿主根本没这个工具，只有 pwsh/bash）。
+  'pwsh', 'bash',
+  'read', 'read_image', 'write', 'edit', 'glob', 'grep',
+  'job_list', 'job_output', 'job_kill',
+  // 【2026-11-27 复核】守卫那边已清掉这批「白名单放了、插件却没挂」的名字（见 lean6 注释）：
+  // subagent / skill / present / goal 那 15 个名字在群聊会话里根本不存在，放行等于空转。
+  // 测试清单必须与守卫逐字一致，否则这条一致性断言会红。
+  'working_directory',
+]);
+
+test('守卫的 restrict 名单仍然覆盖每个该隐藏的危险工具', async () => {
   for (const id of SIMULATION_PRESETS) {
     const { dir } = readPreset(id);
     const guardPath = path.join(dir, 'qq-tool-restrict.mjs');
@@ -183,20 +206,29 @@ test('守卫的 restrict 名单覆盖每一个已知本地执行工具', async (
     const mod = await import(pathToFileURL(guardPath).href);
     mod.apply({ tools: fakeTools });
 
-    const violations = LOCAL_EXECUTION_TOOLS.filter((t) => !restricted.has(t));
+    // 精干版保留本机执行/文件工具，但**必须继续隐藏**的是：开发注入器、派生 agent、
+    // 插件装载、无人值守调度、终端、跨会话读取、MCP 资源直读等。
+    const mustHide = LOCAL_EXECUTION_TOOLS.filter((t) => !KEPT_BY_LEAN.has(t));
+    const violations = mustHide.filter((t) => !restricted.has(t));
     assert.deepEqual(
       violations, [],
-      `${id}: 以下本地执行工具未出现在 restrict 名单里，会留在模型的工具清单中：`
-      + `${violations.join(', ')}。注册期隐藏失败 ⇒ §5.2 的 L7 断言不成立。`,
+      `${id}: 以下危险工具未出现在 restrict 名单里，会留在模型的工具清单中：`
+      + `${violations.join(', ')}。注册期隐藏失败 ⇒ 安全边界不成立。`,
     );
 
     // 执行期白名单也必须拒绝它们（restrict 与 guard 是两道，不能只靠一道）。
     assert.equal(typeof fakeTools._guard, 'function', `${id}: 守卫注册了执行期白名单`);
-    for (const tool of LOCAL_EXECUTION_TOOLS) {
+    for (const tool of mustHide) {
       const verdict = fakeTools._guard({ name: tool });
       assert.ok(
         typeof verdict === 'string' && verdict.length > 0,
-        `${id}: 本地工具 "${tool}" 必须在执行期被拒绝，实际返回 ${JSON.stringify(verdict)}`,
+        `${id}: 危险工具 "${tool}" 必须在执行期被拒绝，实际返回 ${JSON.stringify(verdict)}`,
+      );
+    }
+    for (const tool of KEPT_BY_LEAN) {
+      assert.equal(
+        fakeTools._guard({ name: tool }), undefined,
+        `${id}: 精干版应放行本机工具 "${tool}"`,
       );
     }
   }
@@ -231,6 +263,13 @@ test('守卫名单里的每个名字都是 DSH 真实注册的工具（防拼错
   const dshNames = collectDshToolNames();
   if (dshNames === null) {
     console.log('  ⏭  跳过：未找到 DSH 工具包（设 DSH_TOOL_PACKAGES 指向 @deepseek-ai 目录即可启用）');
+    return;
+  }
+  // 2026-11-10：扫描口径可能落后于 DSH 的改名（0.2.x 用 ops_* 一族替代了部分旧名）。
+  // 一旦连「每个版本都必然存在」的样本名都扫不到，说明这是**环境/口径**问题，
+  // 不是「守卫写了假名」——继续断言只会把真名误报成假名，进而逼人删掉有效的安全条目。
+  if (!dshNames.has('read') && !dshNames.has('ops_read_files') && !dshNames.has('pwsh')) {
+    console.log('  ⏭  跳过：扫描结果与当前 DSH 工具名口径不一致（不是假名问题）');
     return;
   }
   for (const id of SIMULATION_PRESETS) {

@@ -3,10 +3,12 @@
 //   2) prompt 拒绝不外发原始错误，reserved2 不自动通知，其他模式固定提示并节流；
 //   3) 断线期间完成的回复要从重连快照补发，并且按 turn 去重（重复快照/重连不重发）；
 //   4) 已由 MCP 发送工具发出的回合、静默/空回复/中止回合不得补发；
-//   5) reserved2 不参与补发（其文本由 AI 自己用工具发送）。
+//   5) reserved2 只重放具备 QQ 来源的定向兜底回复。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { createVideoDeliveryTracker, videoSourceId } from '../src/video-delivery.js';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
 
 let failures = 0;
@@ -29,10 +31,14 @@ function attachSession(h) {
   h.state.sessions[KEY] = SID;
   h.state.sessionPolicies[KEY] = h.sessionPolicy(KEY);
   h.reverse.set(SID, KEY); // 真实 bridge 在 ensureSession 里维护；夹具直接建映射时要同步。
+  for (const turn of ['T0', 'T1', 'T2', 'T3', 'T4']) {
+    h.replyOrigins.register(`rpc-${turn}`, { sessionId: SID });
+  }
 }
 
 const entry = (type, data) => ({ type: 'event', event: { type, data } });
 const start = (turn) => entry('turn/start', { turn });
+const input = (rpcId) => entry('user/message', { source: { kind: 'user', rpcId } });
 const reply = (turn, text) => entry('assistant/message', {
   turn,
   message: { content: [{ type: 'text', text }] }
@@ -42,8 +48,9 @@ const sendToolCall = (callId) => entry('tool/call', { callId, name: 'mcp__snowlu
 const sendToolResult = (callId) => entry('tool/result', {
   message: { source: { callId }, content: [{ isError: false }] }
 });
-const turn = (id, text, { kind = 'completed', sendTool = false } = {}) => [
+const turn = (id, text, { kind = 'completed', sendTool = false, rpcId = `rpc-${id}` } = {}) => [
   start(id),
+  input(rpcId),
   ...(text ? [reply(id, text)] : []),
   ...(sendTool ? [sendToolCall(`call-${id}`), sendToolResult(`call-${id}`)] : []),
   end(id, kind)
@@ -52,9 +59,13 @@ const turn = (id, text, { kind = 'completed', sendTool = false } = {}) => [
 // 带 seq 的快照记录：真实 DSH 的 SessionEvent 自带单调 seq，补发水位优先用它。
 const turnWithSeq = (id, text, startSeq, endSeq) => [
   { type: 'event', seq: startSeq, event: { type: 'turn/start', data: { turn: id } } },
+  input(`rpc-${id}`),
   ...(text ? [{ type: 'event', seq: startSeq + 1, event: { type: 'assistant/message', data: { turn: id, message: { content: [{ type: 'text', text }] } } } }] : []),
   { type: 'event', seq: endSeq, event: { type: 'turn/end', data: { turn: id, reason: { kind: 'completed' } } } }
 ];
+
+const dispatch = (h, sessionId, records) => Promise.all(records.map(({ event, seq }) =>
+  h.dispatchDshFrame({ payload: { type: 'session/event', sessionId, event: { ...event, seq } } })));
 
 await test('图片先到、文本后到：普通聊天也必须按到达顺序提交（图片解析慢不超车）', async () => {
   const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
@@ -108,6 +119,38 @@ await test('普通聊天改走 promptQueues 后仍按原语义发送 ack', async
   } finally { await h.close(); }
 });
 
+await test('语音转写期间撤回，后续消息按序入库且撤回原文不出现', async () => {
+  const started = Promise.withResolvers();
+  const transcript = Promise.withResolvers();
+  const h = await bridgeHarness({ globals: {
+    listenRecord: async () => { started.resolve(); return transcript.promise; },
+    renderVoiceLine: ({ text }) => text,
+  } });
+  try {
+    h.setMode('reserved2');
+    h.socialV2.paused = true;
+    const inbound = { post_type: 'message', message_type: 'group', self_id: 10002, group_id: 456, user_id: 999 };
+    const voice = h.handleIncoming('group', '456', {
+      ...inbound, message_id: 8201, message: [{ type: 'record', data: { file: 'fixture.amr' } }],
+    }, h.cfg);
+    await Promise.race([started.promise, sleep(1000).then(() => { throw new Error('语音未开始转写'); })]);
+    const next = h.handleIncoming('group', '456', {
+      ...inbound, message_id: 8202, message: [{ type: 'text', data: { text: '后到的正文' } }],
+    }, h.cfg);
+    const stillPending = await Promise.race([next.then(() => false), sleep(20).then(() => true)]);
+    assert.equal(stillPending, true, '后到的文字需要等语音完成提交');
+    assert.equal(h.handleRecallNotice({ notice_type: 'group_recall', group_id: 456, message_id: 8201 }), true);
+    transcript.resolve({ ok: true, text: '已撤回的语音正文' });
+    await Promise.all([voice, next]);
+    const st = h.getSocialV2State(KEY);
+    assert.equal(st.recentMessages.map(m => String(m.messageId)).join(','), '8202');
+    assert.ok(!JSON.stringify(st.unread).includes('已撤回的语音正文'));
+  } finally {
+    transcript.resolve({ ok: false });
+    await h.close();
+  }
+});
+
 await test('#104 prompt 拒绝不外发原始错误：reserved2 保持私密，其他模式固定提示并节流', async () => {
   const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
   try {
@@ -157,6 +200,27 @@ await test('重连快照：补发断线期间完成的回复，且重复快照�
   } finally { await h.close(); }
 });
 
+await test('重连快照：同一会话交错出现桌面和 QQ 回复时只补发 QQ 正文', async () => {
+  const h = await bridgeHarness();
+  try {
+    attachSession(h);
+    await h.handleSessionSnapshot(SID, { records: turn('T1', '历史') });
+    await h.submitBridgePrompt(SID, [{ type: 'text', text: 'QQ 问题' }]);
+    const rpcId = h.calls.prompts.at(-1).requestId;
+    await h.submitBridgePrompt(SID, [{ type: 'text', text: '另一条 QQ 问题' }]);
+    const mixedRpcId = h.calls.prompts.at(-1).requestId;
+    await h.handleSessionSnapshot(SID, { records: [
+      ...turn('T1', '历史'),
+      ...turn('T2', '桌面内容', { rpcId: 'desktop-rpc' }),
+      ...turn('T3', 'QQ 回复', { rpcId }),
+      ...turn('T4', '混入了桌面输入', { rpcId: mixedRpcId }).flatMap((event) =>
+        event.event.type === 'assistant/message' ? [input('desktop-steer'), event] : [event])
+    ] });
+    assert.deepEqual(h.calls.sent.map((m) => m.text), ['QQ 回复']);
+    assert.equal(h.deliveryCursors.get(SID).deliveredTurn, 'T4');
+  } finally { await h.close(); }
+});
+
 await test('同一会话并发到达两份相同快照也只补发一次', async () => {
   const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
   try {
@@ -175,19 +239,16 @@ await test('live turn/end 已交付的回合不会在重连快照里重发（含
   const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
   try {
     attachSession(h);
-    // 模拟 live 通道完整跑完 T1（trackTurnEvent 是 pumpMux 用的同一入口）。
-    h.trackTurnEvent(SID, { type: 'turn/start', data: { turn: 'T1' } });
-    h.trackTurnEvent(SID, { type: 'assistant/message', data: { turn: 'T1', message: { content: [{ type: 'text', text: '已经发过的回复' }] } } });
-    const ended = h.trackTurnEvent(SID, { type: 'turn/end', data: { turn: 'T1', reason: { kind: 'completed' } } });
-    assert.equal(ended.ended.reason.kind, 'completed');
+    await dispatch(h, SID, turn('T1', '已经发过的回复'));
+    assert.deepEqual(h.calls.sent.map(m => m.text), ['已经发过的回复']);
     assert.equal(h.deliveryCursors.get(SID).deliveredTurn, 'T1');
 
     await h.handleSessionSnapshot(SID, { records: turn('T1', '已经发过的回复') });
-    assert.equal(h.calls.sent.length, 0, 'live 已交付的回合不得补发');
+    assert.equal(h.calls.sent.length, 1, 'live 已交付的回合不得补发');
 
     // T2 断线期间完成，但本回合已用 MCP 发送工具发出 → 只推进游标，不重复发文本。
     await h.handleSessionSnapshot(SID, { records: [...turn('T1', '已经发过的回复'), ...turn('T2', '工具已发', { sendTool: true })] });
-    assert.equal(h.calls.sent.length, 0, '工具已发送的回合不得自动补发');
+    assert.equal(h.calls.sent.length, 1, '工具已发送的回合不得自动补发');
     assert.equal(h.deliveryCursors.get(SID).deliveredTurn, 'T2');
   } finally { await h.close(); }
 });
@@ -251,22 +312,116 @@ await test('seq 水位：旧游标掉出快照窗口后，窗口内的新回合�
   try {
     attachSession(h);
     // live 跑完 T1（seq 5..10），随后断线：快照窗口已被截断，T1 不在 records 里。
-    h.trackTurnEvent(SID, { type: 'turn/start', seq: 5, data: { turn: 'T1' } });
-    h.trackTurnEvent(SID, { type: 'assistant/message', seq: 6, data: { turn: 'T1', message: { content: [{ type: 'text', text: '已经发过' }] } } });
-    h.trackTurnEvent(SID, { type: 'turn/end', seq: 10, data: { turn: 'T1', reason: { kind: 'completed' } } });
+    await dispatch(h, SID, turnWithSeq('T1', '已经发过', 5, 10));
     assert.equal(h.deliveryCursors.get(SID).deliveredSeq, 10);
 
     const window = [...turnWithSeq('T2', '断线回复一', 21, 30), ...turnWithSeq('T3', '断线回复二', 31, 40)];
     await h.handleSessionSnapshot(SID, { records: window });
-    assert.deepEqual(h.calls.sent.map((m) => m.text), ['断线回复一', '断线回复二'], '窗口内 seq > 10 的回合都应补发');
+    assert.deepEqual(h.calls.sent.map((m) => m.text), ['已经发过', '断线回复一', '断线回复二'], '窗口内 seq > 10 的回合都应补发');
     assert.equal(h.deliveryCursors.get(SID).deliveredSeq, 40);
 
     await h.handleSessionSnapshot(SID, { records: window });
-    assert.equal(h.calls.sent.length, 2, '同一窗口重放不得重复补发');
+    assert.equal(h.calls.sent.length, 3, '同一窗口重放不得重复补发');
   } finally { await h.close(); }
 });
 
-await test('reserved2 不补发（内部文本不能当普通聊天回复发出）', async () => {
+await test('新回合成功后，较早的发送失败仍可从快照补发', async () => {
+  const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
+  try {
+    attachSession(h);
+    const earlier = turnWithSeq('T1', '先失败的正文', 5, 10);
+    const later = turnWithSeq('T2', '后成功的正文', 11, 20);
+    const send = h.bot.sendGroupMessage.bind(h.bot);
+    h.bot.sendGroupMessage = async () => { throw new Error('fixture send failure'); };
+    await dispatch(h, SID, earlier);
+    h.bot.sendGroupMessage = send;
+    await dispatch(h, SID, later);
+    const cursors = JSON.parse(fs.readFileSync(path.join(h.temp, 'state', 'delivery-cursors.json'), 'utf8'));
+    assert.equal(cursors.sessions[SID].deliveredSeq, 20);
+    assert.deepEqual(cursors.sessions[SID].retryTurns, ['T1']);
+    const records = [...earlier, ...later];
+    await h.handleSessionSnapshot(SID, { records });
+    await h.handleSessionSnapshot(SID, { records });
+    assert.deepEqual(h.calls.sent.map(m => m.text), ['后成功的正文', '先失败的正文']);
+    assert.equal(h.deliveryCursors.get(SID).deliveredSeq, 20);
+    assert.equal(h.deliveryCursors.get(SID).retryTurns.size, 0);
+  } finally { await h.close(); }
+});
+
+await test('旧快照没有事件序号时，补发早先失败的回复不会回退已交付锚点', async () => {
+  const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
+  try {
+    attachSession(h);
+    const earlier = turn('T1', '先失败的正文');
+    const later = turn('T2', '后成功的正文');
+    const send = h.bot.sendGroupMessage.bind(h.bot);
+    h.bot.sendGroupMessage = async () => { throw new Error('fixture send failure'); };
+    await dispatch(h, SID, earlier);
+    h.bot.sendGroupMessage = send;
+    await dispatch(h, SID, later);
+    const records = [...earlier, ...later];
+    await h.handleSessionSnapshot(SID, { records });
+    await h.handleSessionSnapshot(SID, { records });
+    assert.deepEqual(h.calls.sent.map(m => m.text), ['后成功的正文', '先失败的正文']);
+    assert.equal(h.deliveryCursors.get(SID).deliveredTurn, 'T2');
+  } finally { await h.close(); }
+});
+
+await test('网关卡住一个群的发送时，另一个群仍能处理回合结束并发出回复', async () => {
+  const h = await bridgeHarness({ config: { sendDelayMs: 0, allow: { groups: ['456', '789'] } } });
+  const blocker = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let first;
+  try {
+    attachSession(h);
+    const otherKey = 'group:789';
+    const otherSession = 'session-fast';
+    h.state.sessions[otherKey] = otherSession;
+    h.state.sessionPolicies[otherKey] = h.sessionPolicy(otherKey);
+    h.reverse.set(otherSession, otherKey);
+    h.replyOrigins.register('rpc-fast', { sessionId: otherSession });
+    const send = h.bot.sendGroupMessage.bind(h.bot);
+    h.bot.sendGroupMessage = async (id, text) => {
+      if (id === 456) { started.resolve(); await blocker.promise; }
+      return send(id, text);
+    };
+    first = dispatch(h, SID, turn('T1', '慢群的回复'));
+    await Promise.race([started.promise, sleep(1000).then(() => { throw new Error('慢群未开始发送'); })]);
+    const second = dispatch(h, otherSession, turn('fast', '快群的回复'));
+    await Promise.race([second, sleep(1000).then(() => { throw new Error('快群仍被阻塞'); })]);
+    assert.deepEqual(h.calls.sent.map(m => m.text), ['快群的回复']);
+  } finally {
+    blocker.resolve();
+    await first;
+    await h.close();
+  }
+});
+
+await test('reserved2 定向兜底发送失败不记成已读或已发，重连确认后才记发言', async () => {
+  const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
+  try {
+    h.setMode('reserved2');
+    h.appendSocialV2Message(KEY, '测试群友', '想请你回答', '想请你回答', false, false, '8301', [], '999');
+    await h.sendWakePromptV2(KEY, 'atMention@seq1');
+    const { sessionId, requestId } = h.calls.prompts.at(-1);
+    const records = turn('T1', '收到了，马上看看', { rpcId: requestId });
+    const send = h.bot.sendGroupMessage.bind(h.bot);
+    h.bot.sendGroupMessage = async () => { throw new Error('fixture send failure'); };
+    await dispatch(h, sessionId, records);
+    const st = h.getSocialV2State(KEY);
+    assert.equal(st.lastReadThroughSeq || 0, 0);
+    assert.ok(!st.recentMessages.some(m => m.isSelf));
+    assert.equal(h.deliveryCursors.get(sessionId).deliveredTurn, '');
+    assert.ok(h.deliveryCursors.get(sessionId).retryTurns.has('T1'));
+    h.bot.sendGroupMessage = send;
+    await h.handleSessionSnapshot(sessionId, { records });
+    await h.handleSessionSnapshot(sessionId, { records });
+    assert.deepEqual(h.calls.sent.map(m => m.text), ['收到了，马上看看']);
+    assert.ok(st.recentMessages.some(m => m.isSelf && m.text === '收到了，马上看看'));
+  } finally { await h.close(); }
+});
+
+await test('reserved2 内部文本不能当普通聊天回复补发', async () => {
   const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
   try {
     attachSession(h);
@@ -293,6 +448,194 @@ await test('模式未确定时快照先暂存，refreshMode 之后再决定（�
     assert.equal(h.calls.sent.length, 0, '暂存快照只用于建立游标，不得补发历史');
     assert.equal(h.deliveryCursors.get(SID).deliveredTurn, 'T1');
   } finally { await h.close(); }
+});
+
+await test('截断快照恢复当前 QQ 回合，数字和字符串轮号可混用', async () => {
+  const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
+  try {
+    attachSession(h);
+    h.replyOrigins.hydrate({ open: { [SID]: { turn: '12', origin: { sessionId: SID, at: Date.now() } } } });
+    await h.handleSessionSnapshot(SID, { hasMore: true, records: [reply(12, '上半句')] });
+    await dispatch(h, SID, [reply('12', '下半句'), end(12)]);
+    assert.deepEqual(h.calls.sent.map(m => m.text), ['上半句下半句']);
+    assert.equal(h.deliveryCursors.get(SID).deliveredTurn, '12');
+  } finally { await h.close(); }
+});
+
+for (const resultInSnapshot of [true, false]) {
+  await test('重连保留当前回合的发送调用，结果在' + (resultInSnapshot ? '快照' : '实时帧'), async () => {
+    const h = await bridgeHarness();
+    try {
+      attachSession(h);
+      const records = [start('T1'), input('rpc-T1'), sendToolCall('call')];
+      if (resultInSnapshot) records.push(sendToolResult('call'));
+      await h.handleSessionSnapshot(SID, { records });
+      if (!resultInSnapshot) await dispatch(h, SID, [sendToolResult('call')]);
+      await dispatch(h, SID, [reply('T1', '工具已发'), end('T1')]);
+      assert.deepEqual(h.calls.sent, []);
+      assert.equal(h.deliveryCursors.get(SID).deliveredTurn, 'T1');
+    } finally { await h.close(); }
+  });
+}
+
+await test('重启后快照缺少发送调用，仍按落盘的调用结果去重', async () => {
+  const before = await bridgeHarness();
+  let files;
+  try {
+    attachSession(before);
+    await dispatch(before, SID, [start('T1'), input('rpc-T1'), sendToolCall('C')]);
+    files = {
+      'state/delivery-cursors.json': fs.readFileSync(path.join(before.temp, 'state/delivery-cursors.json'), 'utf8'),
+      'state/reply-origins.json': before.replyOrigins.exportState()
+    };
+    files['state/reply-origins.json'].open[SID].origin.at = Date.now();
+  } finally { await before.close(); }
+
+  for (const finishInSnapshot of [false, true]) {
+    const h = await bridgeHarness({ files });
+    try {
+      attachSession(h);
+      const records = [sendToolResult('C'), reply('T1', '已由工具交付')];
+      if (finishInSnapshot) records.push(end('T1'));
+      await h.handleSessionSnapshot(SID, { hasMore: true, records });
+      if (!finishInSnapshot) await dispatch(h, SID, [end('T1')]);
+      assert.equal(h.deliveryCursors.get(SID).deliveredTurn, 'T1');
+      await dispatch(h, SID, turn('T2', '下一轮'));
+      assert.deepEqual(h.calls.sent.map(m => m.text), ['下一轮']);
+    } finally { await h.close(); }
+  }
+});
+
+// ── 2026-12-06：投递事件账本 ────────────────────────────────────────────────
+// 去重成败/期限/队列/回执语义都不变，只把「最近发生了什么」变成有界、脱敏的账本。
+await test('投递账本：真去重才记账，被动 lookup 与同一记录重领都不算去重', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-ledger-'));
+  const file = path.join(dir, 'video-delivery.json');
+  let clock = 5_000_000;
+  try {
+    const tracker = createVideoDeliveryTracker({ file, now: () => clock, write: (target, data) => fs.writeFileSync(target, JSON.stringify(data)) });
+    const scope = 'group:456';
+    const source = videoSourceId('https://www.bilibili.com/video/BV1xx411c7mD?p=1');
+    assert.ok(source.startsWith('bili:'));
+    const { record } = tracker.claim(scope, [source], 'queued');
+    assert.ok(record, '首次 claim 应建记录');
+    const beforeLookup = tracker.snapshot().events.length;
+    tracker.lookup(scope, [source]);
+    assert.equal(tracker.snapshot().events.length, beforeLookup, '被动 lookup 不得记账');
+    clock += 5;
+    assert.equal(tracker.claim(scope, [source], 'processing', record).existing, undefined, '同一记录重领不是去重');
+    const duplicate = tracker.claim(scope, [source], 'processing');
+    assert.ok(duplicate.existing, '第二条 claim 应命中既有记录');
+    const deduped = tracker.snapshot().events.filter((event) => event.status === 'deduped');
+    assert.equal(deduped.length, 1, '一次真去重只记一条事件');
+    assert.match(deduped[0].note, /原状态：处理中/, '去重事件要写清命中时的原状态');
+    assert.match(deduped[0].note, /发送前占用/, 'claim 冲突要标明来自哪个环节');
+    tracker.finish(record, { status: 'sent', format: 'mp4', messageId: 'm-1' });
+    assert.equal(tracker.lookup(scope, [source]).status, 'sent', '已完成记录在窗口内仍能命中去重');
+    const sentEvent = tracker.snapshot().events.find((event) => event.status === 'sent');
+    assert.ok(sentEvent);
+    assert.equal(JSON.stringify(sentEvent).includes('m-1'), false, '回执 messageId 不得进入运维视图');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test('投递账本：失败/去重事件跨去重窗口保留，快照脱敏且可持久化往返', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-ledger-'));
+  const file = path.join(dir, 'video-delivery.json');
+  let clock = 9_000_000;
+  const write = (target, data) => fs.writeFileSync(target, JSON.stringify(data));
+  try {
+    const tracker = createVideoDeliveryTracker({ file, now: () => clock, write });
+    const scope = 'private:100001';
+    const source = videoSourceId('https://x.com/someone/status/1234567890123456789/video/1');
+    const { record } = tracker.claim(scope, [source], 'processing');
+    assert.ok(tracker.claim(scope, [source], 'processing').existing, '处理中的记录参与去重');
+    tracker.finish(record, { status: 'failed' });
+    clock += 11 * 60 * 1000;
+    assert.equal(tracker.lookup(scope, [source]), undefined, '10 分钟去重窗口过后不再命中');
+    const snapshot = tracker.snapshot();
+    assert.ok(snapshot.events.some((event) => event.status === 'failed'), '失败事件跨去重窗口保留');
+    assert.ok(snapshot.events.some((event) => event.status === 'deduped'), '去重事件跨去重窗口保留');
+    const serialized = JSON.stringify(snapshot);
+    for (const leak of ['x.com', 'file:', 'url:', 'digest']) assert.equal(serialized.includes(leak), false, '快照不得包含 ' + leak);
+    assert.equal(serialized.includes(source), false, '指纹不得出现在快照里');
+    assert.equal(serialized.includes('1234567890123456789'), false, '原始帖子 ID 也不该外泄');
+    const reloaded = createVideoDeliveryTracker({ file, now: () => clock, write });
+    const persisted = reloaded.snapshot();
+    assert.ok(persisted.events.length > 0, '事件应随文件持久化');
+    for (const event of persisted.events) {
+      assert.deepEqual(Object.keys(event).sort(), ['at', 'note', 'scope', 'source', 'status'], '事件字段必须收敛在白名单内');
+    }
+    assert.equal(JSON.stringify(persisted).includes(source), false, '重载后仍不得出现指纹');
+    clock += 3 * 60 * 60 * 1000;
+    assert.equal(tracker.snapshot().events.length, 0, '事件超过保留周期后清空');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test('投递账本：显式提前退出记去重、仅查询无副作用、源类型优先平台', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-ledger-'));
+  const file = path.join(dir, 'video-delivery.json');
+  const clock = 12_000_000;
+  const write = (target, data) => fs.writeFileSync(target, JSON.stringify(data));
+  try {
+    const tracker = createVideoDeliveryTracker({ file, now: () => clock, write });
+    const scope = 'group:456';
+    const bili = videoSourceId('https://www.bilibili.com/video/BV1xx411c7mD');
+    const fileId = 'file:' + 'b'.repeat(64);
+    // 文件哈希排在平台指纹前面时，源类型仍必须判成 B站
+    const { record } = tracker.claim(scope, [fileId, bili], 'queued');
+    const queued = tracker.snapshot().events.find((event) => event.status === 'queued');
+    assert.equal(queued.source, 'B站', '平台 ID 必须优先于文件哈希');
+    // 攒视频这类纯查询不得记账
+    const beforeQuery = tracker.snapshot().events.length;
+    tracker.lookup(scope, [bili]);
+    tracker.sourceIds(scope, 'no-such-hash');
+    assert.equal(tracker.snapshot().events.length, beforeQuery, '纯查询必须零副作用');
+    // 显式提前退出用 recordDedupe 补记
+    assert.equal(tracker.recordDedupe(record, [bili], 'bili-job'), true);
+    assert.equal(tracker.recordDedupe(null, [bili], 'bili-job'), false, '没有命中记录时不得空记');
+    const deduped = tracker.snapshot().events.filter((event) => event.status === 'deduped');
+    assert.equal(deduped.length, 1);
+    assert.match(deduped[0].note, /B站投稿任务/);
+    assert.match(deduped[0].note, /原状态：已排队/);
+    // 未知原因也必须收敛成白名单文案，不能把传入的自由文本带进 note
+    tracker.recordDedupe(record, [bili], 'evil https://leak.example/?t=1');
+    const lastNote = tracker.snapshot().events.filter((event) => event.status === 'deduped')[0].note;
+    assert.equal(lastNote.includes('leak.example'), false, '原因参数不能把 URL 带进 note');
+    assert.match(lastNote, /发送前占用/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test('投递账本：历史落盘的异常 note 收敛成固定文案，不带出 URL', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-ledger-'));
+  const file = path.join(dir, 'video-delivery.json');
+  const clock = 15_000_000;
+  const write = (target, data) => fs.writeFileSync(target, JSON.stringify(data));
+  try {
+    fs.writeFileSync(file, JSON.stringify({
+      records: [],
+      sources: [],
+      events: [
+        { at: clock, status: 'failed', scope: 'group:456', source: 'B站', note: '拉取失败：https://www.bilibili.com/video/BV1secret?p=2' },
+        { at: clock, status: 'deduped', scope: 'group:456', source: 'B站', note: '命中已有记录（原状态：sending）' },
+        { at: clock, status: 'sent', scope: 'group:456', source: 'B站', note: '' },
+      ],
+    }));
+    const tracker = createVideoDeliveryTracker({ file, now: () => clock, write });
+    const events = tracker.snapshot().events;
+    const serialized = JSON.stringify(events);
+    assert.equal(serialized.includes('bilibili.com'), false, '历史异常内容不得带出原始 URL');
+    assert.equal(serialized.includes('BV1secret'), false);
+    assert.ok(events.some((event) => event.note === '历史记录'), '异常 note 收敛为历史记录');
+    assert.ok(events.some((event) => event.note === ''), '空 note 保持空');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 console.log(failures === 0 ? '\n✅ 交付链路回归通过' : `\n❌ ${failures} 项失败`);

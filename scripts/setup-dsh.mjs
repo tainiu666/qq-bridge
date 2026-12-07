@@ -123,7 +123,10 @@ function yamlSingleQuote(s) {
 }
 
 // 由桥接托管的 MCP 条目 id：脚本对这三个 id 拥有所有权，可安全地按 id 增删。
-const MANAGED_MCP_IDS = ['mcp-snowluma', 'mcp-snowluma-host', 'mcp-web-search-safe', 'mcp-refs'];
+const MANAGED_MCP_IDS = ['mcp-snowluma', 'mcp-snowluma-host', 'mcp-web-search-safe', 'mcp-refs', 'mcp-comfy'];
+
+/** 全局层是否还挂这 4 个 MCP。默认否 —— 它们已经搬进 QQ agent preset。 */
+const MCP_GLOBAL_ENABLED = String(process.env.QQB_MCP_GLOBAL ?? '0') === '1';
 
 function mcpEntries() {
   const node = process.execPath;
@@ -132,6 +135,9 @@ function mcpEntries() {
     'mcp-snowluma-host': { serverName: 'snowluma-host', script: path.join(REPO_ROOT, 'src', 'mcp-host-server.js') },
     'mcp-web-search-safe': { serverName: 'web-search-safe', script: path.join(REPO_ROOT, 'src', 'mcp-web-search-safe.js') },
     'mcp-refs': { serverName: 'refs', script: path.join(REPO_ROOT, 'src', 'mcp-refs.js') },
+    // 2026-11-15：画图不再挑预设 workflow，改成她自己拼节点图打本地 ComfyUI。
+    // H3 waits up to 1450s and its subprocess up to 1500s.
+    'mcp-comfy': { serverName: 'comfy', script: path.join(REPO_ROOT, 'src', 'mcp-comfy.js'), toolCallTimeoutMs: 1560000 },
   };
   let out = '# === qq-bridge MCP BEGIN ===\n';
   out += '# 由 scripts/setup-dsh.mjs 维护；这段区块会被整体替换，请勿手工编辑内部条目。\n';
@@ -139,6 +145,10 @@ function mcpEntries() {
     out += `- insert:\n`;
     out += `    - id: ${id}\n`;
     out += `      name: '@deepseek-ai/dsh-mcp-client'\n`;
+    // 全局层默认关闭：这四个 MCP 已搬进 QQ agent preset（qq-chat / qq-chat-v2），
+    // 只有 QQ 会话需要 34K token 的 schema；桌面会话不再为它们付费。
+    // 想让桌面也拿到，跑 setup 时带 QQB_MCP_GLOBAL=1。
+    if (!MCP_GLOBAL_ENABLED) out += `      disabled: true\n`;
     out += `      config:\n`;
     out += `        serverName: ${s.serverName}\n`;
     out += `        transport: stdio\n`;
@@ -147,6 +157,16 @@ function mcpEntries() {
     out += `          - ${yamlSingleQuote(s.script)}\n`;
     // qq_wait_for_messages 最长可等 10 分钟；DSH 默认 60s 会提前掐断工具调用。
     if (s.toolCallTimeoutMs) out += `        toolCallTimeoutMs: ${s.toolCallTimeoutMs}\n`;
+    // 【2026-11-14】预留可选 env：cordis 只在 env 变化时重拉 MCP 子进程，
+    // 想强制重载 mcp-*.js 就临时给某个 server 加一项 QQB_RELOAD_STAMP，跑完本脚本再删掉。
+    // 默认不输出任何 env，保持生成结果与历史一致。
+    if (s.env && typeof s.env === 'object') {
+      const envKeys = Object.keys(s.env).filter((k) => s.env[k] !== undefined && s.env[k] !== null);
+      if (envKeys.length) {
+        out += `        env:\n`;
+        for (const k of envKeys) out += `          ${k}: ${yamlSingleQuote(String(s.env[k]))}\n`;
+      }
+    }
   }
   out += '# === qq-bridge MCP END ===\n';
   return out;

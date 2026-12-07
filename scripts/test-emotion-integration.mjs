@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
-import { normalizeEmotionConfig, snapshotOf } from '../src/emotion.js';
+import { getRelation, normalizeEmotionConfig, snapshotOf } from '../src/emotion.js';
 
 let failures = 0;
 async function test(name, run) {
@@ -35,6 +35,32 @@ function say(h, userId, text, messageId, name) {
   return h.handleIncoming('group', '456', groupEvent({ userId, text, messageId, name }), h.cfg);
 }
 
+function groupEventSegments({ userId, segments, messageId, name = '测试群友' }) {
+  return {
+    self_id: 3333333333,
+    user_id: userId,
+    message_id: messageId,
+    message: segments,
+    raw_message: '',
+    sender: { nickname: name, card: name }
+  };
+}
+
+function saySegments(h, userId, segments, messageId, name) {
+  return h.handleIncoming('group', '456', groupEventSegments({ userId, segments, messageId, name }), h.cfg);
+}
+
+function privateEvent({ userId, text, messageId, name = '私聊对象' }) {
+  return {
+    self_id: 3333333333,
+    user_id: userId,
+    message_id: messageId,
+    message: [{ type: 'text', data: { text } }],
+    raw_message: text,
+    sender: { nickname: name, card: name }
+  };
+}
+
 function moodOf(h, key) {
   return snapshotOf(h.emotionStore, key, CFG, Date.now());
 }
@@ -47,8 +73,45 @@ await test('唤醒提示词带上「此刻的心情」，没被惹的时候不�
     const prompt = h.buildWakePromptV2('group:456', 'message');
     assert.ok(prompt.includes('【此刻的心情】'), '提示词必须带心情段，实际：' + prompt.slice(0, 300));
     assert.ok(prompt.includes('自己的读数'), '读数段要在');
-    assert.ok(prompt.includes('这一阵只能这么说话'), '说话方式段要在');
+    assert.match(prompt, /下面是对群友的语气参考/);
     assert.ok(!prompt.includes('脾气·记仇名单'), '没被骂就不该有名单');
+  } finally { await h.close(); }
+});
+
+await test('一批群聊混有主人和群友：按触发原话切换语气，群里仍用公开角色卡', async () => {
+  const key = 'group:456';
+  const h = await bridgeHarness({
+    config: { ownerQQ: OWNER, socialV2: { role: { scopeInGroup: false } } },
+    files: {
+      'roles/小鲸鱼.md': '公开角色内容',
+      'roles/私聊测试卡.md': '私聊角色内容',
+      'state/current-role.json': JSON.stringify({ role: '私聊测试卡' })
+    }
+  });
+  try {
+    h.setMode('reserved2');
+    await say(h, 7002, '你这傻逼闭嘴', 101, '李四');
+    await say(h, 7002, '你这废物', 102, '李四');
+    await say(h, OWNER, '这么得意呀？', 103, '爸爸');
+    await say(h, 7002, '我也来接一句', 104, '李四');
+    const recent = h.getSocialV2State(key).recentMessages;
+    const owner = recent.find(m => m.messageId === '103');
+    const guest = recent.find(m => m.messageId === '104');
+    assert.equal(owner?.isOwner, true);
+    assert.equal(guest?.isOwner, false);
+    const ownerPrompt = h.buildWakePromptV2(key, `atMention@seq${owner.seq}`);
+    const guestPrompt = h.buildWakePromptV2(key, `atMention@seq${guest.seq}`);
+
+    assert.match(ownerPrompt, /【当前角色】小鲸鱼/);
+    assert.doesNotMatch(ownerPrompt, /私聊角色内容|脾气·记仇名单|对群友的语气参考/);
+    assert.match(ownerPrompt, /这份心情只供你感知自己/);
+    assert.match(ownerPrompt, new RegExp(`seq=${owner.seq} 这条消息[^。]*主人`));
+    assert.match(guestPrompt, /对群友的语气参考[\s\S]*脾气·记仇名单/);
+    assert.match(guestPrompt, new RegExp(`seq=${guest.seq} 这条消息[^。]*群友`));
+    for (const prompt of [ownerPrompt, guestPrompt]) {
+      assert.match(prompt, /逐条看你要回的那条消息的 isOwner/);
+      assert.match(prompt, /别连着反驳、反问顶回去/);
+    }
   } finally { await h.close(); }
 });
 
@@ -126,7 +189,7 @@ await test('语音的情绪偏置：生气时走冷的那档，参数是数字',
     h.setMode('reserved2');
     await say(h, 7005, '你这傻逼闭嘴', 51, '周八');
     await say(h, 7005, '你这废物', 52, '周八');
-    const bias = h.emotionVoiceBiasV2('group:456');
+    const bias = h.emotionVoiceBiasV2('group:456', { targetUserId: '7005' });
     assert.ok(bias, '要有情绪偏置');
     assert.equal(typeof bias.speed, 'number', 'speed 要是数字');
     assert.equal(typeof bias.temperature, 'number', 'temperature 要是数字');
@@ -198,7 +261,7 @@ await test('记仇记账会一路传到嗓子：名单里有人欠着，语音�
   const h = await bridgeHarness({ config: { ownerQQ: OWNER }, files: { 'state/emotion.json': JSON.stringify(seeded) } });
   try {
     h.setMode('reserved2');
-    const bias = h.emotionVoiceBiasV2('group:456');
+    const bias = h.emotionVoiceBiasV2('group:456', { targetUserId: '7006' });
     assert.ok(bias, '要有偏置');
     assert.equal(bias.grudgeHeat, 1, '6 分记仇该是满格热度，实际：' + bias.grudgeHeat);
     assert.equal(bias.mode, 'cold', '满格记仇不许走甜档，实际：' + bias.mode);
@@ -208,7 +271,7 @@ await test('记仇记账会一路传到嗓子：名单里有人欠着，语音�
     assert.ok(!other || other.grudgeHeat === 0, '别人家的仇不能算到她头上：' + JSON.stringify(other));
     // 管理员原谅之后热度要掉下来
     await say(h, OWNER, '/原谅', 61, '爸爸');
-    const after = h.emotionVoiceBiasV2('group:456');
+    const after = h.emotionVoiceBiasV2('group:456', { targetUserId: '7006' });
     assert.ok(!after || after.grudgeHeat === 0, '原谅完不该还冷着：' + JSON.stringify(after));
   } finally { await h.close(); }
 });
@@ -234,16 +297,20 @@ await test('按人偏置：对着仇人冷、对着心尖上的人软，同一�
     assert.equal(darling.grudgeHeat, 0, '心尖上的人不该背别人的仇：' + JSON.stringify(darling));
     assert.ok(darling.warmth > 0.8, '该是热的：' + darling.warmth);
     assert.ok(darling.temperature > enemy.temperature, '对喜欢的人声音要更软：' + enemy.temperature + ' vs ' + darling.temperature);
-    // 不知道念给谁听：退回整场空气（这屋里有人欠她 6 分 → 满格）
+    // 给全群说或对象不明时用自然语气。
     const fallback = h.emotionVoiceBiasV2('group:456');
-    assert.equal(fallback.grudgeHeat, 1, '没有听者就该按整场空气算：' + JSON.stringify(fallback));
-    // 路由：@ 的人优先，其次引用那条的发言人，最后退回刚说话的人
+    assert.equal(fallback.grudgeHeat, 0);
+    assert.equal(fallback.mode, 'calm');
     await say(h, 7007, '欧鲸鲸晚上好呀', 71, '温暖的人');
-    assert.equal(h.resolveVoiceTargetV2('group:456', {}), '7007', '没给线索就该按刚说话的人');
-    assert.equal(h.resolveVoiceTargetV2('group:456', { atUserId: '7006' }), '7006', '@ 的人优先');
+    const st = h.getSocialV2State('group:456');
+    const seq = st.lastUnreadSeq;
+    await say(h, 7006, '另一条新消息', 72, '另一位');
+    assert.equal(h.resolveReplyAudienceV2('group:456', {}).userId, '');
+    assert.equal(h.resolveReplyAudienceV2('group:456', { targetSeq: seq }).userId, '7007');
+    assert.equal(h.resolveReplyAudienceV2('group:456', { atUserId: '7006', targetSeq: seq }).userId, '7006');
     h.noteInboundSenderV2('group:456', 999, 7006);
-    assert.equal(h.resolveVoiceTargetV2('group:456', { replyToMessageId: 999 }), '7006', '引用那条的发言人');
-    assert.equal(h.resolveVoiceTargetV2('group:456', { atUserId: '7006', replyToMessageId: 999 }), '7006', '@ 和引用同一个人');
+    assert.equal(h.resolveReplyAudienceV2('group:456', { replyToMessageId: 999 }).userId, '7006');
+    assert.equal(h.resolveReplyAudienceV2('group:456', { replyToMessageId: 71, targetSeq: st.lastUnreadSeq }).userId, '7007');
   } finally { await h.close(); }
 });
 
@@ -266,6 +333,262 @@ await test('按人偏置：膈应的人（没记仇）声音也凉一档，陌�
     assert.equal(stranger.chill, 0, '陌生人没有膈应');
     assert.ok(annoying.temperature < stranger.temperature, '膈应的人声音该比陌生人更凉：' + annoying.temperature + ' vs ' + stranger.temperature);
     assert.ok(annoying.speed > stranger.speed, '膈应的人该念得更快：' + annoying.speed + ' vs ' + stranger.speed);
+  } finally { await h.close(); }
+});
+
+await test('私聊的固定心情不受来信改变，也不新增记仇', async () => {
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER, allow: { private: ['7001'], groups: ['456'] } } });
+  try {
+    h.setMode('reserved2');
+    const before = moodOf(h, 'private:7001');
+    await h.handleIncoming('private', '7001', privateEvent({ userId: 7001, text: '真是个废物', messageId: 101, name: '私聊人' }), h.cfg);
+    const after = moodOf(h, 'private:7001');
+    assert.deepEqual(after.mood, before.mood);
+    assert.equal(after.events, before.events);
+    assert.equal(h.emotionStore.users['private:7001::7001'], undefined);
+    const prompt = h.buildWakePromptV2('private:7001', 'message');
+    assert.doesNotMatch(prompt, /脾气·记仇名单/);
+  } finally { await h.close(); }
+});
+
+await test('群里的正常委托和作品反馈不会让大肥鱼记账', async () => {
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER } });
+  try {
+    h.setMode('reserved2');
+    const key = 'group:456';
+    const sender = 7001;
+    const address = { type: 'at', data: { qq: 3333333333 } };
+    for (const [messageId, text] of [
+      [151, '麻烦帮我画一张'],
+      [152, '这张图有点糊，帮我改一下'],
+      [153, '这张图腿画歪了，帮我改一下']
+    ]) {
+      await saySegments(h, sender, [address, { type: 'text', data: { text } }], messageId);
+      const relation = getRelation(h.emotionStore, key, String(sender), CFG, Date.now());
+      assert.equal(relation.affinity, 0, text);
+      assert.equal(relation.grudge, 0, text);
+    }
+    const moodEvents = h.emotionStore.convs[key].lastEvents.map(event => event.id);
+    assert.ok(moodEvents.includes('feedback'));
+    assert.doesNotMatch(moodEvents.join(' '), /apology|insult|dirty_talk|rough_flirt|order/);
+  } finally { await h.close(); }
+});
+
+await test('群聊 @ 机器人才算直接收件人：纯 “真是个废物” 从 @ 她变成被骂', async () => {
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER } });
+  try {
+    h.setMode('reserved2');
+    const before = moodOf(h, 'group:456');
+    await say(h, 7002, '真是个废物', 102, '路人甲');
+    const withoutAt = moodOf(h, 'group:456');
+    assert.ok(withoutAt.mood.anger <= before.mood.anger + 0.02, '没有 @ 她时只是吃瓜，不该生气：' + before.mood.anger + ' → ' + withoutAt.mood.anger);
+    await saySegments(h, 7003, [
+      { type: 'at', data: { qq: 3333333333 } },
+      { type: 'text', data: { text: '真是个废物' } }
+    ], 103, '李四');
+    const after = moodOf(h, 'group:456');
+    assert.ok(after.mood.anger > withoutAt.mood.anger + 0.1, '@ 她之后同样的话就该记成被骂：' + withoutAt.mood.anger + ' → ' + after.mood.anger);
+    const prompt = h.buildWakePromptV2('group:456', 'message');
+    assert.ok(prompt.includes('李四'), '@ 她的人要进记仇段');
+  } finally { await h.close(); }
+});
+
+await test('群聊 @ 别人时名字/第二人称兜底闭嘴；没有结构化收件人时兜底照旧', async () => {
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER } });
+  try {
+    h.setMode('reserved2');
+    const before = moodOf(h, 'group:456');
+    await saySegments(h, 7004, [
+      { type: 'at', data: { qq: 7009 } },
+      { type: 'text', data: { text: '欧鲸鲸你这傻逼' } }
+    ], 111, '王五');
+    const blocked = h.emotionStore.users['group:456::7004'];
+    assert.ok(!blocked || !blocked.score, '@ 别人时不许把这句话记到王五头上：' + JSON.stringify(blocked));
+    const prompt = h.buildWakePromptV2('group:456', 'message');
+    assert.ok(!prompt.includes('脾气·记仇名单'), '@ 别人时这句不该产生记仇段');
+    const afterAtOther = moodOf(h, 'group:456');
+    assert.ok(afterAtOther.mood.anger <= before.mood.anger + 0.02, '@ 别人的脏话只能吃瓜，不该真生气');
+
+    // 没有 @ 任何人时，第二人称 + 脏话的原有兜底不能被误伤。
+    await say(h, 7005, '你这傻逼', 112, '赵六');
+    assert.ok(Number(h.emotionStore.users['group:456::7005']?.score || 0) > 0, '无结构化收件人时第二人称兜底仍要记账');
+    assert.ok(h.emotionStore.users['group:456::7005']?.affinity < 0);
+  } finally { await h.close(); }
+});
+
+function pardonSeed(now) {
+  return {
+    version: 2,
+    convs: {
+      'group:456': {
+        mood: { joy: 0.24, anger: 0.7, hurt: 0.5, shy: 0.12, lust: 0.08, tired: 0.06, bored: 0.06, smug: 0.06 },
+        moodAt: now, lastMessageAt: now, lastIncomingAt: now,
+        lastSelfAt: 0, ignoredCountedAt: 0, lastIgnoredAt: 0, events: 1, lastEvents: []
+      }
+    },
+    users: {
+      'group:456::7001': {
+        convKey: 'group:456', userId: '7001', name: '张三', score: 4, affinity: -20,
+        firstAt: now, lastAt: now, strikes: []
+      },
+      'group:456::7002': {
+        convKey: 'group:456', userId: '7002', name: '李四', score: 4, affinity: -20,
+        firstAt: now, lastAt: now, strikes: []
+      }
+    }
+  };
+}
+
+await test('自然语言点名原谅：只清点名的那个人，别人的记仇和好感不许被顺手改', async () => {
+  const now = Date.now();
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER }, files: { 'state/emotion.json': JSON.stringify(pardonSeed(now)) } });
+  try {
+    h.setMode('reserved2');
+    const before = moodOf(h, 'group:456');
+    await say(h, OWNER, '原谅张三吧', 121, '爸爸');
+    assert.equal(h.emotionStore.users['group:456::7001'].score, 0, '张三该被真正赦免');
+    assert.equal(h.emotionStore.users['group:456::7002'].score, 4, '李四的记仇不能被全局哄人顺手冲掉');
+    assert.equal(h.emotionStore.users['group:456::7002'].affinity, -20, '李四的好感也不许被改');
+    const afterNamed = moodOf(h, 'group:456');
+    assert.ok(afterNamed.mood.anger < before.mood.anger, '真的赦免了人，共享心情可以缓一点');
+    const otherAfterNamed = JSON.stringify(h.emotionStore.users['group:456::7002']);
+
+    // 点了一个查无此人的名字：不许偷偷走全局安抚，别人的账原样不动。
+    await say(h, OWNER, '原谅不存在的人', 122, '爸爸');
+    assert.equal(JSON.stringify(h.emotionStore.users['group:456::7002']), otherAfterNamed, '未知名字不许动李四的账');
+    assert.equal(h.emotionStore.users['group:456::7001'].score, 0);
+  } finally { await h.close(); }
+});
+
+await test('/原谅 整会话：只清真实欠账，无债的人不会因为再喊一次就涨好感', async () => {
+  const now = Date.now();
+  const seed = {
+    version: 2,
+    convs: { 'group:456': { moodAt: now, lastMessageAt: now, lastIncomingAt: now } },
+    users: {
+      'group:456::7101': {
+        convKey: 'group:456', userId: '7101', name: '欠账的', score: 4, affinity: -20,
+        firstAt: now, lastAt: now, strikes: []
+      },
+      'group:456::7102': {
+        convKey: 'group:456', userId: '7102', name: '没欠账的', score: 0, affinity: 30,
+        firstAt: now, lastAt: now, strikes: []
+      }
+    }
+  };
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER }, files: { 'state/emotion.json': JSON.stringify(seed) } });
+  try {
+    h.setMode('reserved2');
+    await say(h, OWNER, '/原谅', 131, '爸爸');
+    assert.equal(h.emotionStore.users['group:456::7101'].score, 0, '欠账的要清掉');
+    const debtAffinity = h.emotionStore.users['group:456::7101'].affinity;
+    assert.ok(debtAffinity > -20, '真的赦免后好感回一点');
+    assert.equal(h.emotionStore.users['group:456::7102'].affinity, 30, '本来没债的人好感不许涨');
+
+    await say(h, OWNER, '/原谅', 132, '爸爸');
+    assert.equal(h.emotionStore.users['group:456::7101'].affinity, debtAffinity, '再喊一次不能重复涨好感');
+    assert.equal(h.emotionStore.users['group:456::7102'].affinity, 30);
+  } finally { await h.close(); }
+});
+
+await test('主人无事件消息也落盘：平静搭话会更新 lastIncomingAt / mood', async () => {
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER } });
+  try {
+    h.setMode('reserved2');
+    const before = moodOf(h, 'group:456');
+    await say(h, OWNER, '在吗', 141, '爸爸');
+    const conv = h.emotionStore.convs['group:456'];
+    assert.ok(conv, '会话必须存在');
+    assert.ok(Number(conv.lastIncomingAt) > 0, '最后来消息时间要记');
+    assert.ok(conv.mood.hurt <= before.mood.hurt + 0.001, '主人平静搭话不该更委屈');
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    const saved = JSON.parse(fs.readFileSync(path.join(h.temp, 'state', 'emotion.json'), 'utf8'));
+    assert.ok(Number(saved.convs['group:456']?.lastIncomingAt) > 0, '没有事件的消息也要落盘最后来消息时间');
+  } finally { await h.close(); }
+});
+
+await test('真正拍在机器人身上的 OneBot poke 会进情绪，拍别人不会', async () => {
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER } });
+  try {
+    h.setMode('reserved2');
+    const before = moodOf(h, 'group:456');
+    await h.handlePokeNotice({
+      sub_type: 'poke', self_id: 3333333333, group_id: 456,
+      user_id: 7002, sender_id: 7002, target_id: 3333333333, action: '拍了拍', suffix: ''
+    });
+    const after = moodOf(h, 'group:456');
+    assert.ok(after.mood.joy > before.mood.joy, '被拍该有一点开心：' + before.mood.joy + ' → ' + after.mood.joy);
+    assert.ok((h.emotionStore.convs['group:456'].lastEvents || []).some((e) => e.id === 'poke'), '要记成 poke 事件');
+    const baseline = moodOf(h, 'group:456').mood.joy;
+    await h.handlePokeNotice({
+      sub_type: 'poke', self_id: 3333333333, group_id: 456,
+      user_id: 7002, sender_id: 7002, target_id: 7003, action: '拍了拍', suffix: ''
+    });
+    assert.ok(moodOf(h, 'group:456').mood.joy <= baseline, '拍别人不该算拍她');
+  } finally { await h.close(); }
+});
+
+await test('明确引用但查不到发送者，语音回到自然语气', async () => {
+  const now = Date.now();
+  const seeded = {
+    version: 2,
+    convs: { 'group:456': { mood: { joy: 0.24, anger: 0.02, hurt: 0.04, shy: 0.12, lust: 0.08, tired: 0.06, bored: 0.06, smug: 0.06 }, moodAt: now, lastMessageAt: now } },
+    users: {
+      'group:456::7006': { convKey: 'group:456', userId: '7006', name: '吴九', score: 6, firstAt: now, lastAt: now },
+      'group:456::7007': { convKey: 'group:456', userId: '7007', name: '温暖的人', score: 0, affinity: 76, firstAt: now, lastAt: now }
+    }
+  };
+  const h = await bridgeHarness({ config: { ownerQQ: OWNER }, files: { 'state/emotion.json': JSON.stringify(seeded) } });
+  try {
+    h.setMode('reserved2');
+    await say(h, 7007, '晚上好', 151, '温暖的人');
+    assert.equal(h.resolveReplyAudienceV2('group:456', { replyToMessageId: '999999' }).userId, '');
+    const bias = h.emotionVoiceBiasV2('group:456');
+    assert.equal(bias.grudgeHeat, 0, '不能借用别人的记仇');
+    assert.equal(bias.warmth, 0, '不能借用别人的好感');
+    assert.equal(bias.chill, 0, '不能借用别人的膈应');
+    assert.equal(bias.mode, 'calm');
+  } finally { await h.close(); }
+});
+
+await test('群聊引用别人的消息、附件名和纯文字消息各按实际来源记账', async () => {
+  const key = 'group:456';
+  const userId = 7301;
+  const h = await bridgeHarness({ fixtures: { messages: { 880: {
+    group_id: 456,
+    sender: { user_id: 7302, nickname: '群友乙' },
+    message: [{ type: 'text', data: { text: '大肥鱼来了' } }]
+  } } } });
+  try {
+    h.setMode('reserved2');
+    const deliver = (messageId, message) => h.handleIncoming('group', '456', {
+      ...groupEvent({ userId, messageId, text: '' }), message
+    }, h.cfg);
+    const score = () => h.emotionStore.users[`${key}::${userId}`]?.score ?? 0;
+    await deliver(111, [{ type: 'reply', data: { id: 880 } }, { type: 'text', data: { text: '你这废物' } }]);
+    assert.equal(score(), 0, '明确回复群友时不应归到机器人名下');
+    await deliver(112, [{ type: 'file', data: { name: '大肥鱼，你这废物' } }]);
+    assert.equal(score(), 0, '文件名不能当成群友说的话');
+    await deliver(113, '大肥鱼，你这废物');
+    assert.ok(score() > 0, 'OneBot 的纯字符串消息仍须记账');
+  } finally { await h.close(); }
+});
+
+await test('内置表情和普通图片是两种情绪事件', async () => {
+  const key = 'group:456';
+  const h = await bridgeHarness();
+  try {
+    h.setMode('reserved2');
+    const deliver = (messageId, segment) => h.handleIncoming('group', '456', {
+      ...groupEvent({ userId: 7303, messageId, text: '' }), message: [segment]
+    }, h.cfg);
+    const count = (id) => h.emotionStore.convs[key].lastEvents.filter((event) => event.id === id).length;
+    await deliver(114, { type: 'face', data: { id: '1' } });
+    assert.equal(count('sticker'), 1);
+    assert.equal(count('media'), 0);
+    await deliver(115, { type: 'image', data: { file: 'fixture.png' } });
+    assert.equal(count('sticker'), 1, '纯图片不累计表情事件');
+    assert.equal(count('media'), 1);
   } finally { await h.close(); }
 });
 

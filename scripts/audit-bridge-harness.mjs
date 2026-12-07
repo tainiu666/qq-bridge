@@ -8,6 +8,9 @@ import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
+import { isDeepStrictEqual } from 'node:util';
+import { backupLocalFile } from '../src/local-backup.js';
+import { createVideoDeliveryTracker, videoFileId, videoSourceId } from '../src/video-delivery.js';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as markdown from '../src/md-to-plain.js';
@@ -31,6 +34,7 @@ import * as attitude from '../src/attitude.js';
 // context 注入绑定，这里漏了就等于 observe / snapshotOf / formatEmotionPrompt 全都不存在，
 // 于是「此刻的心情」段永远渲染不出来，老记仇段也跟着哑掉。
 import * as emotion from '../src/emotion.js';
+import { createEmotionReplay } from '../src/emotion-replay.js';
 // 2026-10-31：bridge.js **模块级**（第 81 行，不在 main() 里）就执行
 //   const douyinPlayCache = makePlayCache(path.join(STATE_DIR, 'douyin-play.json'));
 // 所以漏注入不是"某条用例红"，而是整个 vm 在加载 bridge 顶层时直接
@@ -46,6 +50,7 @@ import * as videoFrames from '../src/video-frames.js';
 // / `stickerPromptHint is not defined`（生产没问题，是测试桩陈旧）。
 import * as nekowhale from '../src/nekowhale-stickers.js';
 import { unwrap, createTurnCollector } from '../src/dsh-client.js';
+import { createReplyOriginTracker } from '../src/reply-origin.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 export async function bridgeHarness({ config = {}, savedState, files = {}, globals = {}, fixtures = {} } = {}) {
@@ -147,6 +152,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     }
     async sendPrivateMessage(id, text) { calls.sent.push({ kind: 'private', id, text }); }
     async sendGroupMessage(id, text) { calls.sent.push({ kind: 'group', id, text }); }
+    async getMessage(id) { return fixtures.messages?.[id] ?? null; }
     async getImage({ file }) {
       calls.images.push(file);
 
@@ -206,13 +212,18 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     },
     sendToQQ, sendBurstToQQ, sendMessagesV2, sendStickerV2, handleIncoming, handleRecallNotice, handlePokeNotice, handlePendingAnswer, pending, startConsoleServer, cfg, state, api, promptQueues, forwardMediaRefs, rememberForwardMedia, forwardMediaKey, setStickerEntries, getStickerEntries,
     getSocialV2State, appendSocialV2Message, recordSentMessagesV2,
+    // 2026-11-14：自动收尾（queueAutoCloseV2/maybeAutoCloseV2）由 socialLoopTick 驱动，
+    // 而 harness 把 setInterval 桩成空实现，测试只能手动推 tick —— 三个符号都交出来。
+    queueAutoCloseV2, maybeAutoCloseV2, socialLoopTick,
     buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, socialV2,
     prefetchForward, forwardHintsForWake, forwardHints, deliverPromptNow,
     syncStickerLibrary, listStickersForV2, getStickerImageData, resolveStickerEntry,
     refreshMode, modeAllowed, trackTurnEvent, replayPendingWakeReasonsV2,
-    scheduleCatchupWakeV2, turnStartUnreadSeq,
+    scheduleCatchupWakeV2, autoAckDisplayedV2, noteModelMessagesV2, requestedReadThroughSeqV2, rotateOversizedContexts,
+    // 2026-11-14：turnStartUnreadSeq 这个 Map 已从 bridge.js 删除（改用「未读缓冲差集」判据），
+    // 导出它还留在 harness 里会让整个 VM 装载直接抛 ReferenceError —— 所有用例一起挂。
     collectors, reverse, setupSleepTimerV2,
-    handleSessionSnapshot, replayDeferredDeliveries, deliveryCursors, sessionPolicy,
+    handleSessionSnapshot, replayDeferredDeliveries, deliveryCursors, dispatchDshFrame, sessionPolicy, replyOrigins, submitBridgePrompt,
     getInitialPrompt, setInitialPrompt, loadInitialPrompts, formatInitialPromptV2,
     initialPrompts, initialPromptMaxChars,
     extractMediaFromSegments, segmentsToText, fetchOneBotImage, fetchMediaData, resolveMediaList,
@@ -225,7 +236,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
       selfUserId = String(id ?? '');
       selfNickname = selfDisplayName.toLowerCase() || 'deepseek';
     },
-    flushQueue, retireSession,
+    flushQueue, retireSession, findChickenRunning, sendChainFor,
+    startBiliVideoJob, startDyxVideoJob, noteBiliWakeV2, flushBiliPendingV2,
     voiceCfg, voiceLibrary, resolveVoicePathForV2, resolveVoicePathForOperator,
     voiceBudgetCheck, sendVoiceV2, sendVoiceForV2, assertOutboundAuditOk,
     // 情绪（emotion.js）的桥接胶水：这些名字都在 bridge.js 里有真实定义（不在 src/ 里另造一套），
@@ -236,8 +248,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // observe / snapshotOf / describeEmotion 属于 emotion 模块，测试直接 import '../src/emotion.js'。
     emotionStore, saveEmotionStore, emotionCfgOf,
     recordEmotionV2, sootheEmotionV2, formatEmotionV2, emotionVoiceBiasV2,
-    // 按人偏置的路由：谁刚说了话 / 引用那条是谁发的 —— 语音合成只有 convKey，靠这两个把听者对上号
-    noteInboundSenderV2, resolveVoiceTargetV2,
+    noteInboundSenderV2, resolveReplyAudienceV2, emotionReplay,
     setMode(value) { currentMode = value; modeKnown = true; },
     setReady(value) { dshReady = value; },
     setPresets(value) { dshPresetIds = value; dshDefaultPreset = 'standard'; },
@@ -246,11 +257,13 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   bot.onPrivateMessage(async (event) => {`);
   const timers = new Set();
   const context = vm.createContext({
-    fs, os, path, http, crypto, fileURLToPath, URL, Buffer, AbortSignal, console: { log() {}, error() {} },
+    fs, os, path, http, crypto, fileURLToPath, URL, Buffer, AbortSignal, isDeepStrictEqual, backupLocalFile,
+    createVideoDeliveryTracker, videoFileId, videoSourceId, console: { log() {}, error() {} },
     fetch: fakeFetch,
     // 锁文件探测用（bridge.js 顶层的 consolePortInUse）；
     // 固定桩掉：测试不应该真去 netstat 宿主机。
     execFileSync: () => '',
+    guardAlreadyRunning: () => false,
     // process 桩要带 env：voice-core / bridge 会读 process.env.FFMPEG_PATH、FFPROBE_PATH 等。
     // 之前只给 pid/platform/kill/exit，导致 `process.env.FFMPEG_PATH` 直接抛 TypeError。
     process: { pid: process.pid, platform: process.platform, kill: process.kill, env: {}, exit: (code) => { throw new Error('unexpected exit ' + code); } },
@@ -258,14 +271,14 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     clearTimeout, setInterval: () => ({ unref() {} }), clearInterval: () => {},
     NodeApiClient: class { constructor() { return api; } },
     SnowLumaWebSocketClient: FakeBot, text: (s) => s,
-    discoverDshLaunchToken: () => '', unwrap, createTurnCollector,
+    discoverDshLaunchToken: () => '', unwrap, createTurnCollector, createReplyOriginTracker,
     // DSH 端点自愈（#63）只在探活失败时调用；夹具里给一个桩，避免测试真的去扫本机端口。
     // 需要验证自愈逻辑的用例可以用 globals 覆盖它。
     discoverDshBaseUrl: async () => null,
     resolveInstalledPreset, synchronizePreset, renderPatch, persistSnowLumaEndpoint, persistToken,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
     ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...roleCard, ...attitude, ...activeWindow,
-    ...emotion,
+    ...emotion, createEmotionReplay,
     // douyin 的 makePlayCache 在 bridge.js 模块级就要用（建播放地址缓存），不在 main() 里：
     // 少这一行不是某个用例失败，是整份 harness 在 bridge 顶层就挂，全部集成测试跟着红。
     ...douyin,
@@ -310,10 +323,22 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   // 测试全绿、生产必炸）。夹具必须与生产同模式。
   vm.runInContext('"use strict";\n' + source + '\nglobalThis.auditReady = main();', context);
   const bridge = await context.auditReady;
-  bridge.setPresets(['standard', 'qq-chat', 'qq-chat-v2']);
+  bridge.setPresets(['standard', 'qq-chat-v2']);
   bridge.setReady(true);
   return { ...bridge, calls, temp, async close() {
     for (const timer of timers) clearTimeout(timer);
     fs.rmSync(temp, { recursive: true, force: true });
   } };
+}
+
+export async function startFixtureQqTurn(h, key, { prompt, reason = '', turn = 1 } = {}) {
+  if (!prompt) {
+    const sessionId = await h.ensureSession(key);
+    await h.submitBridgePrompt(sessionId, [{ type: 'text', text: 'fixture QQ message' }], { wakeReason: reason });
+    prompt = h.calls.prompts.at(-1);
+  }
+  const { sessionId, requestId } = prompt;
+  h.replyOrigins.observe(sessionId, { type: 'turn/start', data: { turn } });
+  h.replyOrigins.observe(sessionId, { type: 'user/message', data: { source: { kind: 'user', rpcId: requestId } } });
+  return sessionId;
 }

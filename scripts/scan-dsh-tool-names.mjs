@@ -38,6 +38,16 @@ const onlyFlag = process.argv.includes('--missing');
 console.log(`DSH 包目录：${dshPackagesDir()}`);
 console.log(`扫描包数：${packages.length}；抽到工具名候选：${sorted.length}\n`);
 
+// 【2026-11-11 修·P1】扫到 0 个包时必须**明确失败**，不能继续把 60 个真名判成「假名」。
+// 本机 DSH 本体在 Program Files 的 app.asar 里，不在 profile/node_modules/@deepseek-ai，
+// 所以这里固定扫 0 个包；原来照样跑完并输出「悬空（假名）60 个」，结论毫无意义还误导人。
+if (!packages.length) {
+  console.error('❌ 没扫到任何 DSH 工具包（DSH 可能在 app.asar 里）。');
+  console.error('   请把 DSH_TOOL_PACKAGES 指向解包后的目录，或先解包 app.asar 再跑。');
+  console.error('   这一轮不做对账，直接退出（exit 2），避免输出一堆假阳性。');
+  process.exit(2);
+}
+
 /** ① 守卫名单里的名字必须真实存在，否则 restrict 抛错被吞、限制静默失效。 */
 const fabricated = [...guarded]
   .filter((n) => TOOL_NAME_RE.test(n) && !n.startsWith('dev_') && !optional.has(n) && !names.has(n));

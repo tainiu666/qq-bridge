@@ -1,1 +1,0 @@
-Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.CommandLine -like '*api_v2.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; Write-Output ("KILL " + $_.ProcessId) }

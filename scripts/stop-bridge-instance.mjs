@@ -26,10 +26,20 @@ function commandTokens(commandLine) {
     .map((token) => token.replace(/^"|"$/g, ''));
 }
 
-function nodeScript(commandLine) {
+export function nodeScript(commandLine) {
   const tokens = commandTokens(commandLine);
   // tokens[0] 是 node 可执行文件；选项（--inspect 等）之后第一个非选项参数才是脚本。
   return tokens.slice(1).find((token) => !token.startsWith('-')) ?? '';
+}
+
+export function windowsProcess(pid, powershell = 'pwsh') {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const query = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
+    + `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop) | `
+    + "Select-Object @{n='name';e={$_.Name}},@{n='commandLine';e={$_.CommandLine}} | ConvertTo-Json -Compress";
+  const out = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', query],
+    { encoding: 'utf8', timeout: 8000, windowsHide: true });
+  return out.trim() ? JSON.parse(out) : null;
 }
 
 function samePath(left, right) {
@@ -159,7 +169,7 @@ function run(cmd, args) {
 }
 
 export function listProcesses() {
-  const out = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PROCESS_QUERY]);
+  const out = run('pwsh', ['-NoProfile', '-NonInteractive', '-Command', PROCESS_QUERY]);
   const processes = [];
   for (const line of out.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -188,12 +198,30 @@ export function readConsolePort(root) {
 
 export function readLockPid(lockFile) {
   try {
-    const raw = fs.readFileSync(lockFile, 'utf8').trim();
-    const pid = Number(raw);
-    return Number.isInteger(pid) && pid > 0 ? pid : null;
+    return parseLockPid(fs.readFileSync(lockFile, 'utf8'));
   } catch {
     return null;
   }
+}
+
+/**
+ * 锁文件从 v0.2.1 起是 JSON（{pid,startedAt,exe}），旧实例写的是纯数字。
+ * 两种都要认，否则 Number('{"pid":123}') 会变成 NaN，锁就成了哑弹。
+ */
+export function parseLockPid(rawLock) {
+  const raw = String(rawLock == null ? '' : rawLock).trim();
+  if (!raw) return null;
+  if (raw.startsWith('{')) {
+    try {
+      const rec = JSON.parse(raw);
+      const pid = Number(rec?.pid);
+      return Number.isInteger(pid) && pid > 0 ? pid : null;
+    } catch {
+      return null;
+    }
+  }
+  const pid = Number(raw);
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
 function pidAlive(pid) {
