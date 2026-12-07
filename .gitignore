@@ -81,3 +81,6 @@ tools/*.exe
 # Python 字节码
 __pycache__/
 *.pyc
+
+# 本机 ffmpeg 二进制包（329MB，不入库）
+/tools/ffmpeg/
