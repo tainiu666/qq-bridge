@@ -80,8 +80,8 @@ const ALL_MODES = Object.freeze([...SIMULATION_MODES, 'simulation', 'closed-agen
  * the `modePresets` option — that is why both lists exist rather than one.
  */
 const DEFAULT_MODE_PRESETS = Object.freeze({
-  chat: Object.freeze(['qq-chat']),
-  reserved: Object.freeze(['qq-chat']),
+  chat: Object.freeze(['qq-chat-v2']),
+  reserved: Object.freeze(['qq-chat-v2']),
   reserved2: Object.freeze(['qq-chat-v2']),
   // `simulation` is the canonical spelling of `reserved2`. It leads with the
   // canonical preset names; `qq-chat-v2` stays accepted because that is the
@@ -142,7 +142,7 @@ function isPlainObject(v) {
  * Returns null for anything else so callers can fail closed explicitly.
  */
 export function canonicalConversationKey(key) {
-  const m = /^(group|private):(\d+)$/.exec(String(key ?? '').trim().replace(/[.#:~](guest|study)$/i, ''));
+  const m = /^(group|private):(\d+)$/.exec(String(key ?? '').trim().replace(/[.#:~]guest$/i, ''));
   if (!m) return null;
   const id = Number(m[2]);
   if (!Number.isSafeInteger(id) || id <= 0) return null;

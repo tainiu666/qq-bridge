@@ -132,7 +132,7 @@ export async function imageSearch(query, opts = {}) {
   const errors = [];
   for (const name of order) {
     try {
-      const results = name === '360' ? await searchSo360(q, limit) : await searchBing(q, limit);
+      const results = (name === '360' ? await searchSo360(q, limit) : await searchBing(q, limit)).slice(0, limit);
       if (!results.length) {
         errors.push(name + '：没解析到结果');
         continue;

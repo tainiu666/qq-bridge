@@ -15,11 +15,19 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { safeFetchRawBuffer } from './safe-fetch.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const BRIDGE_ROOT = path.resolve(HERE, '..');
 export const STICKER_STORE = path.join(BRIDGE_ROOT, 'state', 'nekowhale');
 const META_COPY = path.join(STICKER_STORE, 'meta.json');
+// 原子写：meta.json 是表情库索引，写一半被杀会留下半截 JSON，读侧 readJson 回落空表，
+// 表现成「表情库突然全丢」。tmp + rename 保证要么旧内容要么新内容。
+function writeJsonAtomic(file, obj) {
+  const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
+  fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
+  fs.renameSync(tmp, file);
+}
 const PACK_DIR = path.join(STICKER_STORE, 'packs');
 const SITE = 'https://kiriyuki.com';
 const REMOTE_META = `${SITE}/meme/kit/nekowhale.json`;
@@ -109,7 +117,7 @@ async function fetchRemoteMeta() {
   const json = await res.json();
   try {
     fs.mkdirSync(STICKER_STORE, { recursive: true });
-    fs.writeFileSync(META_COPY, JSON.stringify(json));
+    writeJsonAtomic(META_COPY, json);
   } catch { /* 写不进缓存不影响使用 */ }
   return json;
 }
@@ -228,8 +236,13 @@ function sha1Prefix(buf, len = 12) {
 }
 
 /** 本地 GIF 路径；没有就按 meta 里的 hash 校验下载。 */
+// 单张表情包体积上限（防 CDN 异常大文件把主进程 OOM）
+const STICKER_MAX_BYTES = 12 * 1024 * 1024;
+
 export async function ensureStickerFile(item) {
   const kit = await loadStickerKit();
+  // 【2026-11-11 修·P2】pack 原来直接拼进路径，meta 里写 '../x' 就能写出一层目录。
+  if (!/^[\w\-.\u4e00-\u9fa5]+$/.test(String(item.pack || ''))) throw new Error('表情包名不合法：' + item.pack);
   const dir = path.join(PACK_DIR, item.pack);
   const file = path.join(dir, item.file);
   try {
@@ -237,9 +250,17 @@ export async function ensureStickerFile(item) {
     if (!item.hash || sha1Prefix(buf) === item.hash) return file;
   } catch { /* 还没下载 */ }
   const url = `${kit.site}${kit.gifBase}/${encodeURIComponent(item.pack)}/${encodeURIComponent(item.file)}${item.hash ? `?h=${item.hash}` : ''}`;
-  const res = await fetch(url, { headers: { 'user-agent': UA } });
-  if (!res.ok) throw new Error(`下载 ${item.stem} 失败：HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
+  // 【2026-11-11 修·P2】原来直接 fetch + arrayBuffer()：无超时、无体积上限、无内网拦截，
+  // CDN 返回异常大文件就能把桥接 OOM（它是整个 QQ 面的单点）。改走全仓统一的 safe-fetch。
+  // safeFetchRawBuffer 在 URL 校验失败（内网/协议/端口）时是 throw 而不是返回 ok:false，必须包住。
+  let buf;
+  try {
+    const got = await safeFetchRawBuffer(url, STICKER_MAX_BYTES, { headers: { 'user-agent': UA } });
+    if (!got || got.ok === false) throw new Error(got?.error || '未知原因');
+    buf = got.buffer;
+  } catch (error) {
+    throw new Error(`下载 ${item.stem} 失败：${error?.message ?? error}`);
+  }
   if (item.hash && sha1Prefix(buf) !== item.hash) throw new Error(`下载 ${item.stem} 失败：校验不通过`);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.part`;

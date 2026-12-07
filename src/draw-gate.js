@@ -1,0 +1,311 @@
+// 画图链路的「判定 + 参数转译」纯函数，零本仓依赖（只 import node:path）。
+//
+// 为什么单独一个文件：这些规则同时被三处用到——
+//   1) src/mcp-comfy.js 把 MCP 参数转成 comfy_flow.py / draw_hq2.py 的 argv；
+//   2) src/bridge.js 在 /api/images/send-file 决定这张图能不能往 QQ 发；
+//   3) scripts/test-draw-chain-audit.mjs 做验收测试。
+// 放在桥接主程序里没法单测（import 就起服务），放在 MCP 里也一样（要 MCP SDK），
+// 所以抽成这个纯模块：只做纯计算，不碰网络、不写盘、不读环境变量、不读凭据。
+//
+// 判定口径（与 tools/qa.py 一致，Python 侧是事实源，这里只做同一套规则的 JS 镜像）：
+//   PASS      技术 ≥85 且结构预筛没抓到硬缺陷 → 可以普通发送
+//   WARN      技术 ≥85，只有提示项（漏检/手少/构图提示）→ 可以发，但回执要带提醒
+//   NEED_EYES 技术过关但必须人眼/模型过九宫格（露骨图、或结构存疑）→ 只有「绑定这张图」的
+//             显式复核确认才发；只生成拼版（comfy_audit 没带 confirm）不算确认
+//   FAIL      技术分不够、多脸多手、参数关缩水、文件不可读 → 一律不许发
+//   其它/空   → UNKNOWN，按不许发处理（宁可拦下让人跑一次 qa，也不假装通过）
+import path from 'node:path';
+
+export const QA_THRESHOLD = 85;
+export const KNOWN_VERDICTS = Object.freeze(['PASS', 'WARN', 'NEED_EYES', 'FAIL']);
+
+// ---------------------------------------------------------------------------
+// 「这张是不是本地画图链路生成的」——决定要不要过质量闸。
+// 三条任一成立即算生成图：
+//   1) PNG 里有我们自己的 dsh_engine 标记（comfy_flow / draw_hq2 都会写）；
+//   2) PNG 里有 ComfyUI 自己写的 prompt / workflow 文本块（comfy_graph 的裸节点图没有
+//      dsh_engine，但 ComfyUI 保存时一定带 prompt；comfy_upscale 出来的图同理）；
+//   3) 文件在出图目录（refs/out）下——兼容改造前的老图，它们什么标记都没有。
+// 网图直链、QQ 上传原图、refs/pick 里的素材、视频都不会命中，保持原行为。
+// ---------------------------------------------------------------------------
+export function pngTextFields(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 16) return {};
+  if (buf.readUInt32BE(0) !== 0x89504e47 || buf.readUInt32BE(4) !== 0x0d0a1a0a) return {};
+  const out = {};
+  let off = 8;
+  while (off + 12 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    if (len < 0 || off + 12 + len > buf.length) break;
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'tEXt') {
+      const z = data.indexOf(0);
+      if (z > 0) out[data.toString('latin1', 0, z)] = data.toString('latin1', z + 1);
+    } else if (type === 'iTXt') {
+      const z = data.indexOf(0);
+      if (z > 0 && data[z + 1] === 0) {
+        const p1 = data.indexOf(0, z + 3);
+        const p2 = p1 >= 0 ? data.indexOf(0, p1 + 1) : -1;
+        if (p2 >= 0) out[data.toString('latin1', 0, z)] = data.toString('utf8', p2 + 1);
+      }
+    } else if (type === 'IEND') break;
+    off += 12 + len;
+  }
+  return out;
+}
+
+/** 文件是否落在出图目录下（大小写不敏感，兼容 Windows 盘符大小写差异）。 */
+export function isInOutputDir(filePath, outDir) {
+  if (!filePath || !outDir) return false;
+  const norm = (p) => path.resolve(String(p)).replace(/\\/g, '/').toLowerCase();
+  const dir = norm(outDir).replace(/\/+$/, '');
+  const file = norm(filePath);
+  return file.startsWith(dir + '/');
+}
+
+/**
+ * @param {Buffer} buf 文件内容（可为空 Buffer）
+ * @param {{filePath?:string, outDir?:string}} [opts]
+ * @returns {{generated:boolean, why:string}}
+ */
+export function detectGenerated(buffer, opts = {}) {
+  const fields = pngTextFields(buffer);
+  if (fields.dsh_engine) return { generated: true, why: 'dsh_engine' };
+  if (fields.prompt || fields.workflow) return { generated: true, why: 'comfy_prompt_block' };
+  if (isInOutputDir(opts.filePath, opts.outDir)) return { generated: true, why: 'output_dir' };
+  return { generated: false, why: 'not_generated' };
+}
+
+export function isGeneratedImage(buffer, opts = {}) {
+  return detectGenerated(buffer, opts).generated;
+}
+
+/**
+ * 把 qa.py 的一条记录换算成「能不能发」。
+ * 状态必须是白名单里的四种之一：空值或未知字符串一律 UNKNOWN 不放行
+ * （不能因为分数高就把「不知道是什么状态」当成通过）。
+ */
+export function drawVerdict(rec, opts = {}) {
+  const threshold = Number.isFinite(opts.threshold) ? opts.threshold : QA_THRESHOLD;
+  const audited = opts.audited === true || Boolean(rec && rec.auditedAt);
+  const reasons = Array.isArray(rec && rec.reasons) ? [...rec.reasons] : [];
+  const warnings = Array.isArray(rec && rec.warns) ? [...rec.warns] : [];
+  const score = Number(rec && rec.score);
+  const raw = String((rec && rec.verdict) || '').trim().toUpperCase();
+  if (!rec) {
+    return { verdict: 'UNKNOWN', sendable: false, needsAudit: false, score: null,
+      reasons: ['没有质量记录：没跑过 qa.py，不能当作通过'], warnings };
+  }
+  if (!KNOWN_VERDICTS.includes(raw)) {
+    return { verdict: 'UNKNOWN', sendable: false, needsAudit: false,
+      score: Number.isFinite(score) ? score : null,
+      reasons: reasons.concat('质量记录的状态不可识别（' + (raw || '空') + '），不算通过'), warnings };
+  }
+  if (!Number.isFinite(score)) {
+    return { verdict: 'FAIL', sendable: false, needsAudit: false, score: null,
+      reasons: reasons.concat('拿不到技术分（自检脚本不可用或超时），不算通过'), warnings };
+  }
+  if (score < threshold) {
+    return { verdict: 'FAIL', sendable: false, needsAudit: false, score,
+      reasons: reasons.concat('技术分 ' + score + ' < ' + threshold), warnings };
+  }
+  if (raw === 'FAIL') {
+    return { verdict: 'FAIL', sendable: false, needsAudit: false, score, reasons, warnings };
+  }
+  if (raw === 'NEED_EYES') {
+    return { verdict: 'NEED_EYES', sendable: audited, needsAudit: !audited, score, reasons, warnings };
+  }
+  return { verdict: raw, sendable: true, needsAudit: false, score, reasons, warnings };
+}
+
+/**
+ * 发图夹具：决定 /api/images/send-file 里这张图过不过。
+ * 只拦「本地画图链路生成的图」；视频、网图直链、QQ 上传的原图保持原行为。
+ *
+ * entry 必须按**当前文件内容**的 sha256 取（bridge 就是这么查的）。这里再校验一次
+ * entry.sha256 与 opts.fileSha 是否一致：防止有人把别的图的合格记录拿来给这张图背书。
+ *
+ * @returns {{allow:boolean, code:string, message:string, verdict?:string}}
+ */
+export function imageSendDecision(entry, opts = {}) {
+  if (opts.isVideo) return { allow: true, code: 'video', message: '' };
+  if (!opts.generated) return { allow: true, code: 'not_generated', message: '' };
+  if (!entry) {
+    return { allow: false, code: 'qa_missing', verdict: 'UNKNOWN',
+      message: '这张是本地生成图，但还没有质量记录。先跑 qa.py / comfy_check 拿到技术分与结构判定，再发。' };
+  }
+  if (opts.fileSha && entry.sha256 && String(entry.sha256).toLowerCase() !== String(opts.fileSha).toLowerCase()) {
+    return { allow: false, code: 'qa_stale', verdict: 'UNKNOWN',
+      message: '质量记录绑的不是这张图（sha256 不一致）：记录已过期或被换了文件。重新跑一次 qa.py。' };
+  }
+  const v = drawVerdict({
+    verdict: entry.verdict, score: entry.score,
+    reasons: entry.reasons || [], warns: entry.warns || [],
+    auditedAt: entry.auditedAt
+  }, { threshold: opts.threshold });
+  if (v.verdict === 'FAIL') {
+    return { allow: false, code: 'qa_fail', verdict: 'FAIL',
+      message: '这张图质量判定 FAIL，不许普通发送：' + (v.reasons.join('；') || '结构或技术不过关')
+        + '。换种子/换构图重画，不要口头声称已经过关。' };
+  }
+  if (v.verdict === 'NEED_EYES') {
+    if (v.sendable) {
+      return { allow: true, code: 'qa_audited', verdict: 'NEED_EYES',
+        message: '待复核图已有绑定本文件的复核确认（comfy_audit confirm），按人工确认放行。' };
+    }
+    return { allow: false, code: 'qa_needs_eyes', verdict: 'NEED_EYES',
+      message: '这张图是待复核（NEED_EYES）：技术分只说明画质干净，结构必须过九宫格。'
+        + '先调 comfy_audit(path) 看 13 块拼版（含 HAND 手部放大，用来数指头），'
+        + '逐块看完才用 comfy_audit(path, confirm=true) 记账；'
+        + '只生成拼版不算确认，口头宣称也不算。' };
+  }
+  if (v.verdict === 'UNKNOWN') {
+    return { allow: false, code: 'qa_unknown', verdict: 'UNKNOWN',
+      message: '质量状态不可识别或记录不完整，先重跑 qa.py 再发。' };
+  }
+  return { allow: true, code: v.verdict === 'WARN' ? 'qa_warn' : 'qa_pass', verdict: v.verdict,
+    message: v.verdict === 'WARN'
+      ? '已放行，但有结构提示要自己核对：' + (v.warnings.slice(0, 3).join('；') || '见 qa.py 输出')
+      : '' };
+}
+
+// ---------------------------------------------------------------------------
+// 参数转译：MCP 的布尔/数字开关 → 命令行开关。
+// 这里的三个 bug 是审计确认过的，改完必须由 scripts/test-draw-chain-audit.mjs 锁住：
+//   1) face=true 以前只走 --no-face 分支，等于「开了也不修脸」；
+//   2) upscale=true 以前只改 --long-side，不传 --upscale，等于「说要超分但没超分」；
+//   3) upscale=数字 同理，长边传了、超分没开。
+// 明确 false 必须保留成 --no-face / --no-upscale（默认本来就是关，但显式声明要能说清楚）。
+// ---------------------------------------------------------------------------
+
+/** MCP comfy_draw → tools/draw_hq2.py 的 argv（不含 --json/--preview 之类由外层加）。 */
+export function translateHq2Args(input = {}) {
+  const args = [];
+  const notes = [];
+  if (input.size) args.push('--size', String(input.size));
+  if (input.ckpt) args.push('--ckpt', String(input.ckpt));
+  if (input.allowMismatch) args.push('--allow-mismatch');
+  args.push('--loras', (input.loraSpecs || []).join(','),
+    '--lora-default-weight', String(input.loraDefaultWeight ?? 0.8),
+    '--quality', String(input.quality ?? 'auto'));
+  if (input.negative) args.push('--extra-negative=' + String(input.negative));
+  if (input.noExtraEars) args.push('--no-extra-ears');
+  if (input.steps) args.push('--steps', String(input.steps));
+  if (input.cfg != null) args.push('--cfg', String(input.cfg));
+  if (input.sampler) args.push('--sampler', String(input.sampler));
+  if (input.scheduler) args.push('--scheduler', String(input.scheduler));
+  if (input.seed != null) args.push('--seed', String(input.seed));
+
+  if (input.hires === false) args.push('--no-hires');
+  else if (typeof input.hires === 'string' && input.hires.trim()) args.push('--hires=' + input.hires.trim());
+
+  // 超分：true → 真的开 --upscale（长边用脚本默认 2048）；数字 → 开超分并指定长边；false → 明确关。
+  if (input.upscale === true) {
+    args.push('--upscale');
+  } else if (typeof input.upscale === 'number') {
+    args.push('--upscale', '--long-side', String(input.upscale));
+  } else if (input.upscale === false) {
+    args.push('--no-upscale');
+  }
+  if (input.upscaleModel) args.push('--upscale-model', String(input.upscaleModel));
+
+  // 修脸：true → 真的开 --face；false → --no-face；给了 face_denoise 也开脸并带上强度。
+  const faceOn = input.face === true || input.faceDenoise != null;
+  if (faceOn) {
+    args.push('--face');
+    if (input.faceDenoise != null) args.push('--face-denoise', String(input.faceDenoise));
+    if (input.face === false) notes.push('face=false 但给了 face_denoise：以 face_denoise 为准开了修脸，若要完全关掉请两个都别传。');
+  } else if (input.face === false) {
+    args.push('--no-face');
+  }
+
+  const handOn = input.hand === true || input.handDenoise != null;
+  if (handOn) {
+    args.push('--hand');
+    if (input.handDenoise != null) args.push('--hand-denoise', String(input.handDenoise));
+  }
+  return { args, notes };
+}
+
+/** MCP comfy_draw → tools/comfy_flow.py draw 的 argv（不含 --json/--preview）。 */
+export function translateFlowArgs(input = {}) {
+  const args = ['draw'];
+  const notes = [];
+  if (input.base) args.push('--base', String(input.base));
+  if (input.ckpt) args.push('--ckpt', String(input.ckpt));
+  args.push('--lora-default-weight', String(input.loraDefaultWeight ?? 0.8));
+  for (const spec of input.loraSpecs || []) args.push('--lora', spec);
+  if (input.negative) args.push('--negative', String(input.negative));
+  if (input.negPreset) args.push('--neg-preset', String(input.negPreset));
+  if (input.noExtraEars) args.push('--no-extra-ears');
+  if (input.size) args.push('--size', String(input.size));
+  if (input.framing) args.push('--framing', String(input.framing));
+  if (input.steps) args.push('--steps', String(input.steps));
+  if (input.cfg != null) args.push('--cfg', String(input.cfg));
+  if (input.sampler) args.push('--sampler', String(input.sampler));
+  if (input.scheduler) args.push('--scheduler', String(input.scheduler));
+  if (input.seed != null) args.push('--seed', String(input.seed));
+  if (input.image && !input.editMode) args.push('--image', String(input.image));
+  if (input.denoise != null) args.push('--denoise', String(input.denoise));
+
+  // 保真：false 与 min_fidelity 同时给是自相矛盾，必须明确报错。
+  if (input.fidelity === false && input.minFidelity != null) {
+    return { error: 'min_fidelity 与 fidelity=false 冲突：要么关掉保真（不传 min_fidelity），要么保留硬门槛。' };
+  }
+  if (input.fidelity === false) args.push('--no-fidelity');
+  if (input.minFidelity != null) args.push('--min-fidelity', String(input.minFidelity));
+  if (input.fidelitySrc) args.push('--fidelity-src', String(input.fidelitySrc));
+  if (input.pairedReference) args.push('--paired-reference');
+
+  if (input.controlnet) {
+    args.push('--controlnet', String(input.controlnet));
+    if (input.controlnetImage) args.push('--cn-image', String(input.controlnetImage));
+    if (input.controlnetStrength != null) args.push('--cn-strength', String(input.controlnetStrength));
+    if (input.controlnetStart != null) args.push('--cn-start', String(input.controlnetStart));
+    if (input.controlnetEnd != null) args.push('--cn-end', String(input.controlnetEnd));
+  }
+
+  // 千问不吃 hires：传了要说清楚被忽略，别让它以为自己开了二次采样。
+  if (input.hires) {
+    if (/qwen/i.test(String(input.effectiveBase || ''))) {
+      notes.push('hires 对千问无效（二次采样会把发丝和皮肤糊成块），已忽略；要更大改 size，最多 2048 长边');
+    } else {
+      args.push('--hires');
+      if (typeof input.hires === 'string' && input.hires.trim()) args.push(input.hires.trim());
+    }
+  }
+  // 千问也不吃像素超分：那一轮只会在 max_side 上被压回去，白等；明确告知而不是假装开了。
+  if (input.upscale !== false && input.upscale !== undefined && input.upscale !== null) {
+    if (/qwen/i.test(String(input.effectiveBase || ''))) {
+      notes.push('upscale 对千问无效（改图靠直出尺寸），已忽略；要更大改 size（上限 2048）');
+    } else {
+      args.push('--upscale', input.upscale === true ? 'auto' : String(input.upscale));
+    }
+  }
+  if (input.upscaleModel) args.push('--upscale-model', String(input.upscaleModel));
+  if (input.allowMismatch) args.push('--allow-mismatch');
+  if (input.tag) args.push('--tag', String(input.tag));
+  return { args, notes };
+}
+
+/**
+ * 模型路由：与 tools/comfy_flow.py cmd_draw 开头那段同一条规则。
+ * 显式 SDXL 的控制项（ckpt / denoise / ControlNet）一定优先走光辉；
+ * 文生图默认光辉；传 image 不给 base 时走千问并补 restyle；显式 base 优先。
+ */
+export function routeDraw(input = {}) {
+  const explicitSdxl = Boolean(input.ckpt || input.denoise != null
+    || input.controlnet || input.controlnetImage);
+  const out = { base: input.base, editMode: input.editMode, notes: [] };
+  if (!out.base) {
+    if (input.editMode || input.editReference) out.base = 'qwen21';
+    else if (input.image && !explicitSdxl) { out.base = 'qwen21'; out.editMode = 'restyle'; out.notes.push('图生图默认千问，已补 edit_mode=restyle'); }
+    else out.base = 'illustrious';
+  }
+  // 显式千问 + 原图但没给模式：CLI 会直接报错，这里按同一条规则补 restyle，别把非法组合传下去。
+  if (out.base === 'qwen21' && input.image && !out.editMode && !explicitSdxl) {
+    out.editMode = 'restyle';
+    out.notes.push('千问改图必须带模式，已补 restyle');
+  }
+  return out;
+}

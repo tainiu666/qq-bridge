@@ -20,6 +20,7 @@ import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import { browseWithCookies } from './web-browse.js';
+import { getVideoDirect } from './ego-browse.js';
 
 export const DOUYIN_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36';
@@ -348,11 +349,20 @@ export async function downloadDouyinVideo(rawUrl, opts = {}) {
   // 群里分享的八成是 https://v.douyin.com/xxxx/ 短链，URL 里根本没有 aweme_id。
   // 先跟一次 30x 到落地页（比开浏览器便宜一个数量级），落地页 URL 里就带着 /video/<id>。
   let id = douyinAwemeId(rawUrl);
+  let resolvedUrl = String(rawUrl || '');
   if (!id) {
     step('短链解析开始 ' + String(rawUrl).slice(0, 80));
-    id = douyinAwemeId(await resolveDouyinUrl(rawUrl, { timeoutMs: Number(opts.resolveTimeoutMs) || 15000 }));
+    resolvedUrl = await resolveDouyinUrl(rawUrl, { timeoutMs: Number(opts.resolveTimeoutMs) || 15000 });
+    id = douyinAwemeId(resolvedUrl);
   }
   step('aweme_id=' + (id || '(空)'));
+  // 【2026-11-19 修】图文/图集（/note/、/slides/）没有视频可下：以前拿它的 play_addr 会抽出背景音乐
+  // （开头 ID3 的音频），被当成「不是 mp4」报错。这里早点识别成「不是视频」，交给上图集通道。
+  const postKind = douyinPostKind(resolvedUrl);
+  if (postKind === 'note' || postKind === 'slides') {
+    return { ok: false, kind: 'images', error: '抖音图文/图集（/note/、/slides/），不是可下载的视频' };
+  }
+  const sourceUrl = () => id ? `https://www.douyin.com/video/${id}` : resolvedUrl || rawUrl;
 
   // 1) 缓存命中：秒回
   if (id) {
@@ -361,9 +371,22 @@ export async function downloadDouyinVideo(rawUrl, opts = {}) {
     if (cached) {
       for (const u of cached.slice(0, 3)) {
         const got = await fetchPlayUrl(u, { maxBytes, timeoutMs: opts.fetchTimeoutMs || 45000 });
-        if (got.ok) return { ...got, via: 'cache' };
+        if (got.ok) return { ...got, via: 'cache', sourceUrl: sourceUrl() };
       }
     }
+  }
+
+  // 1.5) ego 后端：直接从页面 video.currentSrc 拿直链（免开原生 Chrome，2026-11-19）
+  if (opts.ego) {
+    try {
+      const eg = await getVideoDirect(resolvedUrl || rawUrl, { timeoutMs: Number(opts.browseTimeoutMs) || 60000 });
+      step('ego 取直链 ' + (eg.ok && eg.src ? 'ok' : '未成：' + String(eg.error || '').slice(0, 60)));
+      if (eg.ok && eg.src) {
+        const got = await fetchPlayUrl(eg.src, { maxBytes, timeoutMs: opts.fetchTimeoutMs || 45000 });
+        if (got.ok) return { ...got, via: 'ego', sourceUrl: sourceUrl() };
+        step('ego 直链取流失败：' + String(got.error || '').slice(0, 100) + '，回落原生');
+      }
+    } catch (e) { step('ego 异常：' + (e && e.message ? e.message : e)); }
   }
 
   // 2) 开浏览器跑详情页，挖 play_addr。没有 id 时直接开原始短链，让浏览器自己跟跳。
@@ -420,9 +443,107 @@ export async function downloadDouyinVideo(rawUrl, opts = {}) {
     if (got.ok) {
       return unverified
         ? { ...got, via: 'browse-unverified', note: '这条视频自己的直链没解出来（可能已删除/页面跳推荐流），画面大概率不是你要的那条' }
-        : { ...got, via: 'browse' };
+        : { ...got, via: 'browse', sourceUrl: sourceUrl() };
     }
     last = got.error;
   }
   return { ok: false, error: `挖到 ${uniq.length} 条直链但都取不到流：${last || '未知原因'}` };
+}
+/** 判断抖音落地页是视频还是图文/图集（/note/、/slides/）。 */
+export function douyinPostKind(raw) {
+  const s = String(raw || '');
+  if (/\/note\//i.test(s)) return 'note';
+  if (/\/slides\//i.test(s)) return 'slides';
+  if (/\/video\//i.test(s)) return 'video';
+  return '';
+}
+
+/**
+ * 从接口响应体里精确解析「某条 aweme 自己的图集地址」（图文/笔记用）。
+ * 只认抖音图片域，取匹配 aweme_id（或任意）的 images / image_post_info 里的 url_list。
+ */
+export function awemeImageUrls(body, wantId, limit = 20) {
+  const out = [];
+  let json;
+  try { json = JSON.parse(body); } catch { return out; }
+  const want = String(wantId || '');
+  const seen = new Set();
+  const push = (u) => {
+    const url = decodeJsonUrl(u);
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) return;
+    try { if (!MEDIA_HOST_RE.test(new URL(url).hostname)) return; } catch { return; }
+    seen.add(url);
+    out.push(url);
+  };
+  const collectFromImage = (img) => {
+    if (!img) return;
+    const lists = [img.url_list, img.download_url_list, img.display_image && img.display_image.url_list,
+      img.owner_watermark_image && img.owner_watermark_image.url_list, img.thumbnail && img.thumbnail.url_list];
+    for (const l of lists) if (Array.isArray(l)) for (const u of l) push(u);
+  };
+  const walk = (node, depth) => {
+    if (!node || depth > 12 || out.length >= limit) return;
+    if (Array.isArray(node)) { for (const it of node) walk(it, depth + 1); return; }
+    if (typeof node !== 'object') return;
+    const id = node.aweme_id ?? node.awemeId ?? node.group_id;
+    if (id && (!want || String(id) === want)) {
+      if (Array.isArray(node.images)) for (const im of node.images) collectFromImage(im);
+      const postImages = node.image_post_info && node.image_post_info.images;
+      if (Array.isArray(postImages)) for (const im of postImages) { collectFromImage(im); if (im) collectFromImage(im.display_image); }
+      if (Array.isArray(node.image_infos)) for (const im of node.image_infos) collectFromImage(im);
+    }
+    for (const key of Object.keys(node)) walk(node[key], depth + 1);
+  };
+  walk(json, 0);
+  return out;
+}
+
+/**
+ * 抖音图文/图集取图：开一页（笔记页）把接口跑出来，抽出图集直链。
+ * @returns {Promise<{ok:boolean, images?:string[], title?:string, error?:string}>}
+ */
+export async function downloadDouyinImages(targetUrl, opts = {}) {
+  const raw = String(targetUrl || '').trim();
+  if (!raw) return { ok: false, error: '缺少链接' };
+  const step = (m) => { try { opts.onStep?.(m); } catch {} };
+  let id = douyinAwemeId(raw);
+  let target = raw;
+  if (!id) {
+    const r0 = await resolveDouyinUrl(raw, { timeoutMs: Number(opts.resolveTimeoutMs) || 15000 });
+    id = douyinAwemeId(r0);
+    if (r0) target = r0;
+  }
+  const browser = opts.browser;
+  if (!browser) return { ok: false, error: '没找到 Chrome/Edge，抖音图文解不出来' };
+  step('开浏览器取图 ' + String(target).slice(0, 100));
+  const r = await browseWithCookies(browser, target, {
+    cookiesFile: opts.cookiesFile || null,
+    profileDir: opts.profileDir || null,
+    profileUnique: false,
+    scrolls: 2,
+    screenshot: false,
+    timeoutMs: Number(opts.browseTimeoutMs) || 55000
+  });
+  if (!r.ok) return { ok: false, error: '打开抖音图文页失败：' + (r.error || '未知错误') };
+  const limit = Math.max(1, Math.min(20, Number(opts.limit) || 9));
+  let images = [];
+  for (const api of r.apis || []) {
+    const body = String(api?.body || '');
+    if (!body || !/image|url_list/.test(body)) continue;
+    if (id && !body.includes(id)) continue;
+    for (const u of awemeImageUrls(body, id, limit)) if (!images.includes(u)) images.push(u);
+    if (images.length >= limit) break;
+  }
+  if (!images.length) {
+    for (const api of r.apis || []) {
+      const body = String(api?.body || '');
+      if (!body || !/url_list/.test(body)) continue;
+      for (const u of awemeImageUrls(body, '', limit)) if (!images.includes(u)) images.push(u);
+      if (images.length >= limit) break;
+    }
+  }
+  images = images.slice(0, limit);
+  step('抽出图集 ' + images.length + ' 张');
+  if (!images.length) return { ok: false, error: '抖音图文页没吐出图片地址（可能是验证码/登录墙）' };
+  return { ok: true, images };
 }

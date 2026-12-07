@@ -440,9 +440,11 @@ export function createTokenLedger({
     });
     if (t > (sessionSeen.get(sessionId) ?? 0)) sessionSeen.set(sessionId, t);
     lastIngestAt = now();
-    appendLine(record);
+    // 2026-11-05 审计修复：写盘失败不能报成功。上层看到 true 就认为这条采样已经
+    // 持久化，重启后这段花费会永久缺失；返回 false 至少能让调用方感知（内存累计不受影响）。
+    const wrote = appendLine(record);
     maybeCompact();
-    return true;
+    return wrote;
   }
 
   /**
@@ -899,6 +901,21 @@ export function createTokenLedger({
     return out;
   }
 
+  function latestContextTokens(sessionId) {
+    let latest;
+    let tokens = 0;
+    for (const sample of samples.values()) {
+      if (sample.sessionId !== sessionId) continue;
+      const { cacheMiss, cacheHit, cacheWrite } = sample.buckets;
+      const input = cacheMiss + cacheHit + cacheWrite;
+      if (input <= 0) continue;
+      if (latest && (sample.seq >= 0 && latest.seq >= 0 ? sample.seq < latest.seq : sample.t < latest.t)) continue;
+      latest = sample;
+      tokens = input;
+    }
+    return tokens;
+  }
+
   function stats() {
     return {
       file,
@@ -949,6 +966,7 @@ export function createTokenLedger({
     conversation,
     series,
     recent,
+    latestContextTokens,
     stats,
     reset,
     compact,

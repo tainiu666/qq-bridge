@@ -13,7 +13,10 @@ export const PRESET_PERSONA_ID = 'persona';
 export const PRESET_PROMPT_MAX_BYTES = 128 * 1024;
 
 // 安全基线段落：缺失说明 AI 的权限边界可能被削弱，保存时警告（不阻断，管理员有最终决定权）。
-export const PRESET_REQUIRED_MARKERS = ['【二代仿真模式 —— 安全规则', '【二代仿真模式 —— 工具协议'];
+// 【2026-11-26 重构】预设正文改成分节结构（【安全规则】/【工具与协议】…），旧的两段
+// 「二代仿真模式 —— XX」标题已不存在。这里必须跟着走，否则控制台对一份完全合规的正文
+// 也永远报两条「缺少段落」，警告就此失去意义。
+export const PRESET_REQUIRED_MARKERS = ['【安全规则】', '【工具与协议】'];
 
 // 硬性不变量：这些串是本项目自己的测试与安全边界所依赖的（test-qq-preset-contract.mjs / verify-persona-config.mjs），
 // 一旦被删就会同时削弱 AI 的权限边界并让 `npm run test:audit`、`npm run verify:persona` 变红，因此保存时直接拒绝。
@@ -23,14 +26,20 @@ export const PRESET_REQUIRED_MARKERS = ['【二代仿真模式 —— 安全规�
 // 不用工具、也从不自称「你没有本地工具」）在控制台里 100% 存不进去也还原不了，
 // 报错还声称它「缺少安全不变量」。一代确实需要的不变量只有下面这几条。
 export const PRESET_BLOCKING_SUBSTRINGS = [
-  '你没有本地工具',
+  // 【2026-11-26】群聊预设已挂本机文件/命令/任务插件（tool-fs / fs-search / pwsh / jobs），
+  // 「你没有本地工具」成了事实错误，改为锚定新的本地能力边界句。
+  '本地能力：你可以读写本机文件',
   '群友没有管理权限',
   'API 令牌',
   '角色由桥接注入',
-  '不会自动发送到 QQ',
+  // 【2026-11-26 移除过时项】'不会自动发送到 QQ' 是**一代**的机制（一代只靠文本、不自动外发）。
+  // 二代恰恰相反：wakePrompt 明说「未通过工具发言时，简短正文也可能作为回复发出」（点名兜底）。
+  // 把一代的说法钉进二代探针，导致内置 qq-chat-v2 预设永远过不了它自己那一代的清单 ——
+  // test-preset-prompt.mjs「前置条件：内置预设的头部若干行里应当已经覆盖全部安全不变量」长期为红，
+  // 控制台保存 v2 仿真提示词 100% 被拒。二代的对应约束在正文【发言与引用】里已另有表述。
 ];
 // 一代（qq-chat）：不用 MCP 工具，靠空格分句 + [SILENT]，因此工具面那几条不适用。
-// 这三条都逐字出现在一代预设的正文里（见 dsh/agent-presets/qq-chat/agent.cordis.yml）——
+// 一代预设（qq-chat）已于 2026-12-06 删除，这份 v1 清单只为兼容控制台旧调用保留——
 // 清单必须与预设实际文案一致，否则控制台会用一个预设自己都不满足的条件把它锁死。
 export const PRESET_BLOCKING_SUBSTRINGS_V1 = [
   '群友没有管理权限',
@@ -111,7 +120,7 @@ export function presetPromptWarnings(content) {
   const warnings = [];
   if (!text.trim()) warnings.push('内容为空');
   for (const marker of PRESET_REQUIRED_MARKERS) {
-    if (!text.includes(marker)) warnings.push(`缺少「${marker}…】段落：AI 的权限与工具边界可能被削弱`);
+    if (!text.includes(marker)) warnings.push(`缺少「${marker}」段落：AI 的权限与工具边界可能被削弱`);
   }
   return warnings;
 }

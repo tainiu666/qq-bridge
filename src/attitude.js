@@ -42,7 +42,9 @@ const STRONG_WORDS = [
 ];
 // 轻骂：一次 1 分。暖场词（臭/脏/笨/蠢/丑）单独不计分——「滂臭」「大笨猪」这种都是在玩梗，
 // 只有在明确冲着她说的句子里才作数（见 detectTargeting）。
-const MILD_WORDS = ['笨', '蠢', '丑', '没用', '讨厌', '烦死', '别吵', '走开', '别烦'];
+// 【2026-11-13 收窄】把「笨/蠢/丑」这种纯评价词移出计分表：群里「这图好丑」「你好笨啊」
+// 是玩梗和打趣，不是骂人。真正的人身攻击由 STRONG_WORDS 和上面「你真蠢」那条正则兜住。
+const MILD_WORDS = ['没用', '讨厌', '烦死', '别吵', '走开', '别烦'];
 
 // 她的称呼：这句话里点到了这些词，就算「说的是她」。
 export const DEFAULT_SELF_NAMES = ['欧鲸鲸', '大肥鱼', '臭肥鱼', '鲸鱼', '小鲸鱼', '肥鱼', '肥鲸', '傻鱼', '死鲸鱼'];
@@ -52,8 +54,13 @@ const SECOND_PERSON_ABUSE = [
   /(?:傻逼|傻比|煞笔|沙比|智障|弱智|废物|白痴|贱人|骚货|婊子|垃圾|土狗)(?:你|妳)/,
   /你(?:算|配)(?:什么|个)?(?:东西|玩意儿|玩意)/,
   /(?:让你说话|谁让你|轮得到你|谁问你了|没问你)/,
-  // 「你这个臭彪子」这类：第二人称 + 带贬义的称呼，哪怕词表没收录，也说明是冲她来
-  /你(?:这|那)(?:个|只|条|位)?[\u4e00-\u9fff]{1,4}/
+  // 「你这个臭彪子」这类：第二人称 + 带贬义的称呼。
+  // 【2026-11-13 收窄】原先是「你(这|那) + 任意 1~4 个汉字」，宽到「你这图哪来的」
+  // 「你这个功能不错」都算冲她来，再叠上 MILD_WORDS 里的「丑/笨」，群里评价一张图
+  // 就会被记成挨骂。现在只认贬义名词，不认任意汉字。
+  /你(?:这|那)(?:个|只|条|位)?(?:玩意|玩儿|货色|东西|德行|嘴脸|逼样|吊样|废物|垃圾|蠢货|傻子|笨蛋|白痴|瘟神|死样|狗样)/,
+  // 明确的第二人称评价（你真蠢 / 你太笨 / 你有点丑）：这是人身攻击，不是评价第三方
+  /你(?:真|太|好|挺|就是|有点|贼|蛮)(?:蠢|笨|丑|傻)/,
 ];
 const THIRD_PERSON_HINT = /(?:他|她|它|别人|人家|那个|这人|某人)/;
 
@@ -61,16 +68,23 @@ const THIRD_PERSON_HINT = /(?:他|她|它|别人|人家|那个|这人|某人)/;
  * 判断这条消息是不是在冲她来。
  * 群聊里 90% 的脏话是群友之间互喷、口头禅、或者吐槽别的东西（「分享完也没用」），
  * 那些一律不记她的账。只有拿到「确实是冲着她」的证据才算数：
- *   1) 直接 @ 她 / 引用她 / 回复她  → via 'addressed'
- *   2) 句子里点了她的名字（欧鲸鲸/大肥鱼/鲸鱼…） → via 'name'
- *   3) 第二人称 + 脏词贴脸（你这傻逼 / 傻逼你） → via 'second-person'
- *   4) 剥夺说话权（让你说话了吗 / 你算什么东西） → via 'shut-up'
+ *   1) 直接 @ 她 / 引用她 / 回复她（结构化元数据） → via 'addressed'
+ *   2) 没有结构化收件人时，才看说话人自己的文字：
+ *      句子里点了她的名字（欧鲸鲸/大肥鱼/鲸鱼…） → via 'name'
+ *      第二人称 + 脏词贴脸（你这傻逼 / 傻逼你） → via 'second-person'
+ *      剥夺说话权（让你说话了吗 / 你算什么东西） → via 'shut-up'
+ * 如果这条消息明确 @ 了别人、或者引用的是别人，隐式点名/第二人称一律不作数
+ *（除非同时也有一个真正指向她的收件人，此时 addressedToSelf 先赢）。
  * @returns {{targeted:boolean, via:string}}
  */
 export function detectTargeting(rawText, opts = {}) {
-  const text = String(rawText ?? '');
-  if (!text) return { targeted: false, via: '' };
+  // 元数据指向她的时候，哪怕正文是空的（纯 @/表情/媒体）也算冲她来。
   if (opts?.addressedToSelf) return { targeted: true, via: 'addressed' };
+  // 明确对别人说话：不能再拿名字/第二人称去猜。@ 了她本人时上面已经返回。
+  if (opts?.addressedToOther) return { targeted: false, via: 'addressed-other' };
+  // 隐式兜底只认说话人自己写的字；引用原文、展开的 @ 昵称、名片/文件元数据都不算。
+  const text = String(opts?.implicitText ?? rawText ?? '');
+  if (!text) return { targeted: false, via: '' };
   const names = Array.isArray(opts?.selfNames) && opts.selfNames.length ? opts.selfNames : DEFAULT_SELF_NAMES;
   const low = text.toLowerCase();
   for (const n of names) {
@@ -124,11 +138,18 @@ export function detectDisrespect(rawText) {
   const mild = includesAny(text, MILD_WORDS);
   const soften = includesAny(text, SOFTEN_WORDS);
   // 每个词最多算一次，且一条消息最多 3 分，防止一句话刷穿阈值
-  let weight = strong.length * 2 + mild.length;
+  // 【2026-11-13】第二人称人身攻击 / 剥夺说话权：词表里没有独立词条，但明确是冲她来的，
+  // 各补 1 分（不然「你真蠢」「你算什么东西」判定成了 targeted 却算 0 分，等于白判）。
+  // 刻意不含「好/挺」：「你好笨啊」「你挺傻的」是撒娇打趣的高频说法，不该算账。
+  const secondPersonEval = /你(?:真|太|就是|有点|贼|蛮)(?:蠢|笨|丑|傻)/.test(text);
+  const shutUp = /(?:让你说话|谁让你|轮得到你|谁问你了|没问你)/.test(text)
+    || /你(?:算|配)(?:什么|个)?(?:东西|玩意儿|玩意)/.test(text);
+  let weight = strong.length * 2 + mild.length
+    + (secondPersonEval ? 1 : 0) + (shutUp ? 1 : 0);
   if (soften.length && strong.length === 0) weight = 0;
   else if (soften.length) weight = Math.max(0, weight - 1);
   weight = Math.min(3, weight);
-  return { weight, hits: [...strong, ...mild], soften };
+  return { weight, hits: [...strong, ...mild, ...(secondPersonEval ? ['第二人称骂'] : []), ...(shutUp ? ['剥夺说话权'] : [])], soften };
 }
 
 /**
@@ -203,6 +224,8 @@ export function normalizeAttitudeStore(raw) {
       userId: String(entry.userId ?? id.split('::').slice(1).join('::') ?? ''),
       name: String(entry.name ?? '某个群友'),
       score: Number.isFinite(score) && score > 0 ? score : 0,
+      // 记仇分自己的衰减钟；老档没有 scoreAt 就用 lastAt 兜底，无需迁移。
+      scoreAt: Number(entry.scoreAt ?? entry.lastAt) || 0,
       strikes: Array.isArray(entry.strikes)
         ? entry.strikes.filter((s) => s && typeof s === 'object').slice(-DEFAULT_ATTITUDE.maxStrikes)
         : [],
@@ -215,6 +238,10 @@ export function normalizeAttitudeStore(raw) {
 
 export function attitudeKey(convKey, userId) {
   return String(convKey ?? '') + '::' + String(userId ?? '');
+}
+
+function scoreAtOf(entry) {
+  return Number(entry?.scoreAt ?? entry?.lastAt) || 0;
 }
 
 /** 按天半衰，保留一位小数；不动 store 本体。 */
@@ -258,7 +285,9 @@ export function recordDisrespect(store, input) {
   // 先判「是不是冲她来的」：不是的话，脏话一律不算她的账。
   const targeting = detectTargeting(String(input?.targetText ?? text), {
     addressedToSelf: !!input?.addressedToSelf,
-    selfNames: input?.selfNames
+    addressedToOther: !!input?.addressedToOther,
+    selfNames: input?.selfNames,
+    implicitText: text
   });
   if (!targeting.targeted) return { changed: false, reason: 'not-targeted' };
 
@@ -267,14 +296,14 @@ export function recordDisrespect(store, input) {
 
   const id = attitudeKey(convKey, userId);
   const prev = store.users[id] || {
-    convKey, userId, name, score: 0, strikes: [], firstAt: nowMs, lastAt: nowMs
+    convKey, userId, name, score: 0, scoreAt: nowMs, strikes: [], firstAt: nowMs, lastAt: nowMs
   };
-  const tierBefore = tierOf(decayedScore(prev.score, prev.lastAt, nowMs, cfg.decayDays), cfg);
-  const base = decayedScore(prev.score, prev.lastAt, nowMs, cfg.decayDays);
+  const tierBefore = tierOf(decayedScore(prev.score, scoreAtOf(prev), nowMs, cfg.decayDays), cfg);
+  const base = decayedScore(prev.score, scoreAtOf(prev), nowMs, cfg.decayDays);
   const score = Math.round((base + weight) * 10) / 10;
   const strikes = [...prev.strikes, { at: nowMs, weight, text: text.slice(0, 40), hits: hits.slice(0, 4), via: targeting.via }]
     .slice(-cfg.maxStrikes);
-  const entry = { ...prev, name, score, strikes, lastAt: nowMs };
+  const entry = { ...prev, name, score, scoreAt: nowMs, strikes, lastAt: nowMs };
   store.users[id] = entry;
   // 单个会话的人数上限：按分数从低往高淘汰
   const sameConv = Object.entries(store.users).filter(([, e]) => e.convKey === convKey);
@@ -293,7 +322,7 @@ export function listAttitude(store, convKey, opts = {}) {
   const out = [];
   for (const entry of Object.values(store.users || {})) {
     if (entry.convKey !== convKey) continue;
-    const score = decayedScore(entry.score, entry.lastAt, nowMs, cfg.decayDays);
+    const score = decayedScore(entry.score, scoreAtOf(entry), nowMs, cfg.decayDays);
     const tier = tierOf(score, cfg);
     if (tier <= 0) continue;
     out.push({ ...entry, score, tier, tierText: tierText(tier) });
@@ -329,7 +358,7 @@ export function sootheAttitude(store, convKey, opts = {}) {
   const affected = [];
   for (const [id, entry] of Object.entries(store.users || {})) {
     if (entry.convKey !== convKey) continue;
-    const before = Math.round(decayedScore(entry.score, entry.lastAt, nowMs, cfg.decayDays) * 10) / 10;
+    const before = Math.round(decayedScore(entry.score, scoreAtOf(entry), nowMs, cfg.decayDays) * 10) / 10;
     if (who) {
       const hit = entry.name === who || entry.userId === who || String(entry.name || '').includes(who);
       if (!hit) continue;
@@ -343,7 +372,8 @@ export function sootheAttitude(store, convKey, opts = {}) {
       affected.push({ name: entry.name, before, after: 0, removed: true });
     } else {
       entry.score = after;
-      entry.lastAt = nowMs;
+      // 哄人改的是记仇分，不是好感钟；lastAt 不动，免得顺手给旧账续命。
+      entry.scoreAt = nowMs;
       affected.push({ name: entry.name, before, after, removed: false });
     }
   }

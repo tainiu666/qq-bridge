@@ -8,6 +8,7 @@
 // - 所有调用走 OneBot HTTP API（httpUrl + accessToken）。
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -19,6 +20,10 @@ import { z } from 'zod';
 // 在 MCP 里拦会连「安全拒绝理由」都拿不到，反而让模型无法把话说清楚。
 import { SENSITIVE_RE } from './sensitive.js';
 import { serializeModelData } from './qq-model-view.js';
+// 梗百科（本地 SQLite 词库）：不联网、不跨会话，直接读写本仓库 state/memewiki/memes.db。
+// 2026-12-07 起不再依赖第三方插件 dsh-memewiki —— 那个插件换机后没装过，
+// 而提示词还在教她调 search_meme_wiki，等于每次查梗都撞一次 unknown tool。
+import { addMemeWiki, countMemeWiki, ensureMemeWikiDb, logMemeMiss, searchMemeWiki } from './meme-wiki.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -36,6 +41,8 @@ const ROOT = path.resolve(__dirname, '..');
 // 未注入 SELF_KEY 时（例如手动直跑本文件调试）**保持既有行为**，不因为缺少这个
 // 环境变量而把整个 MCP 变成不可用 —— 那样会让部署升级变成一次硬故障。
 const SELF_KEY = canonicalKey(process.env.QQ_BRIDGE_SELF_KEY) || '';
+/** 这些工具声明了 key 只为兼容旧调用，桥接端点并不按会话过滤，不做 selfKeyGuard。 */
+const NO_SELF_KEY_TOOLS = new Set(['qq_asmr_search', 'qq_asmr_tracks', 'qq_asmr_learn', 'qq_asmr_styles']);
 /** 所有「非当前会话」的拒绝共用同一句文案：不可区分，避免群号枚举 oracle。 */
 const SELF_KEY_DENIAL = '该会话不可用';
 
@@ -186,23 +193,96 @@ function errorText(value, fallback) {
   return fallback;
 }
 
+/**
+ * 桥接内部 API 的 HTTP 传输（`node:http` / `node:https`，不经过 undici）。
+ *
+ * 为什么不能用全局 fetch：Node 的全局 fetch 是 undici，自带 **300 秒 headersTimeout**
+ * （以及同量级的 bodyTimeout）。而桥接有几个长任务端点的预算比它长得多：
+ * qq_browse 360s（冷启动 + 热身 + 滚动好几屏）、qq_voice_learn / qq_asmr_learn 600s
+ * （人声分离 + 转写 + 声学画像）。客户端会在第 301 秒先断，桥接侧却还在跑满自己的预算
+ * —— 模型只看到一句超时、以为失败就重试，于是重复学音色、重复刷站，还把桥接的并发槽
+ * 占着。`node:http` 没有默认响应超时，等待时长完全由下面这个计时器按调用方预算控制，
+ * 从而与桥接预算对齐。
+ *
+ * 语义与原来的 fetch 版本逐条对齐：请求头仍由 agentHeaders() 生成（含 x-console-token、
+ * x-agent-call），响应仍按 JSON 解析（解析失败 → null），非 2xx / ok:false 的判定与
+ * 抛错文案不变（调用方按错误字符串匹配的逻辑不受影响）。
+ */
+function agentHttpJson(path, init = {}) {
+  const timeoutMs = Math.max(1000, Number(init.timeoutMs) || 15000);
+  const url = new URL(`${agentApiBase()}${path}`);
+  const transport = url.protocol === 'https:' ? https : http;
+  const body = init.body == null ? '' : String(init.body);
+  const headers = { ...agentHeaders(init.headers) };
+  if (body) headers['content-length'] = Buffer.byteLength(body);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let req;
+    let res;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => {
+      const error = new Error(`请求超时（${Math.round(timeoutMs / 1000)}s，桥接未在预算内返回）`);
+      finish(error);
+      req?.destroy(error);
+      res?.destroy();
+    }, timeoutMs);
+    timer.unref?.();
+    try {
+      req = transport.request({
+        hostname: url.hostname,
+        port: url.port || (url.protocol === 'https:' ? 443 : 80),
+        path: url.pathname + url.search,
+        method: init.method || 'GET',
+        headers,
+        timeout: 0
+      }, (response) => {
+        res = response;
+        const chunks = [];
+        response.on('data', (chunk) => { if (!settled) chunks.push(chunk); });
+        response.on('error', (error) => finish(error));
+        response.on('aborted', () => finish(new Error('桥接响应中断')));
+        response.on('close', () => { if (!response.complete) finish(new Error('桥接响应中断')); });
+        response.on('end', () => {
+          if (settled) return;
+          const text = Buffer.concat(chunks).toString('utf8');
+          let parsed = null;
+          try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
+          finish(null, { status: response.statusCode || 0, body: parsed });
+        });
+      });
+      req.on('error', (error) => finish(error));
+      req.end(body);
+    } catch (error) {
+      finish(error);
+      req?.destroy();
+    }
+  });
+}
+
 async function agentApi(path, init = {}) {
-  const timeoutMs = init.timeoutMs || 15000;
-  const { timeoutMs: _omit, ...rest } = init;
-  const headers = agentHeaders(rest.headers);
-  const res = await fetch(`${agentApiBase()}${path}`, { ...rest, headers, signal: AbortSignal.timeout(timeoutMs) });
-  let body = null;
-  try { body = await res.json(); } catch { body = null; }
+  const { timeoutMs = 15000, keepBusinessStatus = false, ...rest } = init;
+  // 预算再夹一次到宿主上限之内（HOST_TOOL_CAP_MS / WAIT_HOST_MARGIN_MS 在文件后段声明，
+  // 这里只在**运行时**读，所有调用都发生在模块初始化之后，不存在 TDZ 问题）。
+  // 越过宿主的失败面不是「请求超时」，而是整次工具调用被掐掉、连错误文本都拿不到 ——
+  // qq_sing_song 曾经就写 1500000。
+  const budgetMs = Math.max(1000, Math.min(Number(timeoutMs) || 15000, HOST_TOOL_CAP_MS - WAIT_HOST_MARGIN_MS));
+  const { status, body } = await agentHttpJson(path, { ...rest, timeoutMs: budgetMs });
   // 2026-10-29 修复：桥接把机器可读的 readThroughSeq / nextAction 放在 details 里，
   // 但 HTTP 错误到模型手里只剩 error 字符串，details 全被吞掉 —— 于是「throughSeq 越界」
   // 只能靠模型自己猜水位，实测 qq_mark_read 连错 15 次、qq_set_wake_config 连错 6 次。
-  if (!res.ok) {
-    throw new Error(withAuthHint(errorText(body?.error, `桥接 API HTTP ${res.status}`) + retryHint(body)));
+  if (status < 200 || status >= 300) {
+    throw new Error(withAuthHint(errorText(body?.error ?? body?.message, `桥接 API HTTP ${status}`) + retryHint(body)));
   }
   // 桥接的部分端点会用 200 + {ok:false,error} 表达业务失败（例如发送被审计拦截）。
   // 不检查 body.ok 会把「被拦截」当成「发送成功」上报给模型 —— 模型据此认为消息已发出，
   // 于是不再重试也不告诉用户，是典型的静默错误。
-  if (body && typeof body === 'object' && body.ok === false) {
+  if (!keepBusinessStatus && body && typeof body === 'object' && body.ok === false) {
     throw new Error(withAuthHint(errorText(body.error, '桥接 API 返回 ok:false（未说明原因）')));
   }
   return body;
@@ -227,6 +307,10 @@ function retryHint(body) {
     let args = '';
     try { args = JSON.stringify(next.args ?? {}); } catch { args = ''; }
     parts.push(`立刻重试 ${next.tool}(${args})`);
+  } else if (body.needWait === true && next === 'qq_wait_for_messages'
+      && Number.isSafeInteger(body.suggested?.timeoutMs)
+      && !String(body.message ?? '').includes('qq_wait_for_messages(')) {
+    parts.push(`先调用 qq_wait_for_messages(purpose="messages", timeoutMs=${body.suggested.timeoutMs})`);
   }
   return parts.length ? `（${parts.join('，')}）` : '';
 }
@@ -392,14 +476,27 @@ const TOOL_CONFIG_FLAGS = {
   qq_get_active_members: 'getActiveMembers',
   qq_get_group_members: 'getGroupMembers',
   qq_memory_append: 'memory',
-  qq_study_note: 'memory',
   qq_memory_query: 'memory',
   qq_memory_remove: 'memory',
   qq_memory_clear: 'memory',
   qq_slang_query: 'slangQuery',
   qq_slang_submit: 'slangSubmit',
+  qq_alias_remember: 'aliasRemember',
   qq_send_voice: 'sendVoice',
   qq_list_voices: 'sendVoice',
+  // 【2026-12-07】语音/ASMR/唱歌整组统一挂到 sendVoice 这一个开关下，默认关。
+  // 之前只有 send/list 两个受控，其余 9 个永远注册：开关关着也照样占 6.8K 字 schema，
+  // 而配置里 sendVoice 是 true、预设里又写着"默认关闭"，她干脆一次都不调（全历史 0 次）。
+  // 现在关掉开关 = 11 个工具直接不注册（收回 schema），要用时开开关 + 重启，TTS 服务仍按需懒启动。
+  qq_voice_learn: 'sendVoice',
+  qq_voice_profiles: 'sendVoice',
+  qq_voice_switch: 'sendVoice',
+  qq_listen_voice: 'sendVoice',
+  qq_sing_song: 'sendVoice',
+  qq_asmr_search: 'sendVoice',
+  qq_asmr_tracks: 'sendVoice',
+  qq_asmr_learn: 'sendVoice',
+  qq_asmr_styles: 'sendVoice',
   // 下面这些曾经漏登记。漏一个不是"多注册一个工具"那么轻：桥接那边按 `v2ToolEnabled(flag)`
   // 在**调用期**一律 403，而这里不登记就等于"控制台显示已关闭、模型每次请求仍收到它的完整
   // 描述与参数 schema，然后调用它、再拿到 403"——既白烧 token（本文件开头 176 行起就是为省这份
@@ -502,7 +599,10 @@ function normalizeWakeArguments(config) {
       let canonicalArgs;
       try { canonicalArgs = foldArgumentAliases(args, aliases, required); }
       catch (error) { return { content: [{ type: 'text', text: `参数错误：${error.message}` }], isError: true }; }
-      if (Object.prototype.hasOwnProperty.call(schema, 'key')) {
+      // 2026-12-07 验收修复：ASMR 四件套的 key 是「可选、桥接根本不读」的装饰参数，
+      // 但旧判据按「schema 声明了 key」强制 selfKeyGuard，不传就报「该会话不可用」。
+      // 豁免表是静态声明，不是用运行时 arguments 自证清白，安全边界不放松。
+      if (Object.prototype.hasOwnProperty.call(schema, 'key') && !NO_SELF_KEY_TOOLS.has(name)) {
         const denial = selfKeyGuard(canonicalArgs?.key);
         if (denial) {
           return { content: [{ type: 'text', text: denial }], isError: true };
@@ -590,29 +690,43 @@ server.tool(
 );
 }
 
-// 群成员列表：**换成 v2 形态**（key + token）。
-//
-// 为什么不再沿用旧的无令牌版本：它是 qq-chat-v2 预设里唯一被点名的"拿 QQ 号"的途径
-// （见 dsh/agent-presets/qq-chat-v2/agent.cordis.yml 第 6 条），但旧版在 reserved2 下必然 403
-// —— 预设教模型用一个永远失败的工具，等于每次都白烧一步。改成 v2 后同一个名字在两种模式下都成立。
+// 二代群聊绑定本群。封闭模式绑定管理员私聊，查询目标通过 groupId 单独传入。
 server.tool(
   'qq_get_group_members',
-  '列出指定群的成员（只读）：QQ 号、昵称、群名片。等特定的人、要 @ 某个人、或需要确认谁在群里时用；QQ 号取返回里的 userId。只返回白名单群，且只读取桥接允许的会话。',
+  '列出允许访问的群成员及 QQ 号、昵称和群名片。二代群聊只能查本群。封闭模式管理员私聊使用自己的 key 和 token，再用 groupId 指定群。QQ 号取返回里的 userId。',
   {
-    key: z.string().describe('会话 key，格式 group:群号'),
-    token: z.string().optional().describe('会话令牌（见唤醒提示中的【会话令牌】；closed-agent 模式不需要）'),
+    key: z.string().describe('当前会话 key。群聊填 group:本群群号，封闭模式填 private:管理员QQ号'),
+    token: z.string().describe('当前会话的令牌（见唤醒提示中的【会话令牌】）'),
+    groupId: z.union([z.number(), z.string()]).optional().describe('只在封闭模式管理员私聊查询时填写目标群号'),
     limit: z.number().optional().describe('最多返回多少成员，默认 50，最大 100')
   },
-  async ({ key, token, limit }) => {
+  async ({ key, token, groupId, limit }) => {
     try {
       const q = new URLSearchParams({ key });
+      if (groupId != null) q.set('groupId', String(groupId));
       if (limit != null) q.set('limit', String(limit));
-      // token 可选：closed-agent（管理员私聊）里代理没有会话令牌，走的是操作者路径；
-      // 桥接那边的白名单/模式判定对**这条**请求同样生效（不依赖 header 是否存在）。
-      const data = await agentApi(`/api/socialV2/group-members?${q.toString()}`, token ? { headers: { 'x-agent-token': token } } : {});
+      const data = await agentApi(`/api/socialV2/group-members?${q.toString()}`, { headers: { 'x-agent-token': token } });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `获取群成员失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_selfcheck',
+  '检查桥接、QQ 网关及本地画图、语音、唱歌等依赖的健康状态。相关工具报错或对方要求诊断时使用。返回各项状态，standby 表示服务按需启动。',
+  {
+    key: z.string().describe('当前会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('当前会话的令牌（见唤醒提示中的【会话令牌】）')
+  },
+  async ({ key, token }) => {
+    try {
+      const q = new URLSearchParams({ key });
+      const data = await agentApi(`/api/selfcheck?${q}`, { headers: { 'x-agent-token': token }, timeoutMs: 90000 });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `自检失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -648,32 +762,6 @@ server.tool(
 }
 
 server.tool(
-  'qq_send_group_message',
-  '向指定 QQ 群发送一条纯文本消息；如需引用某条消息，可传 replyToMessageId（非零整数，可为负数），可先用 qq_get_recent_messages / qq_get_message_detail 查询。二代模式（reserved2）下这是可用的发送工具之一，但优先使用 qq_send_message；reserved2 下调用时必须携带会话令牌 token，否则会被拒绝。不要在发送后输出“已发送”类汇报。目标群必须命中系统白名单（config.json 的 allow.groups），否则拒绝。',
-  {
-    groupId: z.union([z.number(), z.string()]).describe('群号（必须在白名单内）'),
-    message: z.string().describe('消息文本，纯文本，不要用 Markdown 或 CQ 码'),
-    replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（非零整数，可为负数，可选）'),
-    token: z.string().optional().describe('二代会话令牌（reserved2 模式下必填；closed-agent 模式不需要）')
-  },
-  async ({ groupId, message, replyToMessageId, token }) => {
-    try {
-      const cleanMessage = unquoteJsonString(message);
-      const data = await agentApi('/api/send/group', {
-        method: 'POST',
-        // token 既放 body（兼容旧调用）又放 header：桥接的「agent 流量」判定基于 header，
-        // 只带 body 会让这条请求在桥接眼里像控制台请求，绕过 agent 专用的闸门与审计。
-        ...(token ? { headers: { 'x-agent-token': token } } : {}),
-        body: JSON.stringify({ groupId: String(groupId), message: cleanMessage, replyToMessageId, token: token || undefined })
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${errorText(error, '未知错误')}` }], isError: true };
-    }
-  }
-);
-
-server.tool(
   'qq_reply',
   '在指定 QQ 群里引用/回复某条消息，并发送一条文本。适合群消息很多、需要明确“我回的是哪条”时使用；replyToMessageId 是被引用消息的 id（非零整数，QQ 消息 id 可能为负数），可先用 qq_get_recent_messages / qq_get_unread_messages / qq_get_message_detail 查到具体消息内容和 id。发送前桥接会校验该 id 存在且属于当前会话。二代模式下这是你正常可用的引用工具，但不要每条都引用。只有以下情况才需要引用：① 你这条消息指向的人或消息并非最新一条别人的消息（也就是你在回更早的某条）；② 你连续几句话里不同消息指代的是不同的消息或不同的人。其他情况（上下文唯一、刚在接同一条最新消息）不要引用，别让对方猜，也别为了用工具而用。reserved2 下调用时必须携带会话令牌 token。目标群必须命中系统白名单（config.json 的 allow.groups），否则拒绝。',
   {
@@ -697,31 +785,6 @@ server.tool(
   }
 );
 
-server.tool(
-  'qq_send_private_message',
-  '向指定 QQ 好友发送一条私聊消息。若提供 replyToMessageId，会以 QQ 引用/回复形式发出（引用条 + 文本）。replyToMessageId 必须是非零整数消息 id（QQ 消息 id 可能为负数），可先用 qq_get_message_detail 查询。二代模式（reserved2）下这是可用的发送工具之一，但优先使用 qq_send_message；调用时必须携带会话令牌 token，否则会被拒绝。不要在发送后输出“已发送”类汇报。目标 QQ 必须命中系统白名单（config.json 的 allow.private），否则拒绝。',
-  {
-    userId: z.union([z.number(), z.string()]).describe('好友 QQ 号（必须在白名单内）'),
-    message: z.string().describe('消息文本，纯文本，不要用 Markdown 或 CQ 码'),
-    replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（非零整数，可为负数，可选）'),
-    token: z.string().optional().describe('二代会话令牌（reserved2 模式下必填；closed-agent 模式不需要）')
-  },
-  async ({ userId, message, replyToMessageId, token }) => {
-    try {
-      const cleanMessage = unquoteJsonString(message);
-      const data = await agentApi('/api/send/private', {
-        method: 'POST',
-        ...(token ? { headers: { 'x-agent-token': token } } : {}),
-        body: JSON.stringify({ userId: String(userId), message: cleanMessage, replyToMessageId, token: token || undefined })
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: `发送失败：${errorText(error, '未知错误')}` }], isError: true };
-    }
-  }
-);
-
-// ── 二代仿真模式（reserved2）工具 ─────────────────────────────────────────
 server.tool(
   'qq_get_prompt',
   '查看当前二代仿真模式的提示词/角色/推荐值/可用工具/当前唤醒配置（只读）。',
@@ -790,7 +853,7 @@ server.tool(
 
 server.tool(
   'qq_mark_read',
-  '将指定会话已查看的未读消息标记为已读。throughSeq 使用最近读取结果的 readThroughSeq，避免清除读取后才到达的新消息；省略 throughSeq 会按旧行为清空当前全部未读，因此推荐始终带上水位。注意：每次设置潜水/下一次唤醒前，桥接要求先用 qq_wait_for_messages 完成一次沉睡前观察（timeoutMs 取后台 preSleepWaitMs，默认 300000、本机当前 180000，以返回里的 preSleepWaitMs 为准）：整个观察窗口内没人说话可 mark_read 收尾沉睡；期间有人发新消息则先查看 newMessages，判断不需要你参与也可直接 mark_read 收尾；若你参与了回复，则下次想睡需重新等待观察窗口。',
+  '确认指定会话已查看的消息；throughSeq 用读取结果给的 readThroughSeq。若工具返回 needWait，按返回的观察建议先调用 qq_wait_for_messages。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -808,7 +871,7 @@ server.tool(
 
 server.tool(
   'qq_set_wake_config',
-  '设置指定会话的二代唤醒配置：mode/无限期或有限时间/提前唤醒条件（@、名字、关键词、提问、拍一拍、概率、anyMessage、指定成员）。triggers.speakerIds 是可选的“指定群友发言唤醒”：填一个或多个群友 QQ 号后，只要其中任意一位在群里发言就会唤醒你；不设置则不启用。适合在等某个人回复、或某人反应慢怕错过时使用。triggers.poke 开启后，群里有人拍一拍（包括拍你或拍别人）会唤醒你。注意：每次设置潜水/下一次唤醒前需先用 qq_wait_for_messages 完成一次沉睡前观察（timeoutMs 取后台 preSleepWaitMs，默认 300000、本机当前 180000，以返回里的 preSleepWaitMs 为准）：整个观察窗口内没人说话可设置并沉睡；期间有人发新消息则先查看 newMessages，判断不需要你参与可直接设置并沉睡；若你参与了回复，则下次想睡需重新等待观察窗口。',
+  '设置下一次唤醒的触发条件（点名、关键词、指定成员等）。缺省字段保留原值；可传 readThroughSeq 同时确认已读。若工具返回 needWait，按返回的观察时长先等待，再收尾。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -852,9 +915,10 @@ server.tool(
   {
     groupId: z.union([z.number(), z.string()]).describe('群号（必须在白名单内）'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    messages: z.union([z.array(z.string()).min(1), z.string()]).describe('要发送的消息数组，每条为纯文本；也兼容传入 JSON 数组字符串')
+    messages: z.union([z.array(z.string()).min(1), z.string()]).describe('要发送的消息数组，每条为纯文本；也兼容传入 JSON 数组字符串'),
+    force: z.boolean().optional().describe('旧版兼容字段。外发由当前 QQ 回合决定；DSH 手打内容请由操作者在桥接控制台发送。')
   },
-  async ({ groupId, token, messages }) => {
+  async ({ groupId, token, messages, force }) => {
     try {
       const key = `group:${groupId}`;
       let finalMessages = messages;
@@ -877,7 +941,7 @@ server.tool(
       }
       const data = await agentApi('/api/socialV2/send-burst', {
         method: 'POST',
-        body: JSON.stringify({ key, messages: finalMessages }),
+        body: JSON.stringify({ key, messages: finalMessages, force: force === true }),
         headers: { 'x-agent-token': token },
         timeoutMs: 300000
       });
@@ -895,13 +959,15 @@ server.tool(
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     messages: z.union([z.string(), z.array(z.string()).min(1)]).describe('要发送的内容：字符串=一条；数组=分多条'),
+    targetSeq: z.number().int().positive().optional().describe('你正在回复的消息的 seq，用于对准对象和语气，QQ 上不会显示引用；要让人看见你在回谁，必须同时传 replyToMessageId。随话题换人更新。'),
     replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（非零整数，可为负数，可选）'),
     atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中用于点名某个人；与引用二选一即可，不要滥用）'),
     gapMode: z.enum(['auto', 'fixed', 'byLength']).optional().describe('auto=桥接随机；fixed=固定间隔；byLength=按字数计算'),
     gapMs: z.number().optional().describe('fixed 模式下的统一间隔（毫秒）'),
-    gaps: z.array(z.number()).optional().describe('fixed 模式下逐条间隔（长度=条数-1）')
+    gaps: z.array(z.number()).optional().describe('fixed 模式下逐条间隔（长度=条数-1）'),
+    force: z.boolean().optional().describe('旧版兼容字段。外发由当前 QQ 回合决定；DSH 手打内容请由操作者在桥接控制台发送。')
   },
-  async ({ key, token, messages, replyToMessageId, atUserId, gapMode, gapMs, gaps }) => {
+  async ({ key, token, messages, targetSeq, replyToMessageId, atUserId, gapMode, gapMs, gaps, force }) => {
     try {
       let finalMessages = messages;
       if (typeof finalMessages === 'string') {
@@ -923,7 +989,7 @@ server.tool(
       }
       const data = await agentApi('/api/socialV2/send-message', {
         method: 'POST',
-        body: JSON.stringify({ key, messages: finalMessages, replyToMessageId, atUserId: atUserId ?? null, gapMode, gapMs, gaps }),
+        body: JSON.stringify({ key, messages: finalMessages, targetSeq, replyToMessageId, atUserId: atUserId ?? null, gapMode, gapMs, gaps, force: force === true }),
         headers: { 'x-agent-token': token },
         timeoutMs: 300000
       });
@@ -966,13 +1032,14 @@ if (cfg.socialV2?.tools?.sendPoke !== false) {
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-      targetUserId: z.union([z.number(), z.string()]).optional().describe('要拍的群友 QQ 号（群聊必填；私聊可选）')
+      targetUserId: z.union([z.number(), z.string()]).optional().describe('要拍的群友 QQ 号（群聊必填；私聊可选）'),
+      force: z.boolean().optional().describe('旧版兼容字段。外发由当前 QQ 回合决定；DSH 手打内容请由操作者在桥接控制台发送。')
     },
-    async ({ key, token, targetUserId }) => {
+    async ({ key, token, targetUserId, force }) => {
       try {
         const data = await agentApi('/api/socialV2/send-poke', {
           method: 'POST',
-          body: JSON.stringify({ key, targetUserId: targetUserId != null ? String(targetUserId) : '' }),
+          body: JSON.stringify({ key, targetUserId: targetUserId != null ? String(targetUserId) : '', force: force === true }),
           headers: { 'x-agent-token': token },
           timeoutMs: 60000
         });
@@ -1008,21 +1075,21 @@ const WAIT_HOST_MARGIN_MS = 25000;
  * 真正下发给桥接的 timeoutMs 上限。
  * 推导：桥接最坏耗时 = timeoutMs + SERVER_WAIT_GRACE_MS，必须 < HOST_TOOL_CAP_MS - 余量。
  * 725000 - 125000 - 25000 = 575000；再留 15000 的传输余量得 560000。
- * 沉睡前观察（默认 300000 / 本机 180000）远在它之下，日常等待完全用不满。
+ * 收尾现在由桥接自动完成，常规等待远在它之下，日常用不满这个上限。
  */
 const MAX_WAIT_TIMEOUT_MS = 560000;
 
 
 server.tool(
   'qq_wait_for_messages',
-  '等待分两种用途。首答前已读消息、只想确认有没有补充：用 purpose="reply"，按最后来信时间补足 quietMs 静默，已安静足够就立即返回；读取/思考时新到的消息也会返回，新消息重算静默。timeoutMs 是最长预算，不要求等满；预算到但 quiet=false 不代表对方已说完。此用途绝不代替沉睡前观察。等对方继续说、等回复或睡前观察：用默认 purpose="messages"；先等新消息，收到后才按 quietMs 等静默，没有新消息会等到 timeoutMs，单传 quietMs 不会缩短总等待。静默下限由后台配置，默认 10000ms。**返回里的 canSleepNow / countsAsObservation / hint 直接告诉你现在能不能收尾、该用多大的 timeoutMs——照它做，不要反复试**：canSleepNow=true 就可以直接 mark_read / set_wake_config；false 时按 hint 给的 timeoutMs 一次等满（更短的等待不算沉睡前观察，满足不了闸门）。直接看 newMessages、unreadCount 和 readThroughSeq，返回消息无需重复查询；仍有未展示未读才补读。决定潜水/收尾时才用默认用途一次性等满「沉睡前观察窗口」：窗口长度以后台 preSleepWaitMs 为准（默认 300000ms，本机当前 180000ms），返回里的 preSleepWaitMs / preSleepWaitRemainingMs 就是权威值，别凭记忆写死；不能把观察放在首答之前，短等待也不能代替。全程无人说话返回 preSleepWaitSatisfied=true；观察期间来了新消息返回 preSleepWaitObserved=true，读后不需参与可收尾，参与回复则下次收尾重新观察。',
+  'purpose="reply" 只在回复前确认短静默：已安静足够立即返回，不算沉睡前观察。purpose="messages" 等后续消息，也用于沉睡前观察。看 newMessages 和 readThroughSeq；canSleepNow=true 可直接收尾，否则按 hint 或 needWait 建议的时长再观察，不用反复试收尾。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     purpose: z.enum(['messages', 'reply']).optional().describe('默认 messages：等新消息/回复/睡前观察；reply：回复前短静默，计入最后来信后已过去的时间，绝不授予睡前观察资格'),
-    timeoutMs: z.number().optional().describe('等待预算毫秒数，默认 30000、最大 560000（超过会被夹到 560000：宿主单次工具调用上限 725000ms，桥接侧最多再延 125000ms）；reply 达到静默即返回，不必等满；沉睡前观察用默认 messages 并传够后台的 preSleepWaitMs（默认 300000，本机当前 180000，以返回里的值为准）'),
-    minNewMessages: z.number().optional().describe('仅 messages 用途：至少等到多少条新消息才进入静默窗口，默认 1；reply 用途会忽略它'),
-    quietMs: z.number().optional().describe('静默窗口毫秒数，建议 10000~12000；reply 从最后来信开始计时，messages 只在等到新消息后计时；后台默认至少 10000')
+    timeoutMs: z.number().optional().describe('等待预算毫秒数，默认 30000、最大 560000（超过会被夹到 560000：宿主单次工具调用上限 725000ms，桥接侧最多再延 125000ms）；reply 达到静默即返回，不必等满；收尾必须靠你自己等满一轮（桥接不再自动收尾、不再代你计时），传够后台 preSleepWaitMs（默认 180000）'),
+    minNewMessages: z.number().optional().describe('仅 messages 用途，默认 1。群聊中此值是合批目标，已有消息会在短窗口内返回。'),
+    quietMs: z.number().optional().describe('静默窗口毫秒数。reply 从最后来信开始计时，群聊静默窗口最多 4000ms，reply 总预算最多 6000ms。')
   },
   async ({ key, token, purpose, timeoutMs, minNewMessages, quietMs }) => {
     try {
@@ -1170,27 +1237,25 @@ server.tool(
 );
 
 server.tool(
-  'qq_study_note',
-  '学习笔记（永久存盘）：把自习或刷到的内容记成笔记，存在桥接磁盘上，会话重置/上下文满了都不会丢。action=add 记一条（topic 或 note 至少一个），list 看最近的，search 按关键词找。',
+  'qq_alias_remember',
+  '把一条确认过的外号记进长期外号表。群聊写本群，主人的私聊写全局。同名同作用域的未锁定条目会更新，锁定条目由控制台管理。回执只带本次写入的条目。',
   {
-    action: z.enum(['add', 'list', 'search']).describe('add 写 / list 看 / search 找'),
-    key: z.string().optional().describe('会话 key，可省略'),
-    topic: z.string().optional().describe('主题，一句话，例如 影之刃零发售'),
-    note: z.string().optional().describe('正文：是什么、为什么重要、能怎么用'),
-    source: z.string().optional().describe('来源链接或出处'),
-    tags: z.array(z.string()).optional().describe('标签，例如 游戏、新梗'),
-    query: z.string().optional().describe('search 关键词'),
-    limit: z.number().optional().describe('返回条数，默认 30')
+    key: z.string().describe('当前会话 key，使用 group:群号 或主人的 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    name: z.string().describe('对方在群里显示的名字（群名片优先，没有就昵称），最多 40 字'),
+    alias: z.string().describe('外号/叫法，多个用 / 分隔，最多 40 字'),
+    note: z.string().optional().describe('备注：谁在什么时候说的、什么场合这么叫，最多 80 字')
   },
-  async ({ action, key, topic, note, source, tags, query, limit }) => {
+  async ({ key, token, name, alias, note }) => {
     try {
-      const data = await agentApi('/api/study/note', {
+      const data = await agentApi('/api/socialV2/alias', {
         method: 'POST',
-        body: JSON.stringify({ action, key, topic, note, source, tags, query, limit: limit || 30 })
+        body: JSON.stringify({ key, name, alias, note: note || '' }),
+        headers: { 'x-agent-token': token }
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
-      return { content: [{ type: 'text', text: '笔记操作失败：' + errorText(error, '未知错误') }], isError: true };
+      return { content: [{ type: 'text', text: `记外号失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );
@@ -1389,60 +1454,13 @@ function resolveBrowseUrl(target, keyword) {
 }
 
 server.tool(
-  'qq_browse',
-  '真去站上刷一刷（不是抓一页）：桥接开真浏览器、带上池子里的登录 cookie、真滚动好几屏，把页面自己请求到的数据全抓下来，再截图让你看见。返回条目清单（标题/作者/点赞/时长/热度）+ 页面上看到的字 + 截图。抖音/小红书/微博/知乎/贴吧/B站都能刷。想知道「最近大家在聊什么」「这个梗哪来的」「某个游戏或角色现在什么风评」，用它；只想拿一篇长文正文就用 qq_read_page 更省。',
-  {
-    target: z.string().describe('站点代号：douyin / xhs / weibo / zhihu / tieba / bilibili，也可以直接给 http(s) 链接'),
-    keyword: z.string().optional().describe('搜索词（xhs / tieba / bilibili / douyin 用；不给就看首页或热榜）'),
-    scrolls: z.number().optional().describe('刷几屏，默认 6，范围 1~20（越多越慢）'),
-    shots: z.number().optional().describe('回几张截图给你看，默认 2，0 表示不要图'),
-    token: z.string().optional().describe('会话令牌（reserved2 下必填，见唤醒提示中的【会话令牌】）')
-  },
-  async ({ target, keyword, scrolls, shots, token }) => {
-    try {
-      const url = resolveBrowseUrl(target, keyword);
-      if (!url) return { content: [{ type: 'text', text: 'target 只能是 douyin / xhs / weibo / zhihu / tieba / bilibili，或者直接给 http(s) 链接' }], isError: true };
-      const data = await agentApi('/api/web/browse', {
-        method: 'POST',
-        body: JSON.stringify({ url, scrolls: Math.max(1, Math.min(20, Number(scrolls) || 6)) }),
-        headers: token ? { 'x-agent-token': token } : {},
-        timeoutMs: 150000
-      });
-      const lines = [];
-      const list = Array.isArray(data && data.items) ? data.items : [];
-      lines.push('【' + String((data && data.title) || url) + '】' + String((data && data.secs) || '?') + 's｜' + String((data && data.apiCount) || 0) + ' 个接口｜' + list.length + ' 条');
-      for (const it of list.slice(0, 60)) {
-        let one = '- [' + String(it.site || '') + '] ' + String(it.title || '');
-        if (it.author) one += ' @' + it.author;
-        if (it.like) one += ' 赞' + it.like;
-        if (it.dur) one += ' ' + it.dur + '秒';
-        if (it.hot) one += ' 热度' + it.hot;
-        if (it.type) one += ' (' + it.type + ')';
-        lines.push(one);
-      }
-      const body = String((data && data.text) || '').replace(/\\s+/g, ' ').slice(0, 2500);
-      if (body) lines.push('', '── 页面上看到的字 ──', body);
-      const content = [{ type: 'text', text: lines.join(String.fromCharCode(10)) }];
-      const wantShots = Math.max(0, Math.min(4, Number(shots == null ? 2 : shots)));
-      for (const p of ((data && data.shots) || []).slice(0, wantShots)) {
-        try {
-          content.push({ type: 'image', data: fs.readFileSync(p).toString('base64'), mimeType: 'image/jpeg' });
-        } catch (error) { lines.push('（截图读不到：' + String(p) + '）'); }
-      }
-      return { content };
-    } catch (error) {
-      return { content: [{ type: 'text', text: '刷站失败：' + errorText(error, '未知错误') }], isError: true };
-    }
-  }
-);
-server.tool(
   'qq_watch_video',
-  '直接「看」一个网页视频（B站/抖音/YouTube 等公开链接）：桥接用 yt-dlp 取流、ffmpeg 抽帧拼成网格图返回给你，你能按格子顺序（行优先 左上→右下）讲画面和时间线。抖音这类需要登录态的站点可能失败，失败原因会原样返回（可用 cookiesFromBrowser 指定浏览器）。只想拿标题/简介/字幕就别用这个，用 platform_search 或 qq_read_page 更省。',
+  '直接「看」一个网页视频（B站/抖音/YouTube 等公开链接）：桥接用 yt-dlp 取流、ffmpeg 抽帧拼成网格图返回给你，你能按格子顺序（行优先 左上→右下）讲画面和时间线。抖音这类需要登录态的站点可能失败，失败原因会原样返回（cookie 不用你操心：桥接自动用 state/cookies/<域>.txt，没有就从 ego 真档案现场导出）。只想拿标题/简介/字幕就别用这个，用 platform_search 或 qq_read_page 更省。',
   {
     url: z.string().describe('视频页链接（http/https，必须公网）'),
     frames: z.number().optional().describe('抽帧数，默认跟配置（12），范围 4~12'),
     maxSeconds: z.number().optional().describe('只看前多少秒，默认跟配置（120）'),
-    cookiesFromBrowser: z.string().optional().describe('需要登录态时指定浏览器，例如 edge / chrome / firefox'),
+    cookiesFromBrowser: z.string().optional().describe('一般不填。桥接已自动用 state/cookies 或 ego 登录态；只有两者都缺、且你确知某个浏览器登录过时才填，例如 chrome / edge'),
     token: z.string().optional().describe('会话令牌（reserved2 下必填，见唤醒提示中的【会话令牌】）')
   },
   async ({ url, frames, maxSeconds, cookiesFromBrowser, token }) => {
@@ -1468,11 +1486,89 @@ server.tool(
   }
 );
 
+server.tool(
+  'qq_video_to_gif',
+  '把视频转成 GIF，可直接发到当前会话。支持工作区文件和公开视频链接，默认压到 6MB 内。与桥接自动回传共享发送状态。已排队、正在发送、已发或回执未确认时，直接使用现有状态，勿再用其他工具补发。send=false 只转换并返回 GIF 路径。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    path: z.string().optional().describe('工作区内视频路径（与 url 二选一）'),
+    url: z.string().optional().describe('视频页/直链（与 path 二选一，桥接会自己下载）'),
+    seconds: z.number().optional().describe('截取多少秒，默认 8（越长 GIF 越大）'),
+    width: z.number().optional().describe('GIF 宽度，默认 480；体积超限会自动降档'),
+    maxMB: z.number().optional().describe('GIF 体积上限（MB），默认 6'),
+    send: z.boolean().optional().describe('默认 true。设为 false 时只转换并返回 GIF 路径')
+  },
+  async ({ key, token, path: srcPath, url, seconds, width, maxMB, send }) => {
+    try {
+      if (!srcPath && !url) return { content: [{ type: 'text', text: '需要 path 或 url 二选一' }], isError: true };
+      const data = await agentApi('/api/media/video-gif', {
+        method: 'POST',
+        headers: token ? { 'x-agent-token': token } : {},
+        body: JSON.stringify({
+          key,
+          path: srcPath,
+          url,
+          seconds,
+          width,
+          maxBytes: maxMB ? Math.round(Number(maxMB) * 1024 * 1024) : undefined,
+          send: send !== false
+        }),
+        timeoutMs: 300000
+      });
+      if (!data?.ok) return { content: [{ type: 'text', text: `转 GIF 失败：${data?.error || '未知原因'}` }], isError: true };
+      if (data.duplicate && !data.file) {
+        return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      }
+      const mb = (Number(data.bytes || 0) / 1048576).toFixed(2);
+      const delivery = data.duplicate ? data.note
+        : data.sent ? `已发到 ${key}${data.messageId ? `，messageId=${data.messageId}` : ''}`
+        : data.sendStatus === 'unconfirmed' ? '已尝试发送，QQ 未确认送达，请先核对消息'
+        : data.sendStatus === 'failed' ? 'GIF 已生成，QQ 发送失败' : '未请求发送';
+      const output = `GIF 已生成：${mb}MB（${data.width}px / ${data.fps}fps / ${data.seconds}s）\n${delivery}`;
+      return { content: [{ type: 'text', text: output + (data.file ? `\nPATH=${data.file}` : '') }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `转 GIF 失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_gallery_fetch',
+  '批量抓图集/视频页并发到会话：给一个 X 推主的 /media 页、单条帖子、或 gallery-dl 支持的其他站点链接，桥接会列出该页所有媒体直链，按体积闸下载后逐个发出（图片走图片通道，视频被 QQ 拦会自动转 GIF）。Pixiv 目前要 OAuth 授权，没授权会直接报错。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    url: z.string().describe('页面/账号/帖子链接，例如 https://x.com/用户名/media'),
+    count: z.number().optional().describe('最多抓几项，默认 6，上限 20'),
+    maxImageMB: z.number().optional().describe('单张图片体积上限（MB），默认 8'),
+    maxVideoMB: z.number().optional().describe('单个视频体积上限（MB），默认 100'),
+    send: z.boolean().optional().describe('是否直接发到会话，默认 true')
+  },
+  async ({ key, token, url, count, maxImageMB, maxVideoMB, send }) => {
+    try {
+      const data = await agentApi('/api/media/gallery', {
+        method: 'POST',
+        headers: token ? { 'x-agent-token': token } : {},
+        body: JSON.stringify({ key, url, count, maxImageMB, maxVideoMB, send: send !== false }),
+        timeoutMs: 420000
+      });
+      if (!data?.ok) return { content: [{ type: 'text', text: `抓图集失败：${data?.error || '未知原因'}（共发现 ${data?.total ?? 0} 项）` }], isError: true };
+      const fail = Array.isArray(data.failed) && data.failed.length ? '；失败 ' + data.failed.map((f) => f.kind + ':' + f.error).join('，') : '';
+      const video = (data.videoSkipped ? `；${data.videoSkipped} 个视频已有发送任务或记录` : '')
+        + (data.videoUnconfirmed ? `；${data.videoUnconfirmed} 个视频回执未确认，请先核对消息` : '');
+      return { content: [{ type: 'text', text: `图集抓取完成：发现 ${data.found} 项，下载 ${data.downloaded} 项，已发 ${data.sent} 项（跳过 ${data.skipped}）${video}${fail}` }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `抓图集失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
 // ── 表情包体系工具（二代仿真模式） ─────────────────────────────────────────
 if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.listStickers !== false) {
   server.tool(
     'qq_list_stickers',
-    '查看 QQ 账号上已收藏的表情包（自定义表情）列表：包含 emoji_id、备注 desc、本地笔记 localNote、标签 tags、使用次数等。可通过 query 按备注/笔记/标签搜索；无备注的表情可以先调用 qq_get_sticker_image 看图理解，再用 qq_sticker_note 记下含义。刚新增/删除表情后如需立即同步，请传 refresh=true。',
+    '查看 QQ 账号上已收藏的表情包（自定义表情）列表：包含 id / resId（不是 emoji_id）、备注 desc、本地笔记 localNote、标签 tags、使用次数等。可通过 query 按备注/笔记/标签搜索；无备注的表情可以先调用 qq_get_sticker_image 看图理解，再用 qq_sticker_note 记下含义。刚新增/删除表情后如需立即同步，请传 refresh=true。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -1534,14 +1630,16 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.sendSticker
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
       stickerId: z.string().describe('表情标识：emoji_id / md5 / 图片 URL（来自 qq_list_stickers）'),
+      targetSeq: z.number().int().positive().optional().describe('这张表情接的是哪条消息，传那条的 seq。QQ 上不会因此显示引用；要显示引用请另传 replyToMessageId。'),
       replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id（非零整数，可为负数，可选）'),
-      atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中可选，私聊不可用）')
+      atUserId: z.union([z.number(), z.string()]).optional().describe('要 @ 的群成员 QQ 号（群聊中可选，私聊不可用）'),
+      force: z.boolean().optional().describe('旧版兼容字段。外发由当前 QQ 回合决定；DSH 手打内容请由操作者在桥接控制台发送。')
     },
-    async ({ key, token, stickerId, replyToMessageId, atUserId }) => {
+    async ({ key, token, stickerId, targetSeq, replyToMessageId, atUserId, force }) => {
       try {
         const data = await agentApi('/api/socialV2/send-sticker', {
           method: 'POST',
-          body: JSON.stringify({ key, stickerId: String(stickerId), replyToMessageId, atUserId: atUserId ?? null }),
+          body: JSON.stringify({ key, stickerId: String(stickerId), targetSeq, replyToMessageId, atUserId: atUserId ?? null, force: force === true }),
           headers: { 'x-agent-token': token },
           timeoutMs: 300000
         });
@@ -1589,10 +1687,12 @@ if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !==
       voice: z.string().optional().describe('语音库里的文件名（来自 qq_list_voices 的 name，可带子目录/可省略扩展名）。和 text 二选一。'),
       text: z.string().optional().describe('直接给一句话，桥接会用本机中文语音现场合成再当语音发（不用准备音频文件，最多 200 字）。和 voice 二选一。'),
       label: z.string().optional().describe('可选：写进会话记录里的说明，如「说了句晚安」'),
+      targetSeq: z.number().int().positive().optional().describe('这段语音是接哪条消息的，传那条的 seq 来确定语气，不会显示引用；要显示引用请另传 replyToMessageId。'),
       verify: z.boolean().optional().describe('是否回读校验语音已落地（默认 true，建议保持开启）'),
-      readback: z.boolean().optional().describe('是否额外索取 QQ 转写文本（自己发的语音通常没有，默认 false）')
+      readback: z.boolean().optional().describe('是否额外索取 QQ 转写文本（自己发的语音通常没有，默认 false）'),
+      force: z.boolean().optional().describe('旧版兼容字段。外发由当前 QQ 回合决定；DSH 手打内容请由操作者在桥接控制台发送。')
     },
-    async ({ key, token, voice, text, label, verify, readback }) => {
+    async ({ key, token, voice, text, label, targetSeq, verify, readback, force }) => {
       try {
         const data = await agentApi('/api/socialV2/send-voice', {
           method: 'POST',
@@ -1601,8 +1701,10 @@ if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !==
             voice: voice ? String(voice) : '',
             text: text ? String(text) : '',
             label: label || '',
+            targetSeq,
             verify: verify !== false,
             readback: readback === true,
+            force: force === true,
             token
           }),
           headers: { 'x-agent-token': token },
@@ -1794,19 +1896,21 @@ if (cfg.socialV2?.tools?.getForwardMsg !== false) {
 
 server.tool(
   'qq_send_local_image',
-  '把一张图片发到当前 QQ 会话（群聊/私聊）。path 两种都行：① 本地文件的绝对路径（generate_image / edit_image 返回的保存路径）；② 网图的 https 直链（例如 image_search 返回的 imageUrl）——桥接会自己下载再发，20 秒超时、上限 12MB、只认真实图片（网页/防盗链会被拒）。reserved2 下必须携带会话令牌 token。',
+  '把图片或视频发到当前 QQ 会话。支持工作区文件和网图直链。发送视频或从视频转换的 GIF 时，读取回执 sendStatus。queued、processing、sending 表示桥接接手中，sent 或 fallback 表示已有交付，unconfirmed 要先核对消息。duplicate=true 表示本次没有再次发送。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    path: z.string().describe('本地图片的绝对路径，或网图的 https 直链（两种都支持）')
+    path: z.string().describe('本地图片的绝对路径，或网图的 https 直链（两种都支持）'),
+    force: z.boolean().optional().describe('旧版兼容字段。外发由当前 QQ 回合决定；DSH 手打内容请由操作者在桥接控制台发送。')
   },
-  async ({ key, token, path }) => {
+  async ({ key, token, path, force }) => {
     try {
+      const isVideo = /\.(?:mp4|mov|webm|mkv|flv|m4v)$/i.test(String(path).trim());
       const data = await agentApi('/api/images/send-file', {
         method: 'POST',
-        body: JSON.stringify({ key, path }),
+        body: JSON.stringify({ key, path, force: force === true }),
         headers: { 'x-agent-token': token },
-        timeoutMs: 120000
+        timeoutMs: isVideo ? 620000 : 120000
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
@@ -1819,7 +1923,7 @@ server.tool(
 // 新 LoRA 丢进 loras 目录后直接出现在清单里——不用等人改配置。
 server.tool(
   'qq_list_loras',
-  '列出本机 loras 目录里所有可用的 LoRA（文件名、训练输出名、底座、高频标签、同角色重复组）。群友要某个角色而你不确定有没有 LoRA 时先调它（必须带会话令牌 key/token，否则被拒）：有对应文件就用 generate_image(provider="comfyui", workflow="角色-自装LoRA(Illustrious)", prompt="lora:文件名:0.8, 触发词/标签…")；清单里没有就走参考图流程或按外观描述画。',
+  '列出本机 LoRA 的文件、中文名、触发词、训练底座和推荐调用。按 baseKind 和 usage 选工具：光辉、千问用各自底座的 comfy_draw。底座未知的条目没有推荐调用。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）')
@@ -1842,21 +1946,24 @@ server.tool(
 // 群里有人甩图问"这是谁"，或者你想确认素材库里的名字对不对，都用它。
 server.tool(
   'qq_image_lookup',
-  '认图。给一张图反查这是谁、哪部作品、原始出处、更高清的原图、以及对应的 X(Twitter) 账号。两种入参：① url=图片 https 直链；② key + messageId=当前会话里某条消息（桥接自己去那条消息里捞图片直链）。约 10~15 秒返回。返回里 sites 是识别到的来源站（标题里常常直接写着人名），dups 是同图的高清副本（按像素降序，挑最大的发），handles 是反查到的 X 账号，bestImage 是最清晰的原图直链（可直接喂给 qq_send_local_image）。',
+  '反查图片出处。传当前会话 key、token 和图片或合并转发所在消息的 messageId，或传公开图片直链 url。找发过同图的 X 账号时给 messageId 和 mode="x-account"；默认查前两张，imageIndex 可指定第几张。matched 表示找到匹配，clues 只是候选。发过同图的账号可能是搬运号，不能确认是照片本人。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     url: z.string().optional().describe('图片的 https 直链（有这个就不用 messageId）'),
-    messageId: z.string().optional().describe('当前会话里某条消息的 id 或 seq（消息里有图时用这个，桥接自己去取图片直链）')
+    messageId: z.string().optional().describe('当前会话里带图消息或合并转发外层消息的 id 或 seq'),
+    mode: z.enum(['source', 'x-account']).optional().describe('source=查图片出处（默认）；x-account=找发过这张图的 X 账号'),
+    imageIndex: z.number().int().min(1).max(100).optional().describe('要查第几张图，从 1 开始')
   },
-  async ({ key, token, url, messageId }) => {
+  async ({ key, token, url, messageId, mode, imageIndex }) => {
     try {
-      const payload = { key, ...(url ? { url } : {}), ...(messageId ? { messageId } : {}) };
+      const payload = { key, url, messageId, mode, imageIndex };
       const data = await agentApi('/api/image/lookup', {
         method: 'POST',
         body: JSON.stringify(payload),
         headers: { 'x-agent-token': token },
-        timeoutMs: 90000
+        timeoutMs: 42000,
+        keepBusinessStatus: true
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
@@ -1961,7 +2068,7 @@ server.tool(
 );
 server.tool(
   'qq_sing_song',
-  '让她开嗓唱歌：整首完整歌（默认最多 5 分钟）换成她的嗓子清唱出来——旋律和原唱的气口都保留，只换音色，自动去伴奏、自动跳过前奏空白。唱完会自动切成每条 ≤60 秒的语音条依次发给对方，发完返回每条的 messageId，你不用再手动 qq_send_voice。也可以只唱一小段：传 maxSeconds。source 支持 http(s) 链接（B站/抖音/YouTube，自动抽音频）、本机音频路径、或语音库里的文件名。一分钟歌大约要跑 40~90 秒，长歌先跟对方说一声在录。',
+  '让她开嗓唱歌：整首完整歌（默认最多 5 分钟）换成她的嗓子清唱出来——旋律和原唱的气口都保留，只换音色，自动去伴奏、自动跳过前奏空白。唱完会自动切成每条 ≤60 秒的语音条依次发给对方，发完返回每条的 messageId，你不用再手动 qq_send_voice。也可以只唱一小段：传 maxSeconds。source 支持 http(s) 链接（B站/抖音/YouTube，自动抽音频）、本机音频路径、或语音库里的文件名。一分钟歌大约要跑 40~90 秒，长歌先跟对方说一声在录。超时行为：单次调用最多等 700 秒（宿主单次工具调用硬上限 725 秒，超过就不是「超时」而是整次调用被掐掉、连错误文本都读不到）；5 分钟内的整首通常够，机器慢或歌更长时先用 maxSeconds 缩成一小段，别硬等 —— 被掐后重试等于从头再唱一遍。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】'),
@@ -1971,15 +2078,19 @@ server.tool(
     separate: z.boolean().optional().describe('要不要先分离人声去伴奏（整首歌必须 true，纯干声可 false，默认 true）'),
     maxSeconds: z.number().optional().describe('只唱前多少秒（不填=整首，最多 600）'),
     segmentSeconds: z.number().optional().describe('每条语音条最长多少秒，默认 60'),
-    send: z.boolean().optional().describe('唱完要不要自动发出去（默认 true；只想生成文件不发就传 false）')
+    send: z.boolean().optional().describe('唱完要不要自动发出去（默认 true；只想生成文件不发就传 false）'),
+    force: z.boolean().optional().describe('旧版兼容字段。外发由当前 QQ 回合决定；DSH 手打内容请由操作者在桥接控制台发送。')
   },
-  async ({ key, token, source, name, voice, separate, maxSeconds, segmentSeconds, send }) => {
+  async ({ key, token, source, name, voice, separate, maxSeconds, segmentSeconds, send, force }) => {
     try {
       const data = await agentApi('/api/socialV2/sing?key=' + encodeURIComponent(key), {
         method: 'POST',
-        body: JSON.stringify({ key, source, name, voice, separate, maxSeconds, segmentSeconds, send }),
+        body: JSON.stringify({ key, force: force === true, source, name, voice, separate, maxSeconds, segmentSeconds, send }),
         headers: { 'x-agent-token': token },
-        timeoutMs: 1500000
+        // 宿主对单次工具调用有硬上限 HOST_TOOL_CAP_MS=725000ms；原来这里写 1500000，
+        // 于是整首歌在第 725 秒被宿主掐掉，连结果/错误文本都拿不到（长歌必中）。
+        // 700000 = 725000 减 25s 回包余量，把预算压回宿主上限之内。
+        timeoutMs: 700000
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
@@ -2020,9 +2131,13 @@ server.tool(
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）')
   },
-  async ({ token }) => {
+  async ({ key, token }) => {
     try {
-      const data = await agentApi('/api/download/status', { method: 'GET', headers: { 'x-agent-token': token }, timeoutMs: 30000 });
+      // key 必须透传：桥接只在带了 key 时才按会话过滤（bridge.js 的 /api/download/status：
+      // reqKey 非空才算 mine，否则把**全部**任务返回）。原来这里只解 token、URL 不带 key，
+      // 于是「按 key 过滤」那个分支永远不成立，任何会话的令牌都能看见别的群发起的下载任务。
+      const q = new URLSearchParams({ key });
+      const data = await agentApi(`/api/download/status?${q.toString()}`, { method: 'GET', headers: { 'x-agent-token': token }, timeoutMs: 30000 });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
       return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
@@ -2031,11 +2146,9 @@ server.tool(
 );
 
 // 「照这张图的人物画」专用：把 QQ 消息里的图落到本地磁盘，返回绝对路径。
-// 模型只能在上下文里看见图片、拿不到文件路径，而 edit_image 的 source_path 必须是本地文件，
-// 所以缺了这一步就只能靠文字描述角色 → 出来必然换脸。
 server.tool(
   'qq_save_message_image',
-  '把某条 QQ 消息里的图片保存成本地文件，返回绝对路径。群友引用/发了一张参考图并要“照这个角色画”时，先调它拿路径，再把路径传给 edit_image 的 source_path 做图生图（不要只靠文字描述角色，那样脸会变）。reserved2 下必须携带会话令牌 token。',
+  '保存某条 QQ 消息的参考图并返回本地路径。改图时，角色原图填 comfy_draw 的 image，另一张服装或姿势参考填 edit_reference。reserved2 下必须携带会话令牌 token。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -2048,6 +2161,31 @@ server.tool(
         body: JSON.stringify({ key, messageId }),
         headers: { 'x-agent-token': token },
         timeoutMs: 120000
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
+    }
+  }
+);
+
+// 把图片直链或视频推文链接真正下载落盘（二代仿真没有 shell，只能靠这个）。
+server.tool(
+  'qq_save_media_url',
+  '把图片或视频链接保存到工作区，返回本地路径。视频保存结果也会提示本会话已有的自动回传状态。只有明确需要手动交付，且桥接没有正在处理、已发出或送达不确定的记录时，才调 qq_send_local_image。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示的【会话令牌】）'),
+    url: z.string().describe('图片直链（kind=image）或视频推文/视频链接（kind=video）'),
+    kind: z.enum(['image', 'video']).optional().describe('image=存图，video=用 yt-dlp 下视频；不填按链接猜')
+  },
+  async ({ key, token, url, kind }) => {
+    try {
+      const data = await agentApi('/api/media/save', {
+        method: 'POST',
+        body: JSON.stringify({ key, url, kind }),
+        headers: { 'x-agent-token': token },
+        timeoutMs: 180000
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
@@ -2096,13 +2234,13 @@ server.tool(
   'qq_asmr_search',
   '在本地 asmr.one 索引里搜作品（标题/社团/声优/标签，空格=同时满足）。索引是事先抓的，不联网。要日语娇喘素材就搜「耳舐め」「ささやき」「ASMR」这类词，lang 传 JPN 只留日语版。',
   {
-    key: z.string().optional().describe('会话 key（可选，仅用于留痕）'),
+    key: z.string().optional().describe('会话 key（可选；asmr 端点不按会话过滤，桥接不读这个字段，传了也无害）'),
     token: z.string().optional().describe('会话令牌（可选）'),
     q: z.string().optional().describe('搜索词，空格分词同时满足，例如「耳舐め ささやき」'),
     tags: z.array(z.string()).optional().describe('标签过滤，例如 ["ASMR","バイノーラル"]'),
     lang: z.string().optional().describe('语言版本过滤，例如 JPN / CHI / ENG'),
     minSeconds: z.number().optional().describe('最短时长（秒），找长音轨用'),
-    limit: z.number().optional().describe('返回条数，默认 10，最多 30')
+    limit: z.number().optional().describe('返回条数，默认 8，最多 30（桥接侧上限 30，超过按 30 处理）')
   },
   async ({ token, q, tags, lang, minSeconds, limit }) => {
     try {
@@ -2112,6 +2250,10 @@ server.tool(
         headers: token ? { 'x-agent-token': token } : {},
         timeoutMs: 30000
       });
+      // 2026-12-07 验收修复：索引文件不存在时 indexed 恒为 0，回执里补一句怎么建，别让她干瞪眼。
+      if (data && typeof data.indexed === 'number' && data.indexed === 0) {
+        data.hint = '本地 ASMR 索引为空（state/asmr/index.json 不存在）。先运行 node scripts/asmr-cli.mjs index --pages 1 建索引，否则永远搜不到。';
+      }
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `搜索失败：${errorText(error, '未知错误')}` }], isError: true };
@@ -2123,7 +2265,7 @@ server.tool(
   'qq_asmr_tracks',
   '列出某个 asmr.one 作品的音轨（只返回音频节点，带 ext/时长/大小/直链）。学语气要挑 mp3：同样 10MB，mp3 能听十几分钟，flac 只有一分钟。',
   {
-    key: z.string().optional().describe('会话 key（可选）'),
+    key: z.string().optional().describe('会话 key（可选；asmr 端点不按会话过滤，桥接不读这个字段，传了也无害）'),
     token: z.string().optional().describe('会话令牌（可选）'),
     workId: z.number().describe('作品 id（从 qq_asmr_search 拿）'),
     limit: z.number().optional().describe('返回多少条，默认 25，最多 60')
@@ -2145,22 +2287,24 @@ server.tool(
 
 server.tool(
   'qq_asmr_learn',
-  '从某个作品的一条音轨里学语气：跳过开头报幕 → 均匀切 N 段候选 → 逐段转写+测声学画像（基频/气声比/停顿）→ 按「气声重、话少」打分留最好的几段 → 得出语速/温度/topK/断句参数存成模板。耗时 30~90 秒，一次只学一条音轨。',
+  '从某个作品的一条音轨里学语气：跳过开头约 60 秒报幕（桥接内置固定值，不可调）→ 均匀切 N 段候选 → 逐段转写+测声学画像（基频/气声比/停顿）→ 按「气声重、话少」打分留最好的几段 → 得出语速/温度/topK/断句参数存成模板。耗时 30~90 秒，一次只学一条音轨。',
   {
-    key: z.string().optional().describe('会话 key（可选）'),
+    key: z.string().optional().describe('会话 key（可选；asmr 端点不按会话过滤，桥接不读这个字段，传了也无害）'),
     token: z.string().optional().describe('会话令牌（可选）'),
     workId: z.number().describe('作品 id'),
     trackIndex: z.number().optional().describe('池子里第几条音轨（池子=mp3 优先，默认 0）'),
     clips: z.number().optional().describe('留几段样本，默认 3，最多 6'),
     clipSeconds: z.number().optional().describe('每段多长，默认 8 秒'),
-    lang: z.string().optional().describe('转写语种，默认 ja'),
-    skipIntro: z.number().optional().describe('跳过开头多少秒的报幕，默认 60')
+    lang: z.string().optional().describe('转写语种，默认 ja')
+    // 没有 skipIntro：桥接的 /api/asmr/learn 只转 workId/trackIndex/clips/clipSeconds/lang，
+    // 开头报幕由 asmr.js 的 learnStyle 内置跳过（固定 60s 基准）。schema 里再挂一个
+    // 「默认 60」的参数只会让模型以为自己能调，实际改了也没用。
   },
-  async ({ token, workId, trackIndex, clips, clipSeconds, lang, skipIntro }) => {
+  async ({ token, workId, trackIndex, clips, clipSeconds, lang }) => {
     try {
       const data = await agentApi('/api/asmr/learn', {
         method: 'POST',
-        body: JSON.stringify({ workId, trackIndex, clips, clipSeconds, lang, skipIntro }),
+        body: JSON.stringify({ workId, trackIndex, clips, clipSeconds, lang }),
         headers: token ? { 'x-agent-token': token } : {},
         timeoutMs: 600000
       });
@@ -2173,18 +2317,18 @@ server.tool(
 
 server.tool(
   'qq_asmr_styles',
-  '看已经学好的语气模板（含参数与被采样的台词片段）。把某个 id 写进 config.json 的 socialV2.voice.tts.cloneStyle，她之后就用这个节奏说话。',
+  '看已经学好的语气模板（含参数与被采样的台词片段）。把某个 id 写进 config.json 的 socialV2.voice.tts.cloneStyle，她之后就用这个节奏说话。桥接固定最多返回 30 条。',
   {
-    key: z.string().optional().describe('会话 key（可选）'),
+    key: z.string().optional().describe('会话 key（可选；asmr 端点不按会话过滤，桥接不读这个字段，传了也无害）'),
     token: z.string().optional().describe('会话令牌（可选）'),
-    lang: z.string().optional().describe('只留某语种的模板'),
-    limit: z.number().optional().describe('返回条数，默认 20')
+    lang: z.string().optional().describe('只留某语种的模板')
+    // 没有 limit：桥接的 /api/asmr/styles 把条数写死成 30（listStyles(..., { limit: 30 })），
+    // schema 里再写「默认 20」只会让模型以为这个参数生效。
   },
-  async ({ token, lang, limit }) => {
+  async ({ token, lang }) => {
     try {
       const q = new URLSearchParams();
       if (lang) q.set('lang', lang);
-      if (limit) q.set('limit', String(limit));
       const data = await agentApi(`/api/asmr/styles${q.toString() ? '?' + q.toString() : ''}`, {
         headers: token ? { 'x-agent-token': token } : {},
         timeoutMs: 30000
@@ -2192,6 +2336,57 @@ server.tool(
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `取语气模板失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
+// ── 梗百科（本地词库，2026-12-07 补）────────────────────────────────────────
+// 只碰本仓库的 state/memewiki/memes.db：不联网、不起进程、不跨会话，属于无害模型侧工具。
+// 命名沿用 qq_ 前缀，是为了让她在提示词里看到的名字（qq_meme_search）和 schema 里的真实
+// 名字完全一致 —— 之前那个 search_meme_wiki 是插件注册的裸名，插件没装就成了幽灵。
+server.tool(
+  'qq_meme_search',
+  '查本地梗百科词库（网络梗、外号、缩写、人名简称、数字梗）。顺序：先查这个，再 qq_slang_query（群内已确认黑话），最后才 mcp__web-search-safe__web_search 上网。返回命中的词条（标题/摘要/标签/别名/出处），查不到就是空数组，别当成工具坏了。',
+  {
+    query: z.string().min(1).describe('要查的词或外号，例如 马头 / 48bin / 难绷'),
+    limit: z.number().int().min(1).max(10).optional().describe('最多返回几条，默认 5'),
+  },
+  async ({ query, limit }) => {
+    try {
+      const rows = searchMemeWiki(query, limit ?? 5);
+      if (!rows.length) logMemeMiss(query);
+      const total = countMemeWiki();
+      const payload = { query, total, hits: rows };
+      const text = rows.length
+        ? serializeModelData(payload)
+        : `查不到「${query}」（词库共 ${total ?? 0} 条）。下一步：qq_slang_query 查群内黑话，还没有再 mcp__web-search-safe__web_search 上网。`;
+      return { content: [{ type: 'text', text }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `查梗失败：${errorText(error, '未知错误')}` }], isError: true };
+    }
+  }
+);
+
+server.tool(
+  'qq_meme_add',
+  '把确有来源的梗记进本地词库（她自己在群里刷到的、刚查实的新梗）。只记真的、有出处的；没搞清意思就别写。同名词条默认不覆盖，要改传 overwrite=true（会保留你没传的旧字段）。',
+  {
+    title: z.string().min(1).max(60).describe('词条标题，就是那个梗/外号本身'),
+    summary: z.string().optional().describe('一句话说清它什么意思'),
+    tags: z.string().optional().describe('标签，中文顿号分隔，例如 动物梗、表情包、反差'),
+    aliases: z.string().optional().describe('别名，英文逗号分隔，例如 matou,马指导'),
+    usage: z.string().optional().describe('怎么用，给一句例句最好'),
+    origin: z.string().optional().describe('出处：哪个平台、谁先说的、哪条视频/帖'),
+    other: z.string().optional().describe('其他补充'),
+    overwrite: z.boolean().optional().describe('词条已存在时是否覆盖，默认 false（保留已有内容）'),
+  },
+  async ({ title, summary, tags, aliases, usage, origin, other, overwrite }) => {
+    try {
+      ensureMemeWikiDb();
+      const result = addMemeWiki({ title, summary, tags, aliases, usage, origin, other, overwrite });
+      return { content: [{ type: 'text', text: serializeModelData(result) }], isError: result?.ok === false };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `记梗失败：${errorText(error, '未知错误')}` }], isError: true };
     }
   }
 );

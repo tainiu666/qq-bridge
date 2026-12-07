@@ -12,7 +12,7 @@
 // 安全：地址先过 safe-fetch 的 validateFetchUrl（挡内网/本机/带凭据 URL），
 // 全程 spawn 参数数组，不拼 shell 字符串。
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,6 +31,11 @@ function ytdlpCandidates(extra) {
   push(extra);
   push(process.env.YTDLP_PATH);
   // 2026-10-30 挪进桥接自带目录，工作区不再留 exe
+  // 2026-11-12：tools/yt-dlp.exe（PyInstaller 单文件）在本机彻底起不来 ——
+  // 换了 3 个可写 TMP 都报 "[PYI-xxxx:ERROR] Could not create temporary directory!"，
+  // 是解包失败不是环境问题。改用 python -m yt_dlp（和唱歌/下载链路同一个 venv，版本 2026.10.21）。
+  push(process.env.SING_DEMUCS_PY);
+  push('F:/tts/gsv/Scripts/python.exe');
   push('E:/qq-bridge/tools/yt-dlp.exe');
   push('E:/qq-bridge/tools/yt-dlp');
   push('E:/program/tools/yt-dlp.exe');
@@ -43,13 +48,38 @@ function ytdlpCandidates(extra) {
   return list;
 }
 
+// 候选是否真能跑（--version 能吐出版本号），按路径缓存，避免每次下载都重新探。
+const ytdlpProbeCache = new Map();
+/** 这个路径是不是 python（需要用 -m yt_dlp 调）。 */
+export function isPythonYtDlp(exe) {
+  return /python(\.exe)?$/i.test(path.basename(String(exe || '').trim()));
+}
+function ytdlpRuns(candidate) {
+  if (candidate === 'yt-dlp') return true; // 交给 PATH，由调用处报错
+  if (ytdlpProbeCache.has(candidate)) return ytdlpProbeCache.get(candidate);
+  let ok = false;
+  try {
+    if (!fs.existsSync(candidate)) { ytdlpProbeCache.set(candidate, false); return false; }
+    const tmp = safeTempDir();
+    const args = isPythonYtDlp(candidate) ? ['-m', 'yt_dlp', '--version'] : ['--version'];
+    const r = spawnSync(candidate, args, {
+      encoding: 'utf8', timeout: 60000, windowsHide: true,
+      env: { ...process.env, TMP: tmp, TEMP: tmp, TMPDIR: tmp, PYTHONIOENCODING: 'utf-8' }
+    });
+    // 版本号形如 2026.10.21；只看退出码会把「能启动但报错」当成可用
+    ok = r.status === 0 && /\d{4}\.\d{1,2}\.\d{1,2}/.test(String(r.stdout || ''));
+  } catch { ok = false; }
+  ytdlpProbeCache.set(candidate, ok);
+  return ok;
+}
+
 export function resolveYtDlp(extra) {
   const candidates = ytdlpCandidates(extra);
   for (const candidate of candidates) {
     if (candidate === 'yt-dlp') return candidate; // 交给 PATH
-    try { if (fs.existsSync(candidate)) return candidate; } catch {}
+    if (ytdlpRuns(candidate)) return candidate;
   }
-  return candidates[0] || 'yt-dlp';
+  return 'yt-dlp';
 }
 
 /** 挑一个真能写的临时目录（桥接继承的 TMP 可能是坏的，os.tmpdir() 会原样返回它）。
@@ -112,7 +142,10 @@ function runYtDlpBuffer(exe, args, { timeoutMs, maxBytes }) {
         if (keep > 0) chunks.push(chunk.subarray(0, keep));
         truncated = true;
         try { child.kill('SIGKILL'); } catch {}
-        finish({ ok: true, buffer: Buffer.concat(chunks), stderr, truncated });
+        // 【2026-11-18 修·P2】原来截断也返回 ok:true：半截 mp4 尾部没有 moov/frag 收尾，
+        // 抽帧大概率整体失败或只出前几帧，而上层拿到的是「成功」——错误归因跑到抽帧阶段，
+        // 看起来像「视频坏了」。改成明确失败，让唯一调用方按 ok 分支就能区分。
+        finish({ ok: false, truncated: true, bytes: size, buffer: Buffer.concat(chunks), stderr, error: `视频超过上限 ${Math.round(maxBytes / 1048576)}MB，已在下载途中截断（半截文件没有收尾，抽帧读不了）` });
         return;
       }
       chunks.push(chunk);
@@ -212,8 +245,11 @@ export async function downloadVideo(url, opts = {}) {
 
   const exe = resolveYtDlp(o.ytdlpPath);
   const ffmpeg = resolveFfmpeg({ ffmpegPath: o.ffmpegPath ?? null });
+  // python 形态要走模块入口：python -m yt_dlp
+  const pyPrefix = isPythonYtDlp(exe) ? ['-m', 'yt_dlp'] : [];
 
   const args = [
+    ...pyPrefix,
     '--no-playlist',
     '--no-warnings',
     '--no-progress',
@@ -226,8 +262,10 @@ export async function downloadVideo(url, opts = {}) {
     '-o', '-'
   ];
   if (ffmpeg) args.push('--ffmpeg-location', ffmpeg);
-  if (o.cookiesFromBrowser) args.push('--cookies-from-browser', String(o.cookiesFromBrowser));
+  // 【2026-11-24】有 cookie 文件时不再叠浏览器名：yt-dlp 会先去解浏览器 cookie 库，
+  // 新版 Edge/Chrome 的 App-Bound 加密直接 DPAPI 报错，把整条命令带死（issue 10927）。
   if (o.cookiesFile) args.push('--cookies', String(o.cookiesFile));
+  else if (o.cookiesFromBrowser) args.push('--cookies-from-browser', String(o.cookiesFromBrowser));
   args.push(target);
 
   const res = await runYtDlpBuffer(exe, args, { timeoutMs, maxBytes });

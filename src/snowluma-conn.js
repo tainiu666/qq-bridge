@@ -194,7 +194,7 @@ export function persistToken(cfgPath, newToken) {
  * 只写传进来的字段，其它配置一律不动；全部一致时不写文件（幂等）。
  * 返回 { updated, changed: {...} }。
  */
-export function persistSnowLumaEndpoint(cfgPath, { accessToken, wsUrl, httpUrl } = {}) {
+export function persistSnowLumaEndpoint(cfgPath, { accessToken, wsUrl, httpUrl, wsAccessToken } = {}) {
   let text = fs.readFileSync(cfgPath, 'utf8');
   // 读的时候必须吃掉 BOM，否则 JSON.parse 会抛「Unexpected token」。
   const hadBom = text.charCodeAt(0) === 0xFEFF;
@@ -212,6 +212,9 @@ export function persistSnowLumaEndpoint(cfgPath, { accessToken, wsUrl, httpUrl }
   consider('accessToken', accessToken);
   consider('wsUrl', wsUrl);
   consider('httpUrl', httpUrl);
+  // WS 与 HTTP 是两个 token（见文件头注释）：这里给 WS 单独留一格，
+  // 否则每次启动都会先用 HTTP token 撞一次 401 再自愈。
+  consider('wsAccessToken', wsAccessToken);
   if (Object.keys(changed).length === 0) return { updated: false, changed: {} };
   cfg.snowluma = next;
   // 原来 hadBom 只用于读、没用回写：用户文件带 UTF-8 BOM 时，我们改一个 token 就把 BOM 吞掉了

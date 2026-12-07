@@ -18,6 +18,7 @@
 // 为什么拆成纯函数：scripts/test-emotion.mjs 直接喂对象进来，衰减/疲劳/分档/文案全部可断言，
 // 不用起桥接、不用等 QQ 来消息。
 
+import { createHash } from 'node:crypto';
 import {
   decayedScore,
   detectDisrespect,
@@ -26,7 +27,9 @@ import {
   listAttitude,
   normalizeAttitude,
   renderAttitudePrompt,
-  renderGoodwillPrompt
+  renderGoodwillPrompt,
+  tierOf,
+  tierText
 } from './attitude.js';
 
 export const EMOTION_VERSION = 2;
@@ -63,8 +66,19 @@ export const DEFAULT_EMOTION = Object.freeze({
   maxMessageDelta: 0.62,
   // 多久没消息算「冷场」
   silenceMinutes: 45,
+  // 她说完没人接：至少隔这么久才算冷落，同一会话这么久内最多记一次
+  //（群里接话本来就错开几分钟；原来每条后续消息都记一次，一天下来能把 hurt/bored 顶到 1）
+  ignoredGraceMin: 4,
+  ignoredCooldownMin: 30,
+  // 深夜影响按时间间隔限流（分钟），而不是按消息条数；默认一个后半夜只吃一次
+  lateNightCooldownMin: 180,
   // 关系好感向 0 回落的半衰期（天）。记仇分另有 decayDays，走 attitude 的配置。
   relationDecayDays: 21,
+  // 【2026-11-25 主人要求】好感正负不对称：涨得慢、扣得狠，并且每人每天正向有封顶。
+  // 想更慢就把 relGainScale 调小（0.45 → 0.3），想扣更狠把 relLossScale 调大（1.9 → 2.5）。
+  relGainScale: 0.45,
+  relLossScale: 1.9,
+  dailyGainCap: 8,
   // 提示词里最多列几个人
   relationRenderLimit: 6,
   // 会话上限（群多的机器别把 json 撑爆）
@@ -73,9 +87,29 @@ export const DEFAULT_EMOTION = Object.freeze({
   baseline: BASELINE_MOOD
 });
 
+// 【私聊不跑情绪 2026-11-25 主人要求】private: 会话只保留好感账，心情恒为基线：
+// observe 不记事件、snapshotOf 直接返回 baseline，提示词里就是默认那档平静。
+const SKIP_PRIVATE_EMOTION = true;
+
+// 但主人随后要求「私聊的情绪顶满」：私聊不记事件、也不衰减，固定返回这套满值。
+// 想改档就改这里（例如把 lust 压低一点会更黏、不那么燥）。
+const PRIVATE_FULL_MOOD = Object.freeze({
+  joy: 1, anger: 0.02, hurt: 0.01, shy: 0.62, lust: 0.88, tired: 0.05, bored: 0.02, smug: 0.45
+});
+
+function isPrivateConv(convKey) {
+  return SKIP_PRIVATE_EMOTION && String(convKey || '').startsWith('private:');
+}
+
 function num(v, fallback) {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
+}
+
+/** 本机时区的「今天」键，用于每日好感增量封顶。 */
+function dayKeyOf(ms) {
+  const d = new Date(num(ms, Date.now()));
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 }
 
 function clamp(v, lo, hi) {
@@ -88,6 +122,11 @@ function r2(v) {
 
 function clamp01(v) {
   return clamp(num(v, 0), 0, 1);
+}
+
+/** 记仇分自己的衰减钟；老记录没有 scoreAt 时回落到 lastAt。 */
+function scoreAtOf(entry) {
+  return num(entry?.scoreAt, num(entry?.lastAt, 0));
 }
 
 // ---------------------------------------------------------------- 配置
@@ -111,7 +150,14 @@ export function normalizeEmotionConfig(raw, attitudeRaw) {
     fatigueStrength: clamp(num(r.fatigueStrength, DEFAULT_EMOTION.fatigueStrength), 0, 0.9),
     maxMessageDelta: clamp(num(r.maxMessageDelta, DEFAULT_EMOTION.maxMessageDelta), 0.1, 2),
     silenceMinutes: clamp(num(r.silenceMinutes, DEFAULT_EMOTION.silenceMinutes), 5, 1440),
+    ignoredGraceMin: clamp(num(r.ignoredGraceMin, DEFAULT_EMOTION.ignoredGraceMin), 0, 240),
+    ignoredCooldownMin: clamp(num(r.ignoredCooldownMin, DEFAULT_EMOTION.ignoredCooldownMin), 0, 1440),
+    lateNightCooldownMin: clamp(num(r.lateNightCooldownMin, DEFAULT_EMOTION.lateNightCooldownMin), 0, 1440),
     relationDecayDays: clamp(num(r.relationDecayDays, DEFAULT_EMOTION.relationDecayDays), 1, 365),
+    // 好感正负不对称 + 每人每天正向封顶（2026-11-25）：涨得慢、扣得狠。
+    relGainScale: clamp(num(r.relGainScale, DEFAULT_EMOTION.relGainScale), 0.05, 3),
+    relLossScale: clamp(num(r.relLossScale, DEFAULT_EMOTION.relLossScale), 0.5, 6),
+    dailyGainCap: clamp(num(r.dailyGainCap, DEFAULT_EMOTION.dailyGainCap), 1, 100),
     relationRenderLimit: clamp(Math.floor(num(r.relationRenderLimit, DEFAULT_EMOTION.relationRenderLimit)), 1, 12),
     maxConvs: clamp(Math.floor(num(r.maxConvs, DEFAULT_EMOTION.maxConvs)), 10, 5000),
     halfLife,
@@ -126,6 +172,37 @@ export function emptyEmotionStore() {
   return { version: EMOTION_VERSION, convs: {}, users: {} };
 }
 
+/**
+ * 读档时恢复计分窗口：新存档直接吃 fatigue 的两张表；
+ * 老存档（只有 lastEvents）用它冷启动，升级那一刻的疲劳不被清零。
+ */
+function restoreFatigueWindow(rawConv, lastEvents) {
+  const f = (rawConv && typeof rawConv === 'object' && rawConv.fatigue && typeof rawConv.fatigue === 'object')
+    ? rawConv.fatigue
+    : null;
+  let fatigue;
+  if (f && (f.ev || f.tx)) {
+    fatigue = {
+      ev: capFatigueTable(normalizeFatigueTable(f.ev, FATIGUE_MAX_PER_KEY), FATIGUE_MAX_KEYS),
+      tx: capFatigueTable(normalizeFatigueTable(f.tx, FATIGUE_MAX_PER_KEY), FATIGUE_MAX_KEYS)
+    };
+  } else {
+    fatigue = seedFatigueFromEvents(lastEvents);
+  }
+  // 参照点取这份存档里最新的时间，不取本机当前时间：读档结果可重放，也不会被时区/时钟跳变带偏。
+  let ref = 0;
+  for (const e of Array.isArray(lastEvents) ? lastEvents : []) ref = Math.max(ref, num(e.at, 0));
+  ref = Math.max(ref, num(rawConv?.moodAt, 0), num(rawConv?.lastMessageAt, 0));
+  for (const table of [fatigue.ev, fatigue.tx]) {
+    for (const key of Object.keys(table)) {
+      const ts = table[key];
+      ref = Math.max(ref, ts[ts.length - 1] || 0);
+    }
+  }
+  if (ref > 0) pruneFatigueWindow(fatigue, ref, FATIGUE_KEEP_MIN);
+  return fatigue;
+}
+
 export function normalizeEmotionStore(raw) {
   if (!raw || typeof raw !== 'object') return emptyEmotionStore();
   const convs = {};
@@ -134,6 +211,15 @@ export function normalizeEmotionStore(raw) {
     if (!c || typeof c !== 'object') continue;
     const mood = {};
     for (const p of EMOTION_PRIMITIVES) mood[p] = clamp01(num(c?.mood?.[p], BASELINE_MOOD[p]));
+    const lastEvents = Array.isArray(c.lastEvents)
+      ? c.lastEvents.filter((e) => e && typeof e === 'object').slice(-8).map((e) => ({
+          id: String(e.id || ''),
+          at: num(e.at, 0),
+          w: r2(num(e.w, 1)),
+          uid: String(e.uid || ''),
+          textHash: String(e.textHash || '').slice(0, 24)
+        }))
+      : [];
     convs[key] = {
       mood,
       moodAt: num(c.moodAt, 0),
@@ -141,14 +227,11 @@ export function normalizeEmotionStore(raw) {
       lastIncomingAt: num(c.lastIncomingAt, 0),
       lastSelfAt: num(c.lastSelfAt, 0),
       ignoredCountedAt: num(c.ignoredCountedAt, 0),
+      lastIgnoredAt: num(c.lastIgnoredAt, 0),
+      lastLateNightAt: num(c.lastLateNightAt, 0),
       events: Math.max(0, Math.floor(num(c.events, 0))),
-      lastEvents: Array.isArray(c.lastEvents)
-        ? c.lastEvents.filter((e) => e && typeof e === 'object').slice(-8).map((e) => ({
-            id: String(e.id || ''),
-            at: num(e.at, 0),
-            w: r2(num(e.w, 1))
-          }))
-        : []
+      lastEvents,
+      fatigue: restoreFatigueWindow(c, lastEvents)
     };
   }
   // users 的字段刻意和 attitude 的条目同构（convKey/userId/name/score/strikes/firstAt/lastAt），
@@ -164,9 +247,14 @@ export function normalizeEmotionStore(raw) {
       name: String(u.name || '').trim() || '某个群友',
       affinity: clamp(num(u.affinity, 0), -100, 100),
       score: Math.max(0, num(u.score, 0)),
+      // 记仇衰减钟和好感衰减钟分开：只涨好感不能给旧仇续命。
+      // 老记录没有 scoreAt 时一律回落到 lastAt（不要求磁盘迁移）。
+      scoreAt: num(u.scoreAt, num(u.lastAt, 0)),
       strikes: Array.isArray(u.strikes) ? u.strikes.filter((s) => s && typeof s === 'object').slice(-12) : [],
       firstAt: num(u.firstAt, 0),
       lastAt: num(u.lastAt, 0),
+      ...(/^\d{4}-\d{2}-\d{2}$/.test(String(u.gainDay ?? ''))
+        ? { gainDay: String(u.gainDay), gainToday: clamp(num(u.gainToday, 0), 0, 100) } : {}),
       events: Math.max(0, Math.floor(num(u.events, 0)))
     };
   }
@@ -193,6 +281,7 @@ export function migrateAttitudeStore(attitudeRaw, nowMs) {
       name: String(u.name || '').trim() || '某个群友',
       affinity: clamp(-score * 6, -60, 0),
       score,
+      scoreAt: num(u.lastAt, now),
       strikes: Array.isArray(u.strikes) ? u.strikes.filter((s) => s && typeof s === 'object').slice(-12) : [],
       firstAt: num(u.firstAt, now),
       lastAt: num(u.lastAt, now),
@@ -265,8 +354,9 @@ export function dominantOf(mood, cfg) {
 export function snapshotOf(store, convKey, cfg, nowMs) {
   const c = cfg || DEFAULT_EMOTION;
   const now = num(nowMs, Date.now());
+  // 私聊不跑情绪：不因事件起伏（observe 已短路），也不随时间衰减——固定返回顶满那套。
   const conv = store?.convs?.[convKey] || null;
-  const mood = decayMood(conv?.mood, c, conv?.moodAt, now);
+  const mood = isPrivateConv(convKey) ? { ...PRIVATE_FULL_MOOD } : decayMood(conv?.mood, c, conv?.moodAt, now);
   const dom = dominantOf(mood, c);
   return {
     convKey: String(convKey || ''),
@@ -293,41 +383,165 @@ const EVENT_TABLE = {
   apology:      { label: '被道歉',      mood: { anger: -0.55, hurt: -0.4, joy: 0.12, shy: 0.08 }, rel: 5 },
   // 主人凶她 = 情趣：气只加一点点，剩下的变成羞和骚（这条是人格不是逻辑，别删）
   rough_flirt:  { label: '被凶着调情',  mood: { shy: 0.3, lust: 0.24, joy: 0.12 },  rel: 3 },
-  order:        { label: '被使唤',      mood: { anger: 0.16, hurt: 0.12, bored: 0.06 }, rel: -2.5 },
+  // 使唤/当工具人：让人不爽，但不该被一条命令推进「火很大」——管理员天天使唤，权重还得再压
+  order:        { label: '被使唤',      mood: { anger: 0.08, hurt: 0.05, bored: 0.04 }, rel: -1.5 },
   tool_use:     { label: '被当工具人',  mood: { bored: 0.18, hurt: 0.14, anger: 0.06 }, rel: -2 },
   dirty_talk:   { label: '被开黄腔',    mood: { shy: 0.22, lust: 0.16, anger: 0.1 },  rel: -1 },
   insult:       { label: '被骂',        mood: { anger: 0.5, hurt: 0.26 },             rel: -9 },
-  ignore_self:  { label: '说话没人接',  mood: { hurt: 0.24, bored: 0.18, anger: 0.1 }, rel: -1.2 },
+  // 被冷落是「她主动开口后一段时间的沉默」，不是「她上一句之后的每条群消息」
+  ignore_self:  { label: '说话没人接',  mood: { hurt: 0.1, bored: 0.07, anger: 0.03 }, rel: 0 },
   silence:      { label: '冷场',        mood: { bored: 0.26, joy: -0.08 },           rel: 0 },
   late_night:   { label: '深更半夜',    mood: { tired: 0.2, lust: 0.06 },            rel: 0 },
   poke:         { label: '被拍一拍',    mood: { joy: 0.1, shy: 0.06 },               rel: 0.6 },
   sticker:      { label: '收到表情包',  mood: { joy: 0.07 },                          rel: 0.4 },
   media:        { label: '发来图/视频',  mood: { joy: 0.06, smug: 0.05 },             rel: 0.3 },
   gossip:       { label: '旁边有人挨骂', mood: { bored: -0.18, joy: 0.06, smug: 0.05 }, rel: 0 },
-  envy:         { label: '夸别人没夸她', mood: { hurt: 0.1, smug: -0.14, anger: 0.05 }, rel: 0 }
+  envy:         { label: '夸别人没夸她', mood: { hurt: 0.1, smug: -0.14, anger: 0.05 }, rel: 0 },
+  // 认真点评她的作品（画/图/配音）：这是工作反馈，不是人身攻击。
+  // 不动心情、不动好感、不记仇，只在事件流里留一条记录，方便事后查「为什么这句没扣分」。
+  feedback:     { label: '认真点评作品', mood: {},                               rel: 0 }
 };
 
 const RE_PRAISE = /(好可爱|可爱死|太可爱|可爱|好萌|太萌|萌死|好乖|真乖|好看|好漂亮|真漂亮|漂亮|好美|真美|厉害|太强|好强|牛逼|牛啊|太牛|绝了|靠谱|贴心|温柔|聪明|真棒|好棒|棒棒|神了|爱了|喜欢你|爱你|羡慕|厨力|高质量|有点东西|可以啊|不错)/;
-const RE_WORK = /(画得|画的|出图|画图|这张图|这个图|立绘|画风|技术进步|越来越会|表情包做|声音好像|配音|唱得|唱的真|调教)/;
+const RE_WORK = /(画得|画的|出图|画图|这张图|这个图|立绘|画风|插画|线稿|构图|上色|技术进步|越来越会|表情包做|声音好像|配音|唱得|唱的真|调教)/;
+// 「画得/出图/画风」本身只是话题，不是夸奖。必须有正向语境才算 praise_work，
+// 这样「给我画一张」「这张图不行」「你画得真难看」就不会被当成夸她本事。
+const RE_WORK_POSITIVE = /(画得(?:真|太|很|挺|特别|超|蛮|这么|那么)?(?:好|棒|美|漂亮|可爱|厉害|绝|牛|不错|像|神|强|精致|到位)|画的(?:真|太|很|挺|特别|超|蛮|这么|那么)?(?:好|棒|美|漂亮|可爱|厉害|绝|牛|不错|像|神|强|精致|到位)|(?:这张图|这个图|立绘|出图|画风|表情包)(?:真|太|很|挺|特别|超|蛮|这么|那么)?(?:好|棒|美|漂亮|可爱|厉害|绝|牛|不错|像|神|强|精致|到位)|技术进步|越来越会|声音好像|配音(?:真|太|很|挺|特别|超)?(?:好|棒|厉害|绝|像)|唱得(?:真|太|很|挺|特别|超)?(?:好|棒|美|好听|厉害))/;
+const RE_WORK_NEGATIVE = /(不好|不行|难看|好丑|很丑|太丑|真丑|差|烂|崩|拉胯|退步|不如|失望|敷衍|粗糙|糊|歪|垃圾|恶心|丑八怪|僵硬)/;
+function isWorkPraise(text) {
+  return RE_WORK.test(text) && RE_WORK_POSITIVE.test(text) && !RE_WORK_NEGATIVE.test(text);
+}
 const RE_FLIRT = /(亲亲|亲一口|亲一下|抱抱|抱一下|抱一个|抱紧|贴贴|抱抱你|摸头|摸摸头|摸摸|捏捏|蹭蹭|蹭|rua|想你了|想你|馋你|想操|要你|嫁给我|娶你|喜欢你|爱你|宝贝|乖宝)/;
 const RE_HUG = /(抱抱|抱一下|抱一个|抱紧|抱抱你|亲亲|亲一口|亲一下|贴贴|摸摸头|蹭蹭)/;
 const RE_THANKS = /(谢谢|谢啦|感谢|辛苦了|thanks|thank you|thx)/i;
-const RE_APOLOGY = /(对不起|抱歉|我错了|是我错|原谅我|sorry|别生气|不气了|消消气|哄哄你|我改|下不为例)/i;
+const RE_APOLOGY = /(对不起|抱歉|我错了|是我错|原谅我|sorry|别生气|不气了|消消气|哄哄你|下不为例)/i;
+const RE_SELF_CORRECTION = /^我改(?:还不行|就是了|好了|行了吧|嘛|啊|啦|呗|$)/;
 const RE_ORDER = /(去|给我|帮我|赶紧|快点|马上|立刻|现在就)[一-鿿]{0,8}(画|做|查|写|找|发|看|弄|改|翻译|整理|总结)/;
 const RE_TOOL = /(画一[张个幅]|出[张个]图|查一下|搜一下|写一个|写个|做一个|做个|生成一?[张个]?|来一[张个]|帮我[画的写查做])/;
 const RE_POLITE = /(请|麻烦|拜托|感谢|谢谢|好不好|可以吗|行吗|帮个忙)/;
+// 明确催促：只有这几种才算「使唤」，常规委托和客气请求一律不记账（2026-11-26 主人要求）。
+const RE_URGE = /(赶紧|赶快|快点|快点儿|马上|立刻|现在就|抓紧|速度点|速度啊|别磨蹭|麻利点|赶紧的)/;
+// 夹着贬低的委托：「这么慢」「你行不行」「还不动」这种已经不是正常请求了。
+const RE_SCORN = /(磨蹭|墨迹|拖到|拖了|这么慢|这么磨叽|你行不行|就这速度|还不动|怎么还没|要等多久)/;
 const RE_DIRTY = /(操你|操死|干你|艹你|日你|想操|射你|插|穴|骚|发情|脱掉|脱了|内裤|奶子|胸|腿|舔|硬了|湿了|夹紧|鸡巴|肉棒|上你|要我|骑|高潮)/;
 const RE_POKE = /^\[拍一拍\]/;
 
-function countEventsInWindow(conv, id, nowMs, windowMin) {
-  const list = Array.isArray(conv?.lastEvents) ? conv.lastEvents : [];
-  const lo = nowMs - windowMin * 60000;
+// ---- 计分窗口：和给 UI 看的 lastEvents 彻底分开 ---------------------------
+// lastEvents 只留 8 条给界面/描述用，图、表情、拍一拍一多就能把窗口里的
+// 两次「谢谢」挤出去，疲劳系数于是白算。所以计分单独记两张表：
+//   ev: { [事件id]: [时间戳...] }            同事件连刷
+//   tx: { [uid|事件id|文本hash]: [时间戳...] } 同人同文复读
+// 两张表只按时间淘汰，彼此不挤占；再各加一个硬上限，兜住内存和落盘体积。
+export const FATIGUE_MAX_PER_KEY = 12;
+export const FATIGUE_MAX_KEYS = 48;
+// 归一化（重启读档）时最多往回看一天：配置里窗口上限就是 720 分钟。
+const FATIGUE_KEEP_MIN = 1440;
+
+function emptyFatigueWindow() {
+  return { ev: Object.create(null), tx: Object.create(null) };
+}
+
+function fatigueKeyOf(userId, eventId, textHash) {
+  return String(userId || '') + '|' + String(eventId || '') + '|' + String(textHash || '');
+}
+
+function pickFatigueTs(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((v) => num(v, 0)).filter((v) => v > 0).sort((a, b) => a - b);
+}
+
+function normalizeFatigueTable(raw, capPerKey) {
+  const out = Object.create(null);
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '');
+    if (!key || key.length > 160) continue;
+    const ts = pickFatigueTs(v);
+    if (!ts.length) continue;
+    out[key] = ts.slice(-capPerKey);
+  }
+  return out;
+}
+
+/** 键太多时按「最后一个时间戳」从旧到新丢，保证落盘不会无界增长。 */
+function capFatigueTable(table, capKeys) {
+  const keys = Object.keys(table);
+  if (keys.length <= capKeys) return table;
+  keys.sort((a, b) => (table[a][table[a].length - 1] || 0) - (table[b][table[b].length - 1] || 0));
+  for (const k of keys.slice(0, keys.length - capKeys)) delete table[k];
+  return table;
+}
+
+/** 只留窗口内的时间戳；窗口外的直接淘汰（这是唯一的过期方式）。 */
+function pruneFatigueWindow(fatigue, nowMs, windowMin) {
+  const lo = nowMs - Math.max(0, num(windowMin, 0)) * 60000;
+  for (const table of [fatigue.ev, fatigue.tx]) {
+    for (const key of Object.keys(table)) {
+      const kept = (table[key] || []).filter((ts) => ts >= lo);
+      if (kept.length) table[key] = kept.slice(-FATIGUE_MAX_PER_KEY);
+      else delete table[key];
+    }
+    capFatigueTable(table, FATIGUE_MAX_KEYS);
+  }
+  return fatigue;
+}
+
+/** 老存档没有计分窗口时，用 UI 那 8 条事件冷启动，行为不跳变。 */
+function seedFatigueFromEvents(list) {
+  const fatigue = emptyFatigueWindow();
+  for (const e of Array.isArray(list) ? list : []) {
+    if (!e || !Object.hasOwn(EVENT_TABLE, e.id)) continue;
+    const at = num(e.at, 0);
+    if (at <= 0) continue;
+    (fatigue.ev[e.id] = fatigue.ev[e.id] || []).push(at);
+    if (e.uid && e.textHash) {
+      const key = fatigueKeyOf(e.uid, e.id, e.textHash);
+      (fatigue.tx[key] = fatigue.tx[key] || []).push(at);
+    }
+  }
+  for (const table of [fatigue.ev, fatigue.tx]) {
+    for (const key of Object.keys(table)) table[key] = table[key].sort((a, b) => a - b).slice(-FATIGUE_MAX_PER_KEY);
+    capFatigueTable(table, FATIGUE_MAX_KEYS);
+  }
+  return fatigue;
+}
+
+function ensureFatigueWindow(conv) {
+  const f = conv?.fatigue;
+  if (f && typeof f === 'object' && f.ev && typeof f.ev === 'object' && f.tx && typeof f.tx === 'object') return f;
+  const seeded = seedFatigueFromEvents(Array.isArray(conv?.lastEvents) ? conv.lastEvents : []);
+  if (conv) conv.fatigue = seeded;
+  return seeded;
+}
+
+function countFatigueInWindow(table, key, nowMs, windowMin) {
+  const list = Array.isArray(table?.[key]) ? table[key] : null;
+  if (!list || !list.length) return 0;
+  const lo = nowMs - Math.max(0, num(windowMin, 0)) * 60000;
   let n = 0;
-  for (const e of list) {
-    if (!e || e.id !== id) continue;
-    if (num(e.at, 0) >= lo) n += 1;
+  for (const ts of list) {
+    if (ts >= lo) n += 1;
   }
   return n;
+}
+
+function pushFatigueTs(table, key, ts) {
+  const list = Array.isArray(table[key]) ? table[key] : [];
+  list.push(ts);
+  table[key] = list.length > FATIGUE_MAX_PER_KEY ? list.slice(-FATIGUE_MAX_PER_KEY) : list;
+  capFatigueTable(table, FATIGUE_MAX_KEYS);
+}
+
+/**
+ * 按自然标点/换行切句。作品负评和人身攻击经常是同一句里的两截：
+ * 「@鱼 这张图不行，你真蠢」——前半截是改图意见，后半截是骂人，必须分开判。
+ * 只按标点切，不猜语义；切不开的长句仍然整体当一个分句。
+ */
+function splitClauses(text) {
+  return String(text || '')
+    .split(/[，,。.！!？?；;~～\n\r]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 /**
@@ -337,7 +551,6 @@ function countEventsInWindow(conv, id, nowMs, windowMin) {
 export function appraise(input, cfg, ctx) {
   const c = cfg || DEFAULT_EMOTION;
   const text = String(input?.text ?? '');
-  const low = text.toLowerCase();
   const rel = num(ctx?.affinity, 0);
   const isOwner = !!input?.isOwner;
   const out = [];
@@ -356,13 +569,34 @@ export function appraise(input, cfg, ctx) {
     });
   };
 
-  const targeted = detectTargeting(String(input?.targetText || text), {
+  const { targeted } = detectTargeting(String(input?.targetText || text), {
     addressedToSelf: !!input?.addressedToSelf,
-    selfNames: input?.selfNames
-  }).targeted;
+    addressedToOther: !!input?.addressedToOther,
+    selfNames: input?.selfNames,
+    // 名字 / 第二人称兜底只看说话人自己这条消息的文字，不看引用原文和展开的 @ 昵称。
+    implicitText: text
+  });
+  const clauses = splitClauses(text);
+  const isWorkCritique = (clause) => RE_WORK.test(clause) && RE_WORK_NEGATIVE.test(clause)
+    && detectTargeting(clause, { implicitText: clause }).via !== 'second-person';
+  const workFeedback = targeted && clauses.some(isWorkCritique);
+  // 只豁免作品负评所在的分句，后续点名骂人依然按原规则处理。
+  const abuseText = workFeedback ? clauses.filter((clause) => !isWorkCritique(clause)).join('，') : text;
+  const apology = RE_APOLOGY.test(text) || clauses.some((clause) => RE_SELF_CORRECTION.test(clause));
+  // 纯作品意见：这一截在聊她的画/图/配音。里面的身体词（腿/胸/糊/歪）是画面描述，
+  // 不能拿去当「黄腔 / 调情」的判据；另起一截的真实骚扰照旧算。
+  const dirtyOutsideWork = clauses.some((s) => RE_DIRTY.test(s) && !RE_WORK.test(s));
 
   // 1) 脏话：冲她来才算；主人骂她直接转成情趣。
-  const disrespect = detectDisrespect(text);
+  // 【客套不能洗账 2026-11-26】attitude.detectDisrespect 把「谢谢/感谢」当软化词直接抵掉分数，
+  // 于是「谢谢，你真蠢」会被洗成 0 分、夹带的骂人白骂。这里先把纯客套词剥掉再判一次，
+  // 取更高的那份——只保证夹带的人身攻击照记账，不改变软化词在别处的语义。
+  let disrespect = detectDisrespect(abuseText);
+  const courtesyStripped = abuseText.replace(/谢谢|谢啦|感谢|thanks|thank you|thx/gi, ' ');
+  if (courtesyStripped !== abuseText) {
+    const withoutCourtesy = detectDisrespect(courtesyStripped);
+    if (withoutCourtesy.weight > disrespect.weight) disrespect = withoutCourtesy;
+  }
   if (disrespect.weight > 0) {
     if (targeted) {
       if (isOwner) push('rough_flirt', clamp(disrespect.weight * 0.6, 0.6, 1.6), '主人凶她');
@@ -372,41 +606,54 @@ export function appraise(input, cfg, ctx) {
     }
   }
 
-  // 2) 使唤 / 当工具人：不冲她来的不做数（群友之间互相使唤很常见）。
-  if (targeted && (RE_ORDER.test(text) || RE_TOOL.test(text))) {
+  // 2) 使唤 / 当工具人：只有「明确催促」或「夹着贬低/骂」才算账。
+  // 群里的「帮我查一下」「麻烦画一张，谢谢」是常规/客气委托，不扣好感、不记成被使唤；
+  // 只有催命（赶紧/马上/快点…）或者嫌她慢/嘴欠（磨蹭/这么慢…）才记，且不冲她来的不做数。
+  const orderAsk = targeted && (RE_ORDER.test(text) || RE_TOOL.test(text));
+  if (orderAsk) {
     const polite = RE_POLITE.test(text);
-    const w = (polite ? 0.45 : 0.9) * (isOwner ? 0.7 : 1) * (rel >= 45 ? 0.6 : 1);
-    push(RE_ORDER.test(text) ? 'order' : 'tool_use', w, polite ? '客气版' : '');
+    const urged = RE_URGE.test(abuseText) || RE_SCORN.test(abuseText) || disrespect.weight > 0;
+    if (urged) {
+      const w = (polite ? 0.6 : 0.9) * (isOwner ? 0.5 : 1) * (rel >= 45 ? 0.6 : 1);
+      push(RE_ORDER.test(text) ? 'order' : 'tool_use', w, polite ? '催着办事（客气版）' : '催着办事');
+    }
   }
 
   // 3) 黄腔：主人算调情，别人算冒犯（尺度差很多，别混）。
-  if (targeted && RE_DIRTY.test(low)) {
+  // 只认「作品分句之外」的脏词：纯作品意见（这张图腿画歪了）不是骚扰。
+  if (targeted && dirtyOutsideWork) {
     if (!isOwner) push('dirty_talk', 0.8, '外人');
-    else if (!RE_APOLOGY.test(text) && !RE_HUG.test(text)) push('flirt', 0.6, '骚话');
+    else if (!apology && !RE_HUG.test(text)) push('flirt', 0.6, '骚话');
   }
 
   // 4) 夸：夸本事比夸长相更让她飘（她吃「厉害」这一口）。
+  const workPraise = isWorkPraise(text);
+  const positivePraise = RE_PRAISE.test(text) && !RE_WORK_NEGATIVE.test(text);
   if (targeted) {
-    if (RE_WORK.test(text)) push('praise_work', 1, '');
-    else if (RE_PRAISE.test(text)) push('praise', 1, '');
-  } else if (RE_PRAISE.test(text) || RE_WORK.test(text)) {
+    if (workPraise) push('praise_work', 1, '');
+    else if (positivePraise) push('praise', 1, '');
+    // 认真作品反馈单独成一条事件：不算夸、不算骂，不记仇也不当调情。
+    if (workFeedback && !workPraise) push('feedback', 1, '作品点评');
+  } else if (positivePraise || workPraise) {
     // 群里夸别人没夸她：少见的「吃醋」入口，但只在关系比较近的时候才在意。
-    if (rel >= 30) push('envy', 0.7, '');
+    // 明确 @ 别人 / 引用别人时，正面词说的是别人，不能凭这个记吃醋。
+    if (!input?.addressedToOther && rel >= 30) push('envy', 0.7, '');
   }
 
   // 5) 抱/亲 > 一般撩拨；道歉最管用（气直接掉一半以上）。
   if (targeted && RE_HUG.test(text)) push('hug', 1, '');
   else if (targeted && RE_FLIRT.test(text)) push('flirt', 1, '');
   if (targeted && RE_THANKS.test(text)) push('thanks', 1, '');
-  if (targeted && RE_APOLOGY.test(text)) push('apology', isOwner ? 1.2 : 1, '');
+  if (targeted && apology) push('apology', isOwner ? 1.2 : 1, '');
 
   // 6) 不针对人的环境事件
-  if (RE_POKE.test(text)) push('poke', 1, '');
+  if (input?.isPoke || RE_POKE.test(text)) push('poke', 1, '');
   if (input?.stickerOnly) push('sticker', 1, '');
   if (input?.hasMedia) push('media', 1, '');
 
   // 7) 她上一句没人接：只在「她说完之后没人回她、接着来了条跟她无关的」时候算一次。
-  if (input?.ignoredSelf) push('ignore_self', isOwner ? 0.7 : 1, '');
+  // 有人正在跟她说话（点名/@/回她）就谈不上「没人接」
+  if (input?.ignoredSelf && !targeted) push('ignore_self', 1, '');
 
   // 8) 冷场：上次消息隔了很久（越久越无聊，但上限 2.2，不然放一天回来直接抑郁）。
   const gap = num(input?.gapMinutes, 0);
@@ -415,9 +662,17 @@ export function appraise(input, cfg, ctx) {
   }
 
   // 9) 深夜：2 点到 6 点困；23 点后有一点困和一点别的（看关系）
+  // 影响按间隔限流：同一个后半夜刷一百条也只吃一次，不随聊天量线性叠加。
   const hour = num(input?.hour, -1);
-  if (hour >= 2 && hour < 6) push('late_night', 1, '凌晨');
-  else if (hour >= 23 || (hour >= 0 && hour < 2)) push('late_night', 0.55, '深夜');
+  const lateNow = num(input?.atMs, Date.now());
+  const lastLateNightAt = num(input?.lastLateNightAt, 0);
+  const lateNightAllowed = input?.lateNightAllowed !== undefined
+    ? !!input.lateNightAllowed
+    : (!lastLateNightAt || lateNow - lastLateNightAt >= c.lateNightCooldownMin * 60000);
+  if (lateNightAllowed) {
+    if (hour >= 2 && hour < 6) push('late_night', 1, '凌晨');
+    else if (hour >= 23 || (hour >= 0 && hour < 2)) push('late_night', 0.55, '深夜');
+  }
 
   return { events: out, targeted, disrespect: disrespect.weight };
 }
@@ -457,7 +712,7 @@ export function getRelation(store, convKey, userId, cfg, nowMs) {
   const key = emotionKey(convKey, userId);
   const u = store?.users?.[key] || null;
   const affinity = decayedAffinity(u?.affinity, u?.lastAt, now, c.relationDecayDays);
-  const grudge = decayedScore(u?.score, u?.lastAt, now, c.grudge.decayDays);
+  const grudge = decayedScore(u?.score, scoreAtOf(u), now, c.grudge.decayDays);
   const tier = relationTierOf(affinity);
   return {
     key,
@@ -481,7 +736,7 @@ export function listRelations(store, convKey, opts) {
   for (const [key, u] of Object.entries(store?.users || {})) {
     if (!u || u.convKey !== convKey) continue;
     const affinity = decayedAffinity(u.affinity, u.lastAt, now, c.relationDecayDays);
-    const grudge = decayedScore(u.score, u.lastAt, now, c.grudge.decayDays);
+    const grudge = decayedScore(u.score, scoreAtOf(u), now, c.grudge.decayDays);
     if (Math.abs(affinity) < minAbs && grudge < 1) continue;
     const tier = relationTierOf(affinity);
     out.push({
@@ -501,6 +756,28 @@ export function listRelations(store, convKey, opts) {
   return out;
 }
 
+export function listRelationLedger(store, convKey, cfg = DEFAULT_EMOTION, nowMs = Date.now()) {
+  const today = dayKeyOf(nowMs);
+  return listRelations(store, convKey, { cfg, nowMs, minAbs: 0 }).map((relation) => {
+    const entry = store.users[relation.key];
+    const grudgeTier = tierOf(relation.grudge, cfg.grudge);
+    return {
+      userId: relation.userId,
+      name: relation.name,
+      affinity: relation.affinity,
+      relation: relation.label,
+      grudge: relation.grudge,
+      grudgeLabel: tierText(grudgeTier),
+      goodwill: isGoodwill(cfg.grudge, relation.userId, relation.name),
+      gainToday: entry.gainDay === today ? r2(num(entry.gainToday, 0)) : 0,
+      interactions: num(entry.events, 0),
+      lastAt: relation.lastAt,
+      recentStrikes: entry.strikes?.length ?? 0,
+      lastStrikeAt: num(entry.strikes?.at(-1)?.at, 0)
+    };
+  });
+}
+
 // ---------------------------------------------------------------- 观察：更新心情与关系
 
 function tenderConv(store, convKey, nowMs, cfg) {
@@ -514,8 +791,11 @@ function tenderConv(store, convKey, nowMs, cfg) {
       lastIncomingAt: 0,
       lastSelfAt: 0,
       ignoredCountedAt: 0,
+      lastIgnoredAt: 0,
+      lastLateNightAt: 0,
       events: 0,
-      lastEvents: []
+      lastEvents: [],
+      fatigue: emptyFatigueWindow()
     };
     store.convs[convKey] = conv;
   }
@@ -527,7 +807,7 @@ function tenderUser(store, convKey, userId, name, nowMs) {
   const key = emotionKey(convKey, userId);
   let u = store.users[key];
   if (!u) {
-    u = { convKey, userId, name: name || '某个群友', affinity: 0, score: 0, strikes: [], firstAt: nowMs, lastAt: nowMs, events: 0 };
+    u = { convKey, userId, name: name || '某个群友', affinity: 0, score: 0, scoreAt: nowMs, strikes: [], firstAt: nowMs, lastAt: nowMs, events: 0 };
     store.users[key] = u;
   }
   if (name && name !== u.name) u.name = name;
@@ -555,7 +835,11 @@ export function observe(store, input) {
   const now = num(input?.atMs, Date.now());
   const name = String(input?.name || '').trim();
   if (!c.enabled || !convKey) {
-    return { changed: false, events: [], reason: c.enabled ? 'missing-conv' : 'emotion-disabled' };
+    return { changed: false, mutated: false, events: [], reason: c.enabled ? 'missing-conv' : 'emotion-disabled' };
+  }
+  // 私聊不记情绪：主人 2026-11-25 要求，私聊里心情不起伏，只留好感账。
+  if (isPrivateConv(convKey)) {
+    return { changed: false, mutated: false, events: [], reason: 'private-skip' };
   }
   const conv = tenderConv(store, convKey, now, c);
   const beforeMood = decayMood(conv.mood, c, conv.moodAt, now);
@@ -563,8 +847,16 @@ export function observe(store, input) {
   const relBefore = userId ? getRelation(store, convKey, userId, c, now) : { affinity: 0, grudge: 0 };
 
   // 「被无视」：她说完之后没人回她，然后来了条不冲她的话（每条她自己发的话最多算一次）
+  // 「被无视」得同时满足：不是她自己发的、不是管理员主动找她、距她开口已过 grace、上一段自发言没记过、且过了冷却
+  const fromOwner = !!input?.isOwner;
+  const selfGapMin = (now - num(conv.lastSelfAt, 0)) / 60000;
+  const ignoreCooled = (now - num(conv.lastIgnoredAt, 0)) >= num(c.ignoredCooldownMin, 30) * 60000;
   const ignoredSelf = !!input?.isSelf ? false
-    : (conv.lastSelfAt > 0 && conv.lastSelfAt > num(conv.lastIncomingAt, 0) && conv.lastSelfAt !== num(conv.ignoredCountedAt, 0));
+    : (!fromOwner
+      && conv.lastSelfAt > 0
+      && conv.lastSelfAt !== num(conv.ignoredCountedAt, 0)
+      && selfGapMin >= num(c.ignoredGraceMin, 4)
+      && ignoreCooled);
 
   const gapMinutes = conv.lastIncomingAt > 0 ? Math.max(0, (now - conv.lastIncomingAt) / 60000) : 0;
   const hour = Number.isFinite(Number(input?.hour)) ? Number(input.hour) : new Date(now).getHours();
@@ -572,12 +864,17 @@ export function observe(store, input) {
     text: input?.text,
     targetText: input?.targetText,
     addressedToSelf: input?.addressedToSelf,
+    addressedToOther: input?.addressedToOther,
     isOwner: input?.isOwner,
     selfNames: input?.selfNames,
     stickerOnly: input?.stickerOnly,
     hasMedia: input?.hasMedia,
+    isPoke: input?.isPoke,
     gapMinutes,
     hour,
+    atMs: now,
+    lastLateNightAt: conv.lastLateNightAt,
+    lateNightAllowed: input?.lateNightAllowed,
     ignoredSelf
   }, c, { affinity: relBefore.affinity });
 
@@ -591,17 +888,49 @@ export function observe(store, input) {
   let relDelta = 0;
   const applied = [];
   // 疲劳系数数的是「这条之前」的历史：同一条消息里推两次不算连刷。
-  const history = { lastEvents: Array.isArray(conv.lastEvents) ? conv.lastEvents.slice() : [] };
+  // 计分窗口和 conv.lastEvents 分家：图、表情、拍一拍再多，也挤不掉窗口里的同种事件。
+  const fatigue = ensureFatigueWindow(conv);
+  pruneFatigueWindow(fatigue, now, c.fatigueWindowMin);
+  const pendingEvents = [];
+  const pendingTexts = [];
+  const normalizedText = String(input?.text || '').trim().toLowerCase();
+  const textHash = userId && normalizedText && appraisal.events.some((event) => event.rel > 0)
+    ? createHash('sha256').update(normalizedText).digest('hex').slice(0, 24)
+    : '';
   for (const ev of appraisal.events) {
-    const repeats = countEventsInWindow(history, ev.id, now, c.fatigueWindowMin);
-    const fatigue = 1 / (1 + c.fatigueStrength * repeats);
-    const w = ev.weight * sourceWeight * fatigue * c.gain;
+    // 计数读的是「本条之前」的窗口：同一条消息里同种事件推两次也不自我加倍。
+    const repeats = countFatigueInWindow(fatigue.ev, ev.id, now, c.fatigueWindowMin);
+    const fatigueRate = 1 / (1 + c.fatigueStrength * repeats);
+    const w = ev.weight * sourceWeight * fatigueRate * c.gain;
     for (const [p, d] of Object.entries(ev.mood)) moodDelta[p] = (moodDelta[p] || 0) + num(d, 0) * w;
-    relDelta += ev.rel * ev.weight * sourceWeight;
-    applied.push({ id: ev.id, label: ev.label, weight: r2(ev.weight), w: r2(w), fatigue: r2(fatigue), detail: ev.detail });
-    conv.lastEvents.push({ id: ev.id, at: now, w: r2(w) });
+    // 正向关系收益也受「同一个人复读同一句话」的疲劳限制；骂人/记仇不吃这层，
+    // 免得靠复读把好感刷满，也免得真挨骂时被疲劳吞掉。
+    const hasPositiveText = ev.rel > 0 && textHash;
+    const textKey = hasPositiveText ? fatigueKeyOf(userId, ev.id, textHash) : '';
+    let relFactor = 1;
+    if (textKey) {
+      const sameText = countFatigueInWindow(fatigue.tx, textKey, now, c.fatigueWindowMin);
+      relFactor = 1 / (1 + c.fatigueStrength * sameText);
+    }
+    // 【2026-11-25 主人要求：涨得慢、扣得狠】正向收益再打一折，负向按倍数加重。
+    const relPiece = ev.rel * ev.weight * sourceWeight * relFactor;
+    relDelta += relPiece > 0 ? relPiece * c.relGainScale : relPiece * c.relLossScale;
+    applied.push({ id: ev.id, label: ev.label, weight: r2(ev.weight), w: r2(w), fatigue: r2(fatigueRate), relFactor: r2(relFactor), detail: ev.detail });
+    // UI 那份照旧只留最近 8 条，计分另走 fatigue 表。
+    conv.lastEvents.push({ id: ev.id, at: now, w: r2(w), uid: hasPositiveText ? userId : '', textHash: hasPositiveText ? textHash : '' });
+    pendingEvents.push(ev.id);
+    if (textKey) pendingTexts.push(textKey);
   }
+  for (const id of pendingEvents) pushFatigueTs(fatigue.ev, id, now);
+  for (const key of pendingTexts) pushFatigueTs(fatigue.tx, key, now);
   if (conv.lastEvents.length > 8) conv.lastEvents = conv.lastEvents.slice(-8);
+
+  // 主人主动找她说话本身就是「没被冷落」：气先落一点，不然一条条累上去永远哄不好
+  if (fromOwner && !appraisal.disrespect) {
+    moodDelta.hurt = num(moodDelta.hurt, 0) - 0.04;
+    moodDelta.bored = num(moodDelta.bored, 0) - 0.03;
+    moodDelta.anger = num(moodDelta.anger, 0) - 0.02;
+  }
 
   // 落到心情上（先夹住单条上限，再夹 0..1）
   const nextMood = {};
@@ -614,21 +943,37 @@ export function observe(store, input) {
   conv.events = Math.max(0, Math.floor(num(conv.events, 0))) + (applied.length ? 1 : 0);
   conv.lastIncomingAt = now;
   conv.lastMessageAt = now;
-  if (ignoredSelf) conv.ignoredCountedAt = conv.lastSelfAt;
+  if (applied.some((e) => e.id === 'late_night')) conv.lastLateNightAt = now;
+  // 只有真的记了「没人接」才消费冷却；冲她来的回应/主人找她只是把这段沉默关掉。
+  const ignoreApplied = applied.some((e) => e.id === 'ignore_self');
+  if (ignoreApplied) { conv.ignoredCountedAt = conv.lastSelfAt; conv.lastIgnoredAt = now; }
+  else if ((appraisal.targeted || fromOwner) && conv.lastSelfAt) conv.ignoredCountedAt = conv.lastSelfAt;
 
   // 关系：好感 + 记仇分 + 骂人原文
   let relation = null;
   if (userId && (applied.length > 0 || !relBefore.name)) {
     const u = tenderUser(store, convKey, userId, name, now);
+    u.scoreAt = scoreAtOf(u);
     const baseAffinity = decayedAffinity(u.affinity, u.lastAt, now, c.relationDecayDays);
-    u.affinity = clamp(r2(baseAffinity + relDelta), -100, 100);
+    // 【每日正向封顶 2026-11-25】群友靠一天猛夸把好感刷上去的路堵死：
+    // 正向增量先扣掉今天已涨的部分，超出的直接丢掉；负向不受这个上限约束。
+    let relApplied = relDelta;
+    if (relDelta > 0) {
+      const dayKey = dayKeyOf(now);
+      if (u.gainDay !== dayKey) { u.gainDay = dayKey; u.gainToday = 0; }
+      const remain = Math.max(0, num(c.dailyGainCap, 8) - num(u.gainToday, 0));
+      relApplied = Math.min(relDelta, remain);
+      u.gainToday = r2(num(u.gainToday, 0) + Math.max(0, relApplied));
+    }
+    u.affinity = clamp(r2(baseAffinity + relApplied), -100, 100);
     u.firstAt = num(u.firstAt, now) || now;
     u.events = Math.max(0, Math.floor(num(u.events, 0))) + 1;
     const insult = applied.find((e) => e.id === 'insult');
     const soothe = applied.find((e) => e.id === 'apology');
     if (insult && !(input?.isOwner && c.grudge.ownerExempt) && !isGoodwill(c.grudge, userId, name)) {
-      const baseScore = decayedScore(u.score, u.lastAt, now, c.grudge.decayDays);
+      const baseScore = decayedScore(u.score, scoreAtOf(u), now, c.grudge.decayDays);
       u.score = r2(baseScore + Math.max(1, insult.weight * 2));
+      u.scoreAt = now;
       u.strikes = [...(Array.isArray(u.strikes) ? u.strikes : []), {
         at: now,
         weight: r2(insult.weight),
@@ -638,7 +983,10 @@ export function observe(store, input) {
       }].slice(-c.grudge.maxStrikes);
       u.affinity = clamp(r2(u.affinity - 3), -100, 100);
     }
-    if (soothe) u.score = r2(Math.max(0, decayedScore(u.score, u.lastAt, now, c.grudge.decayDays) * 0.35));
+    if (soothe) {
+      u.score = r2(Math.max(0, decayedScore(u.score, scoreAtOf(u), now, c.grudge.decayDays) * 0.35));
+      u.scoreAt = now;
+    }
     u.lastAt = now;
     relation = { name: u.name, affinity: u.affinity, grudge: u.score, tier: relationTierOf(u.affinity).key, label: relationTierOf(u.affinity).label };
   }
@@ -653,8 +1001,11 @@ export function observe(store, input) {
   const after = snapshotOf(store, convKey, c, now);
   return {
     changed: applied.length > 0,
+    // 即使没有事件，lastIncomingAt/moodAt/关系展示名也已经被这条消息推进过；
+    // 上层保存逻辑据此落盘「主人平静安抚」「最后来消息时间」这类无事件变更。
+    mutated: true,
     events: applied,
-    ignoredSelf,
+    ignoredSelf: ignoreApplied,
     gapMinutes: r2(gapMinutes),
     snapshotBefore: before,
     snapshotAfter: after,
@@ -678,20 +1029,25 @@ export function sootheMood(store, convKey, opts) {
   next.joy = clamp01(Math.max(mood.joy, c.baseline.joy + 0.2));
   next.shy = clamp01(mood.shy + 0.12);
   next.lust = clamp01(mood.lust + 0.1);
+  next.bored = clamp01(c.baseline.bored + (mood.bored - c.baseline.bored) * amount);
   conv.mood = next;
   conv.moodAt = now;
   // 记仇分一起顺下去：气消一大半，剩下的不够 1 分就直接出名单（跟老脾气表一致）。
+  // moodOnly 用于「点名赦免」：只降共享心情，绝不能顺手改到别人的记仇。
   const affected = [];
-  for (const u of Object.values(store?.users || {})) {
-    if (!u || u.convKey !== convKey) continue;
-    const was = decayedScore(u.score, u.lastAt, now, c.grudge.decayDays);
-    if (was <= 0) continue;
-    const eased = r2(was * amount);
-    u.score = eased < 1 ? 0 : eased;
-    u.lastAt = now;
-    affected.push({ name: u.name, userId: u.userId, before: was, after: u.score });
+  if (opts?.moodOnly !== true && opts?.withGrudge !== false) {
+    for (const u of Object.values(store?.users || {})) {
+      if (!u || u.convKey !== convKey) continue;
+      const was = decayedScore(u.score, scoreAtOf(u), now, c.grudge.decayDays);
+      if (was <= 0) continue;
+      const eased = r2(was * amount);
+      u.score = eased < 1 ? 0 : eased;
+      // 只动记仇自己的钟；不能碰 lastAt，否则会顺手给旧好感续命。
+      u.scoreAt = now;
+      affected.push({ name: u.name, userId: u.userId, before: was, after: u.score });
+    }
   }
-  return { changed: true, before: mood, after: next, affected };
+  return { changed: true, before: mood, after: next, affected, moodOnly: opts?.moodOnly === true || opts?.withGrudge === false };
 }
 
 export function resetMood(store, convKey, cfg, nowMs) {
@@ -701,27 +1057,165 @@ export function resetMood(store, convKey, cfg, nowMs) {
   conv.mood = baselineMood(c);
   conv.moodAt = now;
   conv.lastEvents = [];
+  // 重置要连计分窗口一起清：不然刚「重新认识」，下一句夸还被上次的连刷压着。
+  conv.fatigue = emptyFatigueWindow();
   return { changed: true, after: snapshotOf(store, convKey, c, now) };
 }
 
-/** 管理员赦免：清掉某个人（或整个会话）的记仇分，好感同时回正一点。 */
+/**
+ * 手动设定心情分量（控制台用）。
+ * 只覆盖传入的分量，其余保留当前值；moodAt 会更新成现在，避免被衰减钟立刻吃掉。
+ * reset=true 时直接回到基准心情，等价于「重新认识」。
+ */
+export function setMoodState(store, convKey, patch, opts) {
+  const c = opts?.cfg || DEFAULT_EMOTION;
+  const now = num(opts?.nowMs, Date.now());
+  const conv = tenderConv(store, convKey, now, c);
+  const before = snapshotOf(store, convKey, c, now);
+  if (opts?.reset) {
+    conv.mood = baselineMood(c);
+    conv.moodAt = now;
+    return { changed: true, changedKeys: [], before, after: snapshotOf(store, convKey, c, now) };
+  }
+  const next = { ...baselineMood(c), ...(conv.mood || {}) };
+  const changedKeys = [];
+  for (const p of EMOTION_PRIMITIVES) {
+    const raw = patch?.[p];
+    if (raw === undefined || raw === null || raw === '') continue;
+    const value = clamp01(raw);
+    if (Math.abs(value - num(next[p], 0)) > 1e-6) changedKeys.push(p);
+    next[p] = value;
+  }
+  conv.mood = next;
+  conv.moodAt = now;
+  return { changed: changedKeys.length > 0, changedKeys, before, after: snapshotOf(store, convKey, c, now) };
+}
+
+/**
+ * 手动改写某个群友的好感 / 记仇分（控制台用）。
+ * 好感夹在 −100..100，记仇夹在 0..50；改写记仇时同时重设 scoreAt，
+ * 否则老衰减钟会拿旧时间戳当场把数值削掉一截，控制台看起来像没保存。
+ */
+export function setRelationValues(store, convKey, userId, patch, opts) {
+  const c = opts?.cfg || DEFAULT_EMOTION;
+  const now = num(opts?.nowMs, Date.now());
+  const id = String(userId ?? '').trim();
+  if (!id) throw new Error('缺少 QQ 号');
+  const u = tenderUser(store, convKey, id, patch?.name, now);
+  const before = {
+    affinity: r2(num(u.affinity, 0)),
+    grudge: r2(decayedScore(u.score, scoreAtOf(u), now, c.grudge.decayDays))
+  };
+  if (patch?.name) u.name = String(patch.name).slice(0, 40);
+  if (patch?.affinity !== undefined && patch?.affinity !== null && patch?.affinity !== '') {
+    u.affinity = r2(clamp(num(patch.affinity, u.affinity), -100, 100));
+  }
+  if (patch?.grudge !== undefined && patch?.grudge !== null && patch?.grudge !== '') {
+    u.score = r2(clamp(num(patch.grudge, u.score), 0, 50));
+    u.scoreAt = now;
+  }
+  u.lastAt = now;
+  return { changed: true, userId: id, name: u.name, before, after: { affinity: u.affinity, grudge: u.score } };
+}
+
+/** 手动删除一条群友关系记录（控制台用）。 */
+export function removeRelation(store, convKey, userId) {
+  const id = String(userId ?? '').trim();
+  const key = emotionKey(convKey, id);
+  if (!id || !store?.users?.[key]) return { removed: false, userId: id };
+  const name = store.users[key].name;
+  delete store.users[key];
+  return { removed: true, userId: id, name };
+}
+
+
+/**
+ * 管理员赦免：清掉某个人（或整个会话）的记仇分，好感同时回正一点。
+ *
+ * 选择顺序是硬规矩：**先精确 QQ，再唯一精确名字，最后唯一子串**。
+ * 精确 QQ 命中时绝不再拿名字/子串去猜（否则「111」这种数字 QQ 会误伤名字里带 111 的人）。
+ * 名字/子串对上一个以上时，只有在「真实欠着记仇」的候选恰好唯一时才动手；否则算歧义，原样不动。
+ * 点名赦免只碰命中的那一笔，心情单独降（moodOnly），不会顺手把别人的记仇也冲淡。
+ * 整会话赦免只处理当前还有实际记仇的账，已经清零的人不会因为再喊一次「原谅」就白涨好感。
+ */
 export function forgive(store, convKey, who, opts) {
   const c = opts?.cfg || DEFAULT_EMOTION;
   const now = num(opts?.nowMs, Date.now());
   const target = String(who || '').trim();
+  const entries = Object.entries(store?.users || {}).filter(([, u]) => u && u.convKey === convKey);
+  const scoreOf = (u) => decayedScore(u?.score, scoreAtOf(u), now, c.grudge.decayDays);
+  const isDebt = ([, u]) => scoreOf(u) > 0;
+  const candidateInfo = ([, u]) => ({ name: u.name || '某个群友', userId: String(u.userId || ''), grudge: scoreOf(u) });
+
+  let selected = [];
+  let reason = '';
+  if (!target) {
+    // 整会话：只动仍然欠着的账；已经清零的记录不许再涨好感。
+    selected = entries.filter(isDebt);
+    reason = selected.length ? 'global' : 'empty';
+  } else {
+    const exactId = entries.filter(([, u]) => String(u.userId || '') === target);
+    if (exactId.length) {
+      // 精确 QQ 优先，且不退回名字匹配。同一个 QQ 若有重复记录，只清真正欠账的那几笔。
+      selected = exactId.filter(isDebt);
+      reason = selected.length ? 'pardoned' : 'no-grudge';
+    } else {
+      const exactName = entries.filter(([, u]) => String(u.name || '').trim() === target);
+      if (exactName.length) {
+        if (exactName.length === 1) {
+          selected = exactName.filter(isDebt);
+          reason = selected.length ? 'pardoned' : 'no-grudge';
+        } else {
+          const debt = exactName.filter(isDebt);
+          if (debt.length === 1) {
+            selected = debt;
+            reason = 'pardoned';
+          } else {
+            reason = 'ambiguous';
+            return { changed: false, affected: [], reason, candidates: exactName.map(candidateInfo) };
+          }
+        }
+      } else {
+        const bySubstring = entries.filter(([, u]) => String(u.name || '').includes(target));
+        if (!bySubstring.length) {
+          reason = 'not-found';
+        } else if (bySubstring.length === 1) {
+          selected = bySubstring.filter(isDebt);
+          reason = selected.length ? 'pardoned' : 'no-grudge';
+        } else {
+          const debt = bySubstring.filter(isDebt);
+          if (debt.length === 1) {
+            selected = debt;
+            reason = 'pardoned';
+          } else {
+            reason = 'ambiguous';
+            return { changed: false, affected: [], reason, candidates: bySubstring.map(candidateInfo) };
+          }
+        }
+      }
+    }
+  }
+
   const affected = [];
-  for (const [key, u] of Object.entries(store?.users || {})) {
-    if (u.convKey !== convKey) continue;
-    const hit = !target || u.name === target || u.userId === target || String(u.name || '').includes(target);
-    if (!hit) continue;
-    const before = decayedScore(u.score, u.lastAt, now, c.grudge.decayDays);
+  for (const [key, u] of selected) {
+    const before = scoreOf(u);
+    if (before <= 0) continue;
     u.score = 0;
+    u.scoreAt = now;
     u.affinity = clamp(r2(num(u.affinity, 0) + Math.min(20, 4 + before * 2)), -100, 100);
     u.lastAt = now;
-    affected.push({ name: u.name, userId: u.userId, before, after: 0 });
+    affected.push({ key, name: u.name, userId: u.userId, before, after: 0 });
   }
-  sootheMood(store, convKey, { cfg: c, nowMs: now, amount: 0.2 });
-  return { changed: affected.length > 0, affected };
+  // 只有真的划掉了账才顺心情；没点名/没对上的情况不许偷偷改 mood。
+  const mood = affected.length
+    ? sootheMood(store, convKey, { cfg: c, nowMs: now, amount: 0.2, moodOnly: true })
+    : null;
+  return {
+    changed: affected.length > 0,
+    affected,
+    reason: affected.length ? reason : (reason === 'pardoned' ? 'no-grudge' : reason),
+    mood
+  };
 }
 
 // ---------------------------------------------------------------- 行为投影
@@ -856,6 +1350,28 @@ const MODES = {
   }
 };
 
+const GROUP_MOOD_STYLE = {
+  playful: {
+    ...MODES.playful,
+    text: [
+      '语气轻快，可以接梗、可以主动找话题。',
+      '反应快、俏皮，可以顺着别人开的玩笑往下接；被夸可以大方接住。',
+      '开心藏不住，可以得意地分享一个细节，也可以笑着认一句；一个梗说到有趣的地方就停。'
+    ],
+    length: ['正常', '可以长一点', '一两句，看话题']
+  },
+  bored: {
+    ...MODES.bored,
+    text: [
+      '语气懒散，可以找一个自己感兴趣的话头。',
+      '明显无聊：可以顺着群里聊过的事追问一句，或者换个新话题。',
+      '闲得慌时想找人说话，有好玩的细节可以提一句，没人接就先歇会儿。'
+    ],
+    tone: ['懒', '松散', '闲聊'],
+    initiative: ['可以主动找话说', '主动换话题', '有话头就主动接']
+  }
+};
+
 // 声音参数偏置：先给模式一个底子，再按原语微调（为什么两套？模式管「整段话像什么」，
 // 原语管「这句话里哪一点在推」——只看模式的话，冷脸和委屈会用同一个音色）。
 const MODE_VOICE = {
@@ -872,7 +1388,7 @@ const MODE_VOICE = {
 };
 
 /** 心情 → 说话模式。判定有优先级：气 > 委屈 > 骚 > 羞 > 雀跃 > 甜 > 困 > 无聊 > 得意 > 平静。 */
-export function toneProfile(snapshot, cfg) {
+export function toneProfile(snapshot, cfg, { group = false } = {}) {
   const c = cfg || DEFAULT_EMOTION;
   const m = snapshot?.mood || baselineMood(c);
   const b = c.baseline;
@@ -888,19 +1404,23 @@ export function toneProfile(snapshot, cfg) {
   const smugUp = m.smug - b.smug;
 
   let mode = 'calm';
-  let prominence = Math.max(angerUp, hurtUp, lustUp, shyUp, joyUp, smugUp, tiredUp, boredUp, 0);
-  if (angerUp >= 0.12 && angerUp >= hurtUp * 0.8) mode = 'cold';
-  else if (hurtUp >= 0.1) mode = 'woeful';
-  else if (lustUp >= 0.14) mode = 'horny';
-  else if (shyUp >= 0.14 && v >= -0.05) mode = 'shy';
-  else if (joyUp >= 0.16 && a >= 0.45) mode = 'playful';
-  else if (joyUp >= 0.1) mode = 'sweet';
-  else if (tiredUp >= 0.14) mode = 'sleepy';
-  else if (boredUp >= 0.14) mode = 'bored';
-  else if (smugUp >= 0.14) mode = 'proud';
-  if (mode === 'calm') prominence = 0;
+  // 【2026-11-26 修复强度归因】档位只看「选中那股情绪相对基线的增量」。
+  // 原来是取所有原语里最大的那个增量，于是 anger 只涨了 0.13（还挺轻），
+  // 只要同一时刻 joy 被夸到 0.99，prominence 就被 joy 抬到 0.75 → 直接判成「火很大」。
+  // 现在每个分支自己带出驱动量 drive，没选中情绪时才是 0。
+  let drive = 0;
+  if (angerUp >= 0.12 && angerUp >= hurtUp * 0.8) { mode = 'cold'; drive = angerUp; }
+  else if (hurtUp >= 0.1) { mode = 'woeful'; drive = hurtUp; }
+  else if (lustUp >= 0.14) { mode = 'horny'; drive = lustUp; }
+  else if (shyUp >= 0.14 && v >= -0.05) { mode = 'shy'; drive = shyUp; }
+  else if (joyUp >= 0.16 && a >= 0.45) { mode = 'playful'; drive = joyUp; }
+  else if (joyUp >= 0.1) { mode = 'sweet'; drive = joyUp; }
+  else if (tiredUp >= 0.14) { mode = 'sleepy'; drive = tiredUp; }
+  else if (boredUp >= 0.14) { mode = 'bored'; drive = boredUp; }
+  else if (smugUp >= 0.14) { mode = 'proud'; drive = smugUp; }
+  const prominence = mode === 'calm' ? 0 : clamp(drive, 0, 1);
   const band = bandOf(prominence);
-  const spec = MODES[mode] || MODES.calm;
+  const spec = (group && GROUP_MOOD_STYLE[mode]) || MODES[mode];
   return {
     mode,
     band,
@@ -930,7 +1450,7 @@ export function grudgeHeatOf(store, convKey, cfg, nowMs) {
   let worst = 0;
   for (const u of Object.values(store?.users || {})) {
     if (!u || String(u.convKey || '') !== key) continue;
-    const s = decayedScore(u.score, u.lastAt, now, c.grudge.decayDays);
+    const s = decayedScore(u.score, scoreAtOf(u), now, c.grudge.decayDays);
     if (s > worst) worst = s;
   }
   return heatFromScore(worst, thr, strong);
@@ -946,7 +1466,7 @@ export function personHeatOf(store, convKey, userId, cfg, nowMs) {
   if (!u) return 0;
   const thr = Math.max(0.1, num(c.grudge.threshold, 3));
   const strong = Math.max(thr + 0.1, num(c.grudge.strongThreshold, 6));
-  const s = decayedScore(u.score, u.lastAt, num(nowMs, Date.now()), c.grudge.decayDays);
+  const s = decayedScore(u.score, scoreAtOf(u), num(nowMs, Date.now()), c.grudge.decayDays);
   return heatFromScore(s, thr, strong);
 }
 
@@ -988,7 +1508,6 @@ export function voiceToneParams(snapshot, cfg, opts = {}) {
   const m = snapshot?.mood || baselineMood(c);
   const b = c.baseline;
   const tone = toneProfile(snapshot, c);
-  const base = MODE_VOICE[tone.mode] || MODE_VOICE.calm;
   const joyUp = m.joy - b.joy;
   const angerUp = m.anger - b.anger;
   const hurtUp = m.hurt - b.hurt;
@@ -1003,23 +1522,30 @@ export function voiceToneParams(snapshot, cfg, opts = {}) {
   const warmth = clamp(num(opts?.warmth, 0), 0, 1);
   // 膈应：没骂过她但让她烦的人，声音会凉一点、快一点、少绕弯
   const chill = clamp(num(opts?.chill, 0), 0, 1);
+  // 满格记仇时「冷」是有效模式：标签、档位、音色底子必须一起切到 cold，
+  // 并且把开心/发骚这类亮色影响按热度压掉，不能让一个开心心情把仇人的声音又抬暖。
+  const effMode = heat >= 0.8 ? 'cold' : tone.mode;
+  const base = MODE_VOICE[effMode] || MODE_VOICE.calm;
+  const bright = 1 - heat;
   const speed = base.speed
-    + joyUp * 0.1 + angerUp * 0.12 + lustUp * 0.05 + shyUp * -0.04
-    - tiredUp * 0.16 - hurtUp * 0.06 - boredUp * 0.05 + smugUp * 0.04
+    + (joyUp * 0.1 + lustUp * 0.05 + shyUp * -0.04 + smugUp * 0.04) * bright
+    + angerUp * 0.12
+    - tiredUp * 0.16 - hurtUp * 0.06 - boredUp * 0.05
     + heat * 0.015 - warmth * 0.025 + chill * 0.012;
   const temp = base.temp
-    + joyUp * 0.05 + lustUp * 0.12 + shyUp * 0.07 + smugUp * 0.03
+    + (joyUp * 0.05 + lustUp * 0.12 + shyUp * 0.07 + smugUp * 0.03) * bright
     - angerUp * 0.1 - tiredUp * 0.14 - hurtUp * 0.05 - boredUp * 0.04
     - heat * 0.09 + warmth * 0.06 - chill * 0.045;
-  const topK = base.topK + Math.round(lustUp * 3 - tiredUp * 2 - angerUp * 2 - heat * 2 + warmth - chill);
-  const rep = base.rep + angerUp * 0.06 - lustUp * 0.05 + tiredUp * 0.05 + heat * 0.035 - warmth * 0.025 + chill * 0.02;
+  const topK = base.topK + Math.round(lustUp * 3 * bright - tiredUp * 2 - angerUp * 2 - heat * 2 + warmth - chill);
+  const rep = base.rep + angerUp * 0.06 - lustUp * 0.05 * bright + tiredUp * 0.05 + heat * 0.035 - warmth * 0.025 + chill * 0.02;
+  const modeSpec = MODES[effMode] || MODES.calm;
   return {
-    mode: heat >= 0.8 ? 'cold' : tone.mode,
+    mode: effMode,
     band: tone.band,
     grudgeHeat: heat,
     warmth,
     chill,
-    label: tone.label,
+    label: modeSpec.label[tone.band],
     speed: Math.round(clamp(speed, -0.2, 0.18) * 1000) / 1000,
     temperature: Math.round(clamp(temp, -0.2, 0.18) * 1000) / 1000,
     topK: Math.round(clamp(topK, -3, 3)),
@@ -1038,16 +1564,28 @@ export function renderMoodPrompt(snapshot, cfg, opts) {
   const c = cfg || DEFAULT_EMOTION;
   if (!c.enabled) return '';
   const snap = snapshot || { mood: baselineMood(c) };
-  const tone = toneProfile(snap, c);
+  const tone = toneProfile(snap, c, { group: opts?.group });
   const lines = [];
   lines.push('【此刻的心情】' + tone.label);
   lines.push('自己的读数（0~1，只给你自己看，别念出来）：' + moodNumbers(snap.mood));
   lines.push('心情值 ' + tone.valence + '（正=松快，负=堵得慌）｜兴奋度 ' + tone.arousal + '（高=坐不住话多手快）');
-  lines.push('这一阵只能这么说话：');
+  if (opts?.ownerReply) {
+    lines.push('这份心情只供你感知自己。接主人的话按对他的专属设定，开心可以笑着认，心情不好可以坦白说感受。他有事找你就照常回应。');
+    lines.push('群友的火气留在上一句。主人明确开玩笑时顺着接，认真指出作品或做事的问题时先接反馈，按他说的方向改。');
+    return lines.join('\n');
+  }
+  lines.push(opts?.group ? '下面是对群友的语气参考。逐条确认对象，回主人时按对他的专属设定。' : '这一阵只能这么说话：');
   lines.push('- 语气：' + tone.text);
   lines.push('- 句子：' + tone.length + '；基调 ' + tone.tone + '。');
   lines.push('- 主动：' + tone.initiative + '。');
   lines.push('- 表情包：' + tone.sticker + '。');
+  if (opts?.group) {
+    lines.push('- 日常接话、感谢和熟人打趣先按原话的善意接住。需要冷淡或回击时，只针对当下确实挑衅的群友。');
+    return lines.join('\n');
+  }
+  const boss = String(opts?.ownerLabel || '爸爸');
+  lines.push('- 心情只改语气，不改该做的事：' + boss + '叫你干活、' + boss + '问你话、' + boss + '@你，照常回应，该调工具就调，不许拿情绪当借口不干。');
+  lines.push('- 这条只对' + boss + '一个人开后门。其他人不在豁免里：你印象不好的人，可以冷着、可以骂回去、可以不帮；心情不好就是不好，不用对谁强撑。');
   lines.push('- 心情会被他下一句话改：被夸会飘、被凶会冷、被冷落会蔫。别解释自己在什么情绪里，也别报数值，让它从说话的样子里露出来。');
   return lines.join('\n');
 }
@@ -1072,8 +1610,8 @@ export function renderRelationPrompt(relations, opts) {
     else if (num(r.affinity, 0) >= 45) how = '很吃得开：可以主动贴、给好脸色、多给一点。';
     else if (num(r.affinity, 0) >= 20) how = '熟：正常聊，可以接梗，不用刻意客气。';
     else if (num(r.affinity, 0) >= -10) how = '普通：客气但有边界，不主动献殷勤。';
-    else if (num(r.affinity, 0) >= -35) how = '有点膈应：话少、少给脸、不主动找他。';
-    else how = '仇人档：能不理就不理，回了也是硬邦邦一句。';
+    else if (num(r.affinity, 0) >= -35) how = '有点膈应：话少、少给脸、不主动找他；他使唤你，能拖就拖、能装没看见就装没看见，嘴欠就顶回去。';
+    else how = '仇人档：能不理就不理，回了也是硬邦邦一句；他求你帮忙也可以不帮，凭什么给他脸。';
     lines.push('- ' + who + '：' + rel + '→ ' + how);
   }
   lines.push('（好感正=愿意给，负=不愿意搭理；这是你心里的账，不是要念出来的表。）');
@@ -1089,21 +1627,31 @@ export function formatEmotionPrompt(store, convKey, cfg, opts) {
   if (!c.enabled) return '';
   const now = num(opts?.nowMs, Date.now());
   const snap = snapshotOf(store, convKey, c, now);
+  const group = String(convKey).startsWith('group:');
+  const ownerReply = group && opts?.ownerReply === true;
   const parts = [];
-  const moodText = renderMoodPrompt(snap, c);
+  const moodText = renderMoodPrompt(snap, c, { ownerLabel: opts?.ownerLabel, group, ownerReply });
+  if (ownerReply) return moodText;
   if (moodText) parts.push(moodText);
-  const relations = listRelations(store, convKey, { cfg: c, nowMs: now, minAbs: 6 });
+  const ownerQQ = String(opts?.ownerQQ || '');
+  const otherGroupMember = (row) => !group || !ownerQQ || String(row.userId) !== ownerQQ;
+  const relations = listRelations(store, convKey, { cfg: c, nowMs: now, minAbs: 6 }).filter(otherGroupMember);
   const relText = renderRelationPrompt(relations, {
     ownerQQ: opts?.ownerQQ,
     ownerLabel: opts?.ownerLabel,
     limit: c.relationRenderLimit
   });
   if (relText) parts.push(relText);
-  const grudgeEntries = listAttitude(store, convKey, { cfg: c.grudge, nowMs: now });
+  const grudgeEntries = listAttitude(store, convKey, { cfg: c.grudge, nowMs: now }).filter(otherGroupMember);
   const grudgeText = renderAttitudePrompt(grudgeEntries, { ownerLabel: opts?.ownerLabel });
   if (grudgeText) parts.push(grudgeText);
   const goodwillText = renderGoodwillPrompt(c.grudge, { ownerLabel: opts?.ownerLabel });
   if (goodwillText) parts.push(goodwillText);
+  // 【同批混入主人消息时】关系/记仇/好脾气三段只在「这一轮要回的是群友」这条链上生效；
+  // 同一轮里主人插一句，回他那条必须整段作废，否则记仇名单和傲气会顺手糊到他头上（2026-11-24 实测踩过）。
+  if (group && parts.length) {
+    parts.push('（上面这些心情、关系、记仇、好脾气的账，只算在群友头上。这一轮里只要有主人的消息，回他那一条就整段作废——按对他的专属设定接，先认再顺，不反问、不记账、不阴阳。）');
+  }
   return parts.join('\n\n');
 }
 
@@ -1112,7 +1660,7 @@ export function describeEmotion(store, convKey, cfg, opts) {
   const c = cfg || DEFAULT_EMOTION;
   const now = num(opts?.nowMs, Date.now());
   const snap = snapshotOf(store, convKey, c, now);
-  const tone = toneProfile(snap, c);
+  const tone = toneProfile(snap, c, { group: String(convKey).startsWith('group:') });
   const voice = voiceToneParams(snap, c);
   const lines = [];
   lines.push('心情：' + tone.label + '（主导 ' + snap.dominant + '，突出度 ' + snap.prominence + '）');
@@ -1137,6 +1685,8 @@ export default {
   DEFAULT_EMOTION,
   BASELINE_MOOD,
   HALF_LIFE_MIN,
+  FATIGUE_MAX_PER_KEY,
+  FATIGUE_MAX_KEYS,
   normalizeEmotionConfig,
   emptyEmotionStore,
   normalizeEmotionStore,

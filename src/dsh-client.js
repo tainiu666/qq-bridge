@@ -193,8 +193,15 @@ export function mintBrowserSessionCookie(baseUrl, secret, { lifetimeMs = MINTED_
     version: COOKIE_PAYLOAD_VERSION, authority, issuedAt, expiresAt
   }), 'utf8'));
   const signature = base64url(createHmac('sha256', secret).update(body).digest());
+  const value = `v1.${body}.${signature}`;
   const name = COOKIE_PREFIX + base64url(createHash('sha256').update(authority).digest());
-  return `${name}=v1.${body}.${signature}`;
+  // DSH 发行版在 cookie **名**的哈希输入上有两种写法：原版用完整 authority（含端口），
+  // 打过 dsh-purge 补丁的版本先把端口剥掉。签名载荷里的 authority 两种都必须含端口
+  // （服务端用 Host 头逐一比对），所以同一份 value 挂两个名字发出即可两边都命中——
+  // 服务端只会按自己算法算出的那个名字去找 cookie，多出来的那个名字被忽略。
+  // 不这样做的话，端口一旦变化（DSH 每次重启都会换端口），名不匹配就是整片 401。
+  const bareName = COOKIE_PREFIX + base64url(createHash('sha256').update(authority.replace(/:[0-9]+$/u, '')).digest());
+  return bareName === name ? `${name}=${value}` : `${name}=${value}; ${bareName}=${value}`;
 }
 
 /**
@@ -267,7 +274,10 @@ function endpointOf(method) {
  * DSH 默认 50；调大以便控制台能回填更长的「逐轮花费」历史。
  * 该值只影响首帧大小，不影响后续增量事件。
  */
-export const FOLLOW_SNAPSHOT_MESSAGES = 200;
+// 2026-11-05 审计修复：200 条对「断线久了再回来」不够用 —— 一次重启 + 几个长回合
+// 就能超过 200 条事件，超出部分永远进不了补发（游标是持久化的，漏掉的 turn 不会再补）。
+// 调到 1000：首帧大一点（几百 KB 量级），换来断线补发的完整性。
+export const FOLLOW_SNAPSHOT_MESSAGES = 1000;
 
 /**
  * 从一份 Session 投影值里取出待处理的 inbox 项（`next-turn` + `next-step`）。
@@ -388,6 +398,9 @@ export class NodeApiClient extends AbstractApiClient {
     // 期望 follow 的会话集合：**跨重连保留**。DSH 重启或 WS 中断后必须重放，
     // 否则已有会话再也收不到 session 事件（turn/end 丢失 → QQ 上永远没有回复，且无报错）。
     this._desiredFollows = new Set();
+    // session/follow 被服务端回收后的重开计数：用来做指数退避（2026-11-05 审计修复）。
+    // 原来固定 2 秒重开，服务端若持续立刻回收（归档 / 空闲清理）就是每 2 秒一次的重开风暴。
+    this._followReopenCounts = new Map();
   }
 
   /** Node 没有 location；把 base 固定为配置的 DSH 地址（回环地址天然通过 /api 信任栅栏）。 */
@@ -691,7 +704,9 @@ export class NodeApiClient extends AbstractApiClient {
     const endpoint = endpointOf(method);
     const message = {
       type: 'client-request',
-      rpcId: this.mintRpcId(),
+      rpcId: endpoint === 'session/prompt' && typeof payload?.requestId === 'string'
+        ? payload.requestId
+        : this.mintRpcId(),
       method: endpoint,
       payload: wrapArgs(method, payload)
     };
@@ -922,6 +937,8 @@ export class NodeApiClient extends AbstractApiClient {
             }
           });
         } else if (sessionId && msg.value?.type === 'snapshot') {
+          // 快照真的到了 = 订阅恢复成功，退避计数归零。
+          if (this._followReopenCounts) this._followReopenCounts.delete(sessionId);
           // 打开/重连单会话流时的开场快照：带 projections（整条日志的权威 token 累计）
           // 与 records（最多 maxMessages 条历史事件）。
           // **单独一种帧类型**下发，绝不混进 session/event：快照里含历史 turn 的
@@ -952,10 +969,13 @@ export class NodeApiClient extends AbstractApiClient {
           // 该群所有唤醒都被塞进 pendingWakeReasons，群彻底哑掉且没有租约能救。
           // 这里主动重开一次订阅；仍然想订阅的会话才重开（forget 过的就让它走）。
           if (this._desiredFollows.has(sessionId)) {
-            console.error(`[dsh-client] session/follow 已被服务端结束，重新订阅：${sessionId}`);
+            const tries = (this._followReopenCounts.get(sessionId) ?? 0) + 1;
+            this._followReopenCounts.set(sessionId, tries);
+            const wait = Math.min(2000 * Math.pow(1.6, tries - 1), 60000);
+            console.error(`[dsh-client] session/follow 已被服务端结束，${Math.round(wait)}ms 后重订阅（第 ${tries} 次）：${sessionId}`);
             setTimeout(() => {
               if (!ended && this._desiredFollows.has(sessionId)) sendOpen(sessionId);
-            }, 2000);
+            }, wait);
           }
         }
       } else if (msg.type === 'error') {
@@ -1021,12 +1041,19 @@ export function unwrap(response, label) {
 
 /** 在会话事件流里收集一次 turn 的 assistant 文本（按 turn 分组）。 */
 export function createTurnCollector() {
-  const turns = new Map(); // turn -> { text }
+  // 【2026-11-18 修·审计 #46】键一律归一成 String(turn)：
+  // 同一 turn 在 live 事件里可能是数字、在重连快照重放里却是字符串（DSH 序列化差异 /
+  // 混合来源），而调用方 markTurnStarted / markTurnDelivered / 交付游标全部按 String(turn)
+  // 比较。先前这里用 event.data.turn 的原始值做键 ⇒ 数字键与字符串键互相 miss：
+  // assistant/message 攒不进、turn/end 返回 null ⇒ 该轮正文既不发送也不报错（静默丢弃），
+  // 且 markTurnDelivered 不推进水位。所有 set/get/delete/has 必须共用同一个归一函数。
+  const turnKey = (turn) => String(turn ?? '');
+  const turns = new Map(); // String(turn) -> { text }
   return {
     /** 处理一条 session/event，返回该事件是否终结了一个 turn（此时可取最终文本）。 */
     push(event) {
       if (event.type === 'turn/start') {
-        turns.set(event.data.turn, { text: '' });
+        turns.set(turnKey(event.data?.turn), { text: '' });
         return null;
       }
       if (event.type === 'assistant/chunk') {
@@ -1035,7 +1062,7 @@ export function createTurnCollector() {
         return null;
       }
       if (event.type === 'assistant/message') {
-        const t = turns.get(event.data.turn);
+        const t = turns.get(turnKey(event.data?.turn));
         if (!t) return null;
         for (const block of event.data.message?.content ?? []) {
           if (block?.type === 'text' && typeof block.text === 'string') t.text += block.text;
@@ -1043,15 +1070,17 @@ export function createTurnCollector() {
         return null;
       }
       if (event.type === 'turn/end') {
-        const t = turns.get(event.data.turn);
-        turns.delete(event.data.turn);
+        const tk = turnKey(event.data?.turn);
+        const t = turns.get(tk);
+        turns.delete(tk);
         if (!t) return null;
-        return { turn: event.data.turn, reason: event.data.reason, text: t.text };
+        // 对外结构不变：仍回原始的 event.data.turn，调用方本来就按 String(turn) 归一。
+        return { turn: event.data?.turn, reason: event.data.reason, text: t.text };
       }
       return null;
     },
     has(turn) {
-      return turns.has(turn);
+      return turns.has(turnKey(turn));
     },
     /** 当前仍在跟踪（有 start 无 end）的回合数。供调用方判断 collector 是否已成空壳。 */
     size() {

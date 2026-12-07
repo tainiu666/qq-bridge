@@ -104,7 +104,7 @@ server.registerTool(
     const payload = { ...info };
     if (info.reachable === false) {
       payload.hint = 'SnowLuma 网关不可达。请自行启动 SnowLuma（本程序不代装、不代启，原因见项目文档的合规说明 L6）。'
-        + (hc.homeDir ? '' : ' 若 config.json 的 snowluma.httpUrl 与实际端口不一致，也请一并检查。');
+        + (hc.homeDir ? ' 若 config.json 的 snowluma.httpUrl 与实际端口不一致，也请一并检查。' : '');
     }
     return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
   }

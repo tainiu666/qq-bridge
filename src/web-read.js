@@ -19,6 +19,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { safeFetch, validateFetchUrl } from './safe-fetch.js';
 import { renderWithCookies } from './web-read-cookies.js';
+import { browseViaEgo } from './ego-browse.js';
+
+// —— 拟人层（2026-11-21）：无头兜底通道也加同站间隔 + 随机停顿，避免读页像脚本 ——
+const rdHumanState = new Map();
+const rdSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const rdRnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
 
 
 const CHALLENGE_RE = /百度安全验证|Just a moment|Checking your browser|人机验证|请完成.*验证|安全验证|cf-browser-verification|challenge-platform/i;
@@ -28,11 +34,14 @@ function browserCandidates() {
   const list = [];
   const fromEnv = String(process.env.WEB_READ_BROWSER || '').trim();
   if (fromEnv) list.push(fromEnv);
+  // 2026-11-11：主人登录态全在 Chrome，改成 Chrome 优先。
+  // 顺序会影响全部走 findBrowser 的链路：qq_browse / qq_read_page / 登录器。
   list.push(
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe'
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    'C:/Users/TaiNiu/AppData/Local/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe'
   );
   return list;
 }
@@ -164,6 +173,31 @@ export async function readPage(url, opts = {}) {
   const render = opts.render !== false;
   const browser = render ? findBrowser() : null;
   const notes = [];
+
+  // 【拟人】走无头兜底时补上同站间隔与随机停顿；backend=ego 时 browseViaEgo 自己已经做过，避免双等。
+  if (render && opts.backend !== 'ego' && String(process.env.QQB_HUMAN ?? '1') !== '0') {
+    let h = '';
+    try { h = new URL(target).hostname.toLowerCase(); } catch (e) {}
+    if (h) {
+      const isX = /(^|\.)x\.com$|twitter\.com$/.test(h);
+      const last = rdHumanState.get(h) || 0;
+      const wait = (isX ? 9000 : 2500) - (Date.now() - last);
+      if (wait > 0 && wait < 60000) await rdSleep(wait);
+      rdHumanState.set(h, Date.now());
+      await rdSleep(rdRnd(300, 1400));
+    }
+  }
+
+  // ego 后端优先（共享用户登录态，直接读正文；失败再走原生浏览器/HTTP）
+  if (render && opts.backend === 'ego') {
+    try {
+      const eg = await browseViaEgo(target, { timeoutMs: opts.timeoutMs || 35000 });
+      if (eg && eg.ok && eg.text) {
+        return { ok: true, url: target, via: 'ego', title: eg.title || '', text: String(eg.text).slice(0, maxChars), chars: Math.min(String(eg.text).length, maxChars), bytes: String(eg.text).length };
+      }
+      notes.push('ego 未取到正文：' + String((eg && eg.error) || '').slice(0, 80));
+    } catch (e) { notes.push('ego 异常：' + String((e && e.message) || e).slice(0, 80)); }
+  }
 
   if (browser) {
     for (let attempt = 1; attempt <= 2; attempt += 1) {

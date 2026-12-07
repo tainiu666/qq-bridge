@@ -5,13 +5,19 @@
 // 只有 order/sort 生效。所以策略反过来——按下载量/发售日把作品元数据拉成本地索引，
 // 想搜什么就在本地筛（标题、声优、时长、标签、是否有日语版），一次建索引反复用。
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 export const ASMR_BASE = process.env.ASMR_BASE || 'https://api.asmr.one';
 export const ASMR_WEB = 'https://asmr.one';
-const FFMPEG = process.env.FFMPEG_PATH || 'E:/ffmpeg/ffmpeg.exe';
+const FFMPEG = process.env.FFMPEG_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe');
 const GSV_PY = process.env.VOICE_CLONE_PY || 'F:/tts/gsv/Scripts/python.exe';
+// 常驻 ASR 的内存策略：默认 8 分钟没活就退场（以前 15 分钟，6GB 的 commit 太占）。
+const ASR_IDLE_MS = Number(process.env.QQB_ASR_IDLE_MS || 480000);
+// 预热点只在这个时间窗内「最近用过语音」时才拉，避免桥接一启动就白占 6GB。
+const ASR_WARM_MS = Number(process.env.QQB_ASR_WARM_MS || 3 * 3600 * 1000);
+const ASR_STAMP_REL = 'state/asr-last-use.json';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 
 const INDEX_REL = 'state/asmr/index.json';
@@ -256,7 +262,15 @@ export function stopAsr() {
 
 function asrProcess(root, onLog) {
   const cur = asrState.proc;
-  if (cur && cur.exitCode === null && !cur.killed) return cur;
+  if (cur && cur.exitCode === null && !cur.killed) {
+    // 【2026-11-11 修·P1】缓存命中要**续期** idle。idle 定时器原来只在 spawn 时设一次，
+    // 命中缓存直接 return 不续期 → 一次超过 8 分钟的学习（asmr_learn 常见）会被自己的
+    // stopAsr 中途杀掉，剩下的转写全部 reject。voice-clone.js:210-213 有正确写法可对照。
+    if (asrState.idle) clearTimeout(asrState.idle);
+    asrState.idle = setTimeout(() => stopAsr(), ASR_IDLE_MS);
+    if (asrState.idle.unref) asrState.idle.unref();
+    return cur;
+  }
   const p = spawn(GSV_PY, [path.join(root, 'scripts', 'asr-multi-server.py'), 'cuda'], {
     cwd: root,
     windowsHide: true,
@@ -272,7 +286,7 @@ function asrProcess(root, onLog) {
       const line = p._buf.slice(0, i).trim();
       p._buf = p._buf.slice(i + 1);
       if (!line) continue;
-      if (line.startsWith('READY')) { asrState.ready = true; onLog?.('[asmr] 多语种转写服务就绪'); continue; }
+      if (line.startsWith('READY')) { asrState.ready = true; touchAsrStamp(root); onLog?.('[asmr] 多语种转写服务就绪'); continue; }
       if (line.startsWith('CUDA_REQUIRED')) { onLog?.('[asmr] 转写服务起不来：' + line.slice(15, 150)); continue; }
       if (!line.startsWith('{')) continue;
       let msg = null;
@@ -283,6 +297,9 @@ function asrProcess(root, onLog) {
   });
   p.stderr?.on('data', () => {});
   p.on('error', () => {});
+  // 【2026-11-11 修·P0】stdin 也要挂 error：往已退出的进程 write 会 emit 'error'，
+  // 没有监听就是未捕获异常，直接打死整个桥接进程（QQ 面单点）。
+  p.stdin?.on('error', () => {});
   p.on('exit', () => {
     for (const w of asrState.waiters) w.reject(new Error('转写服务已退出'));
     asrState.waiters = [];
@@ -290,13 +307,33 @@ function asrProcess(root, onLog) {
   });
   asrState.proc = p;
   if (asrState.idle) clearTimeout(asrState.idle);
-  asrState.idle = setTimeout(() => stopAsr(), 900000);
+  asrState.idle = setTimeout(() => stopAsr(), ASR_IDLE_MS);
   if (asrState.idle.unref) asrState.idle.unref();
   return p;
 }
 
-/** 预热点：桥接一启动就把转写服务拉起来，免得第一条语音干等模型加载（约 8~10 秒）。 */
+function touchAsrStamp(root) {
+  try { fs.writeFileSync(abs(root, ASR_STAMP_REL), JSON.stringify({ at: Date.now() }), 'utf8'); } catch {}
+}
+
+function asrUsedRecently(root) {
+  try {
+    const at = Number(JSON.parse(fs.readFileSync(abs(root, ASR_STAMP_REL), 'utf8')).at || 0);
+    return at > 0 && Date.now() - at < ASR_WARM_MS;
+  } catch { return false; }
+}
+
+/**
+ * 预热点：免得第一条语音干等模型加载（约 8~10 秒）。
+ * 但不是无脑预热 —— 6GB 的常驻内存得省着用：
+ *   QQB_ASR_WARMUP=1  每次都预热（老行为）
+ *   QQB_ASR_WARMUP=0  从不预热
+ *   默认 auto：最近 3 小时（QQB_ASR_WARM_MS）用过语音才预热，否则留给第一次真用。
+ */
 export function warmupAsr(root) {
+  const mode = String(process.env.QQB_ASR_WARMUP || 'auto');
+  if (mode === '0') return false;
+  if (mode !== '1' && !asrUsedRecently(root)) return false;
   try { asrProcess(root, () => {}); return true; } catch { return false; }
 }
 
@@ -308,14 +345,33 @@ export async function transcribeFile(root, file, { lang = 'auto', onLog, timeout
     if (p.exitCode !== null) throw new Error('转写服务没起来');
     await new Promise((r) => setTimeout(r, 250));
   }
+  // 【2026-11-11 修·P0】超时必须把自己从队列里摘掉。
+  // 原来超时只 clearTimeout，waiter 仍留在 asrState.waiters 里；而响应侧是 waiters.shift()
+  // 无 id 关联 —— 于是一次超时之后，下一条语音的响应会被这个僵尸 waiter 取走，
+  // 之后每条都错位一格：她读到的是**上一条**的转写，表现为「突然听不懂任何语音，重启才恢复」。
+  const waiter = {};
   const req = new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('转写超时')), timeoutMs);
-    asrState.waiters.push({
-      resolve: (v) => { clearTimeout(timer); resolve(v); },
-      reject: (e) => { clearTimeout(timer); reject(e); }
-    });
+    const timer = setTimeout(() => {
+      const idx = asrState.waiters.indexOf(waiter);
+      if (idx >= 0) asrState.waiters.splice(idx, 1);
+      reject(new Error('转写超时'));
+    }, timeoutMs);
+    waiter.resolve = (v) => { clearTimeout(timer); resolve(v); };
+    waiter.reject = (e) => {
+      clearTimeout(timer);
+      const idx = asrState.waiters.indexOf(waiter);
+      if (idx >= 0) asrState.waiters.splice(idx, 1);
+      reject(e);
+    };
+    asrState.waiters.push(waiter);
   });
-  p.stdin.write(JSON.stringify({ audio: file, lang }) + '\n');
+  try {
+    p.stdin.write(JSON.stringify({ audio: file, lang }) + '\n');
+  } catch (error) {
+    const idx = asrState.waiters.indexOf(waiter);
+    if (idx >= 0) asrState.waiters.splice(idx, 1);
+    try { waiter.reject(new Error('转写请求写不进去：' + (error?.message ?? error))); } catch {}
+  }
   return await req;
 }
 
@@ -524,9 +580,18 @@ export function listStyles(root, { lang = '', limit = 20 } = {}) {
   return { ok: true, count: list.length, styles: list.slice(0, limit) };
 }
 
+// 语气档案按文件 mtime+size 做内存缓存：合成每句都会读一次 styles.json（41KB），
+// 但只有 learnStyle / removeStyle 改文件，没必要每次重新 parse。
+let styleCache = { key: '', db: null };
+
 export function getStyle(root, id) {
-  const db = readJson(abs(root, STYLES_REL), { styles: [] });
-  return (db.styles || []).find((s) => s.id === id) || null;
+  const file = abs(root, STYLES_REL);
+  let key = file;
+  try { const st = fs.statSync(file); key += ':' + st.mtimeMs + ':' + st.size; } catch {}
+  if (!styleCache.db || styleCache.key !== key) {
+    styleCache = { key, db: readJson(file, { styles: [] }) };
+  }
+  return (styleCache.db.styles || []).find((s) => s.id === id) || null;
 }
 
 export function removeStyle(root, id) {

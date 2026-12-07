@@ -28,7 +28,7 @@ export function parseCookiesFile(file) {
     if (!line) continue;
     if (line.startsWith('#')) {
       if (!line.startsWith('#HttpOnly_')) continue;
-      line = line.slice(9);
+      line = line.slice(10)   // 【2026-11-11 修·P0】'#HttpOnly_'.length === 10，少切一位会把域写成 "_.douyin.com";
     }
     const parts = line.split(String.fromCharCode(9));
     if (parts.length < 7) continue;
@@ -129,6 +129,13 @@ export async function renderWithCookies(browserPath, url, opts = {}) {
       '--disable-dev-shm-usage',
       '--mute-audio',
       '--window-size=1440,960',
+      // 【2026-11-15 加】本机走 TUN，Chrome 不该再去读注册表里的系统代理
+      // （被带去 7890 后 x.com 直接返 403 错误页）。一律强制直连，让流量走 TUN。
+      '--no-proxy-server',
+      '--proxy-bypass-list=*',
+      // 无头 Chrome 的默认 UA 里带 "HeadlessChrome"，不少站点（含 x.com）见到就 403。
+      // 换成正常 Chrome UA，页面才会真的渲染出来。
+      '--user-agent=' + (opts.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'),
       '--user-data-dir=' + profileDir,
       '--remote-debugging-port=' + port,
       'about:blank'
@@ -189,9 +196,19 @@ export async function renderWithCookies(browserPath, url, opts = {}) {
     }
     // SPA（小红书/抖音）的列表是 load 之后才异步填的：先滚动触发懒加载，再等正文长度稳定。
     try { await send('Runtime.evaluate', { expression: 'window.scrollTo(0, Math.min(1600, document.body.scrollHeight))', returnByValue: true }); } catch {}
+    // 有的页面正文早就稳定、但真正要的东西（推文链接/图片）还没出来，
+    // 所以支持按选择器提前收工：opts.waitForSelectorCount = 'a[href*="/status/"]'。
+    const waitSel = String(opts.waitForSelectorCount || '');
+    const waitMin = Number(opts.waitForMin) || 1;
     let lastLen = -1;
     let stableRounds = 0;
     for (let i = 0; i < 14; i += 1) {
+      if (waitSel) {
+        try {
+          const q = await send('Runtime.evaluate', { expression: 'document.querySelectorAll(' + JSON.stringify(waitSel) + ').length', returnByValue: true });
+          if (Number(q && q.result ? q.result.value : 0) >= waitMin) break;
+        } catch { /* 选择器无效就退回原来的稳定判定 */ }
+      }
       await new Promise((r) => setTimeout(r, 550));
       let len = 0;
       try {

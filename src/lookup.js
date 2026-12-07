@@ -11,29 +11,10 @@
 // trace.moe，且只接受图片扩展名 + 体积上限。
 import fs from 'node:fs';
 import path from 'node:path';
+import { lookupImage } from './image-lookup.js';
 
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-
-// trace.moe 免费额度 100 次/24h（按滚动 24 小时算）。额度打空后每张图都回 402，
-// 原来每张图都抛一次错、桥接每张图都记一条「自动反查失败」——刷屏且毫无用处。
-// 这里把「额度耗尽」落盘成冷却窗口：窗口内直接短路，不发请求、不产生一条日志；
-// 冷却到期自动放行，用户不用重启桥接。
-const QUOTA_FILE = new URL('../state/trace-moe-quota.json', import.meta.url);
-const QUOTA_COOLDOWN_MS = 3 * 3600e3;
-function quotaCooldownRemainMs() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(QUOTA_FILE, 'utf8'));
-    const until = Number(raw && raw.until) || 0;
-    return until > Date.now() ? until - Date.now() : 0;
-  } catch { return 0; }
-}
-function markQuotaCooldown(reason) {
-  try {
-    fs.mkdirSync(new URL('.', QUOTA_FILE), { recursive: true });
-    fs.writeFileSync(QUOTA_FILE, JSON.stringify({ until: Date.now() + QUOTA_COOLDOWN_MS, reason: String(reason || '').slice(0, 120), at: new Date().toISOString() }));
-  } catch {}
-}
 
 function stripTags(html) {
   return String(html ?? '')
@@ -75,104 +56,6 @@ async function getText(url, timeoutMs = 20000) {
   } finally {
     clearTimeout(timer);
   }
-}
-
-// ── 1. 以图搜图（动漫截图 → 作品/集数/时间） ──────────────────────────────
-//
-// trace.moe：免费、不要 key，配额 100 次/天。只对**动画截图**有效
-// （同人插画、AI 图、三次元照片会给出低相似度或误报，所以把 similarity 一起返回，
-// 低于 0.85 一律标 low，让模型自己判断要不要采信）。
-export async function imageLookup({ url, filePath, buffer, name: nameHint, maxResults = 3 } = {}) {
-  const coolingMs = quotaCooldownRemainMs();
-  if (coolingMs > 0) {
-    const mins = Math.ceil(coolingMs / 60000);
-    throw new Error(`额度冷却中（trace.moe 免费 100 次/24h 已用完），约 ${mins} 分钟后自动恢复；先直接看图描述特征 + character_lookup/moegirl_page 反推`);
-  }
-  let blob;
-  let name = 'image.png';
-  if (filePath) {
-    const ext = path.extname(String(filePath)).toLowerCase();
-    if (!IMAGE_EXTS.has(ext)) throw new Error('只接受图片文件（' + [...IMAGE_EXTS].join('/') + '），收到：' + (ext || '(无扩展名)'));
-    const stat = fs.statSync(filePath);
-    if (stat.size > MAX_UPLOAD_BYTES) throw new Error('图片太大（' + (stat.size / 1048576).toFixed(1) + ' MB > 10 MB）');
-    blob = new Blob([fs.readFileSync(filePath)]);
-    name = path.basename(filePath);
-  } else if (buffer) {
-    // 桥接内部直接拿到消息里的图片字节（已经下载/抽帧过），不必再走磁盘。
-    const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
-    if (!buf.length) throw new Error('图片字节为空');
-    if (buf.length > MAX_UPLOAD_BYTES) throw new Error('图片太大（' + (buf.length / 1048576).toFixed(1) + ' MB > 10 MB）');
-    blob = new Blob([buf]);
-    name = nameHint || 'image.png';
-  } else if (url) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 20000);
-    try {
-      const res = await fetch(url, { signal: ctrl.signal });
-      if (!res.ok) throw new Error('下载图片失败 HTTP ' + res.status);
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > MAX_UPLOAD_BYTES) throw new Error('图片超过 10 MB');
-      blob = new Blob([buf]);
-    } finally {
-      clearTimeout(timer);
-    }
-  } else {
-    throw new Error('需要 url 或 filePath（先用 qq_save_message_image 存成本地文件，再传 filePath）');
-  }
-
-  const form = new FormData();
-  form.append('image', blob, name);
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 30000);
-  let data;
-  try {
-    const res = await fetch('https://api.trace.moe/search?anilistInfo&cutBorders', { method: 'POST', body: form, signal: ctrl.signal });
-    data = await res.json();
-    if (!res.ok) {
-      const body = JSON.stringify(data);
-      if (res.status === 402 || /quota/i.test(body)) {
-        markQuotaCooldown('HTTP ' + res.status + ' ' + body.slice(0, 80));
-        throw new Error('额度已用完（trace.moe 100 次/24h），已进入 3 小时冷却；先直接看图描述特征 + character_lookup/moegirl_page 反推，恢复后自动可用');
-      }
-      throw new Error('trace.moe HTTP ' + res.status + '：' + body.slice(0, 140));
-    }
-  } finally {
-    clearTimeout(timer);
-  }
-  if (data && data.error) throw new Error('trace.moe：' + data.error);
-  const quota = { quota: data.quota, usedToday: data.quotaUsed };
-  const results = (data.result ?? []).slice(0, maxResults).map((r) => {
-    const t = (r.anilist && r.anilist.title) || {};
-    const sim = r.similarity ?? 0;
-    return {
-      similarity: Math.round(sim * 1000) / 1000,
-      confidence: sim >= 0.85 ? 'high' : sim >= 0.7 ? 'medium' : 'low',
-      title: { native: t.native, romaji: t.romaji, chinese: t.chinese, english: t.english },
-      episode: r.episode ?? null,
-      characters: (() => {
-        try {
-          const an = r.anilist || {};
-          const edges = (an.characters && (an.characters.edges || an.characters.nodes)) || [];
-          const names = [];
-          for (const e of edges) {
-            const n = (e && e.node && e.node.name) || (e && e.name) || null;
-            const full = n && (n.full || n.native);
-            if (full && !names.includes(full)) names.push(full);
-          }
-          return names.slice(0, 6);
-        } catch { return []; }
-      })(),
-      at: typeof r.from === 'number' ? Math.floor(r.from / 60) + ':' + String(Math.floor(r.from % 60)).padStart(2, '0') : null,
-      isAdult: r.anilist ? r.anilist.isAdult : null
-    };
-  });
-  return {
-    quota,
-    results,
-    note: results.length
-      ? '只对动画截图可靠；similarity<0.85 时不要当成事实，宁可说"看着像…"并让群友确认；characters 是该帧所在作品的角色名单，不一定是画中人'
-      : '没有匹配到动画截图（可能是插画/真人/AI 图），改用文字描述 + character_lookup / moegirl_search'
-  };
 }
 
 // ── 2. 角色名反查（AniList + 萌娘百科） ────────────────────────────────────
@@ -328,29 +211,60 @@ export async function characterLookup(name, { withMoegirl = true } = {}) {
 
 // ── 3. 热榜（抖音 / B站 / 百度） ───────────────────────────────────────────
 const HOT_SOURCES = {
+  // 2026-12-07 验收修复：hot.baiwumm.com 已改成 Next.js 首页（/api/douyin 返回 HTML 404）。
+  // 改用抖音自己的免登录 billboard 接口，返回 word_list[].word + hot_value。
   douyin: async () => {
-    const d = await getJson('https://hot.baiwumm.com/api/douyin');
-    return ((d && d.data) || []).map((x, i) => ({ rank: i + 1, title: x.title, hot: x.hot ?? x.hotValue ?? null }));
+    const d = await getJson('https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/');
+    return ((d && d.word_list) || []).map((x, i) => ({ rank: i + 1, title: x.word, hot: Number(x.hot_value) || null }));
   },
   bilibili: async () => {
     const d = await getJson('https://api.bilibili.com/x/web-interface/search/square?limit=20');
     const list = (d && d.data && d.data.trending && d.data.trending.list) || [];
     return list.map((x, i) => ({ rank: i + 1, title: x.show_name || x.keyword, hot: x.heat_score ?? null }));
   },
+  // 2026-11-11 补微博：原来只有抖音/B站/百度三家，但微博热搜是她判断"当下在吵什么"
+  // 最直接的信号。这个接口免登录、返回 data.realtime[]（word + num + label_name），
+  // 实测 200 且字段稳定；m.weibo.cn 那条反而会跳到访客系统页，别用。
+  weibo: async () => {
+    // 注意：不能走通用 getJson —— 微博对没有浏览器 UA + referer 的请求直接 403 Forbidden
+    // （2026-11-11 实测：裸 fetch 403，带 Chrome UA + https://weibo.com/ 返回 200 且 51 条）。
+    const res = await fetch('https://weibo.com/ajax/side/hotSearch', {
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36',
+        referer: 'https://weibo.com/'
+      },
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const d = await res.json();
+    const list = (d && d.data && d.data.realtime) || [];
+    return list
+      .filter((x) => x && x.word)
+      .slice(0, 30)
+      .map((x, i) => ({
+        rank: i + 1,
+        title: String(x.word),
+        hot: Number(x.num) || null,
+        ...(x.label_name ? { tag: String(x.label_name) } : {}),
+        ...(x.note ? { desc: String(x.note).slice(0, 60) } : {})
+      }));
+  },
   baidu: async () => {
-    const d = await getJson('https://top.baidu.com/api/board?platform=wise&tab=realtime');
+    // 2026-12-07 验收修复：wise 榜只有 word/url，没有热度（15/15 条 hot 恒 null）。
+    // pc 榜的 rankList 带 hotScore（字符串），title 在 query 字段。
+    const d = await getJson('https://top.baidu.com/api/board?platform=pc&tab=realtime');
     const card = d && d.data && d.data.cards && d.data.cards[0];
     const items = (card && card.content && card.content[0] && card.content[0].content) || (card && card.content) || [];
     return items.map((x, i) => ({
       rank: i + 1,
-      title: x.word || x.query || x.title || '',
-      hot: x.hotScore ?? x.hot ?? null,
+      title: x.query || x.word || x.title || '',
+      hot: Number(x.hotScore ?? x.hot ?? 0) || null,
       ...(x.desc ? { desc: stripTags(x.desc).slice(0, 60) } : {})
     }));
   }
 };
 
-export async function hotList({ platforms = ['douyin', 'bilibili', 'baidu'], limit = 15 } = {}) {
+export async function hotList({ platforms = ['douyin', 'bilibili', 'baidu', 'weibo'], limit = 15 } = {}) {
   const wanted = (Array.isArray(platforms) ? platforms : [platforms]).filter((p) => HOT_SOURCES[p]);
   if (!wanted.length) throw new Error('platforms 只支持：' + Object.keys(HOT_SOURCES).join(' / '));
   const out = {};
@@ -365,4 +279,16 @@ export async function hotList({ platforms = ['douyin', 'bilibili', 'baidu'], lim
     })
   );
   return { at: new Date().toISOString(), platforms: out };
+}
+
+/** Web MCP and bridge use the same reverse lookup for local files and remote images. */
+export async function imageLookup({ url, filePath, buffer, ...opts } = {}) {
+  if (filePath) {
+    const ext = path.extname(String(filePath)).toLowerCase();
+    if (!IMAGE_EXTS.has(ext)) throw new Error('只接受 PNG、JPEG、GIF 或 WebP 图片');
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile() || stat.size > MAX_UPLOAD_BYTES) throw new Error('需要 10 MB 以内的图片文件');
+    buffer = await fs.promises.readFile(filePath);
+  }
+  return lookupImage(filePath ? '' : url, { ...opts, imageBuffer: buffer });
 }

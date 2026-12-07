@@ -1,0 +1,161 @@
+// 通用 yt-dlp 视频下载通道（给 B 站以外、yt-dlp 原生支持的平台）。
+//
+// 为什么要有这个：原来除了 B 站走 yt-dlp，其它平台（微博/X/TikTok/IG/Reddit…）全压在一个
+// 第三方解析站 dyxhsdownloader.com 上——要靠无头 Chrome 硬扛 Cloudflare、站点一改版就翻车，
+// 日志里全是「解析超时 70s」「页面输入框没找到」「No data found」。
+// 实测这些站 yt-dlp 本机就能直连（微博无 cookie 即可、X 带 cookies/x.txt 即可），
+// 所以把「yt-dlp 优先、第三方站兜底」的顺序交给桥接，稳得多。
+//
+// 复用 bili-video.js 同一套思路：先只探元数据（--dump-single-json）判断时长/体积上限，
+// 合格再真下载，1080p 封顶合并成 mp4。
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+export const YTDLP_LIMITS = Object.freeze({
+  maxDurationSec: 600,          // 10 分钟
+  maxBytes: 100 * 1024 * 1024,  // 100MB
+  timeoutMs: 300000             // 下载硬超时 5 分钟
+});
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const REFERERS = {
+  bilibili: 'https://www.bilibili.com/',
+  douyin: 'https://www.douyin.com/',
+  weibo: 'https://weibo.com/',
+  xiaohongshu: 'https://www.xiaohongshu.com/',
+  kuaishou: 'https://www.kuaishou.com/'
+};
+
+/**
+ * url -> yt-dlp 有原生提取器的平台键。
+ * 快手、小红书没有原生提取器，返回 ''（这两种继续走第三方站）。
+ */
+export function ytdlpPlatform(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  let host = '';
+  try { host = new URL(raw).hostname.toLowerCase(); }
+  catch { const m = /^[a-z]+:\/\/([^/?#]+)/i.exec(raw); host = (m ? m[1] : raw).toLowerCase(); }
+  const has = (d) => host === d || host.endsWith('.' + d);
+  if (has('bilibili.com') || has('b23.tv')) return 'bilibili';
+  if (has('douyin.com') || has('iesdouyin.com')) return 'douyin';
+  if (has('weibo.com') || has('weibo.cn') || has('t.cn')) return 'weibo';
+  if (has('tiktok.com')) return 'tiktok';
+  if (has('instagram.com')) return 'instagram';
+  if (has('x.com') || has('twitter.com')) return 'x';
+  if (has('reddit.com')) return 'reddit';
+  return '';
+}
+
+function run(cmd, args, { timeoutMs = YTDLP_LIMITS.timeoutMs } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try { child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (error) { resolve({ ok: false, out: '', err: '启动失败：' + (error?.message ?? error) }); return; }
+    let out = '', err = '', settled = false;
+    const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish({ ok: false, out, err: '超时（' + Math.round(timeoutMs / 1000) + 's）' });
+    }, timeoutMs);
+    child.stdout?.on('data', (c) => { out += c; if (out.length > 200000) out = out.slice(-200000); });
+    child.stderr?.on('data', (c) => { err += c; if (err.length > 200000) err = err.slice(-200000); });
+    child.on('error', (e) => finish({ ok: false, out, err: String(e?.message ?? e) }));
+    child.on('close', (code) => finish({ ok: code === 0, out, err, code }));
+  });
+}
+
+/**
+ * 用 yt-dlp 下载一条视频。
+ * @param {string} url
+ * @param {object} opts { dir, python, cookieFile, referer, maxBytes, maxDurationSec, timeoutMs }
+ * @returns {Promise<{ok:boolean, file?:string, title?:string, uploader?:string, durationSec?:number, bytes?:number, platform?:string, stage?:string, error?:string}>}
+ */
+// 2026-11-22：yt-dlp 的 stderr 里混着 Python 弃用等警告，旧的"取最后两行"会把真实 ERROR 顶掉。
+// 这里优先取 ERROR: 行；没有就过滤掉弃用/警告后再取尾部。
+function pickYtDlpError(raw, fallback) {
+  const lines = String(raw || '').split('\n').map((s) => s.trim()).filter(Boolean);
+  const errors = lines.filter((l) => /^ERROR:/i.test(l));
+  if (errors.length) return errors.join(' / ').slice(0, 220);
+  const clean = lines.filter((l) => !/Deprecated|deprecated|WARNING|Python version/i.test(l));
+  const tail = clean.slice(-2).join(' / ');
+  return (tail || fallback || '未知错误').slice(0, 220);
+}
+
+export async function downloadWithYtDlp(url, opts = {}) {
+  const target = String(url || '').trim();
+  const outDir = String(opts.dir || '').trim();
+  const py = String(opts.python || '').trim();
+  if (!target) return { ok: false, error: '缺少链接' };
+  if (!outDir) return { ok: false, error: '缺少下载目录' };
+  if (!py) return { ok: false, error: '缺少 python 路径' };
+  if (!fs.existsSync(py)) return { ok: false, error: 'python 不存在：' + py };
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const plat = ytdlpPlatform(target);
+  const maxBytes = Number(opts.maxBytes) || YTDLP_LIMITS.maxBytes;
+  const maxDurationSec = Number(opts.maxDurationSec) || YTDLP_LIMITS.maxDurationSec;
+  const prefix = ['-m', 'yt_dlp'];
+
+  // cookie：传进来先复制成临时副本再喂给 yt-dlp（它退出会回写 --cookies 文件，绝不能污染真 cookie 库）
+  let ckArgs = [];
+  let ckTemp = '';
+  const ckSrc = String(opts.cookieFile || '').trim();
+  if (ckSrc && fs.existsSync(ckSrc)) {
+    try {
+      ckTemp = path.join(outDir, '.ck-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6) + '.txt');
+      fs.copyFileSync(ckSrc, ckTemp);
+      ckArgs = ['--cookies', ckTemp];
+    } catch { ckArgs = []; ckTemp = ''; }
+  }
+  const referer = opts.referer !== undefined ? String(opts.referer || '') : (REFERERS[plat] || '');
+  const common = [...prefix, '--no-playlist', '--no-warnings', '--retries', '3', '--socket-timeout', '30', ...ckArgs, '--user-agent', UA];
+  if (referer) common.push('--referer', referer);
+
+  try {
+    // ① 只探元数据（不下载正文）
+    const probe = await run(py, [...common, '--skip-download', '--dump-single-json', target], { timeoutMs: 60000 });
+    if (!probe.ok) {
+      return { ok: false, stage: 'probe', error: pickYtDlpError(probe.err, '探元数据失败') };
+    }
+    let meta = null;
+    try { const line = probe.out.split('\n').reverse().find((l) => l.trim().startsWith('{')); meta = line ? JSON.parse(line) : null; } catch { meta = null; }
+    if (!meta) return { ok: false, stage: 'probe', error: '拿不到视频元数据（可能需要登录 / 地区限制 / 已删除）' };
+
+    const durationSec = Math.round(Number(meta.duration) || 0);
+    const title = String(meta.title || '').slice(0, 120);
+    const uploader = String(meta.uploader || meta.channel || meta.creator || '').trim().slice(0, 40);
+    if (durationSec && durationSec > maxDurationSec) {
+      return { ok: false, stage: 'limit', title, durationSec, error: '视频 ' + Math.floor(durationSec / 60) + ' 分 ' + (durationSec % 60) + ' 秒，超过 ' + (maxDurationSec / 60) + ' 分钟上限' };
+    }
+    const approxBytes = Number(meta.filesize || meta.filesize_approx || 0);
+    if (approxBytes && approxBytes > maxBytes) {
+      return { ok: false, stage: 'limit', title, durationSec, bytes: approxBytes, error: '预估 ' + (approxBytes / 1048576).toFixed(0) + 'MB，超过 ' + (maxBytes / 1048576).toFixed(0) + 'MB 上限' };
+    }
+
+    // ② 真下载：mp4 合并，1080p 封顶（再高对 QQ 没意义还慢）
+    const uniq = Math.random().toString(36).slice(2, 8);
+    const tpl = path.join(outDir, 'yt-' + (plat || 'v') + '-' + Date.now() + '-' + uniq + '.%(ext)s');
+    const dl = await run(py, [...common, '--no-progress',
+      '-f', 'bv*[height<=1080]+ba/b[height<=1080]/b',
+      '--merge-output-format', 'mp4', '-o', tpl, target
+    ], { timeoutMs: Number(opts.timeoutMs) || YTDLP_LIMITS.timeoutMs });
+    if (!dl.ok) {
+      return { ok: false, stage: 'download', title, durationSec, error: pickYtDlpError(dl.err, '下载失败') };
+    }
+    const base = path.basename(tpl).replace('.%(ext)s', '');
+    const found = fs.readdirSync(outDir).filter((f) => f.startsWith(base) && /\.(mp4|mkv|flv|webm|m4v)$/i.test(f));
+    if (!found.length) return { ok: false, stage: 'download', title, durationSec, error: '下载命令成功但找不到输出文件' };
+    const file = path.join(outDir, found.sort((a, b) => fs.statSync(path.join(outDir, b)).size - fs.statSync(path.join(outDir, a)).size)[0]);
+    const bytes = fs.statSync(file).size;
+    if (bytes > maxBytes) {
+      try { fs.unlinkSync(file); } catch {}
+      return { ok: false, stage: 'limit', title, durationSec, bytes, error: '实际 ' + (bytes / 1048576).toFixed(0) + 'MB，超过上限，已删' };
+    }
+    return { ok: true, file, title, uploader, durationSec, bytes, platform: plat, sourceUrl: meta.webpage_url || meta.original_url || target };
+  } finally {
+    if (ckTemp) { try { fs.unlinkSync(ckTemp); } catch {} }
+  }
+}

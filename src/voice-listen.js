@@ -13,12 +13,17 @@
 // 4. 只认 SnowLuma 给的 url，不去猜内网路径。
 
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+// 【2026-11-11 修·P0】语音下载原来用裸 fetch：任意 http(s) 地址、无内网拦截、arrayBuffer 无上限。
+// 配合 /api/voice/listen 免会话令牌，群里的注入文本就能让桥接 GET 本机服务并把几百 MB 读进内存。
+// 这里统一走 safe-fetch：逐跳校验、拒内网/本机、端口白名单、边收边限长。
+import { safeFetchRawBuffer } from './safe-fetch.js';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { transcribeFile, stopAsr, warmupAsr } from './asmr.js';
 
-const FFMPEG = process.env.FFMPEG_PATH || 'E:/ffmpeg/ffmpeg.exe';
+const FFMPEG = process.env.FFMPEG_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe');
 // QQ 语音条本体是 SILK v3（文件名叫 xxx.amr，但内容是 #!SILK_V3），
 // ffmpeg 根本不认这格式 —— 必须先用 silk_v3_decoder 解成裸 pcm 再转 wav。
 const SILK_DEC = process.env.SILK_DECODER_PATH || 'E:/qq-bridge/tools/silk_v3_decoder.exe';
@@ -29,6 +34,17 @@ const TEXT_CACHE = new Map();
 /** 语音文件指纹 → 转换后的 wav 绝对路径 */
 const FILE_CACHE = new Map();
 const MAX_CACHE = 400;
+// 【2026-11-11 修·P2】FILE_CACHE 原来只增不减（TEXT_CACHE 有上限、它没有），
+// 长时间跑下来每个转过的语音文件都留一条记录。这里给它同样的容量控制。
+const MAX_FILE_CACHE = 300;
+function rememberFile(key, val) {
+  if (FILE_CACHE.size >= MAX_FILE_CACHE) {
+    const first = FILE_CACHE.keys().next();
+    if (!first.done) FILE_CACHE.delete(first.value);
+  }
+  FILE_CACHE.set(key, val);
+  return val;
+}
 
 export function clearVoiceListenCache() {
   TEXT_CACHE.clear();
@@ -39,8 +55,28 @@ export function voiceListenCacheSize() {
   return { texts: TEXT_CACHE.size, files: FILE_CACHE.size };
 }
 
-function dirOf(root) {
+
+// 【2026-11-11 修·P2】state/asr/inbox 原来从不清理：每听一条语音就落一个文件，
+// 长期跑会把盘吃掉。这里按天清理，只留最近 3 天。
+// 2026-11-12 主人要求：音频缓存只留一天（原来是 3 天）
+const INBOX_KEEP_DAYS = 1;
+function dirOfInbox(root) {
   const d = path.join(root, 'state', 'asr', 'inbox');
+  try { fs.mkdirSync(d, { recursive: true }); } catch {}
+  return d;
+}
+function pruneInboxDir(d) {
+  try {
+    const cutoff = Date.now() - INBOX_KEEP_DAYS * 24 * 3600 * 1000;
+    for (const name of fs.readdirSync(d)) {
+      const p = path.join(d, name);
+      try { if (fs.statSync(p).mtimeMs < cutoff) fs.rmSync(p, { force: true }); } catch {}
+    }
+  } catch {}
+}
+function dirOf(root) {
+  const d = dirOfInbox(root);
+  pruneInboxDir(d);
   fs.mkdirSync(d, { recursive: true });
   return d;
 }
@@ -108,16 +144,19 @@ export async function materialize(root, data) {
     const key = `local:${local}:${st.size}`;
     if (FILE_CACHE.has(key)) return FILE_CACHE.get(key);
     const wav = path.join(dirOf(root), `${crypto.createHash('sha1').update(key).digest('hex').slice(0, 12)}.wav`);
-    try { await toWav(local, wav); FILE_CACHE.set(key, wav); return wav; } catch { FILE_CACHE.set(key, local); return local; }
+    try { await toWav(local, wav); rememberFile(key, wav); return wav; } catch { rememberFile(key, local); return local; }
   }
   if (!url) throw new Error('语音段没有可下载地址');
   const ext = (path.extname(file || '') || '.amr').toLowerCase();
   const dir = dirOf(root);
   const src = path.join(dir, `${crypto.createHash('sha1').update(url).digest('hex').slice(0, 16)}${ext}`);
   if (!fs.existsSync(src) || fs.statSync(src).size < 500) {
-    const res = await fetch(url, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(30000) });
-    if (!res.ok) throw new Error(`语音下载 HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
+    const fetched = await safeFetchRawBuffer(String(url), 30 * 1024 * 1024, {
+      headers: { 'user-agent': UA },
+      allowPorts: [80, 443, 8080, 8443]
+    });
+    const buf = fetched && fetched.buffer;
+    if (!Buffer.isBuffer(buf)) throw new Error('语音下载没有拿到内容');
     if (buf.length < 500) throw new Error(`语音文件太小（${buf.length} 字节）`);
     fs.writeFileSync(src, buf);
   }
@@ -130,10 +169,10 @@ export async function materialize(root, data) {
     await toWav(src, wav);
   } catch (error) {
     if (process.env.QQB_VOICE_DEBUG) console.error('[voice-listen] 转码失败', src, error?.message || error);
-    FILE_CACHE.set(key, src);
+    rememberFile(key, src);
     return src;
   }
-  FILE_CACHE.set(key, wav);
+  rememberFile(key, wav);
   return wav;
 }
 

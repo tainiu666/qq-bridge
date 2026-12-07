@@ -11,7 +11,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { spawn, spawnSync } from 'node:child_process';
+
+// 项目自带的 ffmpeg/ffprobe（2026-12-07 主人要求把两个工具收进项目里，别散在 E: 根目录）。
+// 位置：<项目根>/tools/ffmpeg/{ffmpeg,ffprobe}.exe
+export const FFMPEG_PROJECT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg');
+export const FFMPEG_PROJECT_EXE = path.join(FFMPEG_PROJECT_DIR, 'ffmpeg.exe');
+export const FFPROBE_PROJECT_EXE = path.join(FFMPEG_PROJECT_DIR, 'ffprobe.exe');
 
 /** 网关能直接吃进去的音频扩展名（SnowLuma 会自动转 SILK）。 */
 export const AUDIO_EXTS = [
@@ -161,22 +168,102 @@ export function safeJoinLibrary(voiceDir, relPath) {
 }
 
 /**
+ * 退路：没有 ffprobe 时用 ffmpeg 自己读时长。
+ *
+ * 2026-11-01 实测：这台机器 E:/ffmpeg 里只有 ffmpeg.exe，没有 ffprobe.exe，于是
+ * inspectAudio 每次发语音都带一条「无法探测时长（ffprobe 不可用）」的 warning，
+ * 而 maxSeconds 上限**静默失效**（探测不到就当没超限）。用 ffmpeg -i 的 stderr
+ * 解析 Duration / 采样率，代价是启动一次 ffmpeg（几百毫秒），只在 ffprobe 缺位时走。
+ */
+async function probeViaFfmpeg(file, { ffmpegPath = null, timeoutMs = 10000 } = {}) {
+  const ff = resolveFfmpeg({ ffmpegPath });
+  return new Promise((resolve) => {
+    let err = '';
+    let child = null;
+    let timer = null;
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; if (timer) clearTimeout(timer); resolve(v); } };
+    try {
+      // 【修·EPERM】受限沙箱（DSH workspace-write / 只读）不允许子进程 stdio 走管道，默认的
+      // stdio:'pipe' 一 spawn 就 EPERM，于是「没有 ffprobe 时的退路」整条失效、时长校验静默消失。
+      // 改成 stdin/stdout 全 ignore、只留 stderr 管道；真 EPERM 也不再当成功，而是带 reason 失败。
+      child = spawn(ff, ['-hide_banner', '-i', file, '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch (error) {
+      resolve({ ok: false, reason: `ffmpeg 启动失败：${error?.message ?? error}` });
+      return;
+    }
+    timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      done({ ok: false, reason: `ffmpeg 探测超时（${Math.round(Number(timeoutMs) / 1000)}s）` });
+    }, timeoutMs);
+    if (child.stderr) child.stderr.on('data', (d) => { err += d.toString(); });
+    // EPERM（沙箱禁管道）/ ENOENT（没装）都必须落成「有理由的失败」，不能变成「没超限」放行。
+    child.on('error', (e) => {
+      const why = e?.code === 'EPERM'
+        ? '受限沙箱禁止子进程管道（EPERM），ffmpeg 退路不可用'
+        : `ffmpeg 不可用：${e?.message ?? e}`;
+      done({ ok: false, reason: why });
+    });
+    child.on('close', () => {
+      const dm = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(err);
+      if (!dm) { done({ ok: false, reason: `ffmpeg 读不出时长${err.trim() ? '：' + err.trim().slice(-160) : ''}` }); return; }
+      const duration = Number(dm[1]) * 3600 + Number(dm[2]) * 60 + Number(dm[3]);
+      const audioLine = err.split(/\r?\n/).find((l) => /Stream #\d+:\d+.*Audio:/.test(l)) || '';
+      const codec = (/Audio:\s*([a-z0-9_]+)/i.exec(audioLine) || [])[1] || '';
+      const sampleRate = Number((/(\d+)\s*Hz/.exec(audioLine) || [])[1]) || 0;
+      const channels = /\bstereo\b/i.test(audioLine) ? 2 : (/\bmono\b/i.test(audioLine) ? 1 : 0);
+      done({ ok: true, duration, formatName: '', codec, sampleRate, channels, via: 'ffmpeg' });
+    });
+  });
+}
+
+/**
+ * 找 ffprobe：显式配置 → 环境变量 → 与 ffmpeg 同目录 → PATH。
+ *
+ * 2026-11-01：这台机器上只有 E:/ffmpeg/ffmpeg.exe，ffprobe 从来不在 PATH 里，
+ * 于是每次发语音都"探测不到时长"。补装了 ffprobe.exe 之后仍然不会自动找到它 ——
+ * 因为默认值写的是裸命令名 'ffprobe'。这里加一步「ffmpeg 旁边就有」的推断：
+ * 打包/便携版 ffmpeg 一向是 ffprobe 与 ffmpeg 同目录分发，这是最可能的位置。
+ */
+function resolveFfprobe({ ffprobePath = null, ffmpegPath = null } = {}) {
+  const candidates = [ffprobePath, process.env.FFPROBE_PATH].filter(Boolean);
+  const ff = ffmpegPath || process.env.FFMPEG_PATH || null;
+  if (ff) {
+    const dir = path.dirname(String(ff));
+    candidates.push(path.join(dir, process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe'));
+  }
+  for (const c of candidates) {
+    if (String(c) === 'ffprobe' || String(c) === 'ffprobe.exe') return String(c);  // 交给 PATH
+    try { if (fs.statSync(c).isFile()) return String(c); } catch {}
+  }
+  return 'ffprobe';
+}
+
+/**
  * ffprobe 探测（时长/编码/sampleRate/channels）。
  * 结果写临时文件回传，stdout/stderr 一律 ignore（受限沙箱下 pipe 会 EPERM）。
+ * ffprobe 真的找不到时自动退回 ffmpeg（见 probeViaFfmpeg）。
  */
-export async function probeAudio(file, { ffprobePath = 'ffprobe', timeoutMs = 10000, tmpDir = null } = {}) {
+export async function probeAudio(file, { ffprobePath = null, ffmpegPath = null, timeoutMs = 10000, tmpDir = null, ffprobeOnly = false } = {}) {
+  const probeBin = resolveFfprobe({ ffprobePath, ffmpegPath });
   const dirs = [tmpDir, path.join(os.tmpdir(), 'voice-probe')].filter(Boolean);
   let dir = null;
   for (const d of dirs) {
     try { fs.mkdirSync(d, { recursive: true }); fs.accessSync(d, fs.constants.W_OK); dir = d; break; } catch {}
   }
-  if (!dir) return { ok: false, reason: '没有可写的临时目录用于 ffprobe 输出' };
+  if (!dir) {
+    // 没有可写临时目录：ffprobe 连试都不用试。ffprobeOnly 时直接带着理由失败，
+    // 交给调用方决定要不要用 ffmpeg 退路（inspectAudio 会再单独调一次带退路的普通探测）。
+    if (ffprobeOnly) return { ok: false, reason: '没有可写的临时目录用于 ffprobe 输出' };
+    const fb = await probeViaFfmpeg(file, { ffmpegPath, timeoutMs });
+    return fb.ok ? fb : { ok: false, reason: '没有可写的临时目录用于 ffprobe 输出' + (fb.reason ? '；' + fb.reason : '') };
+  }
 
   const outFile = path.join(dir, `p-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
   const run = () => new Promise((resolve) => {
     let child;
     try {
-      child = spawn(ffprobePath, [
+      child = spawn(probeBin, [
         '-v', 'error',
         '-show_entries', 'format=duration,format_name',
         '-show_entries', 'stream=codec_name,codec_type,sample_rate,channels',
@@ -191,36 +278,53 @@ export async function probeAudio(file, { ffprobePath = 'ffprobe', timeoutMs = 10
     child.on('close', (code) => { clearTimeout(timer); resolve({ code }); });
   });
 
+  let failure = '';
   try {
     const res = await run();
-    if (res.error) return { ok: false, reason: res.error };
-    let raw = '';
-    try { raw = fs.readFileSync(outFile, 'utf8'); }
-    catch (error) { return { ok: false, reason: `ffprobe 未产出结果（退出码 ${res.code}，${error?.message ?? error}）` }; }
-    if (!raw.trim()) return { ok: false, reason: `ffprobe 结果为空（退出码 ${res.code}）` };
-    const j = JSON.parse(raw);
-    const streams = Array.isArray(j.streams) ? j.streams : [];
-    const audio = streams.find((s) => s.codec_type === 'audio');
-    return {
-      ok: true,
-      duration: Number(j.format?.duration) || 0,
-      formatName: j.format?.format_name ?? '',
-      codec: audio?.codec_name ?? '',
-      sampleRate: Number(audio?.sample_rate) || 0,
-      channels: Number(audio?.channels) || 0
-    };
+    if (res.error) { failure = res.error; }
+    else {
+      let raw = '';
+      try { raw = fs.readFileSync(outFile, 'utf8'); }
+      catch (error) { failure = `ffprobe 未产出结果（退出码 ${res.code}，${error?.message ?? error}）`; }
+      if (!failure && !raw.trim()) failure = `ffprobe 结果为空（退出码 ${res.code}）`;
+      try { fs.unlinkSync(outFile); } catch {}   // 读到了就立刻删，两条分支都不留垃圾
+      if (!failure) {
+        const j = JSON.parse(raw);
+        const streams = Array.isArray(j.streams) ? j.streams : [];
+        const audio = streams.find((s) => s.codec_type === 'audio');
+        return {
+          ok: true,
+          duration: Number(j.format?.duration) || 0,
+          formatName: j.format?.format_name ?? '',
+          codec: audio?.codec_name ?? '',
+          sampleRate: Number(audio?.sample_rate) || 0,
+          channels: Number(audio?.channels) || 0,
+          probeBin
+        };
+      }
+    }
   } catch (error) {
-    return { ok: false, reason: `ffprobe 输出解析失败：${error?.message ?? error}` };
-  } finally {
-    try { fs.unlinkSync(outFile); } catch {}
+    failure = `ffprobe 输出解析失败：${error?.message ?? error}`;
   }
+  // 【2026-11-11 修·P2】超时/启动失败这条早退路径不经过上面那个 unlink，
+  // 会在 tmp/voice-probe 留下 p-*.json 残骸。这里统一兜一次，无论走哪条分支都不留垃圾。
+  try { fs.unlinkSync(outFile); } catch {}
+
+  /** 走到这里说明 ffprobe 不可用；返回里带上具体用了哪条路，便于排查。 */
+  if (ffprobeOnly) return { ok: false, reason: failure || 'ffprobe 探测失败' };
+  const fallback = await probeViaFfmpeg(file, { ffmpegPath, timeoutMs });
+  if (fallback.ok) return { ...fallback, probeBin: 'ffmpeg' };
+  // 两条都失败时把两个理由都带上：调用方（inspectAudio）要把它写进 warning / degradedReason，
+  // 只报一句「探测失败」等于把 EPERM 和「没装 ffprobe」混成同一个不可诊断的信息。
+  return { ok: false, reason: [failure, fallback.reason].filter(Boolean).join('；') || '探测失败' };
 }
 
 /** 校验音频是否适合当 QQ 语音发。返回 { ok, size, duration, codec, warnings[], error }。 */
 export async function inspectAudio(file, {
   maxBytes = DEFAULT_MAX_BYTES,
   maxSeconds = DEFAULT_MAX_SECONDS,
-  ffprobePath = process.env.FFPROBE_PATH || 'ffprobe'
+  ffprobePath = process.env.FFPROBE_PATH || 'ffprobe',
+  ffmpegPath = process.env.FFMPEG_PATH || null
 } = {}) {
   const warnings = [];
   let st;
@@ -233,15 +337,36 @@ export async function inspectAudio(file, {
   if (SILK_EXTS.has(path.extname(file).toLowerCase())) {
     return { ok: true, size: st.size, duration: null, codec: 'silk', formatName: 'silk', warnings };
   }
-  const p = await probeAudio(file, { ffprobePath });
+  let p = await probeAudio(file, { ffprobePath, ffmpegPath });
+  let failReason = p.ok ? '' : (p.reason || '');
   if (!p.ok) {
-    warnings.push(`无法探测时长（${p.reason}）：将不做时长校验，直接交给网关`);
-    return { ok: true, size: st.size, duration: null, codec: '', formatName: '', warnings };
+    // 【修·静默失效】原来这里只推一条 warning 就 ok:true 放行。而 ffmpeg 退路在受限沙箱里会
+    // EPERM（见 probeViaFfmpeg）—— 两条路一起断掉后，maxSeconds 整条时长校验链就静默消失了，
+    // 一首 20 分钟的歌照样发得出去。先单独再试一次纯 ffprobe：上一次探测在「没有可写临时目录」
+    // 时会直接跳过 ffprobe 直奔 ffmpeg，这条重试正好补上那个缺口。
+    const retry = await probeAudio(file, { ffprobePath, ffmpegPath, ffprobeOnly: true });
+    if (retry.ok) p = retry;
+    else failReason = [failReason, retry.reason || ''].filter(Boolean).join('；') || '探测失败';
+  }
+  // duration 不是正数同样算「拿不到时长」：ffprobe 对不是音频的文件照样 exit 0、只给出
+  // duration 0 / NaN，旧代码拿它去比 maxSeconds 永远是「没超限」—— 同一个静默漏洞。
+  if (!(Number(p.duration) > 0)) {
+    const reason = failReason || `时长解析异常（${p.duration}）`;
+    // 这里**不**返回 ok:false：bridge.js 的四处调用（2826 / 8658 / 8789 / 12981）都把 ok:false 当硬拦截，
+    // 探测能力一旦缺失就会让所有语音发送一律失败；而 SILK 分支一直以 duration:null + ok:true 返回，
+    // 说明「时长未知」在本仓库是既有合法状态。所以改成显式降级：degraded=true + degradedReason
+    // 交给上层决策、理由进 warnings、并且落一条日志 —— 既不静默放行，也不把整条语音链路打死。
+    console.warn('[voice-core] 时长探测失败，本次跳过时长校验（degraded）：' + path.basename(String(file)) + ' · ' + reason);
+    warnings.push(`无法探测时长（${reason}）：本次未做时长校验，上限 ${formatDuration(maxSeconds)} 未生效`);
+    return { ok: true, size: st.size, duration: null, codec: '', formatName: '', warnings, degraded: true, degradedReason: reason };
   }
   if (p.duration > maxSeconds) {
-    return { ok: false, size: st.size, duration: p.duration, codec: p.codec, error: `时长 ${formatDuration(p.duration)} 超过上限 ${formatDuration(maxSeconds)}` };
+    return { ok: false, size: st.size, duration: p.duration, codec: p.codec, error: `时长 ${formatDuration(p.duration)} 超过上限 ${formatDuration(maxSeconds)}（${maxSeconds}s，配置项 socialV2.voice.maxSeconds）` };
   }
-  if (p.duration > 60) warnings.push(`时长 ${formatDuration(p.duration)} 较长，QQ 会显示为长语音`);
+  // 60 秒不是拦截线：它只表示「QQ 端会当长语音显示」，真正的硬上限是 maxSeconds（配置 300s，
+  // 唱歌链路自动切 ≤60 秒的语音条）。原来写「较长，QQ 会显示为长语音」，容易被读成「超过 60 秒
+  // 就会被拦」，误导操作者去截音频。
+  if (p.duration > 60) warnings.push(`时长 ${formatDuration(p.duration)} 超过 60 秒：QQ 端会当长语音显示（听的人得点开），本次仍按硬上限 ${formatDuration(maxSeconds)} 照常发送`);
   if (!p.codec) warnings.push('没找到音频流，网关转码可能失败');
   return {
     ok: true, size: st.size, duration: p.duration, codec: p.codec,
@@ -268,9 +393,9 @@ export function describeAudio(info) {
  * 非零开头同时也挡住了 `group:007` 这种写法。
  */
 export function parseTargetKey(key) {
-  // 允许带槽后缀（.guest / .study，兼容旧的 #guest / #study）：语音/图片这类发送动作
+  // 允许带槽后缀（.guest，兼容旧的 #guest）：语音/图片这类发送动作
   // 的目标永远是「那个会话」，槽只影响 DSH 会话与人格，不该让人卡在格式校验上。
-  const normalized = String(key ?? '').trim().replace(/[.#](guest|study)$/i, '');
+  const normalized = String(key ?? '').trim().replace(/[.#]guest$/i, '');
   const m = /^(group|private):([1-9]\d*)$/.exec(normalized);
   if (!m) return null;
   return { kind: m[1], id: m[2], key: `${m[1]}:${m[2]}` };
@@ -359,7 +484,7 @@ export function resolveAudioProcessing({ volume = 1, normalize = false, loudness
  * 无信息量的"启动失败"，而不是 ENOENT 分支里那句"请设置 FFMPEG_PATH 或在 config.json 里指定"。
  */
 export function resolveFfmpeg({ ffmpegPath = null, envVar = 'FFMPEG_PATH' } = {}) {
-  const candidates = [ffmpegPath, process.env[envVar]].filter(Boolean);
+  const candidates = [ffmpegPath, process.env[envVar], FFMPEG_PROJECT_EXE, 'E:/ffmpeg/ffmpeg.exe'].filter(Boolean);
   for (const c of candidates) {
     try {
       if (fs.statSync(c).isFile()) return c;
@@ -388,7 +513,11 @@ export async function processAudioVolume(file, {
   loudness = 'normal',
   tmpDir = null,
   ffmpegPath = null,
-  timeoutMs = 120000
+  timeoutMs = 120000,
+  // QQ 语音条最终会被网关转成 SILK（单声道），所以默认压成单声道最省事。
+  // 但如果是"给耳机听的本地文件"（双耳/立体声素材），压成 mono 会把左右差异抹掉，
+  // 这时传 keepChannels: true 保留原声道。
+  keepChannels = false
 } = {}) {
   // 参数校验统一交给 resolveAudioProcessing（单一入口，避免两处规则漂移）
   const plan = resolveAudioProcessing({ volume, normalize, loudness });
@@ -413,7 +542,8 @@ export async function processAudioVolume(file, {
   const filters = plan.loudness !== null
     ? [`loudnorm=I=${plan.loudness}:TP=-1.5:LRA=11`]
     : [`volume=${plan.volume}`];
-  const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-af', filters.join(','), '-ac', '1', outPath];
+  const chan = keepChannels ? [] : ['-ac', '1'];
+  const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-af', filters.join(','), ...chan, outPath];
 
   const run = () => new Promise((resolve) => {
     let child;
@@ -435,7 +565,7 @@ export async function processAudioVolume(file, {
   // 原扩展名可能没有可用编码器（如 .amr/.silk 只读）→ 退回 wav 再试一次
   if ((res.error || res.code !== 0 || !fs.existsSync(outPath)) && ext && ext.toLowerCase() !== '.wav') {
     const wavPath = outPath.replace(/\.[^.]+$/, '.wav');
-    const wavArgs = ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-af', filters.join(','), '-ac', '1', wavPath];
+    const wavArgs = ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-af', filters.join(','), ...chan, wavPath];
     res = await new Promise((resolve) => {
       let child;
       try {
@@ -499,6 +629,11 @@ export function resolveYtDlp(extra) {
   push(extra);
   push(process.env.YTDLP_PATH);
   push(process.env.VOICE_YTDLP);
+  // 【2026-11-12】tools/yt-dlp.exe（PyInstaller 单文件）在本机彻底起不来：
+  // 换三个可写 TMP 都是 "[PYI-xxxx:ERROR] Could not create temporary directory!"，
+  // 属于解包失败。优先用 python -m yt_dlp（与下载链路同一个 venv，版本 2026.10.21）。
+  push(process.env.SING_DEMUCS_PY);
+  push('F:/tts/gsv/Scripts/python.exe');
   push('E:/qq-bridge/tools/yt-dlp.exe');
   push('E:/qq-bridge/tools/yt-dlp');
   push('E:/program/tools/yt-dlp.exe');
@@ -510,7 +645,33 @@ export function resolveYtDlp(extra) {
   push('yt-dlp');
   for (const c of list) {
     if (c === 'yt-dlp') return c; // 交给 PATH
-    try { if (fs.existsSync(c)) return c; } catch {}
+    if (ytdlpRuns(c)) return c;
   }
   return 'yt-dlp';
+}
+
+/** 这个路径是不是 python（要按模块调：python -m yt_dlp）。 */
+export function isPythonYtDlp(exe) {
+  return /python(\.exe)?$/i.test(path.basename(String(exe || '').trim()));
+}
+
+/** 给 yt-dlp 参数加上正确的入口前缀（python 形态要 -m yt_dlp）。 */
+export function ytdlpArgv(args) {
+  const list = Array.isArray(args) ? args : [];
+  return isPythonYtDlp(resolveYtDlp()) ? ['-m', 'yt_dlp', ...list] : list;
+}
+
+// 候选是否真能跑：--version 要吐出版本号（只看退出码会把「能启动但报错」当可用）
+const ytdlpProbeCache = new Map();
+function ytdlpRuns(candidate) {
+  if (ytdlpProbeCache.has(candidate)) return ytdlpProbeCache.get(candidate);
+  let ok = false;
+  try {
+    if (!fs.existsSync(candidate)) { ytdlpProbeCache.set(candidate, false); return false; }
+    const args = isPythonYtDlp(candidate) ? ['-m', 'yt_dlp', '--version'] : ['--version'];
+    const r = spawnSync(candidate, args, { encoding: 'utf8', timeout: 60000, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
+    ok = r.status === 0 && /\d{4}\.\d{1,2}\.\d{1,2}/.test(String(r.stdout || ''));
+  } catch { ok = false; }
+  ytdlpProbeCache.set(candidate, ok);
+  return ok;
 }
