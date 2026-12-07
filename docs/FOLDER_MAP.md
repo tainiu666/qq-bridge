@@ -1,9 +1,9 @@
 # 仓库目录地图（FOLDER_MAP）
 
-> 一句话说明每个顶层目录干什么、`scripts/` 里的命名约定是什么、哪些脚本像是过期的一次性产物。
+> 说明仓库目录、主要脚本和运行数据的用途。
 > 本文**只描述现状**，不构成改动指令。文档索引见 [README.md](README.md)。
 >
-> 最后核对：2026-09-29（v0.2.0 / DSH 0.2.0-rc.2 适配）。新增目录/脚本时请顺手补一行。
+> 最后核对：2026-12-02。
 
 ---
 
@@ -21,10 +21,11 @@ DSH/                         ← 工作区根（不是仓库根）
 
 | 目录 | 作用 | 能不能删/动 |
 | --- | --- | --- |
-| `src/` | **桥接内核**：主程序、DSH 客户端、三个 MCP server、黑话/表情/语音共享库 | 不能动。`bridge.js` 是主程序（约 10,400 行，QSH 计划拆分）；`voice-core.js` 与 `snowluma-conn.js` 是**独立工具也在用的单一实现**。**目录里只应有 `.js`**：曾经的 `bridge.js.bak-*` 会污染全局搜索并看起来像 module，2026-09-20 已移出（见下） |
+| `src/` | **桥接内核**：主程序、DSH 客户端、三个 MCP server、黑话/表情/语音共享库 | 不能动。`bridge.js` 是主程序（约 19,014 行，QSH 计划拆分）；`voice-core.js` 与 `snowluma-conn.js` 是**独立工具也在用的单一实现**。**目录里只应有 `.js`**：曾经的 `bridge.js.bak-*` 会污染全局搜索并看起来像 module，2026-09-20 已移出（见下） |
 | `scripts/` | 调试 / 测试 / 一次性运维脚本（见第二节命名约定） | 测试脚本不能删；`cleanup-*` / `fix-*` / `patch-*` / `diag-*` 多为历史遗留 |
 | `dsh/` | 要装进 DSH 的东西：`agent-presets/qq-chat`、`agent-presets/qq-chat-v2`（preset 的**权威源**，含工具白名单 `qq-tool-restrict.mjs` 的 re-export 壳）。DSH 0.1.7 起 preset 以 bundle patch 形式安装，patch 由 `scripts/build-agent-preset-patches.mjs` 从这里的源生成到 `plugins/qq-agent-presets/presets/` | 改 preset 会影响所有人设行为；改完必须重新生成 patch |
 | `plugins/` | DSH 插件：`qq-mode-console`（暴露 `qq-mode` 设置命名空间；**只有 host 半**，浏览器 UI 卡片未实现）、`qq-agent-presets`（生成两个 preset 行 + 携带唯一的 `qq-tool-restrict` 权威实现） | 改了要重装/重启 DSH |
+| `roles/` | 人格卡（共 5 个 .md：小鲸鱼 / 傲娇助手 / 游戏懂哥 / 肉便器 / README）：控制台「人格与角色」页可编辑，保存即生效 | 用户内容，别乱动 |
 | `public/` | 浏览器静态资源：`console.html`（桥接自带控制台，127.0.0.1:3100） | 目录里只应有这一个文件；历史备份 `console.html.bak` 已移出仓库 |
 | `roles/` | 人格卡（`小鲸鱼.md` / `傲娇助手.md` / `README.md`）：控制台「人格与角色」页可编辑，保存即生效 | 用户内容，别乱动 |
 | `assets/` | 仓库用图片等资源（`deepseek娘.png`；`project-intro.mp4` 已改为 Release 附件、不入库） | 别加体积大的二进制 |
@@ -38,7 +39,7 @@ DSH/                         ← 工作区根（不是仓库根）
 
 ## 二、`scripts/` 命名约定
 
-脚本共 87 个文件（83 个 `.mjs` + 4 个 JSON 基线，另有 `fixtures/` 目录）。按前缀区分用途：
+脚本目录包含启动、安装、运维、自动化测试和测试夹具。
 
 | 前缀 / 形态 | 含义 | 归宿 |
 | --- | --- | --- |
@@ -59,11 +60,7 @@ DSH/                         ← 工作区根（不是仓库根）
 | `diagnose-acl.mjs` | 只读盘点：列出仓库里所有被**切断 ACL 继承**的路径，分「有意收紧（`state/`、`config.json`）」与「非预期收紧」两类，并对后者打印恢复继承的命令。背景见 [guides/SECURITY_BASELINE.md](guides/SECURITY_BASELINE.md) §2.6：DSH 沙箱的写权限只靠继承下发能力 SID，切断继承 ⇒ 沙箱里写不进去。**必须在无沙箱终端跑**（沙箱禁止以管道 stdio 拉起 icacls） | 保留（`npm run diagnose:acl`） |
 | `dsh-modules.mjs` | 小工具：按路径加载 DSH 安装内的模块 | 保留 |
 | `check-onebot-status.mjs` | 手工排查：查 OneBot 连通性 | 保留（运维常用） |
-| `patch-*.mjs` | **补丁**（含 `postinstall` 的 `patch-snowluma-sdk.mjs`：修 `@snowluma/sdk` 的 ESM 打包 bug） | `patch-snowluma-sdk.mjs` **必须保留**（postinstall 依赖）；其余见第四节 |
-| `cleanup-*.mjs` | **清理一次性残留**（probe 会话/工作区、测试会话） | 见第四节 |
-| `fix-*.mjs` | **一次性修复**（针对某次运行产生的脏数据） | 见第四节 |
-| `diag-*.mjs` | **诊断**（如归档并清理日志） | 见第四节 |
-| `debug-*.mjs` | **调试**（如白名单逻辑对照） | 见第四节 |
+| `patch-snowluma-sdk.mjs` | 修复 SnowLuma SDK 的 ESM 打包问题 | `postinstall` 依赖 |
 | `CONSOLE-UI-TESTING.md` | 已移到 [guides/CONSOLE-UI-TESTING.md](guides/CONSOLE-UI-TESTING.md) | — |
 
 ---
@@ -71,60 +68,28 @@ DSH/                         ← 工作区根（不是仓库根）
 ## 三、`docs/` 结构
 
 ```
-docs/
-├── README.md     # 文档索引（每篇一句话 + 是否仍然有效）  ← 先看这个
-├── FOLDER_MAP.md # 本文件
-├── guides/       # 面向使用者/运维：DSH_SETUP / DSH_020_ADAPTATION / SECURITY_BASELINE / TOKEN_USAGE_CONSOLE / CONSOLE-UI-TESTING / PRIVACY / PROJECT_GUIDE / VOICE
-├── design/       # 设计与规划：GEN2_SIMULATION_PLAN / SOCIAL_MODE_PLAN / DSH_QQ_TOOLS_PLAN / 真人语感策略
-├── research/     # 调研：SnowLuma功能调研 / 免打扰 / 表情包 / 本地模型选型
-├── audits/       # 审查与优化报告（最新的全项目体检是 AUDIT_REPORT_2026-09-20）
-└── legacy/       # 历史归档（已被取代 / 问题已全部修复的旧报告）
+docs/                     # 本机实际结构（2026-12-02 核实）
+├── README.md             # 文档索引  ← 先看这个
+├── FOLDER_MAP.md         # 本文件
+├── config-reference.md   # 配置项全解
+├── MODELS-INVENTORY.md   # 本地模型清单
+├── DRAW-SDXL.md          # 光辉/SDXL 主力线
+├── DRAW-QWEN21.md        # 千问写实线
+├── DRAW-EXPLICIT.md      # 特写/私处/真实素材重绘
+├── DRAW-REFS.md          # 参考图库 refs.py
+└── guides/               # 安装、适配、运维与测试
 ```
 
-> ⚠️ **哪些文档真的会进公开仓库**：`.gitignore` 第 52–64 行把
-> `docs/audits/`、`docs/design/`、`docs/legacy/`、`docs/research/` 以及
-> `docs/guides/PROJECT_GUIDE.md`、`docs/guides/VOICE.md` **整体排除**了
-> （原因写在那里：这批文档里扫出过多份含本机真实路径的内容）。
-> 也就是说：**只有 `docs/README.md`、`docs/FOLDER_MAP.md` 与 `docs/guides/` 下的其余几篇会出现在 GitHub 上**，
-> 上面那份索引里指向 `audits/` `design/` `legacy/` `research/` 的链接**对公开读者是死链**，只在本机有效。
-> 因此：**要公开的新文档请放 `docs/guides/`**（新写的 `DSH_020_ADAPTATION.md` 就放这里）；
-> 放进那四个目录 = 只在本机可见，`git add` 会直接被 .gitignore 挡下。
-
-规则：**根目录只留 `README.md` / `README.en.md` / `RULES.md` 三个文档**，其余一律进 `docs/` 对应子目录，
-并在 [README.md](README.md) 索引里登记一行（含「仍然有效 / 被谁取代」）。
+文档按用途放在 `docs/` 或 `docs/guides/`，并加入 [文档索引](README.md)。本机专用资料的忽略规则见根目录 `.gitignore`。
 
 ---
 
-## 四、疑似过期的一次性脚本（未删除，待确认）
+## 四、测试入口
 
-> 判断依据：`.gitignore` 已把它们列为「Local one-off dev/debug/patch scripts（machine-specific paths/IDs,
-> or bound to artifacts of a single probe run under `state/`）」——也就是说作者当初就认为**它们不该进公开仓库**；
-> 加上脚本内容绑定某一次运行留下的 `state/` 残留。**本次整理没有移动或删除任何脚本**，仅列出待人工确认。
-
-| 脚本 | 像是过期的理由 |
-| --- | --- |
-| `scripts/cleanup-probe-sessions.mjs` | 清理某次 probe 在 DSH 里建的会话；probe 产物已不在（`state/` 下 `self-test*` 目录仍有余留），脚本本身是一次性的 |
-| `scripts/cleanup-probe-workspaces.mjs` | 同上，清理 probe 建的工作区 |
-| `scripts/cleanup-test-sessions.mjs` | 同上，清理自测会话 |
-| `scripts/fix-probe-workspace-title.mjs` | 修某次 probe 工作区标题的脏数据；一次性 |
-| `scripts/diag-archive.mjs` | 诊断 + 归档日志；日志归档已手动完成，属一次性运维 |
-| `scripts/debug-whitelist.mjs` | 白名单逻辑对照调试；与 `test-audit-*` 的白名单用例重复 |
-| `scripts/patch-qq-chat-v2-presleep.mjs` | 给 `qq-chat-v2` preset **打一次补丁**；目标内容现已直接在 `dsh/agent-presets/qq-chat-v2/agent.cordis.yml` 里，重跑会重复插入 |
-| `scripts/patch-qq-chat-v2-stickers.mjs` | 同上（表情包小节） |
-| `scripts/patch-qq-chat-v2-collect-memory.mjs` | 同上（收藏 + 记忆小节） |
-| `scripts/patch-web-mcp-timeout.mjs` | 给 DSH 的 web MCP 配置打超时补丁；属对**外部 DSH 安装**的一次性改动，重启/升级 DSH 后语义就变了 |
-| `scripts/probe-015.mjs` | **v0.2.0 已删除**：针对 DSH **0.1.5** 的探针，结论早已被 verifier 取代，且它走的是 0.1.5 的点号协议路径。同一用途改由 `scripts/probe-020-protocol.mjs`（`npm run probe:protocol`）承担 | 已删除 |
-| `scripts/probe-rpc-compat.mjs` / `probe-models.mjs` / `probe-workspace.mjs` / `probe-events.mjs` / `probe-tools.mjs` | 协议/能力探针：问完「DSH 现在长什么样」用处就小了。**v0.2.0 已修好**：它们的鉴权过去各自复制「从 guard 日志抓 launch token」，那条路在 DSH 0.1.7 起就死了（一律 401），现统一走 `probe-auth.mjs` 的离线铸造 Cookie；工作区也改到系统临时目录（`state/` 的 ACL 被收紧，沙箱里写不进去）。挂在 `npm run probe:*` 上，按需重跑 | 保留 |
-| `scripts/test-onebot-connection.mjs` / `test-mcp-*.mjs`（`test-mcp-exec` / `-host` / `-safe` / `-web-search`） | **不在** `test-audit.mjs` 的清单里，属手工排查脚本而非回归套件；功能上被 `check-onebot-status.mjs` / `test-audit-security-mcp.mjs` 覆盖 |
-
-处理建议（**没有执行**，等确认）：确认无用后整批移到一个不影响 `npm run test:audit` 的位置
-（例如 `scripts/legacy/`），或直接删除——它们都不在 `package.json` 脚本里，也没有被 `test-audit.mjs` 引用，
-移动不会影响任何自动化回归。反过来，**下面这些千万别当"过期脚本"清掉**：
-
-- `scripts/patch-snowluma-sdk.mjs`（`postinstall` 依赖，删了 `npm install` 就坏）
-- `scripts/test-audit.mjs` 清单里的每一个（完整清单见该文件 `tests[]` 数组）
-- `scripts/console-ui-*.json` / `console-ui-fixture.mjs` / `fixtures/`（控制台回归基线）
-- `scripts/audit-bridge-harness.mjs`、`scripts/dsh-modules.mjs`（被测试/工具引用）
+- `npm run test:audit` 运行离线回归。
+- `npm run test:video` 验证视频链接处理。
+- `npm run test:console-ui` 验证控制台。对照预览使用 `scripts/fixtures/console.before.html`。
+- `npm run verify:adaptation` 检查已安装 DSH 的适配情况。
 
 ---
 
@@ -142,3 +107,51 @@ docs/
 
 共享内核**不复制**：工具经 `../qq-bridge/src/voice-core.js` 与 `../qq-bridge/src/snowluma-conn.js`
 引同一份实现（qq-bridge 里的 `src/send-voice-lib.js` 也是转发这同一份）。
+
+---
+
+## 六、`state/` 运行时数据细分（2026-11-11 实测）
+
+`state/` 是运行时数据区，**不是代码**，动它要格外小心（上面第一节已写明「用户数据，绝不删除/移动」）。
+这里只解释每一项是什么，删不删由主人决定。
+
+| 路径 | 里面是什么 | 能不能清 |
+| --- | --- | --- |
+| `sessions.json` | 会话 key（group:/private:）→ DSH sessionId 的映射 | 不能删（删了会重建会话、丢历史关联） |
+| `social-v2.json` | 二代仿真状态：唤醒配置、未读水位、唤醒次数、上次唤醒原因 | 不能删 |
+| `current-role.json` | 当前人格卡（只在私聊生效，群聊固定用群友版） | 不能删 |
+| `slang.json` / `member-aliases.json` | 群聊黑话库、群友外号表（文件级持久） | 不能删 |
+| `stickers.json` / `emotion.json` | 收藏表情索引、情绪状态 | 不能删 |
+| `voices/` | **克隆音色库**（`cute77` 是常驻默认嗓子） | 不能删 |
+| `wb-profile-*/` | `qq_browse` 的持久浏览器 profile。当前只有 `wb-profile-douyin`（约 620MB，**含迁移来的抖音登录态**） | 删了就要重新登录 |
+| `wb-cache/` | 刷站结果缓存（30 分钟内回放，防抖音限流给空） | 可清，自重建 |
+| `douyin-play.json` | 抖音无水印直链缓存（`qq_watch_video` 秒回靠它） | 可清，自重建 |
+| `nekowhale/` | 表情包素材（约 128MB） | 功能数据，别删 |
+| `asmr/` | ASMR 索引（约 74MB） | 功能数据，别删 |
+| `agents/` | DSH agent 状态备份（约 23MB） | 别删 |
+| `tool-calls.jsonl` / `token-usage.jsonl` | 工具调用与 token 记账（只追加） | 可截断 |
+| `bridge.log` / `guard.log` / `bridge-stdout.log` | 运行日志（stdout 那份是崩溃取证用的） | 可截断 |
+| `*.lock` | 单实例锁（`guard.lock` / `bridge.lock`） | **不要手删**（会让守护判定错乱） |
+| `tmp/` | 临时区：历次排查写的调试脚本（.mjs/.py/.cjs/.ps1）都在这里，2026-11-11 已清空 | 随便清 |
+| `acceptance/`、`bench/` | 本地验收和基准测试产物 | 验收完成后可清理 |
+| `edge-profile/` | 旧 Edge 的 profile（现在全链路已改 Chrome 优先） | 可删，但 `prune-browser-profiles.mjs` 里列为 SKIP，故保留 |
+
+`audio/`（仓库根，不在 state 里）是**语音库**：`sing-*.wav` 是唱歌产物（每条 3~10MB，占 187MB 的大头），
+其余是发过的语音条。桥接的 `qq_send_voice` 只能发这里的文件，所以**脚本不会自动删它**。
+
+---
+
+## 七、2026-11-11 本轮新增 / 变更
+
+| 文件 | 作用 |
+| --- | --- |
+| `src/song-source.js` | 找歌：网易云 / QQ音乐 / 酷狗 / Meting 多源，只认正规音源（过滤翻唱/伴奏/串烧/片段），带搜索缓存 |
+| `scripts/sing-review.py` + `src/sing-review.js` | 唱歌自审：拿原唱干轨同一时间轴比音高命中/有声覆盖/节奏包络，出 0~100 分 |
+| `scripts/browser-login.mjs` + `.cmd` | 给持久 profile 做一次人工登录（扫码）。`node scripts/browser-login.mjs douyin` |
+| `scripts/sync-chrome-login.mjs` | 从日常 Chrome 同步登录态到刷站 profile（需 Chrome 没在跑，或加 `--kill`） |
+| `scripts/prune-browser-profiles.mjs` | 网页 profile 瘦身：只清 Cache / Code Cache / Service Worker / component_crx_cache 等可再生数据，**不碰 Cookies / Local Storage / IndexedDB** |
+| `src/web-read.js` | 浏览器探测改为 **Chrome 优先**（原来是 Edge 优先） |
+| `src/web-browse.js` | ① 新增 B站/知乎/贴吧/微博四处 XHR 条目映射（原来只有抖音/小红书，导致「抓到 45 个接口、条目 0 条」）；② 磁盘/媒体缓存硬上限 + 跑完自动清；③ 禁用 Chrome 组件下载（每次省 447MB 白下载） |
+| `src/lookup.js` | `hot_list` 增加微博热搜源（需浏览器 UA + referer，裸请求会 403） |
+
+改这些之前都留了 `.bak-20261111-*` 备份；`src/` 里 2026-11-10 那批 `bridge.js.bak-*` 已在本轮清掉（改动早已稳定）。

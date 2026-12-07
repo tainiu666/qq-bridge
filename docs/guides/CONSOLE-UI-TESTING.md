@@ -29,7 +29,7 @@ npm run test:console-ui          # 等价于 node scripts/test-console-ui.mjs
 node scripts/test-console-ui.mjs --artifacts=docs/ui-verification
 ```
 
-脚本使用 Playwright 和 Chromium。优先使用项目内安装的 `playwright`；Windows 上若未安装 Playwright，会自动改用本机 Chrome / Edge，无需下载浏览器。其他环境可安装 Playwright 及其浏览器，或通过以下环境变量指定：
+脚本需要 `playwright` 模块。Windows 上可用本机 Chrome 或 Edge 执行，无需另下 Chromium。用以下环境变量可指定模块和浏览器的位置。
 
 - `PLAYWRIGHT_MODULE`：Playwright 模块目录（例如 `npm install --no-save playwright` 后指向 `node_modules/playwright`）。
 - `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`：Chromium / Chrome 可执行文件。
@@ -39,20 +39,21 @@ node scripts/test-console-ui.mjs --artifacts=docs/ui-verification
 覆盖范围：
 
 - 改造前 225 个元素 ID 保留，DOM ID 唯一。
-- 九个导航视图及切换后草稿保留，跨越实际的 3 秒状态轮询。
+- 13 个导航视图及切换后草稿保留，跨越实际的 3 秒状态轮询。
 - 模式及预设、角色创建与切换、静默模式、白名单、安全设置。
 - 二代配置上下两个保存按钮的完整 payload，时间单位、零值、工具开关、暂停及恢复。
+- 二代配置保存后保留 90 秒等待值。群友外号用单次请求改名，锁定标记继续保留。
 - 一代社交参数与会话阶段。
 - 黑话添加、搜索、标签切换、确认对话框与学习参数。
 - 测试消息、AI 提醒仅发送到 mock API。
 - 全部 24 次写请求与改造前的 API payload 基线逐项完全比较。
-- 手机 390px 与平板 768px 下九个视图没有页面级横向溢出。
+- 手机 390px 与平板 768px 下各视图没有页面级横向溢出。
 - 深色模式：切换生效、写入 `localStorage`、刷新后保持、`aria-pressed` 与 `color-scheme` 同步、正文对比度 ≥ 7:1、深色下 390 / 768px 无横向溢出。
 - 未做选择时跟随系统 `prefers-color-scheme`。
 - `prefers-reduced-motion: reduce` 下关闭背景动效、页面切换动画与过渡。
 - 人格管理全流程：新建 → 点列表载入编辑（内容回填、按钮切到「保存修改」）→ 保存修改 → 改名保存（先重命名再保存）→ 删除（确认框自动接受），每步都断言列表随之更新。
 - 仿真提示词：默认可查看且只读、解锁后可编辑、保存后回到只读并提示「需重启 DSH」。
-- 思考强度：档位来自 DSH 公布的能力（low/high/max）、默认 max、可切换保存，并断言页面明示会连带修改 DSH 全局默认。
+- 思考强度：档位来自 DSH 公布的能力（low/high/max）、默认 max、可切换保存，并断言页面明示只作用于 QQ 会话、不会改 DSH 全局默认。
 - 无 JavaScript 错误、未知 API 或外部网络请求。
 
 新增的控制台 API 都已在 `console-ui-fixture.mjs` 里 mock；**改动控制台时若加了新接口，必须同步补 mock**，否则本套件会在「未知 API」这一项失败。
