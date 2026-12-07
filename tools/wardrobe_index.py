@@ -1,0 +1,205 @@
+# -*- coding: utf-8 -*-
+"""扫描 F:\\ai\\originals 服装/姿势参考库，生成索引 + 缩略图。"""
+import os, re, json, sys, time, colorsys
+from PIL import Image
+
+SRC = r"F:\ai\originals"
+OUT = r"E:\qq-bridge\refs"
+THUMBS = os.path.join(OUT, "thumbs")
+os.makedirs(THUMBS, exist_ok=True)
+
+OUTFIT = {
+    "SPR": ("spring", "春装"), "SUM": ("summer", "夏装"),
+    "AUT": ("autumn", "秋装"), "WIN": ("winter", "冬装"),
+    "SXY": ("sexy", "性感"), "LNG": ("lingerie", "内衣"),
+    "SWM": ("swim", "泳装"), "PTY": ("party", "派对"),
+}
+POSE = {
+    "full_single": ("pose_full", "全身单人"),
+    "full_sexy": ("pose_sexy", "全身性感"),
+    "upper80v2": ("pose_upper", "上半身"),
+    "pair60": ("pose_pair", "双人互动"),
+}
+VIEW_CN = {"front": "正面", "side": "侧面", "diag": "斜45", "low": "低角度", "high": "高角度"}
+
+RE_OUTFIT = re.compile(r"^(SPR|SUM|AUT|WIN|SXY|LNG|SWM|PTY)-(\d+)\.png$", re.I)
+RE_POSE = re.compile(r"^(full_single|full_sexy|upper80v2|pair60)_P(\d+)_(front|side|diag|low|high)\.png$", re.I)
+RE_PORTRAIT = re.compile(r"^f[0-9a-f]{8,}\.png$", re.I)
+
+
+def rgb2hsv(r, g, b):
+    return colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+
+
+def cn_color(h, s, v):
+    hd = h * 360
+    tone = ""
+    if v < 0.30:
+        tone = "黑" if s < 0.45 else "暗"
+        if s >= 0.45 and hd < 60:
+            tone = "深棕"
+        return tone if tone else "黑"
+    if s < 0.10:
+        if v < 0.20: return "黑"
+        if v < 0.42: return "深灰"
+        if v < 0.68: return "灰"
+        if v < 0.88: return "浅灰"
+        return "白"
+    if s < 0.22 and v > 0.80:
+        return "米白"
+    if hd < 15 or hd >= 345: base = "红"
+    elif hd < 32: base = "橙"
+    elif hd < 48: base = "棕"
+    elif hd < 68: base = "黄"
+    elif hd < 95: base = "黄绿"
+    elif hd < 150: base = "绿"
+    elif hd < 185: base = "青"
+    elif hd < 205: base = "青蓝"
+    elif hd < 250: base = "蓝"
+    elif hd < 285: base = "紫"
+    elif hd < 320: base = "紫红"
+    else: base = "粉"
+    if base == "红" and s < 0.45 and v > 0.72:
+        base = "粉"
+    if v < 0.55 and base not in ("棕",):
+        return "深" + base
+    if v > 0.82 and s < 0.45:
+        return "浅" + base
+    return base
+
+
+def palette(im, y0=0.0, y1=1.0):
+    """排除背景后取前 3 主色。返回 [(hex, ratio, 中文名)]"""
+    small = im.convert("RGB").resize((64, 96), Image.Resampling.BILINEAR)
+    px = list(small.getdata())
+    W, H = 64, 96
+    corners = [px[0], px[W - 1], px[(H - 1) * W], px[(H - 1) * W + W - 1]]
+    bg = tuple(sum(c[k] for c in corners) / 4.0 for k in range(3))
+    buckets = {}
+    total = 0
+    ya, yb = int(y0 * H), max(int(y0 * H) + 1, int(y1 * H))
+    for y in range(ya, min(yb, H)):
+        for x in range(W):
+            p = px[y * W + x]
+            h, s, v = rgb2hsv(*p)
+            d = ((p[0] - bg[0]) ** 2 + (p[1] - bg[1]) ** 2 + (p[2] - bg[2]) ** 2) ** 0.5
+            if d < 18 or (s < 0.14 and v > 0.60):
+                continue
+            # 极暗阴影归并，避免噪点
+            key = (int(h * 12) % 12, min(int(s * 4), 3), min(int(v * 4), 3))
+            acc = buckets.get(key)
+            if acc is None:
+                buckets[key] = [1, p[0], p[1], p[2]]
+            else:
+                acc[0] += 1
+                acc[1] += p[0]; acc[2] += p[1]; acc[3] += p[2]
+            total += 1
+    if not total:
+        return []
+    items = sorted(buckets.values(), key=lambda a: -a[0])[:3]
+    out = []
+    for n, r, g, b in items:
+        if n / total < 0.06:
+            continue
+        rr, gg, bb = int(r / n), int(g / n), int(b / n)
+        h, s, v = rgb2hsv(rr, gg, bb)
+        out.append(("#%02X%02X%02X" % (rr, gg, bb), round(n / total, 3), cn_color(h, s, v)))
+    return out
+
+
+def main():
+    names = [f for f in os.listdir(SRC) if f.lower().endswith(".png")]
+    names.sort()
+    entries = []
+    stats = {}
+    t0 = time.time()
+    done = 0
+    for f in names:
+        mo = RE_OUTFIT.match(f)
+        mp = RE_POSE.match(f)
+        mf = RE_PORTRAIT.match(f)
+        if not mo and not mp and not mf:
+            continue
+        stem = f[:-4]
+        thumb = os.path.join(THUMBS, stem + ".jpg")
+        try:
+            im = Image.open(os.path.join(SRC, f))
+            w, h = im.size
+            if not os.path.exists(thumb):
+                t = im.convert("RGB")
+                t.thumbnail((300, 300), Image.Resampling.LANCZOS)
+                t.save(thumb, "JPEG", quality=82, optimize=True)
+            if mo:
+                code = mo.group(1).upper()
+                kind, cn = OUTFIT[code]
+                pal = palette(im)
+                entries.append({
+                    "n": stem, "k": kind, "c": cn, "i": int(mo.group(2)),
+                    "w": w, "h": h, "pal": [list(p) for p in pal],
+                    "tag": pal[0][2] if pal else "",
+                })
+            else:
+                if mf:
+                    pal = palette(im)
+                    hair = palette(im, 0.0, 0.34)
+                    entries.append({
+                        "n": stem, "k": "face", "c": "人像面部",
+                        "w": w, "h": h, "pal": [list(p) for p in pal],
+                        "hair": [list(p) for p in hair],
+                        "tag": hair[0][2] if hair else (pal[0][2] if pal else ""),
+                    })
+                    st = stats.setdefault("face", {"cn": "人像面部", "n": 0})
+                    st["n"] += 1
+                else:
+                    raw = mp.group(1).lower()
+                    kind, cn = POSE[raw]
+                    view = mp.group(3).lower()
+                    entries.append({
+                        "n": stem, "k": kind, "c": cn, "i": int(mp.group(2)),
+                        "v": view, "vc": VIEW_CN[view], "w": w, "h": h,
+                    })
+                    st = stats.setdefault(kind, {"cn": cn, "n": 0})
+                    st["n"] += 1
+        except Exception as e:
+            print("ERR", f, e, file=sys.stderr)
+        done += 1
+        if done % 300 == 0:
+            print("...%d/%d  %.0fs" % (done, len(names), time.time() - t0), flush=True)
+
+    data = {"src": SRC, "count": len(entries), "series": stats, "items": entries}
+    with open(os.path.join(OUT, "wardrobe_index.json"), "w", encoding="utf-8") as fp:
+        json.dump(data, fp, ensure_ascii=False, separators=(",", ":"))
+
+    # 人类可读摘要
+    lines = ["# 参考图库索引（自动生成）", "",
+             "源目录：`F:\\ai\\originals`（工作区软链：`refs/wardrobe`）",
+             "缩略图：`refs/thumbs/<文件名>.jpg`", "",
+             "| 系列 | 中文 | 数量 | 命名 | 说明 |", "|---|---|---|---|---|"]
+    code_of = {v[0]: k for k, v in OUTFIT.items()}
+    code_of.update({v[0]: k for k, v in POSE.items()})
+    for k, v in sorted(stats.items()):
+        if k == "face":
+            lines.append("| face | 人像面部 | %d | `f<12位hex>` | 真人近景肖像 1122x1402，浅灰底 |" % v["n"])
+        elif k.startswith("pose"):
+            lines.append("| %s | %s | %d | `%s_P###_(front\\|side\\|diag\\|low\\|high)` | 姿势线稿多视角 900x1200 |"
+                         % (k, v["cn"], v["n"], code_of[k]))
+        else:
+            lines.append("| %s | %s | %d | `%s-####` | 无头人台服装全身 1366x2048 |"
+                         % (k, v["cn"], v["n"], code_of[k]))
+    # 颜色分布
+    lines += ["", "## 主色分布（服装色 / 人像发色）", ""]
+    colstats = {}
+    for e in entries:
+        if "pal" in e and e["pal"]:
+            colstats.setdefault(e["c"], {}).setdefault(e["tag"], 0)
+            colstats[e["c"]][e["tag"]] += 1
+    for c in sorted(colstats):
+        tops = sorted(colstats[c].items(), key=lambda a: -a[1])[:10]
+        lines.append("- **%s**：%s" % (c, "，".join("%s×%d" % (k, v) for k, v in tops)))
+    with open(os.path.join(OUT, "WARDROBE.md"), "w", encoding="utf-8") as fp:
+        fp.write("\n".join(lines) + "\n")
+    print("OK", len(entries), "entries", "%.0fs" % (time.time() - t0))
+
+
+if __name__ == "__main__":
+    main()

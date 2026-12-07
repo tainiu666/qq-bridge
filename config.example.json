@@ -8,7 +8,8 @@
     "authHeader": "authorization",
     "authPrefix": "Bearer",
     "allowRemote": false,
-    "autoDiscoverPort": true
+    "autoDiscoverPort": true,
+    "contextRotateTokens": 200000
   },
   "role": {
     "maxInjectChars": 6000,
@@ -22,7 +23,16 @@
     "followDiscoveredEndpoint": true,
     "silenceWarnMs": 600000,
     "launcherPath": "",
-    "homeDir": ""
+    "homeDir": "",
+    "hookWatchdog": {
+      "enabled": true,
+      "intervalMs": 90000,
+      "activeMs": 300000,
+      "graceMs": 120000,
+      "consecutiveHits": 2,
+      "cooldownMs": 600000,
+      "autoRestart": true
+    }
   },
   "ownerQQ": null,
   "sessionCwd": "",
@@ -157,7 +167,7 @@
     "wake": {
       "defaultMode": "diving",
       "preSleepWaitEnabled": true,
-      "preSleepWaitMs": 300000,
+      "preSleepWaitMs": 180000,
       "staleChatMinutes": 10,
       "staleSilentMinutes": 120,
       "recommendedDefaultInfinite": true,
@@ -193,7 +203,7 @@
       "maxWakePerMinute": 1,
       "maxWakePerHour": 12,
       "noActionLimit": 3,
-      "maxWakeConfigReminders": 2
+      "maxWakeConfigReminders": 1
     },
     "send": {
       "burstEnabled": true,

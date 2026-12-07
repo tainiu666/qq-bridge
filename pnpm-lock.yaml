@@ -18,10 +18,10 @@ importers:
         specifier: ^1.30.0
         version: 1.32.1(zod@4.6.7)
       '@snowluma/mcp':
-        specifier: ^1.14.20
+        specifier: 1.14.22
         version: 1.14.22(zod@4.6.7)
       '@snowluma/sdk':
-        specifier: ^1.14.20
+        specifier: 1.14.22
         version: 1.14.22
       js-yaml:
         specifier: ^4.3.2

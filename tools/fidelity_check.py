@@ -1,0 +1,220 @@
+#!/usr/bin/env python
+"""保真自检：量化 img2img / 重绘之后，成图相对源图到底改了多少结构。
+
+为什么要有它：fish_check 只量亮度、饱和度、噪点，测不出「脸被重画了 / 饰品没了 /
+衣服配色改了 / 姿势漂了」。光辉底模做 img2img 时这类细节改动它一分不扣，
+所以单独补这一关。
+
+用法:
+  python tools/fidelity_check.py --src 源图 --gen 成图 [--min-ssim 0.88] [--json]
+  python tools/fidelity_check.py --src a.png --gen b.png --denoise 0.55
+  python tools/fidelity_check.py --src refs/pick/combo_x.png --gen 成图 --src-panel auto
+
+判定:
+  KEEP  ssim >= 0.88        结构基本保住，适合「只改表情/光线/质感」
+  WARN  0.72 <= ssim < 0.88 结构已有可见改动，核对改动是否在预期内
+  FAIL  ssim < 0.72         基本等于重画，原图细节别指望还在
+退出码: KEEP/WARN 为 0；给了 --min-ssim 且低于它时为 1；源图/成图读不出来为 2（无法评分）。
+
+【2026-12-05·双参考拼版】refs.py compose 出来的「左角色 + 右服装/姿势」合成图，
+是**喂采样**用的多面板输入，不是角色本体。整张拼版去算 SSIM 等于拿
+「角色 + 另一张衣服图 + 中缝」跟单张成图比，必然虚低，于是合法的换装/换姿势被全图误杀。
+所以默认 --src-panel auto：认出是 compose 合成图就只裁左栏（角色本人）来比，
+同时把整图 SSIM 单独报成 whole_ssim 供参考。
+
+【重要】全图/整栏 SSIM **不等于锁脸**。它只说明「整体灰度结构像不像」：
+换衣服、换姿势、改质感都会让分数掉下来，而脸被换成另一个人只要构图相近反而可能高分。
+分数只用来发现「重绘幅度明显超出声明」，脸像不像、饰品在不在必须人眼看。
+"""
+import argparse
+import json
+import sys
+
+import numpy as np
+from PIL import Image
+
+# 布局解析只有一份：与 compose / comfy_flow 的裁栏共用 refs.reference_panels。
+# 默认只认 compose 写进去的布局元数据；灰缝猜测只在调用方显式声明 --paired-reference 时开。
+from refs import reference_panels
+
+
+def load(path):
+    im = Image.open(path).convert('RGB')
+    return im
+
+
+def gray_arr(im, size):
+    """转灰度 float 数组，统一到 size=(w,h)。"""
+    g = im.convert('L').resize(size, Image.LANCZOS)
+    return np.asarray(g, dtype=np.float64)
+
+
+def box(a, w):
+    """w x w 均匀窗口均值（累积和实现，reflect 边界）。"""
+    p = w // 2
+    ap = np.pad(a, p, mode='reflect')
+    cs = np.cumsum(np.cumsum(ap, axis=0), axis=1)
+    cs = np.pad(cs, ((1, 0), (1, 0)), mode='constant')
+    return (cs[w:, w:] - cs[:-w, w:] - cs[w:, :-w] + cs[:-w, :-w]) / (w * w)
+
+
+def ssim_map(a, b, w=7):
+    C1, C2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    mu_a, mu_b = box(a, w), box(b, w)
+    saa = box(a * a, w) - mu_a ** 2
+    sbb = box(b * b, w) - mu_b ** 2
+    sab = box(a * b, w) - mu_a * mu_b
+    num = (2 * mu_a * mu_b + C1) * (2 * sab + C2)
+    den = (mu_a ** 2 + mu_b ** 2 + C1) * (saa + sbb + C2) + 1e-12
+    return num / den
+
+
+def edge_map(g, q=0.90):
+    gy, gx = np.gradient(g)
+    mag = np.hypot(gx, gy)
+    thr = np.quantile(mag, q)
+    return mag >= thr
+
+
+def edge_f1(ea, eb):
+    tp = float(np.logical_and(ea, eb).sum())
+    if tp == 0:
+        return 0.0
+    prec = tp / float(ea.sum() + 1e-9)
+    rec = tp / float(eb.sum() + 1e-9)
+    return 2 * prec * rec / (prec + rec + 1e-9)
+
+
+def color_stats(im, size):
+    a = np.asarray(im.resize(size, Image.LANCZOS), dtype=np.float64)
+    sat = a.max(axis=2) - a.min(axis=2)
+    return {'mean': a.mean(axis=(0, 1)), 'sat': float(sat.mean())}
+
+
+def verdict_of(s):
+    if s >= 0.88:
+        return 'KEEP'
+    if s >= 0.72:
+        return 'WARN'
+    return 'FAIL'
+
+
+def advice(v, s, denoise, panel, restyle):
+    head = {
+        'KEEP': '结构保住了：表情/光线/质感改得动，脸和配饰基本没被重画。',
+        'WARN': '改动可见但不是重画，逐块核对脸、饰品、衣服配色是否还在预期内。',
+        'FAIL': ('接近重画（ssim %.3f）：别指望原图的脸、饰品、衣服配色还在。'
+                 '只想微调就把 denoise 降到 0.5 以下，或改用 inpaint 只重画目标区域。' % s),
+    }[v]
+    if v == 'WARN' and denoise is not None and denoise >= 0.7:
+        head += ' denoise %.2f 本来就该有这种幅度，重点看有没有改坏而不是有没有改。' % denoise
+    if restyle:
+        head += ' 这是 restyle：换画风/改质感本来就该掉分，只用来抓「改过头」，不是锁脸。'
+    if panel != 'whole':
+        head += ' 比的是合成图%s栏（角色本体），不是整张拼版。' % ('左' if panel == 'left' else '右')
+    head += ' 另外：SSIM 不等于锁脸——换衣服、换姿势会自然掉分，脸被换人却可能高分，人眼必须过一遍。'
+    return head
+
+
+def main():
+    # Windows 控制台默认 GBK，中文提示会乱码；强行按 UTF-8 输出
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding='utf-8')
+        except Exception:
+            pass
+    ap = argparse.ArgumentParser(description='img2img / 重绘的保真自检')
+    ap.add_argument('--src', required=True, help='源图（img2img 的输入）')
+    ap.add_argument('--gen', required=True, help='成图')
+    ap.add_argument('--denoise', type=float, help='本次重绘用的 denoise，写进建议里方便归因')
+    ap.add_argument('--min-ssim', type=float, default=None, help='低于这个值退出码为 1，供脚本拦截')
+    ap.add_argument('--src-panel', choices=('auto', 'left', 'right', 'whole'), default='auto',
+                    help='源图是 refs.py compose 的左右合成图时，只比哪一栏：'
+                         'auto=有布局元数据就取左栏（角色本体）、left 左栏、right 右栏、whole 整张（默认按整张）')
+    ap.add_argument('--paired-reference', action='store_true',
+                    help='显式声明源图就是 refs.py compose 的合成图：允许在缺布局元数据时按居中灰缝认左右栏'
+                         '（旧版 compose 图）。**普通图别加**，照片里的竖灰线会被当成中缝。')
+    ap.add_argument('--restyle', action='store_true',
+                    help='本次是 restyle/改画风：只解释分数，不暗示结构被破坏')
+    ap.add_argument('--json', action='store_true')
+    a = ap.parse_args()
+
+    try:
+        si, gi = load(a.src), load(a.gen)
+    except Exception as e:
+        print('读取图片失败：%s' % e, file=sys.stderr)
+        return 2
+
+    panels = reference_panels(a.src, legacy_seam=bool(a.paired_reference))
+    panel = a.src_panel
+    if panel == 'auto':
+        panel = 'left' if panels else 'whole'
+    if panel in ('left', 'right'):
+        if not panels:
+            print('源图没有 compose 的左右布局元数据，取不到%s栏；'
+                  '要按整图比对请传 --src-panel whole，或直接传角色原图当 --src。'
+                  '（旧版 compose 图没有元数据，确实要按灰缝认的话显式加 --paired-reference）'
+                  % ('左' if panel == 'left' else '右'), file=sys.stderr)
+            return 2
+        base = si.crop(panels[0] if panel == 'left' else panels[1])
+    else:
+        base = si
+
+    # 统一到要比的那一栏尺寸（成图可能是超分后的）
+    size = base.size
+    ga, gb = gray_arr(base, size), gray_arr(gi, size)
+    smap = ssim_map(ga, gb)
+    s = float(smap.mean())
+    # 整图 SSIM 只作为参考值报出来（拼版时它没有判定意义，别拿它当结论）
+    whole = float(ssim_map(gray_arr(si, si.size), gray_arr(gi, si.size)).mean())
+
+    # 分块：找出改动最集中的区域
+    h, w = smap.shape
+    blocks = []
+    for ry in range(3):
+        for rx in range(3):
+            sub = smap[int(h * ry / 3):int(h * (ry + 1) / 3), int(w * rx / 3):int(w * (rx + 1) / 3)]
+            blocks.append({'cell': '%d%d' % (rx, ry), 'ssim': round(float(sub.mean()), 4)})
+    blocks.sort(key=lambda b: b['ssim'])
+    worst = blocks[0]
+
+    f1 = edge_f1(edge_map(ga), edge_map(gb))
+    ca, cb = color_stats(base, size), color_stats(gi, size)
+    dmean = [round(float(x), 2) for x in (cb['mean'] - ca['mean'])]
+    dsat = round(cb['sat'] - ca['sat'], 2)
+
+    v = verdict_of(s)
+    report = {
+        'src': a.src, 'gen': a.gen, 'denoise': a.denoise,
+        'ssim': round(s, 4), 'whole_ssim': round(whole, 4), 'panel': panel,
+        'scored': True,
+        'edge_f1': round(f1, 4),
+        'worst_cell': worst['cell'], 'worst_ssim': worst['ssim'],
+        'blocks': blocks,
+        'rgb_shift': dmean, 'sat_shift': dsat,
+        'verdict': v,
+        'advice': advice(v, s, a.denoise, panel, a.restyle),
+    }
+    if panel != 'whole':
+        report['panel_note'] = ('源图是左右合成图，已只比%s栏（角色本体）；'
+                                '整图 SSIM %.4f 仅供参考，判定用的是这一栏。'
+                                % ('左' if panel == 'left' else '右', whole))
+
+    if a.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print('SSIM=%.4f EDGE_F1=%.4f VERDICT=%s PANEL=%s' % (s, f1, v, panel))
+        if panel != 'whole':
+            print('（整图 SSIM=%.4f 仅参考：合成图的整图分数没有判定意义）' % whole)
+        print('改动最大块 = %s（ssim %.3f）' % (worst['cell'], worst['ssim']))
+        print('色偏 RGB%s 饱和度%+.1f' % (dmean, dsat))
+        print('建议：' + report['advice'])
+
+    if a.min_ssim is not None and s < a.min_ssim:
+        print('保真不达标：%.4f < %.2f' % (s, a.min_ssim), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
