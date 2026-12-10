@@ -38,7 +38,7 @@ from comfy_flow import (
 
 SERVER = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
 PASS_SCORE = 85.0            # 技术分下限（2026-11-30 主人从 70 提到 85），和 comfy_flow.py / AGENTS.md 一致
-DEFAULT_DETAIL = "StS-Illustrious-Detail-Slider-v1.0.safetensors"
+DEFAULT_DETAIL = "add_detail_slider_illustrious_v1.2.safetensors"
 
 
 def image_size(path):
@@ -126,18 +126,18 @@ def build_graph(a):
     model, clip, vae = [ckpt, 0], [ckpt, 1], [ckpt, 2]
 
     layers = parse_loras(a.loras, a.lora_default_weight)
-    guard_lora_base(layers, "illustrious", bool(getattr(a, "allow_mismatch", False)))
     detail = (
         a.quality == "on"
         or (a.quality == "auto" and not any(
             weight > 0 and lora_tuning(name).get("trigger") for name, weight in layers
         ))
-        or (a.quality is None and a.loras is None)
     )
-    if detail and not any(name.casefold() == DEFAULT_DETAIL.casefold() for name, _ in layers):
+    if detail and not any(name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == DEFAULT_DETAIL.casefold()
+                          for name, _ in layers):
         name = resolve("lora", DEFAULT_DETAIL, required=a.quality == "on")
         if name:
-            layers.append((name, 0.3))
+            layers.append((name, 0.9))
+    guard_lora_base(layers, "illustrious", bool(getattr(a, "allow_mismatch", False)))
     for name, weight in layers:
         node = add("LoraLoader", model=model, clip=clip, lora_name=name,
                    strength_model=weight, strength_clip=weight)
@@ -354,8 +354,8 @@ def main():
     ap.add_argument("--loras", help="逗号分隔的名字或名字:权重，已调校的 LoRA 可省略权重")
     ap.add_argument("--allow-mismatch", action="store_true", help="底座不匹配也强行放行（默认拦下）")
     ap.add_argument("--lora-default-weight", type=float, default=1.0, help=argparse.SUPPRESS)
-    ap.add_argument("--quality", choices=("auto", "on", "off"),
-                    help="auto：已调校的角色保留自身画风，其余使用 Detail Slider")
+    ap.add_argument("--quality", choices=("auto", "on", "off"), default="off",
+                    help="默认 off；on 挂光辉细节 LoRA（0.9），auto 仅在没有已调校角色时挂")
     # 2026-12-02 实测换默认：euler_ancestral + normal 两个 seed 都赢
     # （93.4/93.8 对 86.1/89.2），发丝分明、双眼不被刘海遮、构图更完整
     ap.add_argument("--sampler", default="euler_ancestral")

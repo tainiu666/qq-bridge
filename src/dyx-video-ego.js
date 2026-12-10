@@ -20,8 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { safeFetchRawToFile } from './safe-fetch.js';
 
 import { findEgoExe } from './ego-browse.js';
 
@@ -375,37 +374,26 @@ export async function downloadToFile(url, opts = {}) {
     } catch { return '.mp4'; }
   })();
   const file = path.join(dir, 'dyx-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + ext);
-  const ac = new AbortController();
-  const timer = setTimeout(() => { try { ac.abort(); } catch {} }, timeoutMs);
   try {
-    const headers = { 'user-agent': UA, accept: '*/*' };
-    if (referer) { headers.referer = referer; headers.origin = referer.replace(/\/$/, ''); }
-    let res = await fetch(target, { headers, signal: ac.signal, redirect: 'follow' });
-    if (!res.ok) {
-      try { await res.body?.cancel(); } catch {}
-      res = await fetch(target, { headers: { ...headers, range: 'bytes=0-' }, signal: ac.signal, redirect: 'follow' });
+    const maxBytes = Math.max(1, Math.min(512 * 1024 * 1024, Number(opts.maxBytes) || DYX_EGO_LIMITS.maxBytes));
+    const requestOptions = {
+      timeoutMs,
+      userAgent: UA,
+      referer: referer || undefined,
+      maxRedirects: 5,
+      minBytes: 1024
+    };
+    let fetched;
+    try {
+      fetched = await safeFetchRawToFile(target, file, maxBytes, requestOptions);
+    } catch (error) {
+      if (!/^抓取失败：HTTP \d+/.test(String(error?.message ?? error))) throw error;
+      fetched = await safeFetchRawToFile(target, file, maxBytes, { ...requestOptions, range: 'bytes=0-' });
     }
-    if (!res.ok) return { ok: false, error: '返回 HTTP ' + res.status };
-    const total = Number(res.headers.get('content-length') || 0);
-    if (total > maxBytes) return { ok: false, error: '文件 ' + (total / 1048576).toFixed(0) + 'MB，超过上限' };
-    if (!res.body) return { ok: false, error: '响应没有正文' };
-    let written = 0;
-    const counter = new TransformStream({
-      transform(chunk, ctrl) {
-        written += chunk.length;
-        if (written > maxBytes) { try { ac.abort(); } catch {} ctrl.error(new Error('超过体积上限')); return; }
-        ctrl.enqueue(chunk);
-      }
-    });
-    await pipeline(Readable.fromWeb(res.body.pipeThrough(counter)), fs.createWriteStream(file));
-    const bytes = fs.existsSync(file) ? fs.statSync(file).size : 0;
-    if (!bytes || bytes < 1024) { try { fs.unlinkSync(file); } catch {} return { ok: false, error: '下载完成但文件异常（' + bytes + 'B）' }; }
-    return { ok: true, file, bytes, contentType: String(res.headers.get('content-type') || '') };
+    return { ok: true, file, bytes: fetched.bytes, contentType: fetched.contentType };
   } catch (error) {
     try { fs.unlinkSync(file); } catch {}
     return { ok: false, error: '下载失败：' + String((error && error.message) || error).slice(0, 160) };
-  } finally {
-    clearTimeout(timer);
   }
 }
 

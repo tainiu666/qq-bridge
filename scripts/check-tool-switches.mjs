@@ -1,6 +1,6 @@
 // 工具开关三方对齐守卫 —— 2026-11-14
 // 背景：控制台「工具开关」有三个真源，任何一方漏了就变成哑火开关：
-//   ① src/bridge.js 里 const toolFlags = [...]  （后端认哪些键、POST 归一化用）
+//   ① src/social-tool-flags.js             （桥接、MCP 共用的默认值和归一化）
 //   ② config.json 的 socialV2.tools             （实际开关值）
 //   ③ public/console.html 的 data-v2-tool       （操作者能点的复选框）
 // 2026-11-14 实测：三者是 32 / 32 / 31，控制台漏了 recallMessage、getGroupMembers，
@@ -10,6 +10,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const BRIDGE = path.join(ROOT, 'src', 'bridge.js')
@@ -24,13 +25,18 @@ const uniq = (a) => [...new Set(a)]
 
 const bridge = fs.readFileSync(BRIDGE, 'utf8')
 const mcp = fs.readFileSync(MCP, 'utf8')
-const cfg = JSON.parse(fs.readFileSync(CONFIG, 'utf8'))
+const sample = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.example.json'), 'utf8'))
+const cfg = fs.existsSync(CONFIG) ? JSON.parse(fs.readFileSync(CONFIG, 'utf8').replace(/^\uFEFF/, '')) : sample
 const ui = fs.readFileSync(UI, 'utf8')
 
-const tfStart = bridge.indexOf('const toolFlags = [')
-const tfEnd = tfStart < 0 ? -1 : bridge.indexOf(']', tfStart)
-if (tfStart < 0 || tfEnd < 0) fail('bridge.js 里找不到 const toolFlags = [...]')
-const toolFlags = tfStart < 0 ? [] : uniq([...bridge.slice(tfStart, tfEnd).matchAll(/'([a-zA-Z]+)'/g)].map((m) => m[1]))
+const toolFlags = Object.keys(SOCIAL_TOOL_DEFAULTS)
+const mcpFlags = mcp.match(/const TOOL_CONFIG_FLAGS = \{([\s\S]*?)\n\};/)?.[1] ?? ''
+for (const match of mcpFlags.matchAll(/^\s*(qq_\w+): '(\w+)',/gm)) {
+  if (!Object.hasOwn(SOCIAL_TOOL_DEFAULTS, match[2])) fail('MCP 工具 ' + match[1] + ' 缺默认值 ' + match[2])
+}
+for (const key of toolFlags) {
+  if (sample.socialV2?.tools?.[key] !== SOCIAL_TOOL_DEFAULTS[key]) fail('出厂配置与代码默认值不一致：' + key)
+}
 
 const cfgTools = Object.keys(cfg.socialV2?.tools ?? {})
 const uiTools = uniq([...ui.matchAll(/data-v2-tool="([a-zA-Z]+)"/g)].map((m) => m[1]))
@@ -39,7 +45,7 @@ const registered = uniq([...mcp.matchAll(/'(qq_[a-z_]+)'/g)].map((m) => m[1]))
 for (const k of toolFlags) if (!uiTools.includes(k)) fail('控制台缺开关：' + k + '（后端和 config 有，UI 点不到）')
 for (const k of uiTools) if (!toolFlags.includes(k)) fail('控制台多开关：' + k + '（UI 有，但后端 toolFlags 不认，点了也不生效）')
 
-for (const k of toolFlags) if (!cfgTools.includes(k)) warns.push('config.socialV2.tools 里没有 ' + k + '（按默认开处理）')
+for (const k of toolFlags) if (!cfgTools.includes(k)) warns.push('config.socialV2.tools 里没有 ' + k + '，默认值为 ' + normalizeSocialToolFlags(cfg.socialV2?.tools)[k])
 for (const k of cfgTools) if (!toolFlags.includes(k)) fail('config 里有 ' + k + '，但后端 toolFlags 不认（写了也没人读）')
 
 const mapStart = bridge.indexOf('const toolMap = {')
@@ -48,19 +54,8 @@ else {
   const seg = bridge.slice(mapStart, mapStart + 3000)
   const pairs = [...seg.matchAll(/([A-Za-z]+):\s*'(qq_[a-z_]+)'/g)].map((m) => [m[1], m[2]])
   if (!pairs.length) fail('toolMap 里解析不出任何 语义键 -> qq_* 映射')
-  // 2026-12-07「瘦身第二刀」删掉了 qq_send_group_message / qq_send_private_message 两个工具，
-  // 但桥接的 /api/send/group|private 端点和控制台开关还在（开关现在只关端点，不放行智能体工具）。
-  // 这类「映射目标已退役、端点仍在」的键单独登记：报提示，不算失败。
-  const RETIRED_TOOL_MAP = new Map([
-    ['sendGroup', 'qq_send_group_message'],
-    ['sendPrivate', 'qq_send_private_message'],
-  ])
   for (const [flag, tool] of pairs) {
     if (registered.includes(tool)) continue
-    if (RETIRED_TOOL_MAP.get(flag) === tool) {
-      warns.push('toolMap：' + flag + ' -> ' + tool + ' 已退役（工具已从 MCP 删除，开关只影响 HTTP 端点）')
-      continue
-    }
     fail('toolMap：' + flag + ' 映射到 ' + tool + '，但 MCP 里没注册这个工具')
   }
   for (const [flag] of pairs) {

@@ -20,7 +20,9 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const STATE = path.join(ROOT, 'state')
-const CHROME_UD = 'C:/Users/TaiNiu/AppData/Local/Google/Chrome/User Data'
+const CHROME_UD = process.env.QQB_CHROME_UD
+  || path.join(process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || '', 'AppData', 'Local'), 'Google', 'Chrome', 'User Data')
+  || 'C:/Users/TaiNiu/AppData/Local/Google/Chrome/User Data'
 
 const args = process.argv.slice(2)
 const kill = args.includes('--kill')

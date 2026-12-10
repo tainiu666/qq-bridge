@@ -8,6 +8,7 @@
   python tools/refs.py path  AUT-0012 upper80v2_P012_front
 """
 import os, sys, json, argparse, glob
+import re
 
 try:  # Windows 终端默认 GBK，中文名里的「・」会炸，强制 UTF-8
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -100,6 +101,14 @@ def cmd_path(a):
 
 def cmd_sheet(a):
     from PIL import Image, ImageDraw, ImageFont
+    if not 1 <= a.n <= 400:
+        raise ValueError("拼版张数必须为 1 到 400")
+    if not 1 <= a.cols <= 20:
+        raise ValueError("拼版列数必须为 1 到 20")
+    if not 64 <= a.cell <= 1000:
+        raise ValueError("单元格边长必须为 64 到 1000 像素")
+    if a.out and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", a.out):
+        raise ValueError("输出名称仅允许 1 到 64 位字母、数字、下划线和连字符")
     items = load()
     picked = []
     if a.pick:
@@ -127,7 +136,11 @@ def cmd_sheet(a):
     cols = a.cols
     rows = (len(picked) + cols - 1) // cols
     pad, label_h = 10, 26
-    sheet = Image.new("RGB", (cols * (cell_w + pad) + pad, rows * (cell_h + label_h + pad) + pad), (245, 245, 245))
+    width = cols * (cell_w + pad) + pad
+    height = rows * (cell_h + label_h + pad) + pad
+    if width * height > 40_000_000:
+        raise ValueError("拼版像素数超过 4000 万，请减少张数、列数或单元格大小")
+    sheet = Image.new("RGB", (width, height), (245, 245, 245))
     draw = ImageDraw.Draw(sheet)
     try:
         font = ImageFont.truetype("C:/Windows/Fonts/consola.ttf", 20)
@@ -143,6 +156,7 @@ def cmd_sheet(a):
         cy = pad + (k // cols) * (cell_h + label_h + pad)
         sheet.paste(im, (cx + (cell_w - im.width) // 2, cy + (cell_h - im.height) // 2))
         draw.text((cx + 4, cy + cell_h + 3), it["n"], fill=(20, 20, 20), font=font)
+    os.makedirs(SHEETS, exist_ok=True)
     out = os.path.join(SHEETS, (a.out or "sheet") + ".jpg")
     sheet.save(out, "JPEG", quality=88)
     print(out)

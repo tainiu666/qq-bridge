@@ -698,6 +698,11 @@ def options(kind):
 
 
 _FUZZY_NOTES = []
+# 日志前缀：MCP 按「[lora] 名字不完全匹配」过滤后写进回执，所以不能给所有底座都盖 [lora] 的章。
+# 2026-12-09 修：千问每次都靠缩写去模糊命中文本编码器，旧代码把它也标成 [lora]，
+# 于是每张千问图的回执都多一条假的「LoRA 名字不完全匹配」，她还得去核对一个没挂的 LoRA。
+KIND_LOG = {"lora": "lora", "clip": "clip", "unet": "unet", "vae": "vae",
+            "cn": "controlnet", "upscale": "超分", "ckpt": "底模"}
 
 
 def _note_fuzzy(kind, want, chosen):
@@ -718,7 +723,8 @@ def _note_fuzzy(kind, want, chosen):
         raise SystemExit(
             "%s 里没有「%s」，最接近的是「%s」——差太远，不敢替你猜。\n"
             "请写全名（comfy_flow.py catalog --kind %s 可以查），或确认就是它再加全名。" % (kind, want, chosen, kind))
-    note = "[lora] 名字不完全匹配：%s → %s（实际用的是后者）" % (want if kind != "lora" else wb, chosen)
+    note = "[%s] 名字不完全匹配：%s → %s（实际用的是后者）" % (
+        KIND_LOG.get(kind, kind), want if kind != "lora" else wb, chosen)
     _FUZZY_NOTES.append(note)
     print(note, file=sys.stderr)
     return chosen
@@ -1201,10 +1207,12 @@ def build_qwen(g, args, loras=()):
         nid = g.add("LoraLoaderModelOnly", model=model,
                     lora_name=resolve("lora", name), strength_model=w)
         model = g.out(nid, 0)
-    # 认「qwen3vl_8b_int8」而不是笼统的「int8」：装了 MiniMax-H3 之后，
-    # text_encoders 里多出 qwen3vl_32b_minimax_h3_int8_convrot 也含 "int8"，
-    # 子串会撞两个候选导致 resolve 报错。
-    clip_name = args.clip or resolve("clip", "qwen3vl_8b_int8")
+    # 2026-12-09：这里直接写全名。旧写法是用缩写 qwen3vl_8b_int8 去子串猜，于是每次
+    # 千问出图都走模糊命中分支、往 stderr 打一条「名字不完全匹配」，再被 MCP 当成
+    # 「LoRA 写错了」塞进回执。写全名 = 精确命中，既安静也不会二义（以后再加一个含
+    # qwen3vl_8b_int8 的编码器时，不会再撞两个候选把整张图搞挂）。
+    # 换编码器就改这一行：comfy_flow.py catalog --kind clip 看全名。
+    clip_name = args.clip or resolve("clip", "qwen3vl_8b_int8_convrot")
     clip_node = g.add("CLIPLoader", clip_name=clip_name, type="qwen_image")
     vae_name = args.vae or resolve("vae", "qwen_image_2.1_vae_bf16")
     vae_node = g.add("VAELoader", vae_name=vae_name)
@@ -1279,6 +1287,12 @@ def draw_graph(args, prompt, negative, loras, seed):
             raise SystemExit("Qwen2.1 改图请指定 --edit-mode outfit、pose 或 restyle。ControlNet 使用 illustrious。")
         model, clip, vae = build_qwen(g, args, loras)
         w, h = max(64, w // 16 * 16), max(64, h // 16 * 16)
+        # 2026-12-09 实测：千问拉到 1360x2048（约 2.8MP）技术分只有 75.2，低于 85 线要重画；
+        # 同 prompt 的 1024x1536 / 832x1216 都是 100 分。千问的质感来自「约 1MP 直出」而不是放大。
+        if w * h > 2000000:
+            print("[尺寸] 千问 %dx%d 约 %.1fMP，超过约 2MP：实测 2048 长边只有 75 分（<85），"
+                  "容易糊、比例也会被拉坏。建议 1024x1536（人像）或 832x1216（裸体/全身）。"
+                  % (w, h, w * h / 1000000.0), file=sys.stderr)
         references = {}
         if edit_mode:
             source = g.add("LoadImage", image=upload(args.image))
@@ -1367,12 +1381,10 @@ def draw_graph(args, prompt, negative, loras, seed):
     if args.hires:
         scale, hden, hsteps = _parse_hires(args.hires)
         nw, nh = _fit(w * scale, h * scale, args.max_side)
-        if base == "qwen21":
-            nw, nh = max(128, nw // 16 * 16), max(128, nh // 16 * 16)
-        # LatentUpscale 以 8 像素为步长换算；Qwen 的 latent 网格以 16 像素为步长。
-        factor = 2 if base == "qwen21" else 1
+        # 千问在上一段就把 args.hires 置空了，根本走不到这里，所以这一段只服务光辉。
+        # 2026-12-09 清掉了原来那两条「base == qwen21」的死分支（永假，纯误导读者）。
         up = g.add("LatentUpscale", samples=g.out(ks, 0), upscale_method="bilinear",
-                   width=nw // factor, height=nh // factor, crop="disabled")
+                   width=nw, height=nh, crop="disabled")
         ks2 = g.add("KSampler", seed=seed + 1, steps=hsteps or max(8, int(steps * 0.5)),
                     cfg=cfg, sampler_name=sampler, scheduler=scheduler, denoise=hden,
                     model=model, positive=pos, negative=neg, latent_image=g.out(up, 0))
@@ -1453,6 +1465,10 @@ def submit(graph, save_id, timeout=600, out_dir=None, check_style=None):
             raise RuntimeError("等图超时（%ds）。Qwen 首跑要加载模型，可以再等一次；反复超时就换 illustrious 线。" % timeout)
         if time.time() - last_note > 20:
             last_note = time.time()
+            # 2026-12-09：原来这里是空 if 体（只更新时间戳），长任务全程静默，
+            # 调用方分不清「在排队」还是「卡死」。每 20 秒打一行进度。
+            print("[comfy] 等图中 %ds（Qwen 首跑要加载模型，属正常）" % (time.time() - t0),
+                  file=sys.stderr)
         time.sleep(1.0)
 
 
@@ -1715,6 +1731,16 @@ def cmd_draw(args):
             and not (args.controlnet or args.cn_image or args.denoise is not None or args.ckpt)):
         args.base = "qwen21"
         args.edit_mode = "restyle"
+    # 2026-12-09：CLI 和 MCP 口径统一。显式 --base qwen21 + --image 却没给 --edit-mode 时，
+    # MCP 的 routeDraw 会补 restyle，命令行以前直接报错——同一个组合两个入口两种结果。
+    # 现在同样补，并在 stderr 说明；要换装/换姿势仍须显式写 --edit-mode outfit|pose。
+    if (args.image and not args.edit_mode and args.base
+            and str(args.base).strip().lower() in ("qwen", "qwen21", "qwen2.1", "写实", "real")
+            and not (args.controlnet or args.cn_image or args.denoise is not None
+                     or args.ckpt or args.paired_reference)):
+        args.edit_mode = "restyle"
+        print("[路由] 千问改图必须带模式，已补 edit_mode=restyle"
+              "（换装/换姿势请显式写 --edit-mode outfit|pose）", file=sys.stderr)
     if args.paired_reference and not args.edit_mode:
         raise SystemExit("--paired-reference 需要 --edit-mode。")
     if args.edit_mode:
@@ -1739,9 +1765,13 @@ def cmd_draw(args):
     if len(loras) > 6:
         raise SystemExit("最多叠 6 层 LoRA，再多人会糊")
     loras = resolve_lora_layers(loras, args.lora_default_weight)
+    # 2026-12-09：底模必须先定，再判要不要补妆。旧代码拿 args.base（可能是空串）去判，
+    # 于是「只挂千问 LoRA、不点 --base」这条最常见写法永远不补妆——工具默默少做一件事。
+    base = pick_base(args.base, loras)
+    guard_lora_base(loras, base, getattr(args, "allow_mismatch", False))
     prompt = lora_prompt(prompt, loras)
     prompt, _makeup_note = apply_makeup(prompt, enabled=not getattr(args, "no_makeup", False),
-                                       base=(args.base or ""))
+                                       base=base)
     if _makeup_note:
         print("[妆容] " + _makeup_note, file=sys.stderr)
     # 2026-12-06：把「到底挂了哪条、触发词是什么、权重多少」打出来，
@@ -1758,8 +1788,6 @@ def cmd_draw(args):
             and looks_like_lineart(args.image)):
         args.denoise = 0.88
 
-    base = pick_base(args.base, loras)
-    guard_lora_base(loras, base, getattr(args, "allow_mismatch", False))
     base_neg = NEG_QWEN if base == "qwen21" else NEG_ILI
     negative = args.negative or ""
     if not args.raw_negative:

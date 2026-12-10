@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { resolveFfmpeg } from './voice-core.js'
 import { safeTempDir } from './media-fetch.js'
 
@@ -24,12 +25,38 @@ export const VIDEO_DEFAULTS = {
   timeoutMs: 25000, // 单次 ffmpeg 调用上限
 }
 
+// 默认临时区：**不用系统 Temp**。实测这台机器上 TMP / C:\Windows\Temp 都被安全策略挡着
+// （ffmpeg 写输出直接 Permission denied，退出码 4294967283 = -13），抽帧整条退化成
+// 「看不到画面」，而且失败是静默的（调用方只看到一句「视频下载失败 / 抽帧失败」）。
+// 与 media-normalize.js 用同一个 state/media-tmp，可用 QQB_MEDIA_TMP 或 opts.tmpDir 覆盖。
+const FRAME_TMP_DEFAULT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'state', 'media-tmp');
+const FRAME_TMP_FALLBACK = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'state', 'agents');
+
+/** 临时区候选（按可靠性排序）：显式 tmpDir → QQB_MEDIA_TMP → state/media-tmp → state/agents → 系统 Temp。 */
+export function frameTempBases(opts = {}) {
+  const bases = [];
+  const push = (value) => {
+    const s = String(value ?? '').trim();
+    if (s && !bases.includes(s)) bases.push(s);
+  };
+  push(opts.tmpDir);
+  push(process.env.QQB_MEDIA_TMP);
+  push(FRAME_TMP_DEFAULT);
+  push(FRAME_TMP_FALLBACK);
+  try { push(safeTempDir()); } catch {}
+  return bases;
+}
+
 /** 跑一次 ffmpeg，返回 { ok, code, stderr, error }（stderr 用来探时长）。 */
-function runFfmpegCapture(ffmpeg, args, timeoutMs = VIDEO_DEFAULTS.timeoutMs) {
+function runFfmpegCapture(ffmpeg, args, timeoutMs = VIDEO_DEFAULTS.timeoutMs, tmpDir = null) {
   return new Promise((resolve) => {
     let child
     try {
-      child = spawn(ffmpeg, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      // ffmpeg 自己也会往 TMP 写中间文件；把它指到验过可写的工作目录，
+      // 否则退出码会变成 4294967283（-13，等价 EACCES），stderr 里还看不出原因。
+      const options = { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      if (tmpDir) options.env = { ...process.env, TMP: tmpDir, TEMP: tmpDir, TMPDIR: tmpDir }
+      child = spawn(ffmpeg, args, options)
     } catch (error) {
       resolve({ ok: false, error: `ffmpeg 启动失败：${error?.message ?? error}` })
       return
@@ -102,6 +129,50 @@ function pickVideoExt(mimeType, file = '') {
   return /^\.(mp4|mov|webm|mkv|3gp|avi)$/.test(ext) ? ext : '.mp4'
 }
 
+/** 在一个已建好的工作目录里跑「探时长 + 抽帧拼图」；失败只返回原因，不抛。 */
+async function extractGridInWorkspace(dir, buffer, o, ffmpeg) {
+  const inFile = path.join(dir, 'in' + pickVideoExt(o.mimeType, o.file))
+  const outFile = path.join(dir, 'grid.jpg')
+  fs.writeFileSync(inFile, buffer)
+
+  // 1) 探时长（拿不到就当 10 秒，抽帧仍能跑）
+  const probe = await runFfmpegCapture(ffmpeg, ['-hide_banner', '-i', inFile], Math.min(o.timeoutMs, 12000), dir)
+  let duration = parseDurationSeconds(probe.stderr)
+  if (!duration) duration = 10
+  const watched = Math.max(0.4, Math.min(duration, o.maxSeconds))
+
+  // 2) 抽帧拼图：fps 取「总帧数 / 观看时长」，保证刚好凑满一格网格
+  const frames = Math.max(4, Math.min(12, Math.round(Number(o.frames) || 9)))
+  const cols = Math.max(1, Math.round(Number(o.cols) || 3))
+  const rows = Math.max(1, Math.round(Number(o.rows) || Math.ceil(frames / cols)))
+  const total = cols * rows
+  const fps = Math.min(10, Math.max(0.05, total / watched))
+  const scale = Math.max(96, Math.round(Number(o.tileWidth) || 320))
+  const filter = `fps=${fps.toFixed(4)},scale=${scale}:-2,tile=${cols}x${rows}:padding=4:margin=0`
+  let res = await runFfmpegCapture(ffmpeg, ['-y', '-i', inFile, '-vf', filter, '-frames:v', '1', '-q:v', '3', outFile], o.timeoutMs, dir)
+
+  // 3) 兜底：极短视频可能凑不满 9 格 → 退成 2×2
+  const usable = () => {
+    try { const s = fs.statSync(outFile); return s.isFile() && s.size > 0 } catch { return false }
+  }
+  if (!res.ok || !usable()) {
+    const fps2 = Math.min(10, Math.max(0.05, 4 / watched))
+    res = await runFfmpegCapture(ffmpeg, ['-y', '-i', inFile, '-vf', `fps=${fps2.toFixed(4)},scale=${scale}:-2,tile=2x2:padding=4`, '-frames:v', '1', '-q:v', '3', outFile], o.timeoutMs, dir)
+  }
+  if (!res.ok || !usable()) {
+    return { ok: false, error: `抽帧失败：${String(res.error || res.stderr || '').split('\n').slice(-3).join(' ').slice(-200)}`, duration }
+  }
+  const bytes = fs.readFileSync(outFile)
+  return {
+    ok: true,
+    buffer: bytes,
+    mimeType: 'image/jpeg',
+    duration,
+    frames: total,
+    note: `视频 ${watched.toFixed(1)}s${duration > o.maxSeconds ? `（只抽前 ${o.maxSeconds}s）` : ''}，抽 ${total} 帧拼成 ${cols}×${rows} 网格，行优先 左上→右下`
+  }
+}
+
 /**
  * 把视频字节抽帧拼成一张图。
  * @param {Buffer} buffer 视频原始字节
@@ -117,53 +188,33 @@ export async function videoToFrameGrid(buffer, opts = {}) {
   }
   const ffmpeg = resolveFfmpeg({ ffmpegPath: o.ffmpegPath ?? null })
   // 2026-10-31 修：原来裸用 os.tmpdir() + mkdtempSync，本机 TMP 一旦不可写就直接抛异常，
-  // 整条抽帧请求变成 500（外观上和「视频看不到」一模一样）。改成挑一个验过能写的目录，
-  // 并且真取不到工作目录时返回结构化错误，让调用方还能拿到原因。
-  let dir
-  try {
-    dir = fs.mkdtempSync(path.join(safeTempDir(), 'qqb-video-'))
-  } catch (error) {
-    return { ok: false, error: `建不出来临时目录：${error?.code || ''} ${error?.message || error}`.trim() }
+  // 整条抽帧请求变成 500（外观上和「视频看不到」一模一样）。
+  // 2026-12-10 修：只挑一个目录仍然不够 —— safeTempDir() 的最后兜底就是 os.tmpdir()，
+  // 系统 Temp 被 ACL / 杀软卡住时它照样返回坏目录，于是每条群视频都静默失败。
+  // 现在按可靠性排序列出候选、逐个真建目录；某个目录上 ffmpeg 跑不通就换下一个重来。
+  const failures = []
+  let lastError = ''
+  let duration = null
+  for (const base of frameTempBases(o).slice(0, 3)) {
+    let dir = null
+    try {
+      fs.mkdirSync(base, { recursive: true })
+      dir = fs.mkdtempSync(path.join(base, 'qqb-video-'))
+    } catch (error) {
+      failures.push(`建不出来临时目录 ${base}：${String(error?.code || error?.message || error).trim()}`)
+      continue
+    }
+    try {
+      const result = await extractGridInWorkspace(dir, buffer, o, ffmpeg)
+      if (result.ok) return result
+      lastError = result.error
+      if (Number.isFinite(result.duration)) duration = result.duration
+    } catch (error) {
+      lastError = `抽帧异常：${error?.message ?? error}`
+    } finally {
+      try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+    }
   }
-  const inFile = path.join(dir, 'in' + pickVideoExt(o.mimeType, o.file))
-  const outFile = path.join(dir, 'grid.jpg')
-  try {
-    fs.writeFileSync(inFile, buffer)
-
-    // 1) 探时长（拿不到就当 10 秒，抽帧仍能跑）
-    const probe = await runFfmpegCapture(ffmpeg, ['-hide_banner', '-i', inFile], Math.min(o.timeoutMs, 12000))
-    let duration = parseDurationSeconds(probe.stderr)
-    if (!duration) duration = 10
-    const watched = Math.max(0.4, Math.min(duration, o.maxSeconds))
-
-    // 2) 抽帧拼图：fps 取「总帧数 / 观看时长」，保证刚好凑满一格网格
-    const frames = Math.max(4, Math.min(12, Math.round(Number(o.frames) || 9)))
-    const cols = Math.max(1, Math.round(Number(o.cols) || 3))
-    const rows = Math.max(1, Math.round(Number(o.rows) || Math.ceil(frames / cols)))
-    const total = cols * rows
-    const fps = Math.min(10, Math.max(0.05, total / watched))
-    const scale = Math.max(96, Math.round(Number(o.tileWidth) || 320))
-    const filter = `fps=${fps.toFixed(4)},scale=${scale}:-2,tile=${cols}x${rows}:padding=4:margin=0`
-    let res = await runFfmpegCapture(ffmpeg, ['-y', '-i', inFile, '-vf', filter, '-frames:v', '1', '-q:v', '3', outFile], o.timeoutMs)
-
-    // 3) 兜底：极短视频可能凑不满 9 格 → 退成 2×2
-    if (!res.ok || !fs.existsSync(outFile) || fs.statSync(outFile).size === 0) {
-      const fps2 = Math.min(10, Math.max(0.05, 4 / watched))
-      res = await runFfmpegCapture(ffmpeg, ['-y', '-i', inFile, '-vf', `fps=${fps2.toFixed(4)},scale=${scale}:-2,tile=2x2:padding=4`, '-frames:v', '1', '-q:v', '3', outFile], o.timeoutMs)
-    }
-    if (!res.ok || !fs.existsSync(outFile) || fs.statSync(outFile).size === 0) {
-      return { ok: false, error: `抽帧失败：${String(res.error || res.stderr || '').split('\n').slice(-3).join(' ').slice(-200)}`, duration }
-    }
-    const bytes = fs.readFileSync(outFile)
-    return {
-      ok: true,
-      buffer: bytes,
-      mimeType: 'image/jpeg',
-      duration,
-      frames: total,
-      note: `视频 ${watched.toFixed(1)}s${duration > o.maxSeconds ? `（只抽前 ${o.maxSeconds}s）` : ''}，抽 ${total} 帧拼成 ${cols}×${rows} 网格，行优先 左上→右下`,
-    }
-  } finally {
-    try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
-  }
+  if (!lastError && failures.length) return { ok: false, error: failures.join('；'), duration }
+  return { ok: false, error: lastError || '抽帧失败（没有可用的临时目录）', duration }
 }

@@ -3,6 +3,7 @@
 // 这是"完整检查"的机器可读版本，避免只靠人工翻文件漏项。
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 // 独立发语音工具在仓库上一级（不在本仓库里）：位置解析与"不在时怎么跳过"走共享口径。
 import { hasVoiceTool, skipVoiceTool, voiceToolDir, voiceToolPath } from './voice-tool-locator.mjs';
@@ -43,10 +44,17 @@ for (const [rel, toolRel] of [['..\\voice-tool\\voice-gui.mjs', 'voice-gui.mjs']
   if (hasVoiceTool()) ok(fs.existsSync(voiceToolPath(toolRel)), rel);
   else skipVoiceTool(`入口 ${rel}`);
 }
-for (const rel of ['src/voice-core.js', 'src/send-voice-lib.js',
-  'scripts/send-voice.mjs', 'scripts/test-voice.mjs', 'scripts/test-voice-gui.mjs',
-  'scripts/test-encoding.mjs', 'scripts/test-console-static.mjs']) {
+// 语音内核、标记解析、GPU 生命周期、串行队列与桥接侧自检，必须都在仓库里。
+for (const rel of ['src/voice-core.js', 'src/send-voice-lib.js', 'src/voice-marks.js',
+  'src/voice-ensure.js', 'src/voice-outbox.js', 'scripts/test-voice.mjs']) {
   ok(exists(rel), rel);
+}
+// 这几个脚本属于独立工具的伴生自检：随 ../voice-tool/ 一起分发，本仓库快照里、干净 clone 上
+// 都可能没有。缺席时是**跳过**而不是失败 —— 断言它们「存在」只会让 clone 永远红。
+for (const rel of ['scripts/send-voice.mjs', 'scripts/test-voice-gui.mjs',
+  'scripts/test-encoding.mjs', 'scripts/test-console-static.mjs']) {
+  if (exists(rel)) ok(true, rel);
+  else skipVoiceTool(`${rel}（随 voice-tool/ 分发，本仓库快照里没有）`);
 }
 
 console.log('## 模块依赖解析');
@@ -145,7 +153,7 @@ console.log('## qq-bridge 语音系统：MCP 工具与开关映射');
   ok(/voice\?\.enabled !== false/.test(mcp), '注册期也检查 voice.enabled（关闭时不注册，省 token）');
   const bridge = read('src/bridge.js');
   ok(/sendVoice: 'qq_send_voice \/ qq_list_voices'/.test(bridge), 'qq_get_prompt 的 toolMap 含语音工具');
-  ok(/'sendVoice'\]/.test(bridge), 'config API 的 toolFlags 含 sendVoice');
+  ok(SOCIAL_TOOL_DEFAULTS.sendVoice === false && normalizeSocialToolFlags({ sendVoice: true }).sendVoice === true, '共享语音开关默认关闭且可显式启用');
   const ex = JSON.parse(read('config.example.json'));
   // 这一段查的是**「出厂默认就该是关的」**这类契约 —— 权威声明是随仓库发布的
   // config.example.json。**刻意不查用户的 config.json**（早期版本查的是它，两个毛病）：
@@ -173,11 +181,44 @@ console.log('## qq-bridge 语音系统：控制台与 preset');
   ok(/api\/voice\/list/.test(html) && /api\/voice\/send/.test(html), '面板调用操作者端点');
   const preset = read(path.join('dsh', 'agent-presets', 'qq-chat-v2', 'agent.cordis.yml'));
   ok(preset.includes('qq_send_voice') && preset.includes('qq_list_voices'), 'qq-chat-v2 人设描述语音能力');
-  ok(/语音\*\*默认是关闭的\*\*/.test(preset), '人设说明默认关闭');
+  // 2026-12-08 起语音主路径是正文标记（[voice:…] / [语音:…] / [sing:…]），工具组只是备选，
+  // 而且默认不出现在工具表里。人设必须把这两件事都写清楚 —— 旧文案「语音默认关闭」已经不存在了。
+  ok(preset.includes('[voice:') && preset.includes('[语音:'), '人设给出 [voice:…] / [语音:…] 标记写法');
+  ok(preset.includes('[sing:'), '人设给出 [sing:…] 唱歌标记');
+  ok(/看不见就是正常状态/.test(preset), '人设说明语音工具组默认看不见是正常状态');
   // DSH 0.1.7 起守卫的权威实现只有一份，在 qq-agent-presets bundle 里
   // （dsh/agent-presets/<preset>/qq-tool-restrict-lean5.mjs 只是 re-export 壳）。
   ok(read(path.join('plugins', 'qq-agent-presets', 'qq-tool-restrict-lean5.mjs')).includes("'mcp__snowluma__'"),
     'preset 白名单前缀放行语音工具');
+}
+
+console.log('## 语音链路三个模块（2026-12-08 从 bridge.js 抽出）');
+{
+  // 抽出来的目的就是「能被单测碰到」：标记解析、GPU 生命周期、串行出站队列。
+  // 结构层只钉「导出还在 + bridge 真的在用」，行为由 scripts/test-voice.mjs 覆盖。
+  const marks = await import(pathToFileURL(path.join(ROOT, 'src/voice-marks.js')).href);
+  ok(typeof marks.parseVoiceMarkers === 'function', 'voice-marks.js 导出 parseVoiceMarkers');
+  ok(JSON.stringify(marks.VOICE_MARK_PROFILES) === JSON.stringify(['daily', 'sweet', 'spicy', 'explain']),
+    '音色档白名单与预设一致', String(marks.VOICE_MARK_PROFILES));
+  ok(Number(marks.VOICE_MARK_MAX_CHARS) > 0, '标记长度上限已定义', String(marks.VOICE_MARK_MAX_CHARS));
+  const ensure = await import(pathToFileURL(path.join(ROOT, 'src/voice-ensure.js')).href);
+  for (const name of ['ensureCloneService', 'touchVoiceService', 'setVoiceIdleMinutes', 'armVoiceIdleStop', 'reconcileVoiceState']) {
+    ok(typeof ensure[name] === 'function', `voice-ensure.js 导出 ${name}`);
+  }
+  const outbox = await import(pathToFileURL(path.join(ROOT, 'src/voice-outbox.js')).href);
+  ok(typeof outbox.createVoiceOutbox === 'function', 'voice-outbox.js 导出 createVoiceOutbox');
+  const throws = (() => { try { outbox.createVoiceOutbox({}); return false; } catch { return true; } })();
+  ok(throws, 'createVoiceOutbox 缺依赖时立即报错（不许静默建出空队列）');
+  const bridgeSrc = read('src/bridge.js');
+  for (const spec of ['./voice-ensure.js', './voice-marks.js', './voice-outbox.js']) {
+    ok(bridgeSrc.includes(`from '${spec}'`), `bridge.js 使用 ${spec}`);
+  }
+  ok(/voiceOutbox\./.test(bridgeSrc), 'bridge.js 的语音走串行出站队列');
+  // 语音/ASMR/唱歌整组挂在 sendVoice 一个开关下（默认关）。
+  const mcp = read('src/mcp-snowluma-safe.js');
+  for (const tool of ['qq_send_voice', 'qq_list_voices', 'qq_voice_switch', 'qq_sing_song']) {
+    ok(mcp.includes(`'${tool}'`), `MCP 注册 ${tool}`);
+  }
 }
 
 console.log('## 文档');

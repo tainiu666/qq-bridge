@@ -155,6 +155,12 @@ def save(im, path, positive="1girl, blue hair", extra=None):
 // ---------------------------------------------------------------------------
 console.log('== A. 参数转译（MCP → 命令行）');
 // ---------------------------------------------------------------------------
+check('hq2 默认关画质 LoRA，显式开启或自动档继续透传', () => {
+  eq(flagValue(translateHq2Args({}).args, '--quality'), 'off');
+  eq(flagValue(translateHq2Args({ quality: 'on' }).args, '--quality'), 'on');
+  eq(flagValue(translateHq2Args({ quality: 'auto' }).args, '--quality'), 'auto');
+});
+
 check('hq2 face=true 真的传 --face', () => {
   const { args } = translateHq2Args({ face: true, loraSpecs: [] });
   ok(has(args, '--face'), 'face=true 没传 --face：' + JSON.stringify(args));
@@ -319,6 +325,42 @@ if (!PY) {
   console.log('  BLOCKED python 不可用，D 组整组没跑');
 } else {
   notes.push('python: ' + PY);
+
+  check('hq2 命令行默认无画质 LoRA，开启使用推荐的 0.9，手动权重不重复叠加', () => {
+    const { json } = pyJson(`
+import contextlib, io, json, os, sys
+sys.path.insert(0, os.getcwd())
+import draw_hq2 as hq2
+
+name = "style/add_detail_slider_illustrious_v1.2.safetensors"
+hq2.resolve_ckpt = lambda value: "fixture.safetensors"
+hq2.resolve = lambda kind, value, required=False: name
+hq2.resolve_lora_layers = lambda values, fallback: values
+hq2.guard_lora_base = lambda *args: None
+hq2.lora_tuning = lambda value: {}
+hq2.lora_prompt = lambda prompt, layers: prompt
+
+def simulate(flags):
+    def inspect(args):
+        graph, _ = hq2.build_graph(args)
+        return {"layers": [[item["inputs"]["lora_name"], item["inputs"]["strength_model"]]
+                           for item in graph.values() if item["class_type"] == "LoraLoader"]}
+    hq2.run = inspect
+    sys.argv = ["draw_hq2.py", "--prompt", "a blue ceramic teapot", "--json"] + flags
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            hq2.main()
+        except SystemExit as e:
+            assert e.code == 0
+    return json.loads(out.getvalue())["layers"]
+
+print(json.dumps([simulate([]), simulate(["--quality", "on"]),
+                  simulate(["--quality", "on", "--loras", name + ":0.6"])]))
+`);
+    const name = 'style/add_detail_slider_illustrious_v1.2.safetensors';
+    eq(json, [[], [[name, 0.9]], [[name, 0.6]]]);
+  });
 
   // D1 技术自检回归（含这次修的两条：柔焦 80.0 / 暗调 74.9 必须过，真糊真黑仍拦）
   const fishTest = path.join(ROOT, 'tools', 'test_fish_check.py');

@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { finalizeDownload, resolveFfmpegDir } from './ytdlp-merge.js';
 
 export const YTDLP_LIMITS = Object.freeze({
   maxDurationSec: 600,          // 10 分钟
@@ -70,7 +71,7 @@ function run(cmd, args, { timeoutMs = YTDLP_LIMITS.timeoutMs } = {}) {
 /**
  * 用 yt-dlp 下载一条视频。
  * @param {string} url
- * @param {object} opts { dir, python, cookieFile, referer, maxBytes, maxDurationSec, timeoutMs }
+ * @param {object} opts { dir, python, cookieFile, referer, maxBytes, maxDurationSec, timeoutMs, ffmpegPath }
  * @returns {Promise<{ok:boolean, file?:string, title?:string, uploader?:string, durationSec?:number, bytes?:number, platform?:string, stage?:string, error?:string}>}
  */
 // 2026-11-22：yt-dlp 的 stderr 里混着 Python 弃用等警告，旧的"取最后两行"会把真实 ERROR 顶掉。
@@ -95,6 +96,9 @@ export async function downloadWithYtDlp(url, opts = {}) {
   fs.mkdirSync(outDir, { recursive: true });
 
   const plat = ytdlpPlatform(target);
+  // 【2026-12-10 修·无声视频】和 bili-video.js 同一个坑：ffmpeg 不在 PATH 上，
+  // 不传 --ffmpeg-location 时 yt-dlp 只留下纯视频分片（退出码 0、WARNING 被 --no-warnings 吞掉）。
+  const ffmpegDir = resolveFfmpegDir(opts.ffmpegPath);
   const maxBytes = Number(opts.maxBytes) || YTDLP_LIMITS.maxBytes;
   const maxDurationSec = Number(opts.maxDurationSec) || YTDLP_LIMITS.maxDurationSec;
   const prefix = ['-m', 'yt_dlp'];
@@ -140,16 +144,24 @@ export async function downloadWithYtDlp(url, opts = {}) {
     const tpl = path.join(outDir, 'yt-' + (plat || 'v') + '-' + Date.now() + '-' + uniq + '.%(ext)s');
     const dl = await run(py, [...common, '--no-progress',
       '-f', 'bv*[height<=1080]+ba/b[height<=1080]/b',
-      '--merge-output-format', 'mp4', '-o', tpl, target
+      '--merge-output-format', 'mp4',
+      ...(ffmpegDir ? ['--ffmpeg-location', ffmpegDir] : []),
+      '-o', tpl, target
     ], { timeoutMs: Number(opts.timeoutMs) || YTDLP_LIMITS.timeoutMs });
     if (!dl.ok) {
       return { ok: false, stage: 'download', title, durationSec, error: pickYtDlpError(dl.err, '下载失败') };
     }
+    // 【2026-12-10 修】交给 finalizeDownload：优先合并好的成品，没有就把纯视频分片
+    // 和纯音频分片 -c copy 拼起来，最后 ffprobe 验一次音轨（audio=false 时调用方回落地三方站）。
     const base = path.basename(tpl).replace('.%(ext)s', '');
-    const found = fs.readdirSync(outDir).filter((f) => f.startsWith(base) && /\.(mp4|mkv|flv|webm|m4v)$/i.test(f));
-    if (!found.length) return { ok: false, stage: 'download', title, durationSec, error: '下载命令成功但找不到输出文件' };
-    const file = path.join(outDir, found.sort((a, b) => fs.statSync(path.join(outDir, b)).size - fs.statSync(path.join(outDir, a)).size)[0]);
-    const bytes = fs.statSync(file).size;
+    const fin = finalizeDownload(outDir, base, { ffmpegDir, log: () => {} });
+    if (!fin.file) return { ok: false, stage: 'download', title, durationSec, error: '下载命令成功但找不到输出文件' };
+    if (fin.audio === false) {
+      try { fs.unlinkSync(fin.file); } catch {}
+      return { ok: false, stage: 'audio', title, durationSec, error: '下载成品没有音轨，拒绝交给发送链路' };
+    }
+    const file = fin.file;
+    const bytes = fin.bytes;
     if (bytes > maxBytes) {
       try { fs.unlinkSync(file); } catch {}
       return { ok: false, stage: 'limit', title, durationSec, bytes, error: '实际 ' + (bytes / 1048576).toFixed(0) + 'MB，超过上限，已删' };

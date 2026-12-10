@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { stopAsrServer } from './voice-clone.js';
-import { stopCloneService } from './voice-ensure.js';
+import { releaseGpuLease, stopCloneService, stopCloneServiceGraceful, writeGpuLease, SING_LEASE_TTL_MS } from './voice-ensure.js';
 import { resolveYtDlp, ytdlpArgv } from './voice-core.js';
 import { resolveSongSource, downloadDirectAudio } from './song-source.js';
 import { reviewSinging } from './sing-review.js';
@@ -381,6 +381,8 @@ export function listSongModes() {
 // 进程就起来抢显存，结果两个一起 OOM —— 日志里那种「Tried to allocate 20MB,
 // only 111MB free」一半是这么来的。这里串行化，第二首排队等第一首结束。
 let singActive = Promise.resolve();
+// 长歌续租间隔：租约有效期 15 分钟，每 1/3 有效期刷一次，留足迟滞余量。
+const SING_LEASE_RENEW_MS = Math.max(60000, Math.round(SING_LEASE_TTL_MS / 3));
 
 /**
  * 唱歌入口（串行化包装）。
@@ -392,11 +394,27 @@ export async function singSong(root, opts = {}) {
   const previous = singActive;
   let release = () => {};
   singActive = new Promise((resolve) => { release = resolve; });
+  let renew = null;
+  let leased = false;
   try {
     await previous.catch(() => {});
+    // 先登记租约再停 TTS，关闭期间新的合成不会抢显存。
+    leased = writeGpuLease('sing', 'singSong');
+    if (!leased) throw new Error('唱歌未拿到显存租约，请稍后再试');
+    // 【2026-12-08 补】长歌（>15 分钟）期间必须续租。不续的话 SING_LEASE_TTL_MS 一到，
+    // ensureCloneService 会把 sing 租约判成「过期」，半路拉起 TTS 抢显存，唱转直接 OOM。
+    renew = setInterval(() => {
+      try { writeGpuLease('sing', 'sing-renew'); } catch { /* 续租失败不影响当前这一首 */ }
+    }, SING_LEASE_RENEW_MS);
+    if (renew.unref) renew.unref();
     return await singSongCore(root, opts);
   } finally {
+    // 顺序不能反：先停续租再交还。反了会在释放之后又被续租写回来，租约永远清不掉。
+    if (renew) { clearInterval(renew); renew = null; }
     release();
+    // 唱歌结束（成功或失败）都要交回显存租约，否则 TTS 会一直等它。
+    // 按 holder 释放：只交还自己那份 sing 租约，别把期间别人登记的 tts 租约一起抹掉。
+    if (leased) releaseGpuLease('sing', 'sing-done');
   }
 }
 
@@ -406,8 +424,9 @@ async function singSongCore(root, opts = {}) {
   // 唱歌是显存大户（demucs + SVC 同时要 2~3GB）。说话服务常驻那 2GB 会让唱转撞 OOM，
   // 所以开唱前先把它停掉；等她下次要说话，voice-ensure 会自己重新拉起（冷启动 6~17 秒）。
   try {
-    const ttsStop = stopCloneService('唱歌前腾显存');
-    onLog(ttsStop.stopped ? '[sing] 已停掉 TTS 语音服务，腾出约 2GB 显存' : '[sing] TTS 没在跑，无须腾显存');
+    // 【2026-12-08】改优雅停：先 /control exit 让它把模型和显存放干净，6 秒不退才硬杀。
+    const ttsStop = await stopCloneServiceGraceful('唱歌前腾显存');
+    onLog(ttsStop.stopped ? '[sing] 已停掉 TTS 语音服务，腾出约 2GB 显存' + (ttsStop.graceful ? '（优雅退出）' : '（强制结束）') : '[sing] TTS 没在跑，无须腾显存');
   } catch { /* 停不掉也不阻塞唱歌 */ }
   try { stopAsrServer(); onLog('[sing] 已释放转写服务显存'); } catch {}
   const rawSource = String(opts.source ?? '').trim();

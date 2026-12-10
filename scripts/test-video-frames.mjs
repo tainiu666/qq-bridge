@@ -5,11 +5,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { looksLikeVideo, videoToFrameGrid } from '../src/video-frames.js'
+import { looksLikeVideo, videoToFrameGrid, frameTempBases } from '../src/video-frames.js'
 import { safeFetchRawBuffer } from '../src/safe-fetch.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const FFMPEG = process.env.FFMPEG_PATH || 'E:/ffmpeg/ffmpeg.exe'
+const FFMPEG = process.env.FFMPEG_PATH || 'E:/qq-bridge/tools/ffmpeg/ffmpeg.exe'
 const OUT = path.join(ROOT, 'state', 'test-video-grid.jpg')
 
 let failed = 0
@@ -87,6 +87,11 @@ if (!buffer || buffer.length === 0) {
     check('产物是 JPEG', grid.buffer[0] === 0xff && grid.buffer[1] === 0xd8, true)
   }
 }
+
+// ── 4) 临时目录候选（2026-12-10 修：系统 Temp 被 ACL/杀软卡住时抽帧会整条静默失败）──
+const bases = frameTempBases()
+check('抽帧临时目录首选仓库内', !!bases[0] && bases[0].startsWith(ROOT), true)
+check('系统 Temp 不排在第一位', /AppData[\\/]Local[\\/]Temp$/i.test(String(bases[0] || '')), false)
 
 console.log(failed === 0 ? '\nALL PASS' : `\n${failed} 项失败`)
 process.exit(failed === 0 ? 0 : 1)

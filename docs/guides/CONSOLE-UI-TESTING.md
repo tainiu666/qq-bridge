@@ -22,6 +22,24 @@ node scripts/console-ui-fixture.mjs --html=path/to/console.html
 
 `--original` 读取 `scripts/fixtures/console.before.html`（改造前的原版，随仓库保留），仅用于对照预览；正常预览读取 `public/console.html`。
 
+## 离线运维回归
+
+```sh
+node scripts/test-console-operations.mjs   # 纯 Node，离线，不需要 playwright
+```
+
+脚本直接驱动真实的 `src/video-delivery.js` 投递跟踪器，并启动随机端口（`port: 0`）的 fixture。不启动桥接、不监听 3100、不加载生产配置、不发送真实 QQ / DSH 消息。全部通过退出码 0；任何失败打印 `FAIL` 行并以非 0 退出。
+
+覆盖范围：
+
+- 媒体事件：未传 `mediaType` 时默认 `video`；image / gallery / video / gif 四类；按 `mediaType` / `status` / `scope` 筛选（非法值忽略，counts 仍为整窗计数）；事件里不出现 URL、文件路径、令牌与指纹；2 小时 / 240 条有界截断；磁盘上的旧事件（无 `mediaType`）按视频读出。
+- fixture HTTP：`/api/operations/media-deliveries` 的四类媒体、未确认 / 失败 / 去重与一条旧事件；三种筛选；旧 `/api/operations/video-deliveries` 仍可用；`/api/config/raw` 的 revision 往返、并发冲突 409（不落盘、不改运行时）以及不带 revision 的旧调用；`/api/sessions` 的 label / lastActivityAt / busy（含未知 null）；`/api/pending` 的固定 createdAt；`/api/restart` 返回 `old` 并换成新 boot。
+- 静态契约（读 `public/console.html` 文本）：运行自检与最近媒体投递排在高级操作之前；重启 / 安全重启全部 / 清空工作区收进 `operationsAdvanced`；媒体筛选 ID 与保留的旧 ID；搜索别名词条；`sessionSearch` 与忙碌 / 空闲 / 未知；待处理等待时长与定位按钮；`restartHealth` 三服务及 `boot.pid` / `boot.startedAt` 比较（只认双方都有的同一字段变化）；`probeBridgeUp` / 401「需重新验证」/「桥接已恢复」仅在三项就绪后出现；`/api/config/raw` 的 POST 带 revision 并处理 `config_conflict`，保存前可用「查看变更」预览脱敏差异。
+- 后端源码契约：`readConfigSnapshot` 用同一份字节产出 config 与 revision（含 BOM）；旧 `/api/operations/video-deliveries` 只回 video/gif 且 counts 同步过滤；`lastActivityAtOf` 按 `baseKeyOfConv(key)` 查二代会话，而不是 DSH sessionId。
+- 基线：`console-ui-contracts.json` 仍为 24 条写请求，且不含 `/api/config/raw`。
+
+fixture 新增的 mock 只影响离线预览与这套测试：`/api/operations/media-deliveries`、`/api/config/raw` 的 `revision` 与 409、`/api/restart` 的 `old`、`/api/sessions` 的 label / lastActivityAt / busy、`/api/pending` 的 createdAt，以及 `/api/status` 的 `boot`。写请求记录与 `/__fixture/requests` 的行为不变。
+
 ## 浏览器回归
 
 ```sh
@@ -57,6 +75,8 @@ node scripts/test-console-ui.mjs --artifacts=docs/ui-verification
 - 无 JavaScript 错误、未知 API 或外部网络请求。
 
 新增的控制台 API 都已在 `console-ui-fixture.mjs` 里 mock；**改动控制台时若加了新接口，必须同步补 mock**，否则本套件会在「未知 API」这一项失败。
+
+媒体投递、配置 revision、重启 `old`、会话 / 待处理的新字段由上面的「离线运维回归」一并校验，不需要浏览器。
 
 `--artifacts` 会保存检查结果 JSON、模拟写请求记录和桌面 / 手机截图（浅色与深色各一组），截图时会静止动画以保证可复现。默认不生成额外文件。
 

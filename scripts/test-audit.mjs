@@ -9,6 +9,7 @@ const tests = [
   'test-audit-security.mjs', 'test-audit-security-mcp.mjs',
   // 网络、DSH 探测、跨会话资料与发送队列的边界回归。
   'test-audit-network-boundaries.mjs', 'test-audit-dsh-endpoints.mjs',
+  'test-ego-browser-guard.mjs', 'test-douyin-safe-fetch.mjs', 'test-voice-listen-session.mjs',
   'test-audit-runtime-boundaries.mjs', 'test-audit-session-boundaries.mjs',
   'test-code-scanning-boundaries.mjs',
   // 未关闭 GitHub issues 的确认修复与既有修复证明。
@@ -35,6 +36,7 @@ const tests = [
   // wake triggers 白名单、memory-update 边界、wait 租约归一化、md/黑话/表情/账本；
   // 本轮新增：/api/send/* 失败路径的作用域错误（R15）、reserved2 落库丢表情识别字段（R16）。
   'test-audit-regressions.mjs',
+  'test-qq-delivery-receipts.mjs',
   // 交付链路：普通聊天图片/文本按会话 FIFO；断线期间完成的回复按 seq 游标补发并去重。
   'test-delivery-regressions.mjs',
   // 图片/表情链路（动图/表情包字段、CDN 优先与 emoji_id 兜底）+ 联网搜索

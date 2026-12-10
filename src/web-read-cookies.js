@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import http from 'node:http';
+import { validateBrowserRequest } from './web-request-guard.js';
 
 function pickPort() {
   return new Promise((resolve, reject) => {
@@ -161,7 +162,13 @@ export async function renderWithCookies(browserPath, url, opts = {}) {
     ws.addEventListener('message', (ev) => {
       let msg;
       try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data)); } catch { return; }
-      if (msg && msg.id && pending.has(msg.id)) {
+      if (msg?.method === 'Fetch.requestPaused') {
+        const params = msg.params || {};
+        void validateBrowserRequest(String(params.request?.url || '')).then(() =>
+          send('Fetch.continueRequest', { requestId: params.requestId }))
+          .catch(() => send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }))
+          .catch(() => {});
+      } else if (msg && msg.id && pending.has(msg.id)) {
         const { resolve, reject } = pending.get(msg.id);
         pending.delete(msg.id);
         if (msg.error) reject(new Error(msg.error.message || 'CDP 错误'));
@@ -177,6 +184,7 @@ export async function renderWithCookies(browserPath, url, opts = {}) {
       setTimeout(() => { if (pending.has(id)) { pending.delete(id); reject(new Error('CDP 超时 ' + method)); } }, Math.min(timeoutMs, 20000));
     });
     await send('Network.enable', {});
+    await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
     await send('Page.enable', {});
     let injected = 0;
     if (cookies.length) {

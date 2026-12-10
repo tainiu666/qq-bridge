@@ -28,6 +28,7 @@ import re
 import struct
 import sys
 import time
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -79,19 +80,37 @@ GENERIC_NAMES = {
 def load_json(path, default):
     try:
         with open(path, encoding="utf-8-sig") as f:
-            return json.load(f)
-    except Exception:
+            value = json.load(f)
+    except FileNotFoundError:
         return default
+    except (OSError, json.JSONDecodeError) as e:
+        raise RuntimeError("拒绝覆盖不可读取的 JSON 表 %s：%s" % (path, e)) from e
+    if not isinstance(value, type(default)):
+        raise RuntimeError("JSON 表结构不正确：%s" % path)
+    return value
 
 
 def save_json(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
+    fd, temp_path = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+    finally:
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
 
 
 def lora_dir():
-    cfg = load_json(CFG_FILE, {})
+    try:
+        cfg = load_json(CFG_FILE, {})
+    except RuntimeError:
+        cfg = {}
     for cand in (cfg.get("loraDir"), (cfg.get("imageGen") or {}).get("loraDir")):
         if cand and os.path.isdir(cand):
             return cand
@@ -645,8 +664,8 @@ def main():
             else:
                 zh_pending[fn] = {"label": label or "", "candidates": cands[:3],
                                   "reason": "AniList/萌娘百科均未匹配到中文名"}
-        save_json(ZH_CACHE_FILE, cache)
         if not dry:
+            save_json(ZH_CACHE_FILE, cache)
             save_json(ZH_PENDING_FILE, zh_pending)
 
     if not dry:

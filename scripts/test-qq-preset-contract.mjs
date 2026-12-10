@@ -94,9 +94,10 @@ test('social autonomy and visual, forwarding, sticker and web capabilities remai
     'qq_send_poke', 'qq_list_stickers', 'qq_get_sticker_image', 'qq_send_sticker',
     'qq_collect_sticker', 'qq_sticker_note', 'qq_get_self_image',
     'qq_set_sticker_remark', '只有管理端明确开启后才能用',
-    'qq_list_voices', 'qq_send_voice', 'verified=true 才代表这条语音确实落地',
-    // 2026-12-07：语音改成整组默认关闭（sendVoice=false，工具不注册），文案随之改口。
-  '这一组**默认关闭**', '不要假装发了语音',
+    'qq_list_voices', 'qq_send_voice',
+    // 2026-12-08：语音改「标记法常开 + 工具组默认关」。文案必须同时说清两条路：
+    // 标记 [voice:]/[sing:] 随时可用，工具组看不见是正常状态，别去找、别重试。
+    '[voice:要说的话]', '[sing:歌名或链接]', '看不见就是正常状态', '别假装发了语音',
     'mcp__web-search-safe__web_search', 'mcp__web-search-safe__web_fetch',
   ]) assert.ok(prefix.includes(text), `missing capability or voice rule: ${text}`);
 });

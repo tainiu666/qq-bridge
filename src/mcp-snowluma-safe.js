@@ -20,6 +20,7 @@ import { z } from 'zod';
 // 在 MCP 里拦会连「安全拒绝理由」都拿不到，反而让模型无法把话说清楚。
 import { SENSITIVE_RE } from './sensitive.js';
 import { serializeModelData } from './qq-model-view.js';
+import { normalizeSocialToolFlags } from './social-tool-flags.js';
 // 梗百科（本地 SQLite 词库）：不联网、不跨会话，直接读写本仓库 state/memewiki/memes.db。
 // 2026-12-07 起不再依赖第三方插件 dsh-memewiki —— 那个插件换机后没装过，
 // 而提示词还在教她调 search_meme_wiki，等于每次查梗都撞一次 unknown tool。
@@ -77,6 +78,7 @@ function loadConfig() {
 }
 
 const cfg = loadConfig();
+const socialTools = normalizeSocialToolFlags(cfg.socialV2?.tools);
 
 function getConfig() {
   return loadConfig();
@@ -266,13 +268,14 @@ function agentHttpJson(path, init = {}) {
 }
 
 async function agentApi(path, init = {}) {
-  const { timeoutMs = 15000, keepBusinessStatus = false, ...rest } = init;
+  const { timeoutMs = 15000, keepBusinessStatus = false, keepDeliveryStatus = false, ...rest } = init;
   // 预算再夹一次到宿主上限之内（HOST_TOOL_CAP_MS / WAIT_HOST_MARGIN_MS 在文件后段声明，
   // 这里只在**运行时**读，所有调用都发生在模块初始化之后，不存在 TDZ 问题）。
   // 越过宿主的失败面不是「请求超时」，而是整次工具调用被掐掉、连错误文本都拿不到 ——
   // qq_sing_song 曾经就写 1500000。
   const budgetMs = Math.max(1000, Math.min(Number(timeoutMs) || 15000, HOST_TOOL_CAP_MS - WAIT_HOST_MARGIN_MS));
   const { status, body } = await agentHttpJson(path, { ...rest, timeoutMs: budgetMs });
+  if (keepDeliveryStatus && body?.code === 'qq_delivery_incomplete' && Array.isArray(body.results)) return body;
   // 2026-10-29 修复：桥接把机器可读的 readThroughSeq / nextAction 放在 details 里，
   // 但 HTTP 错误到模型手里只剩 error 字符串，details 全被吞掉 —— 于是「throughSeq 越界」
   // 只能靠模型自己猜水位，实测 qq_mark_read 连错 15 次、qq_set_wake_config 连错 6 次。
@@ -457,9 +460,7 @@ const server = new McpServer({ name: 'snowluma-safe', version: '0.2.1-r1' });
 // 这里用一个注册过滤器统一处理：开关关闭 ⇒ 该工具根本不注册 ⇒ 既省 token 又不给模型误调的机会。
 // DSH 在启动时读取工具清单，所以关掉/打开后需要重启 DSH 才会刷新（控制台面板已注明）。
 //
-// 只列**各模式共用的工具不在其中**：qq_send_group_message / qq_send_private_message / qq_reply
-// 同时服务 chat / reserved / closed-agent 模式，用 v2 的开关去决定它们是否注册会误伤其它模式，
-// 所以这三个仍然只在调用时由桥接校验。
+// 共用工具 qq_reply 仍由桥接按当前模式做调用校验。
 const TOOL_CONFIG_FLAGS = {
   qq_get_prompt: 'getPrompt',
   qq_get_unread_messages: 'getUnread',
@@ -573,7 +574,7 @@ function normalizeWakeArguments(config) {
   const registerTool = server.registerTool.bind(server);
   server.tool = (name, ...rest) => {
     const flag = TOOL_CONFIG_FLAGS[name];
-    if (flag && cfg.socialV2?.tools?.[flag] === false) {
+    if (flag && socialTools[flag] === false) {
       disabledTools.push(`${name}(${flag})`);
       return undefined;
     }
@@ -776,9 +777,10 @@ server.tool(
       const data = await agentApi('/api/send/reply', {
         method: 'POST',
         ...(token ? { headers: { 'x-agent-token': token } } : {}),
-        body: JSON.stringify({ groupId: String(groupId), replyToMessageId, message: cleanMessage, token: token || undefined })
+        body: JSON.stringify({ groupId: String(groupId), replyToMessageId, message: cleanMessage, token: token || undefined }),
+        keepDeliveryStatus: true
       });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      return { content: [{ type: 'text', text: serializeModelData(data) }], ...(data?.ok === false ? { isError: true } : {}) };
     } catch (error) {
       return { content: [{ type: 'text', text: `发送失败：${errorText(error, '未知错误')}` }], isError: true };
     }
@@ -911,7 +913,7 @@ server.tool(
 
 server.tool(
   'qq_send_burst',
-  '在指定 QQ 群分多条发送消息（二代仿真模式专用），桥接会按真人化随机间隔发送。暂不支持引用，需要引用请用 qq_reply。注意：数组里的每个字符串就是一条 QQ 消息，字符串内部不要用空格分隔中文短句，需要多条请用数组元素；每条消息要读起来完整，不要把同一句话拆到两条里。',
+  '在指定 QQ 群分多条发送消息（二代仿真模式专用），桥接会按真人化随机间隔发送。暂不支持引用，需要引用请用 qq_reply。注意：数组里的每个字符串就是一条 QQ 消息，字符串内部不要用空格分隔中文短句，需要多条请用数组元素；每条消息要读起来完整，不要把同一句话拆到两条里。 回执 results 按传入顺序从 1 编号，只补明确失败的条目，未确认先在 QQ 核对。',
   {
     groupId: z.union([z.number(), z.string()]).describe('群号（必须在白名单内）'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -943,9 +945,10 @@ server.tool(
         method: 'POST',
         body: JSON.stringify({ key, messages: finalMessages, force: force === true }),
         headers: { 'x-agent-token': token },
-        timeoutMs: 300000
+        timeoutMs: 300000,
+        keepDeliveryStatus: true
       });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      return { content: [{ type: 'text', text: serializeModelData(data) }], ...(data?.ok === false ? { isError: true } : {}) };
     } catch (error) {
       return { content: [{ type: 'text', text: `分条发送失败：${errorText(error, '未知错误')}` }], isError: true };
     }
@@ -954,7 +957,7 @@ server.tool(
 
 server.tool(
   'qq_send_message',
-  '统一发送工具：可发一条或多条，可引用某条消息，可自定义/按字数计算条间时间差。二代仿真模式专用。注意：字符串=一条消息，数组=多条消息；每个字符串内部不要用空格分隔中文短句，需要多条请用数组元素；每条消息要读起来完整，不要把同一句话拆到两条里。只有以下情况才需要传 replyToMessageId 引用：① 你这条消息指向的人或消息并非最新一条别人的消息（也就是你在回更早的某条）；② 你连续几句话里不同消息指代的是不同的消息或不同的人。其他情况（上下文唯一、刚在接同一条最新消息）不要引用，别让对方猜，也别为了用工具而用。',
+  '统一发送工具：可发一条或多条，可引用某条消息，可自定义/按字数计算条间时间差。二代仿真模式专用。注意：字符串=一条消息，数组=多条消息；每个字符串内部不要用空格分隔中文短句，需要多条请用数组元素；每条消息要读起来完整，不要把同一句话拆到两条里。只有以下情况才需要传 replyToMessageId 引用：① 你这条消息指向的人或消息并非最新一条别人的消息（也就是你在回更早的某条）；② 你连续几句话里不同消息指代的是不同的消息或不同的人。其他情况（上下文唯一、刚在接同一条最新消息）不要引用，别让对方猜，也别为了用工具而用。 回执 results 按传入顺序从 1 编号，只补明确失败的条目，未确认先在 QQ 核对。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -991,9 +994,10 @@ server.tool(
         method: 'POST',
         body: JSON.stringify({ key, messages: finalMessages, targetSeq, replyToMessageId, atUserId: atUserId ?? null, gapMode, gapMs, gaps, force: force === true }),
         headers: { 'x-agent-token': token },
-        timeoutMs: 300000
+        timeoutMs: 300000,
+        keepDeliveryStatus: true
       });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      return { content: [{ type: 'text', text: serializeModelData(data) }], ...(data?.ok === false ? { isError: true } : {}) };
     } catch (error) {
       return { content: [{ type: 'text', text: `发送失败：${errorText(error, '未知错误')}` }], isError: true };
     }
@@ -1488,18 +1492,23 @@ server.tool(
 
 server.tool(
   'qq_video_to_gif',
-  '把视频转成 GIF，可直接发到当前会话。支持工作区文件和公开视频链接，默认压到 6MB 内。与桥接自动回传共享发送状态。已排队、正在发送、已发或回执未确认时，直接使用现有状态，勿再用其他工具补发。send=false 只转换并返回 GIF 路径。',
+  '把视频转成 GIF，可直接发到当前会话。支持工作区文件和公开视频链接，默认压到 6MB 内（fps/width/seconds/startSec 都可调，超限会按档位自动降）。与桥接自动回传共享发送状态。已排队、正在发送、已发或回执未确认时，直接使用现有状态，勿再用其他工具补发；回执未确认先核对群消息，别改发视频或抽帧顶替。send=false 只转换并返回 GIF 路径。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     path: z.string().optional().describe('工作区内视频路径（与 url 二选一）'),
     url: z.string().optional().describe('视频页/直链（与 path 二选一，桥接会自己下载）'),
-    seconds: z.number().optional().describe('截取多少秒，默认 8（越长 GIF 越大）'),
-    width: z.number().optional().describe('GIF 宽度，默认 480；体积超限会自动降档'),
-    maxMB: z.number().optional().describe('GIF 体积上限（MB），默认 6'),
+    // 【2026-12-07 复核】旧调用方会传 4.5 这种小数，int 直接判非法；改成允许小数，桥接取整。
+    seconds: z.number().min(1).max(30).optional().describe('截取多少秒，默认 8（越长 GIF 越大），范围 1~30；允许小数（4.5 这种会取整成 5）'),
+    width: z.number().int().min(64).max(2048).optional().describe('GIF 宽度，默认 480；范围 64~2048，体积超限会自动降档'),
+    // 【2026-12-07 修·fps 被 schema 拒绝】桥接早就读 fps/startSec，但工具参数表里没有，
+    // 调用方一传就被判非法参数。现在暴露并做范围校验（范围外的值直接报错，不静默改写）。
+    fps: z.number().int().min(1).max(30).optional().describe('GIF 帧率，默认 12；范围 1~30，体积超限会自动降档'),
+    startSec: z.number().min(0).max(3600).optional().describe('从第几秒开始截，默认 0（单位秒）'),
+    maxMB: z.number().min(0.1).max(12).optional().describe('GIF 体积上限（MB），默认 6，最大 12（QQ 图片上限）'),
     send: z.boolean().optional().describe('默认 true。设为 false 时只转换并返回 GIF 路径')
   },
-  async ({ key, token, path: srcPath, url, seconds, width, maxMB, send }) => {
+  async ({ key, token, path: srcPath, url, seconds, width, fps, startSec, maxMB, send }) => {
     try {
       if (!srcPath && !url) return { content: [{ type: 'text', text: '需要 path 或 url 二选一' }], isError: true };
       const data = await agentApi('/api/media/video-gif', {
@@ -1511,6 +1520,8 @@ server.tool(
           url,
           seconds,
           width,
+          fps,
+          startSec,
           maxBytes: maxMB ? Math.round(Number(maxMB) * 1024 * 1024) : undefined,
           send: send !== false
         }),
@@ -1525,7 +1536,7 @@ server.tool(
         : data.sent ? `已发到 ${key}${data.messageId ? `，messageId=${data.messageId}` : ''}`
         : data.sendStatus === 'unconfirmed' ? '已尝试发送，QQ 未确认送达，请先核对消息'
         : data.sendStatus === 'failed' ? 'GIF 已生成，QQ 发送失败' : '未请求发送';
-      const output = `GIF 已生成：${mb}MB（${data.width}px / ${data.fps}fps / ${data.seconds}s）\n${delivery}`;
+      const output = `GIF 已生成：${mb}MB（${data.width}px / ${data.fps}fps / ${data.seconds}s / 起点 ${data.startSec ?? 0}s）\n${delivery}`;
       return { content: [{ type: 'text', text: output + (data.file ? `\nPATH=${data.file}` : '') }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `转 GIF 失败：${errorText(error, '未知错误')}` }], isError: true };
@@ -1535,7 +1546,7 @@ server.tool(
 
 server.tool(
   'qq_gallery_fetch',
-  '批量抓图集/视频页并发到会话：给一个 X 推主的 /media 页、单条帖子、或 gallery-dl 支持的其他站点链接，桥接会列出该页所有媒体直链，按体积闸下载后逐个发出（图片走图片通道，视频被 QQ 拦会自动转 GIF）。Pixiv 目前要 OAuth 授权，没授权会直接报错。',
+  '批量抓图集/视频页并发到会话：给一个 X 推主的 /media 页、单条帖子、或 gallery-dl 支持的其他站点链接，桥接会列出该页所有媒体直链，按体积闸下载后逐个发出（图片走图片通道，视频走视频通道、被 QQ 拦会自动转 GIF）。单条推文的图集按本会话发送账本续发：已经发过的图不再重复发，QQ 回执未确认的单独计数（先核对群消息，别当失败重发），要补齐剩下的就说「都发」。Pixiv 目前要 OAuth 授权，没授权会直接报错。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -1556,7 +1567,9 @@ server.tool(
       if (!data?.ok) return { content: [{ type: 'text', text: `抓图集失败：${data?.error || '未知原因'}（共发现 ${data?.total ?? 0} 项）` }], isError: true };
       const fail = Array.isArray(data.failed) && data.failed.length ? '；失败 ' + data.failed.map((f) => f.kind + ':' + f.error).join('，') : '';
       const video = (data.videoSkipped ? `；${data.videoSkipped} 个视频已有发送任务或记录` : '')
-        + (data.videoUnconfirmed ? `；${data.videoUnconfirmed} 个视频回执未确认，请先核对消息` : '');
+        + (data.videoUnconfirmed ? `；${data.videoUnconfirmed} 个视频回执未确认，请先核对消息` : '')
+        + (data.albumSkipped ? `；${data.albumSkipped} 张图之前已经发过，本次跳过` : '')
+        + (data.albumUnconfirmed ? `；${data.albumUnconfirmed} 张图回执未确认，先核对群消息再决定要不要补` : '');
       return { content: [{ type: 'text', text: `图集抓取完成：发现 ${data.found} 项，下载 ${data.downloaded} 项，已发 ${data.sent} 项（跳过 ${data.skipped}）${video}${fail}` }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `抓图集失败：${errorText(error, '未知错误')}` }], isError: true };
@@ -1896,7 +1909,7 @@ if (cfg.socialV2?.tools?.getForwardMsg !== false) {
 
 server.tool(
   'qq_send_local_image',
-  '把图片或视频发到当前 QQ 会话。支持工作区文件和网图直链。发送视频或从视频转换的 GIF 时，读取回执 sendStatus。queued、processing、sending 表示桥接接手中，sent 或 fallback 表示已有交付，unconfirmed 要先核对消息。duplicate=true 表示本次没有再次发送。',
+  '把图片或视频发到当前 QQ 会话。支持工作区文件和网图直链。普通图片、网图、GIF 原样和视频都会回报 sendStatus：queued、processing、sending 表示桥接接手中，sent 或 fallback 表示已有交付，unconfirmed 表示没拿到回执（图很可能已进群）——先核对消息，别当发送成功、也别急着重发。duplicate=true 表示本次没有再次发送。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
@@ -1910,9 +1923,26 @@ server.tool(
         method: 'POST',
         body: JSON.stringify({ key, path, force: force === true }),
         headers: { 'x-agent-token': token },
-        timeoutMs: isVideo ? 620000 : 120000
+        timeoutMs: isVideo ? 620000 : 120000,
+        // 【2026-12-07 修】必须自己接住 200 + ok:false：
+        // agentApi 默认会把它 throw 成错误，于是 sendStatus=unconfirmed 的分支永远到不了，
+        // 用户看到的是「发送失败」，图却已经在群里 —— 再发一次就是双份。
+        keepBusinessStatus: true
       });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+      const unconfirmed = !!data && data.sendStatus === 'unconfirmed';
+      // 只有「回执未确认」算需要核对的业务状态；其余 ok:false（模式不允许、质量闸、
+      // 体积超限、视频通道失败…）仍是真错误，照旧按 isError 上报。
+      if (data && data.ok === false && !unconfirmed) {
+        return {
+          content: [{ type: 'text', text: errorText(data.error ?? data.note, '桥接 API 返回 ok:false（未说明原因）') }],
+          isError: true
+        };
+      }
+      // 未确认也不能当成功：图很可能已经在群里了，重发就是双份，所以只提示先核对。
+      const head = unconfirmed
+        ? '已提交，但 QQ 没有回执：先核对群消息，别急着重发（不算发送成功）。\n'
+        : '';
+      return { content: [{ type: 'text', text: head + serializeModelData(data) }] };
     } catch (error) {
       return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
     }
@@ -2200,21 +2230,24 @@ server.tool(
 
 server.tool(
   'qq_listen_voice',
-  '听懂一条 QQ 语音消息（转文字 + 语种 + 情绪）。QQ 语音是真 SILK 编码，扩展名常写成 .amr，桥接内部会先解码再送多语种识别。支持中/日/英/韩/粤自动判别。用法：给当前会话里带 [语音] 的那条消息的 messageId；或直接给语音直链 url。',
+  '听懂一条 QQ 语音消息（转文字 + 语种 + 情绪）。QQ 语音是真 SILK 编码，扩展名常写成 .amr，桥接内部会先解码再送多语种识别。支持中/日/英/韩/粤自动判别。用法：给当前会话里带 [语音] 的那条消息的 messageId；或者传 qq_get_recent_messages 返回的本地 seq；也可以给语音直链 url。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
-    token: z.string().optional().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    messageId: z.string().optional().describe('那条语音消息的 id 或本地 seq'),
+    token: z.string().min(1).describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    messageId: z.string().optional().describe('QQ 原始消息 ID'),
+    seq: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional().describe('当前会话内本地消息 seq'),
     url: z.string().optional().describe('也可以直接给语音文件直链（https）'),
     lang: z.string().optional().describe('识别语种：auto（默认）/ zh / ja / en / ko / yue')
   },
-  async ({ key, token, messageId, url, lang }) => {
-    if (!messageId && !url) {
-      return { content: [{ type: 'text', text: '要给 messageId 或 url 其中一个' }], isError: true };
+  async ({ key, token, messageId, seq, url, lang }) => {
+    const targetCount = Number(Boolean(messageId)) + Number(seq !== undefined) + Number(Boolean(url));
+    if (targetCount !== 1) {
+      return { content: [{ type: 'text', text: 'messageId、seq、url 需要且只能传一个' }], isError: true };
     }
     try {
       const body = { key };
       if (messageId) body.messageId = messageId;
+      if (seq !== undefined) body.seq = seq;
       if (url) body.url = url;
       if (lang) body.lang = lang;
       const data = await agentApi('/api/voice/listen', {

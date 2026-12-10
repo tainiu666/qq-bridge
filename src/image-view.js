@@ -11,6 +11,8 @@
 // - image_view 走 safeFetchBuffer：只允许 http(s)、禁内网/环回、逐跳校验重定向、限量读取；
 // - 只放行 Referer 一种自定义头（故意不带 Cookie，避免把登录态发到第三方图床）。
 import { safeFetchBuffer } from './safe-fetch.js';
+import { safeFetch } from './safe-fetch.js';
+import dns from 'node:dns';
 import { MEDIA_DEFAULTS, normalizeImageForModel, sniffImage } from './media-normalize.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36';
@@ -32,24 +34,18 @@ function clampLimit(value, fallback) {
 }
 
 async function fetchText(url, { timeoutMs = IMAGE_DEFAULTS.timeoutMs, headers = null } = {}) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      signal: ctrl.signal,
-      redirect: 'follow',
-      headers: {
-        'user-agent': UA,
-        accept: 'text/html,application/json,*/*;q=0.8',
-        'accept-language': 'zh-CN,zh;q=0.9',
-        ...(headers ?? {})
-      }
-    });
-    const text = await res.text();
-    return { status: res.status, text, url: res.url || url };
-  } finally {
-    clearTimeout(timer);
-  }
+  const result = await safeFetch(url, 2 * 1024 * 1024, {
+    timeoutMs,
+    headers: {
+      'user-agent': UA,
+      accept: 'text/html,application/json,*/*;q=0.8',
+      'accept-language': 'zh-CN,zh;q=0.9',
+      ...(headers ?? {})
+    },
+    lookup: dns.promises.lookup,
+    allowHost: (host) => host === 'image.so.com' || host === 'cn.bing.com'
+  });
+  return { status: result.statusCode, text: result.body, url: result.url };
 }
 
 const clean = (value, max = 200) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);

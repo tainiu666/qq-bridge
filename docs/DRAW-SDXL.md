@@ -479,4 +479,4 @@ $PY tools/comfy_flow.py draw --controlnet depth  --cn-image refs/depth/X.png --c
 | AQM Best Quality [illus] v1 | 0.7 | 5.00 | 1.42 | 与基线持平 |
 | Eye detail (eye_focus, illus) | 0.5 | 4.99 | 1.41 | 与基线持平，特写眼睛再试 |
 
-**结论**：光辉底模 + 角色 LoRA + hires 1.68 本身细节已经够，这类插件能补的空间很小；要挂就只挂 `非角色\风格画质\add_detail_slider_illustrious_v1.2.safetensors` 到 0.9 权（文件才 5MB，几乎不占显存）。其余四条留在库里当备选，默认不挂。**风格/画质类 LoRA 没有触发词，别给它们编**。
+**结论**：光辉底模 + 角色 LoRA + hires 1.68 本身细节已经够，命令行和 MCP 默认不叠加画质 LoRA。需要加强细节时，CLI 用 `--quality on` 或 MCP 用 `quality: true`，会加 `非角色\风格画质\add_detail_slider_illustrious_v1.2.safetensors`，权重 0.9。已手动挂这条时保留手动权重。**风格与画质类 LoRA 没有触发词。**

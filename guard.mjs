@@ -10,6 +10,17 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { backupLocalFile } from './src/local-backup.js'
 import { isBridgeProcess, nodeScript, parseLockPid, windowsProcess } from './scripts/stop-bridge-instance.mjs'
+// 【2026-12-08】TTS 看门狗共用桥接那一套配置/租约判定：端口取 cloneUrl、阈值取
+// idleStopMinutes、清理租约按 holder 区分。全部从 voice-ensure 取，避免两处各算一套。
+import {
+  clearReclaimableLease,
+  isActiveSingLease,
+  listenerPids,
+  readGpuLease,
+  releaseGpuLease,
+  ttsListenerPids,
+  voiceWatchdogSettings
+} from './src/voice-ensure.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)))
 const STATE = path.join(ROOT, 'state')
@@ -406,11 +417,177 @@ async function pollDsh() {
   if (!child) startBridge()
 }
 
+// ── TTS 看门狗（2026-12-08，同日改：阈值/端口跟桥接同一套配置）──────────────
+// 回收定时器活在桥接进程里：桥接或 guard 一挂，被拉起的 TTS 就没人管（实测留下
+// stale gpu-lease，唱歌要白等 90 秒；心跳文件被清掉时服务还会永久占 2.5GB）。
+// 守护侧兜底，但必须和桥接算同一套参数：
+//   - 端口取 socialV2.voice.tts.cloneUrl（不再写死 15080，非默认端口也能回收）；
+//   - 空闲阈值取 idleStopMinutes（默认 2 分钟，夹在 0.5~60，和桥接完全一致）；
+//   - 完全没有心跳时保留 15 分钟兜底（原行为）；
+//   - 只回收「确属 api_v2」的进程，认不出归属就不动手；
+//   - 有人在唱歌（活跃 sing 租约）时一律不回收，也绝不删那份租约。
+const TTS_HEARTBEAT = path.join(STATE, 'gsv-lastuse.json')
+const TTS_NO_HEART_MS = 15 * 60000
+let ttsNoHeartSince = 0
+let ttsNoteAt = 0
+
+/** 读心跳（gsv-lastuse.json）。旧格式（直接是数字）也认，坏文件当没有心跳。 */
+export function readTtsLastUse(file = TTS_HEARTBEAT) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+    const at = Number(typeof raw === 'number' ? raw : (raw && raw.at))
+    return Number.isFinite(at) && at > 0 ? at : 0
+  } catch { return 0 }
+}
+
+/**
+ * 看门狗单轮决策（纯函数，单测直接覆盖）。返回 { action, noHeartSince }：
+ *   idle          端口没在听（顺手清陈旧租约，活跃 sing 租约保留）
+ *   sing-busy     唱歌租约活跃 → 本轮什么都不做
+ *   wait          还没到空闲阈值
+ *   count         没有心跳记录，开始计宽限
+ *   grace         宽限期内
+ *   reap-idle     空闲到点，可以回收
+ *   reap-no-heart 无心跳超时，可以回收
+ *   reap-blocked  该回收但认不出进程归属 → 跳过（不碰别人的进程）
+ */
+export function ttsWatchdogDecision({
+  now = Date.now(),
+  listening = false,
+  verified = true,
+  lastUseAt = 0,
+  noHeartSince = 0,
+  idleMs = 120000,
+  graceMs = TTS_NO_HEART_MS,
+  lease = null
+} = {}) {
+  if (!listening) return { action: 'idle', noHeartSince: 0 }
+  if (isActiveSingLease(lease, now)) return { action: 'sing-busy', noHeartSince }
+  const at = Number(lastUseAt)
+  const idleLimit = Number(idleMs) > 0 ? Number(idleMs) : 120000
+  if (Number.isFinite(at) && at > 0) {
+    const idle = now - at
+    if (idle >= idleLimit) return { action: verified ? 'reap-idle' : 'reap-blocked', noHeartSince: 0, idle }
+    return { action: 'wait', noHeartSince: 0, idle }
+  }
+  if (!noHeartSince) return { action: 'count', noHeartSince: now }
+  const waited = now - Number(noHeartSince)
+  const graceLimit = Number(graceMs) > 0 ? Number(graceMs) : TTS_NO_HEART_MS
+  if (waited >= graceLimit) return { action: verified ? 'reap-no-heart' : 'reap-blocked', noHeartSince: 0, waited }
+  return { action: 'grace', noHeartSince }
+}
+
+/**
+ * 便宜版监听检查（只跑 netstat）：谁在听、听在哪个端口。
+ * 进程归属（是不是 api_v2）要起 pwsh 查，15 秒一次的 tick 扛不住，留到「真要回收」时再查。
+ */
+export function ttsListeningPids(port) {
+  try {
+    const text = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', windowsHide: true })
+    const pids = listenerPids(text, port)
+    return { pids, onPort: pids, verified: true }
+  } catch (e) {
+    log('[tts] netstat 失败: ' + e.message)
+    return { pids: [], onPort: [], verified: false }
+  }
+}
+
+/** 默认回收动作：杀确认过归属的 api_v2，然后按 holder 交还 TTS 租约（不动 sing 租约）。 */
+function reapTts(pids, port, reason) {
+  const killed = []
+  for (const pid of pids) {
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
+      killed.push(pid)
+      log('[tts] 看门狗停掉 api_v2 pid=' + pid + '（' + reason + '，port=' + port + '）')
+    } catch (e) { log('[tts] 看门狗停 pid=' + pid + ' 失败：' + e.message) }
+  }
+  if (killed.length) releaseGpuLease('tts', reason)
+  return { killed }
+}
+
+/**
+ * 跑一轮看门狗。deps 只给单测用：config / port / listenerPids / readLease /
+ * releaseLease / lastUse / reap / log / now / noHeartSince。
+ */
+export function ttsWatchdogStep(deps = {}) {
+  const now = Number.isFinite(Number(deps.now)) ? Number(deps.now) : Date.now()
+  const emit = typeof deps.log === 'function' ? deps.log : log
+  const cfgTts = deps.config && deps.config.socialV2 && deps.config.socialV2.voice
+    ? deps.config.socialV2.voice.tts : undefined
+  const settings = voiceWatchdogSettings(cfgTts)
+  const port = Number.isInteger(Number(deps.port)) && Number(deps.port) > 0 ? Number(deps.port) : settings.port
+  // 两步走：每轮只做便宜的「谁在听」，只有真要回收时才做「是不是我们的 TTS」归属校验。
+  const found = (typeof deps.listenerPids === 'function' ? deps.listenerPids : ttsListeningPids)(port)
+  const pids = Array.isArray(found && found.pids) ? found.pids : []
+  const onPort = Array.isArray(found && found.onPort) ? found.onPort : pids
+  const lease = (typeof deps.readLease === 'function' ? deps.readLease : readGpuLease)()
+  const lastUseAt = (typeof deps.lastUse === 'function' ? deps.lastUse : readTtsLastUse)()
+  const noHeartSince = Number.isFinite(Number(deps.noHeartSince)) ? Number(deps.noHeartSince) : ttsNoHeartSince
+  const decision = ttsWatchdogDecision({
+    now,
+    listening: pids.length > 0 || onPort.length > 0,
+    verified: true,
+    lastUseAt,
+    noHeartSince,
+    idleMs: settings.idleMs,
+    graceMs: TTS_NO_HEART_MS,
+    lease
+  })
+  if (!Number.isFinite(Number(deps.noHeartSince))) ttsNoHeartSince = decision.noHeartSince
+  // 低频提示：tick 15 秒一次，同一条说明 5 分钟最多记一次，别把 guard.log 刷满。
+  const note = (msg) => { if (now - ttsNoteAt > 300000) { ttsNoteAt = now; emit(msg) } }
+  switch (decision.action) {
+    case 'idle': {
+      // 监听检查本身失败（netstat 跑不起来）时什么都别断定，更别删租约，下一轮再看。
+      if (found && found.verified === false) { note('[tts] 监听检查失败，本轮不碰租约'); break }
+      // 端口不在听：只清「已证明陈旧」的租约，活跃 sing 租约一律保留。
+      const r = (typeof deps.releaseLease === 'function' ? deps.releaseLease : clearReclaimableLease)('tts-down')
+      if (r && r.cleared) emit('[tts] ' + port + ' 没在听，清掉残留租约（holder=' + r.holder + '）')
+      else if (r && r.kept) note('[tts] ' + port + ' 没在听，但唱歌租约仍活跃，保留不动')
+      break
+    }
+    case 'sing-busy':
+      note('[tts] 有人在唱歌（sing 租约活跃），本轮跳过回收')
+      break
+    case 'count':
+      emit('[tts] ' + port + ' 在听但没有心跳记录，' + Math.round(TTS_NO_HEART_MS / 60000) + ' 分钟后兜底回收')
+      break
+    case 'reap-idle':
+    case 'reap-no-heart': {
+      const reason = decision.action === 'reap-idle'
+        ? '空闲 ' + Math.round(Number(decision.idle || 0) / 60000) + ' 分钟'
+        : '无心跳超时'
+      // 真要动手了才确认归属：认不出是谁就一个都不碰（别人的进程不能当 TTS 杀）。
+      const owner = (typeof deps.verifyPids === 'function' ? deps.verifyPids : ttsListenerPids)(port)
+      const owned = Array.isArray(owner && owner.pids) ? owner.pids : []
+      if (!owner || owner.verified === false || !owned.length) {
+        emit('[tts] 该回收但认不出端口 ' + port + ' 上是谁，跳过（不碰别人的进程）')
+        return { ...decision, action: 'reap-blocked', port, pids: owned, idleMinutes: settings.idleMinutes }
+      }
+      const reaped = (typeof deps.reap === 'function' ? deps.reap : reapTts)(owned, port, reason)
+      emit('[tts] 看门狗回收（' + reason + '，port=' + port + '，pid=' + owned.join(',') + '）')
+      return { ...decision, port, pids: owned, idleMinutes: settings.idleMinutes, reaped }
+    }
+    case 'reap-blocked':
+      emit('[tts] 该回收但认不出端口 ' + port + ' 上是谁，跳过（不碰别人的进程）')
+      break
+    default:
+      break
+  }
+  return { ...decision, port, pids, idleMinutes: settings.idleMinutes }
+}
+
+function ttsWatchdog() {
+  try { ttsWatchdogStep() }
+  catch (e) { log('[tts] 看门狗出错：' + String(e?.message ?? e)) }
+}
+
 let ticking = false
 async function tick() {
   if (ticking) return
   ticking = true
-  try { ensureComfy(); await pollDsh() }
+  try { ensureComfy(); await pollDsh(); ttsWatchdog() }
   finally { ticking = false }
 }
 

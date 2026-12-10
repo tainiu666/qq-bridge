@@ -1908,8 +1908,23 @@ button:active:not(:disabled) {
 
   .raw-config-editor { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 36%); align-items: start; gap: 12px; }
   .raw-config-editor > * { min-width: 0; width: 100%; box-sizing: border-box; }
+  /* 参数说明区（2026-12-08）：搜索和说明放在编辑器右侧；窄屏时提到编辑器之前。 */
+  .raw-config-docs-panel { display:flex; flex-direction:column; gap:6px; align-self:start; }
+  .raw-config-docs-head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .raw-config-docs-head #rawConfigFilter { flex:1 1 150px; min-width:0; padding:6px 8px; }
+  .raw-config-doc { padding:4px 2px; border-bottom:1px dashed rgba(127,127,127,.22); cursor:pointer; border-radius:6px; }
+  .raw-config-doc:hover { background:var(--surface-hover); }
+  .raw-config-doc:focus-visible { outline:2px solid var(--accent-border-focus); outline-offset:2px; }
+  .raw-config-doc[aria-expanded="true"] { background:var(--surface-hover); }
+  .raw-config-doc-choices { display:flex; flex-direction:column; gap:4px; margin:2px 0 8px 10px; }
+  .raw-config-doc-child { display:block; width:100%; text-align:left; padding:4px 8px; border:1px solid var(--border-subtle); border-radius:6px; background:transparent; color:inherit; cursor:pointer; font:inherit; }
+  .raw-config-doc-child:hover { background:var(--surface-hover); }
+  #rawConfigJumpStatus[data-kind="error"] { color:#e03131; }
+  #rawConfigJumpStatus[data-kind="warn"] { color:#b98014; }
+  #rawConfigJumpStatus[data-kind="ok"] { color:var(--accent); }
   @media (max-width: 800px) {
     .raw-config-editor { grid-template-columns: minmax(0, 1fr); }
+    .raw-config-docs-panel { order: -1; }
   }
   /* ── 模块级取数状态（2026-12-06）：首次失败 ≠ 没有数据 ─────────────── */
   .module-state { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:6px 0 10px; padding:6px 10px; border:1px solid var(--card-border); border-radius:8px; font-size:12px; color:var(--muted); background:var(--surface-hover); }
@@ -1948,6 +1963,19 @@ button:active:not(:disabled) {
     .delivery-table tr { display:block; border:1px solid var(--card-border); border-radius:9px; padding:7px 9px; margin-bottom:8px; }
     .delivery-table td { display:block; border:0; padding:2px 0; }
   }
+  /* ── 媒体投递筛选 / 重启三服务 / 会话筛选（2026-12-08）────────────────── */
+  .pill.y { background:var(--warn-bg); color:var(--warn-fg-strong); }
+  .media-filter-row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:10px; }
+  .media-filter-row input[type=search] { min-width:180px; flex:1 1 200px; }
+  .media-type { white-space:nowrap; color:var(--muted); }
+  .restart-health { margin-top:10px; border:1px solid var(--card-border); border-radius:9px; padding:7px 10px; }
+  .restart-health > div { display:flex; gap:8px; align-items:center; font-size:12px; line-height:1.7; }
+  .restart-health .rh-name { min-width:74px; color:var(--muted); }
+  .restart-health [data-summary] { border-top:1px dashed var(--card-border); margin-top:4px; padding-top:4px; }
+  #sessionFilterRow { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:9px; }
+  #sessionFilterRow input[type=search] { flex:1 1 220px; min-width:180px; }
+  .cell-sub { display:block; color:var(--muted); font-size:11px; }
+  .pending-actions { display:flex; gap:6px; flex-wrap:wrap; }
   /* ── 手机 360/390px：群友外号同一套 DOM 改成逐条堆叠（桌面仍是表格）── */
   @media (max-width:640px) {
     #section-member-aliases .ma-scroll { overflow:visible; max-height:none; }
@@ -2027,6 +2055,11 @@ button:active:not(:disabled) {
     </section>
 <section id="section-sessions" data-page="sessions" class="card span-all">
       <h2>会话映射</h2>
+      <div id="sessionFilterRow">
+        <label class="sr-only" for="sessionSearch">按 QQ、名称或会话 ID 搜索会话</label>
+        <input type="search" id="sessionSearch" placeholder="搜索 QQ 号 / 名称 / 会话 ID" autocomplete="off">
+        <span class="meta" id="sessionFilterMsg"></span>
+      </div>
       <div class="module-state" id="sessionListState" role="status" hidden></div>
       <div id="sessionList">加载中…</div>
     </section>
@@ -2287,6 +2320,8 @@ button:active:not(:disabled) {
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="memory"> <span><b>qq_memory_append / qq_memory_query</b><span class="meta">轻量记忆：话题/想说的话/群友印象</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="slangQuery"> <span><b>qq_slang_query</b><span class="meta">查询已确认黑话/梗/网络表达</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="slangSubmit"> <span><b>qq_slang_submit</b><span class="meta">AI 提交陌生词/黑话给管理员筛选</span></span></label>
+        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="aliasRemember"> <span><b>qq_alias_remember</b><span class="meta">记录已经明确确认的群友外号</span></span></label>
+        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="generateImage"> <span><b>qq_send_local_image</b><span class="meta">允许智能体发送本地媒体和图片直链</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="listStickers"> <span><b>qq_list_stickers</b><span class="meta">查看/搜索 QQ 收藏表情（含备注和本地笔记）</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getStickerImage"> <span><b>qq_get_sticker_image</b><span class="meta">看图理解没有备注的收藏表情</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendSticker"> <span><b>qq_send_sticker</b><span class="meta">发送收藏表情（一条消息只能一张，不能带文字）</span></span></label>
@@ -2294,7 +2329,7 @@ button:active:not(:disabled) {
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getSelfImage"> <span><b>qq_get_self_image</b><span class="meta">查看自己的默认 Q 版形象图片</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="stickerNote"> <span><b>qq_sticker_note</b><span class="meta">给表情记录本地含义/标签/用法</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="setStickerRemark"> <span><b>qq_set_sticker_remark</b><span class="meta">修改 QQ 官方表情备注（默认禁用，慎用）</span></span></label>
-        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendVoice"> <span><b>qq_send_voice / qq_list_voices</b><span class="meta">发送语音条（只能发语音库里的音频；偶然而为的强表达）</span></span></label>
+        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendVoice"> <span><b>语音、唱歌与 ASMR 工具</b><span class="meta">包括听语音、音色管理和语音条发送，默认关闭</span></span></label>
       </div>
       <div class="meta" style="margin-top:6px">二代黑话学习：AI 可用 <code>qq_slang_submit</code> 提交陌生词，也可由桥接自动提取；管理员在「黑话词库」页面筛选确认后，词条会自动写入黑话提示词并注入 <code>qq_get_prompt</code> 与后续唤醒。</div>
 
@@ -2583,6 +2618,7 @@ button:active:not(:disabled) {
       <div class="row" style="margin-top:10px;flex-wrap:wrap;gap:8px;align-items:center">
         <input type="text" id="maGroupId" placeholder="群号（留空＝全局）" style="width:250px">
         <button class="small" id="maFetchMembers" type="button">拉群成员</button>
+        <button class="small" id="maClearMembers" type="button">清除本机成员缓存</button>
         <button class="small" id="maReload" type="button" title="重新读一遍外号表（她在群里改过之后用这个，或等 20 秒自动刷）">刷新</button>
         <input type="text" id="maSearch" placeholder="搜索名字 / 外号 / 备注" style="flex:1;min-width:170px">
         <select id="maScope" style="width:132px" title="按作用域筛选显示">
@@ -2860,20 +2896,27 @@ button:active:not(:disabled) {
     </section>
     <section id="section-raw-config" data-page="raw-config" class="card span-all">
       <h2>全部设置 · config.json</h2>
-      <p class="hint">这是磁盘上那份配置的<strong>全部内容</strong>，包括没有专门界面的字段（超时阈值、媒体上限、定价、主动机会、唤醒参数、语音克隆参数等）。保存会原子写回 config.json 并原地同步到运行时；<code>consolePort / consoleToken / snowluma / dsh / allow / deny / ownerQQ</code> 只在启动时读，改完要重启桥接才彻底生效。</p>
+      <p class="hint">这是磁盘上那份配置的<strong>全部内容</strong>，包括没有专门界面的字段（超时阈值、媒体上限、定价、主动机会、唤醒参数、语音克隆参数等）。保存会原子写回 config.json 并原地同步到运行时；哪些字段还需要重启桥接才生效，以保存后返回的列表为准。</p>
       <div class="row" style="margin-bottom:10px">
         <button id="rawConfigReload">重新读取</button>
         <button id="rawConfigSave">保存</button>
+        <button id="rawConfigPreview" class="small" type="button">查看变更</button>
         <label class="hint" style="margin-left:8px"><input type="checkbox" id="rawConfigMask" checked> 脱敏（默认隐藏令牌；取消勾选可查看并编辑真实值）</label>
         <span id="rawConfigStatus" class="hint" style="margin-left:8px"></span>
       </div>
-      <div class="row" style="margin-bottom:8px">
-        <input id="rawConfigFilter" placeholder="搜索参数名或说明，例如 超时 / 概率 / tts" style="min-width:260px;padding:6px 8px">
-        <span class="hint">点击参数说明，可跳到编辑器中的对应键</span>
-      </div>
+      <div id="rawConfigDiff" class="meta" hidden style="margin-bottom:8px;line-height:1.7"></div>
       <div class="raw-config-editor">
         <textarea id="rawConfigText" class="code-area" spellcheck="false" readonly style="min-height:64vh"></textarea>
-        <div id="rawConfigDocs" style="max-height:64vh;overflow:auto;border:1px solid rgba(127,127,127,.35);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.55"></div>
+        <div id="rawConfigDocsPanel" class="raw-config-docs-panel">
+          <div class="raw-config-docs-head">
+            <input id="rawConfigFilter" type="search" placeholder="搜索参数名或说明，例如 超时 / 概率 / tts" aria-label="搜索参数名或说明">
+            <span id="rawConfigDocsStatus" class="hint" role="status" aria-live="polite">说明加载中…</span>
+            <button id="rawConfigDocsRetry" class="small" type="button" hidden>重新加载说明</button>
+          </div>
+          <div class="hint" style="font-size:11px">点击参数说明，可跳到编辑器中的对应键（Tab 选中后按 Enter 或空格；带 * 的模板会列出当前配置里的具体会话）</div>
+          <div id="rawConfigJumpStatus" class="hint" role="status" aria-live="polite" style="font-size:11px;min-height:1.4em"></div>
+          <div id="rawConfigDocs" style="max-height:56vh;overflow:auto;border:1px solid rgba(127,127,127,.35);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.55;margin-top:6px"></div>
+        </div>
       </div>
     </section>
 <section id="section-reference" data-page="reference" class="card span-all">
@@ -2974,6 +3017,48 @@ button:active:not(:disabled) {
         <span class="meta" id="consoleTokenMsg"></span>
       </div>
     </section>
+<section id="section-selfcheck" data-page="operations" class="card span-all">
+      <h2>运行自检</h2>
+      <div class="meta">检查 QQ 网关、DSH 和媒体服务，查看异常原因和处理建议。</div>
+      <div class="row" style="margin-top:10px;flex-wrap:wrap;align-items:center">
+        <button id="selfcheckRun" class="small primary" type="button">运行自检</button>
+        <span class="meta" id="selfcheckMsg">尚未运行。</span>
+      </div>
+      <div class="meta" id="selfcheckSummary"></div>
+      <div id="selfcheckList"></div>
+    </section>
+<section id="section-video-deliveries" data-page="operations" class="card span-all">
+      <h2>最近媒体投递</h2>
+      <div class="meta">最近的图片、图集、GIF 与视频发送结果：未确认、替代预览和去重命中都记在这里，原因已脱敏。</div>
+      <div class="media-filter-row">
+        <label class="sr-only" for="mediaFilterScope">按会话筛选媒体投递</label>
+        <input type="search" id="mediaFilterScope" placeholder="筛选会话，例如 群 123456 或 QQ 号" autocomplete="off">
+        <label class="sr-only" for="mediaFilterType">媒体类型</label>
+        <select id="mediaFilterType" style="width:118px">
+          <option value="">全部媒体</option>
+          <option value="image">图片</option>
+          <option value="gallery">图集</option>
+          <option value="gif">GIF</option>
+          <option value="video">视频</option>
+        </select>
+        <label class="sr-only" for="mediaFilterStatus">投递状态</label>
+        <select id="mediaFilterStatus" style="width:128px">
+          <option value="">全部状态</option>
+          <option value="unconfirmed">未确认</option>
+          <option value="failed">失败</option>
+          <option value="sent">已发送</option>
+          <option value="deduped">去重</option>
+          <option value="processing">处理中</option>
+        </select>
+      </div>
+      <div class="row" style="margin-top:10px;flex-wrap:wrap;align-items:center">
+        <button id="videoDeliveriesRefresh" class="small" type="button">刷新</button>
+        <label class="hint" style="margin:0"><input type="checkbox" id="videoDeliveriesAuto"> 本页可见时每 5 秒自动刷新</label>
+        <span class="meta" id="videoDeliveriesMsg">尚未读取。</span>
+      </div>
+      <div class="meta" id="videoDeliveriesSummary"></div>
+      <div id="videoDeliveriesList"></div>
+    </section>
 <section id="section-test-send" data-page="operations" class="card">
       <h2>测试发送</h2>
       <div class="row">
@@ -2993,20 +3078,31 @@ button:active:not(:disabled) {
     </section>
 <section id="section-maintenance" data-page="operations" class="card">
       <h2>桥接控制</h2>
-      <div class="row">
-        <button id="restartBtn" class="danger">重启桥接</button>
-        <span class="meta" id="restartMsg"></span>
-      </div>
-      <div class="row" style="margin-top:10px">
-        <button id="restartAllBtn" class="danger">重启桥接和配套服务（保留 DSH）</button>
-        <span class="meta" id="restartAllMsg"></span>
-      </div>
-      <div id="restartAllBox" style="display:none;margin-top:8px"></div>
-      <div class="row" style="margin-top:10px">
-        <button id="clearWsBtn" class="danger">清空 QQ 聊天工作区</button>
-        <span class="meta" id="clearWsMsg"></span>
-      </div>
-      <div class="meta">由守护窗口启动时，重启后 5 秒自动恢复；清空工作区会归档全部 QQ 会话并清空活动日志。</div>
+      <details id="operationsAdvanced" class="settings-group">
+        <summary>高级操作</summary>
+        <div class="settings-content">
+          <div class="row">
+            <button id="restartBtn" class="danger">重启桥接</button>
+            <span class="meta" id="restartMsg"></span>
+          </div>
+          <div class="row" style="margin-top:10px">
+            <button id="restartAllBtn" class="danger">重启桥接和配套服务（保留 DSH）</button>
+            <span class="meta" id="restartAllMsg"></span>
+          </div>
+          <div id="restartAllBox" style="display:none;margin-top:8px"></div>
+          <div class="row" style="margin-top:10px">
+            <button id="clearWsBtn" class="danger">清空 QQ 聊天工作区</button>
+            <span class="meta" id="clearWsMsg"></span>
+          </div>
+          <div class="restart-health" id="restartHealth" hidden>
+            <div data-service="bridge"><span class="rh-name">桥接 HTTP</span><span class="meta" data-state>未检查</span></div>
+            <div data-service="dsh"><span class="rh-name">DSH</span><span class="meta" data-state>未检查</span></div>
+            <div data-service="qq"><span class="rh-name">QQ 网关</span><span class="meta" data-state>未检查</span></div>
+            <div class="meta" data-summary>换到新进程后才判断就绪</div>
+          </div>
+          <div class="meta">由守护窗口启动时，重启后 5 秒自动恢复；清空工作区会归档全部 QQ 会话并清空活动日志。</div>
+        </div>
+      </details>
     </section>
 <section id="section-notify" data-page="operations" class="card span-all">
       <h2>后台控制端引导</h2>
@@ -3024,27 +3120,6 @@ button:active:not(:disabled) {
         <button id="aiNotifySend">发送到 DSH</button>
         <span class="meta" id="aiNotifyMsg"></span>
       </div>
-    </section>
-<section id="section-selfcheck" data-page="operations" class="card span-all">
-      <h2>运行自检</h2>
-      <div class="meta">检查 QQ 网关、DSH 和媒体服务，查看异常原因和处理建议。</div>
-      <div class="row" style="margin-top:10px;flex-wrap:wrap;align-items:center">
-        <button id="selfcheckRun" class="small primary" type="button">运行自检</button>
-        <span class="meta" id="selfcheckMsg">尚未运行。</span>
-      </div>
-      <div class="meta" id="selfcheckSummary"></div>
-      <div id="selfcheckList"></div>
-    </section>
-<section id="section-video-deliveries" data-page="operations" class="card span-all">
-      <h2>最近视频投递</h2>
-      <div class="meta">查看最近的视频发送结果，包括未确认、预览替代和去重记录。</div>
-      <div class="row" style="margin-top:10px;flex-wrap:wrap;align-items:center">
-        <button id="videoDeliveriesRefresh" class="small" type="button">刷新</button>
-        <label class="hint" style="margin:0"><input type="checkbox" id="videoDeliveriesAuto"> 本页可见时每 5 秒自动刷新</label>
-        <span class="meta" id="videoDeliveriesMsg">尚未读取。</span>
-      </div>
-      <div class="meta" id="videoDeliveriesSummary"></div>
-      <div id="videoDeliveriesList"></div>
     </section>
 <section id="section-usage" data-page="usage" class="card span-all">
       <h2 data-note="每 3 秒自动同步">令牌与花费</h2>
@@ -3134,33 +3209,61 @@ button:active:not(:disabled) {
   // 如果通过 ?token= 进入（控制台启用鉴权时根路径会重定向带 token），存到 localStorage
   const qs = new URLSearchParams(location.search);
   const token = qs.get('token');
+  let initialToken = '';
   if (token) {
-    localStorage.setItem('consoleToken', token);
     history.replaceState({}, '', location.pathname + location.hash);
+    try { localStorage.setItem('consoleToken', token); }
+    catch { initialToken = token; }
   }
+  window.__qqConsoleToken = initialToken;
 })();
 
-const rawEditor = { draft: null, saved: null, busy: false, savedConfig: null, maskSource: null, savedAt: 0, masked: true };
+function readConsoleToken() {
+  try { return localStorage.getItem('consoleToken') || window.__qqConsoleToken || ''; }
+  catch { return window.__qqConsoleToken || ''; }
+}
+function writeConsoleToken(value) {
+  window.__qqConsoleToken = String(value || '');
+  try {
+    if (value) localStorage.setItem('consoleToken', String(value));
+    else localStorage.removeItem('consoleToken');
+  } catch {}
+}
+
+const rawEditor = { revision: null, draft: null, saved: null, busy: false, savedConfig: null, maskSource: null, savedAt: 0, masked: true };
 
 async function api(path, method, body, _retried = 0) {
   const headers = body ? {'content-type':'application/json'} : {};
-  const token = localStorage.getItem('consoleToken');
+  const token = readConsoleToken();
   if (token) headers['x-console-token'] = token;
-  const res = await fetch(path, { method: method || 'GET', headers, body: body ? JSON.stringify(body) : undefined });
+  const res = await fetch(path, { method: method || 'GET', headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store', credentials: 'same-origin' });
   if (res.status === 401) {
     if (_retried >= 2) {
-      localStorage.removeItem('consoleToken');
+      writeConsoleToken('');
       throw new Error('未授权');
     }
     const t = prompt('请输入控制台访问令牌：');
     if (t) {
-      localStorage.setItem('consoleToken', t.trim());
+      writeConsoleToken(t.trim());
       return api(path, method, body, _retried + 1);
     }
-    localStorage.removeItem('consoleToken');
+    writeConsoleToken('');
     throw new Error('未授权');
   }
-  return res.json();
+  // 【2026-12-08】原来直接 res.json()：桥接抛错时可能返回非 JSON（HTML/纯文本），
+  // 界面上只剩一行 "Unexpected token '<'"。现在统一成 { ok:false, error }，
+  // 调用方原有的 data.ok 判断继续有效，错误里带上 HTTP 状态和服务端原话。
+  let text = '';
+  try { text = await res.text(); } catch { text = ''; }
+  let data = null;
+  if (text) { try { data = JSON.parse(text); } catch { data = null; } }
+  if (!res.ok) {
+    const serverMsg = (data && (data.error || data.message)) || (text ? text.slice(0, 120).replace(/\s+/g, ' ') : '');
+    const fields = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+    return { ...fields, ok: false, error: 'HTTP ' + res.status + (serverMsg ? '：' + serverMsg : ''), status: res.status };
+  }
+  if (data === null) return { ok: false, error: 'HTTP ' + res.status + '：响应不是合法 JSON', status: res.status };
+  return data;
 }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 // 上游静默时长的人话渲染：只用于 SnowLuma 健康提示（秒 / 分钟 / 小时）。
@@ -3258,7 +3361,7 @@ function stampClock(ts) {
 
 async function apiRead(path, { timeoutMs = CONSOLE_READ_TIMEOUT_MS, method = 'GET', body, retried = 0 } = {}) {
   const headers = body ? { 'content-type': 'application/json' } : {};
-  const token = localStorage.getItem('consoleToken');
+  const token = readConsoleToken();
   if (token) headers['x-console-token'] = token;
   const wait = Math.max(1000, Number(timeoutMs) || CONSOLE_READ_TIMEOUT_MS);
   const controller = new AbortController();
@@ -3290,10 +3393,10 @@ async function apiRead(path, { timeoutMs = CONSOLE_READ_TIMEOUT_MS, method = 'GE
   if (res.status === 401 && retried < 2) {
     const input = prompt('请输入控制台访问令牌：');
     if (input) {
-      localStorage.setItem('consoleToken', input.trim());
+      writeConsoleToken(input.trim());
       return apiRead(path, { timeoutMs: wait, method, body, retried: retried + 1 });
     }
-    localStorage.removeItem('consoleToken');
+    writeConsoleToken('');
   }
   if (!res.ok) {
     const error = new Error('HTTP ' + res.status);
@@ -3730,8 +3833,31 @@ async function refreshWhitelist() {
   }
 }
 
+// 会话搜索只过滤已经取到的数据：输入即筛，不额外打 /api/sessions。
+function sessionSearchQuery() {
+  return String(document.getElementById('sessionSearch')?.value || '').trim().toLowerCase();
+}
+function sessionKeyLabel(x) {
+  const label = typeof x.label === 'string' ? x.label.trim() : '';
+  return label || String(x.baseKey || x.key || '—');
+}
+function sessionMatches(x, query) {
+  if (!query) return true;
+  const hay = [x.key, x.baseKey, x.qq, x.label, x.sessionId, x.name].filter(Boolean).join(' ').toLowerCase();
+  return hay.includes(query);
+}
+function sessionBusyPill(busy) {
+  if (busy === true) return '<span class="pill b">忙碌</span>';
+  if (busy === false) return '<span class="pill g">空闲</span>';
+  return '<span class="pill">未知</span>';
+}
+function formatSessionActive(ts) {
+  const value = Number(ts);
+  if (!Number.isFinite(value) || value <= 0) return '未知';
+  return formatDateTime(value);
+}
 function sessionRowsHtml(list) {
-  let html = '<table><tr><th>QQ 会话</th><th>槽</th><th>当前人格</th><th>DSH 会话 ID</th><th></th></tr>';
+  let html = '<table><tr><th>QQ 会话</th><th>最近活动</th><th>状态</th><th>槽</th><th>当前人格</th><th></th></tr>';
   for (const x of list) {
     const ownerTag = x.owner ? ' <span class="pill r">管理员</span>' : '';
     const slotPill = x.slot === 'guest' ? '<span class="pill g">群友槽</span>'
@@ -3739,8 +3865,13 @@ function sessionRowsHtml(list) {
       : '<span class="pill b">私聊</span>';
     const roleCell = x.role ? `<span class="pill r">${esc(x.role)}</span>` : '<span class="meta">默认（小鲸鱼）</span>';
     const headKey = x.baseKey || x.key;
-    const subKey = x.key !== headKey ? `<br><span class="meta">槽 ${esc(x.key)}</span>` : '';
-    html += `<tr><td>${esc(headKey)}${subKey}${ownerTag}</td><td>${slotPill}</td><td>${roleCell}</td><td><code>${esc(x.sessionId)}</code></td><td><button class="small" data-reset-key="${esc(x.key)}">清除上下文</button></td></tr>`;
+    const subKey = x.key !== headKey ? `<span class="cell-sub">槽 ${esc(x.key)}</span>` : '';
+    const sessionLine = x.sessionId ? `<span class="cell-sub"><code>${esc(x.sessionId)}</code></span>` : '';
+    html += `<tr><td>${esc(sessionKeyLabel(x))}${subKey}${ownerTag}${sessionLine}</td>`
+      + `<td class="d-time">${esc(formatSessionActive(x.lastActivityAt))}</td>`
+      + `<td>${sessionBusyPill(x.busy)}</td>`
+      + `<td>${slotPill}</td><td>${roleCell}</td>`
+      + `<td><button class="small" data-reset-key="${esc(x.key)}">清除上下文</button></td></tr>`;
   }
   return html + '</table>';
 }
@@ -3750,7 +3881,9 @@ function renderSessions(list) {
   const box = document.getElementById('sessionList');
   if (!box) return;
   const mod = consoleRead.sessions;
-  const signature = JSON.stringify(list);
+  const query = sessionSearchQuery();
+  // 过滤词也算「数据的一部分」：只改搜索框也要重画，但不必重新请求。
+  const signature = JSON.stringify(list) + '\u0000' + query;
   if (signature === mod.rendered) return;
   const active = document.activeElement;
   const focusedKey = active && box.contains(active) ? (active.dataset.resetKey || '') : '';
@@ -3759,9 +3892,14 @@ function renderSessions(list) {
   const boxTop = box.scrollTop;
   const boxLeft = box.scrollLeft;
   document.getElementById('metricSessions').textContent = list.length;
-  box.innerHTML = list.length
-    ? sessionRowsHtml(list)
-    : '<div class="empty-state"><strong>还没有会话</strong><p>白名单中的群或好友发来消息后，会话会显示在这里。</p></div>';
+  const visible = list.filter(x => sessionMatches(x, query));
+  const filterMsg = document.getElementById('sessionFilterMsg');
+  if (filterMsg) filterMsg.textContent = query ? ('筛出 ' + visible.length + ' / ' + list.length + ' 个会话') : (list.length ? '共 ' + list.length + ' 个会话' : '');
+  box.innerHTML = !list.length
+    ? '<div class="empty-state"><strong>还没有会话</strong><p>白名单中的群或好友发来消息后，会话会显示在这里。</p></div>'
+    : visible.length
+      ? sessionRowsHtml(visible)
+      : '<div class="empty-state"><strong>没有匹配的会话</strong><p>换个 QQ 号、名字或会话 ID 试试，清空搜索框可看全部。</p></div>';
   mod.rendered = signature;
   box.querySelectorAll('[data-reset-key]').forEach(btn => btn.addEventListener('click', async () => {
     if (!confirm('确定清除该会话的上下文？下次消息将开新会话。')) return;
@@ -3778,6 +3916,11 @@ function renderSessions(list) {
   if (box.scrollLeft !== boxLeft) box.scrollLeft = boxLeft;
   if (window.scrollY !== pageY || window.scrollX !== pageX) window.scrollTo({ top: pageY, left: pageX, behavior: 'instant' });
 }
+
+document.getElementById('sessionSearch')?.addEventListener('input', () => {
+  // 还没成功读到过会话时不要画「没有会话」：那次判断交给接口结果。
+  if (Array.isArray(consoleRead.sessions.last)) renderSessions(consoleRead.sessions.last);
+});
 
 // 计数与列表共用同一次在途请求、同一份数据和同一个时间戳：
 // 不会出现「角标已经是新数字、表格还是旧数据」，旧返回也没有机会覆盖新数据。
@@ -3815,11 +3958,22 @@ function refreshSessionsCount() {
   return consoleReadShared(consoleRead.sessions, '/api/sessions').then((result) => applySessionsResult(result, { render: false }));
 }
 
+function pendingWaitText(createdAt) {
+  const created = Number(createdAt);
+  if (!Number.isFinite(created) || created <= 0) return '未知';
+  const ms = Math.max(0, Date.now() - created);
+  if (ms < 60000) return Math.max(1, Math.round(ms / 1000)) + ' 秒';
+  if (ms < 3600000) return Math.round(ms / 60000) + ' 分钟';
+  if (ms < 86400000) return Math.round(ms / 3600000) + ' 小时';
+  return Math.round(ms / 86400000) + ' 天';
+}
+
 function renderPending(list) {
   const box = document.getElementById('pendingList');
   if (!box) return;
   const mod = consoleRead.pending;
-  const signature = JSON.stringify(list);
+  // 等待时长每分钟都要重算，但数据本身没变：把分钟数并进签名，避免一直停在旧时长。
+  const signature = JSON.stringify(list) + '\u0000' + Math.floor(Date.now() / 60000);
   if (signature === mod.rendered) return;
   const pageY = window.scrollY;
   const pageX = window.scrollX;
@@ -3830,15 +3984,33 @@ function renderPending(list) {
   if (!list.length) {
     box.innerHTML = '<div class="empty-state"><strong>暂时没有待处理请求</strong><p>AI 的提问或工具审批会出现在这里，请前往对应 QQ 会话回复。</p></div>';
   } else {
-    let html = '<table><tr><th>会话</th><th>类型</th><th>详情</th></tr>';
+    let html = '<table><tr><th>会话</th><th>类型</th><th>详情</th><th>创建</th><th>等待</th><th>操作</th></tr>';
     for (const x of list) {
       const kind = x.kind === 'approval' ? '<span class="pill r">审批</span>' : '<span class="pill b">提问</span>';
       let detail = '';
       if (x.kind === 'approval') detail = `${esc(x.toolName)}${x.reason ? '：' + esc(x.reason) : ''}`;
       else if (x.questions) detail = x.questions.map(q => esc(q.question)).join(' / ');
-      html += `<tr><td>${esc(x.key)}</td><td>${kind}</td><td>${detail}</td></tr>`;
+      const created = Number(x.createdAt);
+      const createdText = Number.isFinite(created) && created > 0 ? formatDateTime(created) : '未知';
+      html += `<tr><td>${esc(x.key)}</td><td>${kind}</td><td>${detail}</td>`
+        + `<td class="d-time">${esc(createdText)}</td><td class="d-time">${esc(pendingWaitText(created))}</td>`
+        + `<td><div class="pending-actions"><button class="small" data-goto-session="${esc(x.key)}">定位到会话</button>`
+        + `<button class="small" data-view-delivery="${esc(x.key)}">查看投递</button></div></td></tr>`;
     }
     box.innerHTML = html + '</table>';
+    // 两条快捷路径：定位到会话（填搜索框过滤）与查看投递（带会话筛选去运维页）。
+    box.querySelectorAll('[data-goto-session]').forEach(btn => btn.addEventListener('click', () => {
+      setConsolePage('sessions');
+      const input = document.getElementById('sessionSearch');
+      if (!input) return;
+      input.value = btn.dataset.gotoSession || '';
+      if (Array.isArray(consoleRead.sessions.last)) renderSessions(consoleRead.sessions.last);
+      input.focus({ preventScroll: true });
+    }));
+    box.querySelectorAll('[data-view-delivery]').forEach(btn => btn.addEventListener('click', () => {
+      setConsolePage('operations');
+      try { window.__consoleMediaDeliveries?.focusScope?.(btn.dataset.viewDelivery || ''); } catch (error) {}
+    }));
   }
   mod.rendered = signature;
   if (box.scrollTop !== boxTop) box.scrollTop = boxTop;
@@ -4070,32 +4242,133 @@ document.getElementById('tsSend').addEventListener('click', async () => {
   document.getElementById('tsMsg2').textContent = r.ok ? ('✅ 已发送 message_id=' + r.message_id) : ('❌ ' + (r.error || '失败'));
   document.getElementById('tsMsg2').className = r.ok ? 'meta ok' : 'meta err';
 });
-// 桥接一重启，这条连接就会断几秒。只写一句"下发成功"等于把人晾在那儿，
-// 所以点完就开始探活：恢复后写"已恢复（N 秒）"，90 秒还没回来再给出下一步。
+// 桥接一重启，这条连接就会断几秒；而旧进程在收尾阶段照样回 200 / 401。
+// 所以「HTTP 通了」不能当恢复：只有 boot.pid 或 boot.startedAt 变了，才算真的换了进程。
+function readBootSnapshot(status) {
+  const boot = status && status.boot && typeof status.boot === 'object' ? status.boot : null;
+  if (!boot) return null;
+  const startedAt = Number(boot.startedAt);
+  // 缺字段保留 null：不能用 0 冒充，否则「单边缺失」会被当成同一时刻。
+  return { pid: boot.pid == null ? null : boot.pid, startedAt: Number.isFinite(startedAt) ? startedAt : null };
+}
+// 只有「双方都有同一个字段」且值不同，才算换了进程；单边字段缺失不是证据
+// （旧/新进程返回的 boot 字段可能不全），因此绝不能据此判定「重启完成」。
+function bootChanged(oldBoot, newBoot) {
+  if (!oldBoot || !newBoot) return false;
+  for (const field of ['pid', 'startedAt']) {
+    const before = oldBoot[field];
+    const after = newBoot[field];
+    if (before == null || after == null) continue;
+    if (before !== after) return true;
+  }
+  return false;
+}
+function sameBootSnapshot(a, b) { return !bootChanged(a, b); }
+// 原探活函数名保留：静态套件按 probeBridgeUp / res.status === 401 / 桥接已恢复 检查。
+// 401 只代表「需重新验证」，绝不算就绪；只有新 boot + DSH + QQ 都就绪才写「桥接已恢复」。
 async function probeBridgeUp() {
-  const token = localStorage.getItem('consoleToken');
+  const token = readConsoleToken();
   try {
     const res = await fetch('/api/status', { cache: 'no-store', headers: token ? { 'x-console-token': token } : {} });
-    // 401 说明桥接已经起来了，只是令牌过期——这也算"活着"
-    return res.ok || res.status === 401;
-  } catch { return false; }
+    if (res.status === 401) return { ok: false, unauthorized: true, status: null, message: '需重新验证：控制台令牌无效或已过期' };
+    if (!res.ok) return { ok: false, unauthorized: false, status: null, message: '桥接未响应（HTTP ' + res.status + '）' };
+    const data = await res.json();
+    return { ok: true, unauthorized: false, status: data && typeof data === 'object' ? data : null };
+  } catch {
+    return { ok: false, unauthorized: false, status: null, message: '桥接未响应' };
+  }
+}
+async function fetchConsoleStatus() { return (await probeBridgeUp()).status; }
+function resetRestartHealth() {
+  const box = document.getElementById('restartHealth');
+  if (!box) return;
+  box.hidden = false;
+  box.querySelectorAll('[data-service] [data-state]').forEach(el => { el.className = 'meta'; el.textContent = '未检查'; });
+  const summary = box.querySelector('[data-summary]');
+  if (summary) { summary.className = 'meta'; summary.textContent = '等待新进程'; }
+}
+// 三行各自有据：桥接 HTTP=status 成功；DSH=dshReady；QQ=snowluma.connected 且账号在线。
+// 任一为假或未知，都不写那句总结论。纯函数便于离线单测「旧进程→新进程→三服务就绪」的判定。
+function restartHealthOf(status) {
+  const sl = status && status.snowluma && typeof status.snowluma === 'object' ? status.snowluma : null;
+  const bridge = !!status;
+  // 账号在线标志历史上有两个位置（网关对象内 / 状态根上），任一为 true 即算在线。
+  const qqConnected = !!(sl && sl.connected === true);
+  const accountOnline = !!((sl && sl.accountOnline === true) || (status && status.accountOnline === true));
+  const dsh = bridge && status.dshReady === true;
+  const qq = qqConnected && accountOnline;
+  return { bridge, dsh, qq, qqConnected, accountOnline, all: bridge && dsh && qq };
+}
+function renderRestartHealth(status) {
+  const box = document.getElementById('restartHealth');
+  const empty = { bridge: false, dsh: false, qq: false };
+  if (!box) return empty;
+  box.hidden = false;
+  const set = (service, ok, text) => {
+    const row = box.querySelector('[data-service="' + service + '"]');
+    const el = row && row.querySelector('[data-state]');
+    if (!el) return;
+    el.className = 'meta' + (ok === true ? ' ok' : ok === false ? ' err' : '');
+    el.textContent = text;
+  };
+  const health = restartHealthOf(status);
+  const bridge = health.bridge;
+  set('bridge', bridge ? true : false, bridge ? '已响应' : '未响应');
+  set('dsh', bridge ? health.dsh : null, !bridge ? '未知（先等桥接）' : (health.dsh ? '已就绪' : '未就绪'));
+  let qqState = null;
+  let qqText = '未知（先等桥接）';
+  if (bridge && health.qq) { qqState = true; qqText = '已连接'; }
+  else if (bridge && health.qqConnected) { qqState = false; qqText = health.accountOnline ? '未连接' : '账号离线'; }
+  else if (bridge) { qqState = status.snowluma ? false : null; qqText = status.snowluma ? '未连接' : '未知（无网关数据）'; }
+  set('qq', qqState, qqText);
+  const summary = box.querySelector('[data-summary]');
+  if (summary) {
+    summary.className = 'meta' + (health.all ? ' ok' : '');
+    summary.textContent = health.all ? '全部恢复' : '未全部恢复：还有服务没就绪';
+  }
+  return { bridge, dsh: health.dsh, qq: health.qq };
 }
 
-async function watchBridgeBack(msg, startedAt, tries = 0) {
-  if (await probeBridgeUp()) {
-    msg.className = 'meta ok';
-    msg.textContent = '✅ 桥接已恢复（' + Math.max(1, Math.round((Date.now() - startedAt) / 1000)) + ' 秒）';
-    refresh();
+async function watchBridgeBack(msg, startedAt, oldBoot, tries = 0) {
+  const probe = await probeBridgeUp();
+  if (probe.unauthorized) {
+    // 401 是「需重新验证」，不是恢复：这里直接收口，不写任何「已恢复」结论。
+    msg.className = 'meta err';
+    msg.textContent = '需重新验证：控制台令牌无效或已过期，这次不能判定桥接已恢复；刷新页面重新输入令牌';
+    return;
+  }
+  const status = probe.status;
+  const boot = readBootSnapshot(status);
+  // 没有旧基线时宁可等到超时，也不把旧进程的 200 当成新进程。
+  const fresh = !!boot && !!oldBoot && !sameBootSnapshot(oldBoot, boot);
+  if (fresh) {
+    const health = renderRestartHealth(status);
+    const left = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+    if (health.bridge && health.dsh && health.qq) {
+      msg.className = 'meta ok';
+      msg.textContent = '✅ 桥接已恢复：桥接 HTTP / DSH / QQ 网关均在线（' + left + ' 秒）';
+      refresh();
+      return;
+    }
+    if (tries >= 45) {
+      msg.className = 'meta';
+      msg.textContent = '新进程已起来（' + left + ' 秒），但仍有服务未就绪：看下面三行与服务日志';
+      refresh();
+      return;
+    }
+    msg.className = 'meta';
+    msg.textContent = '新进程已起来，等待 DSH / QQ 就绪…（' + left + ' 秒）';
+    setTimeout(() => watchBridgeBack(msg, startedAt, oldBoot, tries + 1), 2000);
     return;
   }
   if (tries >= 45) {
     msg.className = 'meta err';
-    msg.textContent = '桥接 90 秒还没回来：改用下面「重启桥接和配套服务」，或看 state/bridge.log';
+    msg.textContent = '90 秒内没确认到新进程：旧进程可能仍在线，或缺少重启前的基线；刷新页面核对，或改用「重启桥接和配套服务」';
     return;
   }
   msg.className = 'meta';
-  msg.textContent = '等待桥接恢复…（' + (tries * 2) + ' 秒）';
-  setTimeout(() => watchBridgeBack(msg, startedAt, tries + 1), 2000);
+  msg.textContent = '等待新进程…（' + (tries * 2) + ' 秒）';
+  setTimeout(() => watchBridgeBack(msg, startedAt, oldBoot, tries + 1), 2000);
 }
 
 document.getElementById('restartBtn').addEventListener('click', async () => {
@@ -4104,6 +4377,10 @@ document.getElementById('restartBtn').addEventListener('click', async () => {
   msg.className = 'meta';
   msg.textContent = '正在下发重启指令…';
   const startedAt = Date.now();
+  // 点击前先记下旧进程；缓存里没有就现取一次，实在取不到也只能按「没基线」保守处理。
+  let knownOld = readBootSnapshot(consoleRead.status.last);
+  resetRestartHealth();
+  if (!knownOld) knownOld = readBootSnapshot(await fetchConsoleStatus());
   let r;
   try { r = await api('/api/restart', 'POST', {}); }
   catch (e) { r = { ok: false, error: e && e.message ? e.message : String(e) }; }
@@ -4112,9 +4389,10 @@ document.getElementById('restartBtn').addEventListener('click', async () => {
     msg.textContent = '❌ ' + ((r && r.error) || '下发失败');
     return;
   }
+  const baseline = readBootSnapshot({ boot: r.old }) || knownOld;
   msg.textContent = r.message || '正在重启…';
-  if (r.upgraded) { setTimeout(() => pollRestartAll(0), 1500); return; }
-  setTimeout(() => watchBridgeBack(msg, startedAt, 0), 1500);
+  if (r.upgraded) { trackRestartAll(r.attempt || '', startedAt); return; }
+  setTimeout(() => watchBridgeBack(msg, startedAt, baseline, 0), 1500);
 });
 // ── 一键安全重启全部服务 ─────────────────────────────────────────────────────
 // 3100 就是被重启的这条桥接，不能"等接口返回最终结果"：发令 → 轮询 status 追进度，
@@ -4123,11 +4401,27 @@ const RESTART_ALL_PHASE = { init: '准备', baseline: '记录基线', stopping: 
   releasing: '等待端口释放', launching: '按依赖序启动中', verifying: '逐个探活', done: '已结束' };
 const RESTART_ALL_RESULT = { ok: '全部正常', degraded: '部分降级', failed: '有关键服务未起来', busy: '已有一次重启在跑' };
 
-function renderRestartAll(st) {
+// 本次尝试的关联判定：旧报告不能把轮询提前结束。
+// expected 为空（旧桥接没有 attempt 字段 / 根本没发起过）时按旧行为放行。
+function restartAttemptMatches(expected, reportAttempt) {
+  if (!expected) return true;
+  if (!reportAttempt) return false;
+  return String(reportAttempt) === String(expected);
+}
+function renderRestartAll(st, expectedAttempt, requestedAt = 0) {
   const msg = document.getElementById('restartAllMsg');
   const box = document.getElementById('restartAllBox');
   const rep = st && st.report;
   if (!rep) return false;
+  if (!restartAttemptMatches(expectedAttempt, rep.attempt) ||
+      (!expectedAttempt && requestedAt && !(Date.parse(rep.startedAt) >= requestedAt))) {
+    // 报告还是上一轮的：整块明细先藏起来，只留一句「等本次」，
+    // 免得刚点完就显示上一次的「已结束 · 全部正常」。
+    box.style.display = 'none';
+    msg.className = 'meta';
+    msg.textContent = '已下发，等待本次重启报告…';
+    return false;
+  }
   msg.className = 'meta' + (rep.result === 'ok' && !st.running ? ' ok' : (rep.result === 'failed' ? ' err' : ''));
   const bits = [RESTART_ALL_PHASE[rep.phase] || rep.phase || '', st.running ? '进行中' : (RESTART_ALL_RESULT[rep.result] || '—')];
   if (Number.isFinite(rep.durationMs)) bits.push((rep.durationMs / 1000).toFixed(1) + ' 秒');
@@ -4149,19 +4443,36 @@ function renderRestartAll(st) {
   return !st.running && Boolean(rep.result);
 }
 
-async function pollRestartAll(tries = 0) {
+let restartAllTracking = null;
+function trackRestartAll(attempt, requestedAt) {
+  const tracking = { attempt, requestedAt };
+  restartAllTracking = tracking;
+  setTimeout(() => pollRestartAll(0, tracking), 1500);
+}
+async function pollRestartAll(tries = 0, tracking = restartAllTracking) {
+  if (!tracking || restartAllTracking !== tracking) return;
+  const { attempt: expectedAttempt, requestedAt } = tracking;
   const msg = document.getElementById('restartAllMsg');
   if (tries > 160) { msg.textContent = '跟踪超时，刷新页面看最新一次结果'; return; }
   let st = null;
-  try { st = await api('/api/services/restart-all/status'); } catch { st = null; }
+  // 有界超时：桥接被掐掉的那几秒请求会挂着，不设上限会把整条轮询链卡死。
+  try { st = await apiRead('/api/services/restart-all/status', { timeoutMs: 5000 }); } catch { st = null; }
+  if (restartAllTracking !== tracking) return;
+  // 计划任务下发失败要在桥接还活着的时候就说清楚：不会再有一份「本次报告」来了。
+  const launch = st && st.launch;
+  if (launch && expectedAttempt && String(launch.attempt || '') === String(expectedAttempt) && launch.ok === false) {
+    msg.className = 'meta err';
+    msg.textContent = '❌ 重启指令下发失败：' + (launch.error || '未知原因');
+    return;
+  }
   if (!st) {
     msg.className = 'meta';
     msg.textContent = '桥接正在重启，等待恢复…（' + Math.round(tries * 2) + ' 秒）';
-  } else if (renderRestartAll(st)) {
+  } else if (renderRestartAll(st, expectedAttempt, requestedAt)) {
     refresh();
     return;
   }
-  setTimeout(() => pollRestartAll(tries + 1), 2000);
+  setTimeout(() => pollRestartAll(tries + 1, tracking), 2000);
 }
 
 document.getElementById('restartAllBtn').addEventListener('click', async () => {
@@ -4170,20 +4481,41 @@ document.getElementById('restartAllBtn').addEventListener('click', async () => {
   msg.className = 'meta';
   msg.textContent = '正在下发重启指令…';
   document.getElementById('restartAllBox').style.display = 'none';
+  const requestedAt = Date.now();
+  const request = { requestedAt };
+  restartAllTracking = request;
+  let attempt = '';
   try {
     const r = await api('/api/services/restart-all', 'POST', {});
+    if (restartAllTracking !== request) return;
     if (!r.ok) { msg.className = 'meta err'; msg.textContent = '❌ ' + (r.error || '下发失败'); return; }
+    attempt = r.attempt || '';
     msg.textContent = r.message || '已下发，正在跟踪进度…';
   } catch (e) {
-    msg.textContent = '桥接正在重启，稍后自动恢复…';
+    if (restartAllTracking !== request) return;
+    msg.textContent = '暂未收到重启指令回执，正在核对本次结果…';
   }
-  setTimeout(() => pollRestartAll(0), 1500);
+  trackRestartAll(attempt, requestedAt);
 });
 document.getElementById('clearWsBtn').addEventListener('click', async () => {
   if (!confirm('确定清空整个「QQ 聊天」工作区？\n将归档全部 QQ 会话、清除所有上下文映射、清空活动日志。\n此操作不可撤销。')) return;
-  const r = await api('/api/workspace/reset', 'POST', {});
-  document.getElementById('clearWsMsg').textContent = r.ok ? (`✅ 已归档 ${r.archivedCount} 个会话，工作区已清空`) : ('❌ ' + (r.error || '失败'));
-  document.getElementById('clearWsMsg').className = r.ok ? 'meta ok' : 'meta err';
+  const msgEl = document.getElementById('clearWsMsg');
+  msgEl.className = 'meta';
+  msgEl.textContent = '正在清空…（先备份 → 读会话列表 → 逐个停止并归档）';
+  let r;
+  try { r = await api('/api/workspace/reset', 'POST', {}); }
+  catch (e) { r = { ok: false, error: e && e.message ? e.message : String(e) }; }
+  if (r.ok) {
+    msgEl.textContent = '✅ 已归档 ' + Number(r.archivedCount || 0) + ' 个会话，工作区已清空';
+    msgEl.className = 'meta ok';
+  } else {
+    // 部分失败也要说清：归档了几个、停了几个，以及「本地映射没动」
+    const bits = [r.error || '失败'];
+    if (r.code === 'partial_failure') bits.push('已停止 ' + Number(r.stoppedCount || 0) + ' 个、已归档 ' + Number(r.archivedCount || 0) + ' 个；本地映射、令牌与日志未改动，可直接重试');
+    if (r.busy) bits.push('等上一次清空结束再试');
+    msgEl.textContent = '❌ ' + bits.join('：');
+    msgEl.className = 'meta err';
+  }
   refreshSessions(); refresh();
 });
 document.getElementById('aiNotifySend').addEventListener('click', async () => {
@@ -4557,10 +4889,14 @@ function renderV2ToolLog(entries) {
   html += '</table>';
   box.innerHTML = html;
 }
+function renderV2ToolLogError(error) {
+  const box = document.getElementById('v2ToolLogOutput');
+  box.innerHTML = '<span class="meta err">日志读取失败：' + esc(error || '请求失败') + '</span>';
+}
 function loadV2ToolLog() {
   return api('/api/socialV2/tool-log?limit=200')
-    .then(r => { renderV2ToolLog(r.entries || []); })
-    .catch(() => { renderV2ToolLog([]); });
+    .then(r => { if (r.ok === false) throw new Error(r.error || '请求失败'); renderV2ToolLog(r.entries || []); })
+    .catch(error => { renderV2ToolLogError(error && error.message); });
 }
 document.getElementById('v2ToolLogOutput').addEventListener('click', (ev) => {
   const cell = ev.target.closest('.tool-log-cell');
@@ -5936,7 +6272,7 @@ async function changeConsoleToken(generate) {
     return;
   }
   // 保存到 localStorage，当前页面继续使用新令牌
-  localStorage.setItem('consoleToken', r.token);
+  writeConsoleToken(r.token);
   input.value = r.token;
   msg.textContent = r.generated ? '已生成随机令牌，当前页面已自动使用。可点击显示后复制。' : '已保存新令牌';
   msg.className = 'meta ok';
@@ -6225,12 +6561,34 @@ document.querySelectorAll('section[data-page]').forEach(section => {
     if (label) featureIndex.push({ page, label: label.trim(), target: el });
   });
 });
+// 别名表：用户搜的是口语（发图 / 图集 / GIF / 回执 / 重启），索引里只有控件名。
+// 命中后仍走同一套「切页 → 展开祖先 details → 滚动聚焦」，不另开一套跳转逻辑。
+function focusMediaFilter({ mediaType, status } = {}) {
+  if (mediaType) { const el = document.getElementById('mediaFilterType'); if (el) el.value = mediaType; }
+  if (status) { const el = document.getElementById('mediaFilterStatus'); if (el) el.value = status; }
+  try { window.__consoleMediaDeliveries?.refresh?.(); } catch (error) {}
+}
+[
+  ['发图 发送图片 图片发送 发照片', '最近媒体投递 · 图片发送记录', 'section-video-deliveries', () => focusMediaFilter({ mediaType: 'image' })],
+  ['图片 照片 图像', '最近媒体投递 · 图片', 'section-video-deliveries', () => focusMediaFilter({ mediaType: 'image' })],
+  ['图集 多图 九宫格', '最近媒体投递 · 图集', 'section-video-deliveries', () => focusMediaFilter({ mediaType: 'gallery' })],
+  ['GIF 动图 视频转换 GIF 转换', '最近媒体投递 · GIF', 'section-video-deliveries', () => focusMediaFilter({ mediaType: 'gif' })],
+  ['回执 未确认 投递结果', '最近媒体投递 · 回执 / 未确认', 'section-video-deliveries', () => focusMediaFilter({ status: 'unconfirmed' })],
+  ['重启 重启桥接 重起 安全重启', '重启桥接', 'restartBtn', null],
+].forEach(([words, label, id, apply]) => {
+  const target = document.getElementById(id);
+  if (!target) return;
+  featureIndex.push({ page: 'operations', label, target, alias: words, apply: apply || undefined });
+});
+function searchHaystack(entry) {
+  return (consolePages[entry.page][0] + entry.label + entry.target.id + (entry.alias || '')).toLowerCase();
+}
 function closeConsoleSearch() { searchResults.hidden = true; searchInput.setAttribute('aria-expanded','false'); }
 searchInput.addEventListener('input', () => {
   const query = searchInput.value.trim().toLowerCase();
   searchResults.replaceChildren();
   if (!query) return closeConsoleSearch();
-  const matches = featureIndex.filter(entry => (consolePages[entry.page][0] + entry.label + entry.target.id).toLowerCase().includes(query)).slice(0,12);
+  const matches = featureIndex.filter(entry => searchHaystack(entry).includes(query)).slice(0,12);
   if (!matches.length) { const empty = document.createElement('p'); empty.textContent = '未找到匹配功能，试试「唤醒」「白名单」或「表情」。'; searchResults.append(empty); }
   matches.forEach(entry => {
     const button = document.createElement('button');
@@ -6245,6 +6603,7 @@ searchInput.addEventListener('input', () => {
         const panels = { slangPanelCandidate: 'candidate', slangPanelConfirmed: 'confirmed', slangPanelRejected: 'rejected' };
         setSlangTab(panels[entry.target.closest('.slang-panel').id]);
       }
+      if (typeof entry.apply === 'function') { try { entry.apply(); } catch (error) {} }
       entry.target.scrollIntoView({ block:'center', behavior:'instant' });
       if (!entry.target.hasAttribute('tabindex') && !entry.target.matches('input,textarea,select,button,summary')) entry.target.tabIndex = -1;
       entry.target.focus({ preventScroll:true });
@@ -6872,6 +7231,56 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
     const restored = restoreRawPlaceholders(parsed.value, rawMaskSource(), '', report);
     return JSON.stringify(restored) !== JSON.stringify(rawEditor.savedConfig);
   }
+  // 变更预览：只列键路径与脱敏值；敏感键一律显示「已隐藏」，绝不回显真实令牌。
+  const RAW_DIFF_LIMIT = 20;
+  function maskRawDiffValue(value, secret) {
+    if (secret) return '已隐藏';
+    if (value === undefined) return '（不存在）';
+    if (value === null) return 'null';
+    if (typeof value === 'object') return Array.isArray(value) ? '数组 ' + value.length + ' 项' : '对象 ' + Object.keys(value).length + ' 项';
+    if (typeof value === 'string') return JSON.stringify(value.length > 48 ? value.slice(0, 48) + '…' : value);
+    return String(value);
+  }
+  function collectRawDiff(before, after, path, out, inSecret) {
+    if (out.length >= RAW_DIFF_LIMIT) return;
+    const from = before && typeof before === 'object' ? before : {};
+    const to = after && typeof after === 'object' ? after : {};
+    const keys = new Set([].concat(Object.keys(from), Object.keys(to)));
+    for (const key of keys) {
+      if (out.length >= RAW_DIFF_LIMIT) return;
+      const secret = inSecret || RAW_SECRET_KEY_RE.test(key);
+      const childPath = path ? path + '.' + key : key;
+      const a = from[key];
+      const b = to[key];
+      if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
+        collectRawDiff(a, b, childPath, out, secret);
+        continue;
+      }
+      let same = false;
+      try { same = JSON.stringify(a) === JSON.stringify(b); } catch (error) { same = false; }
+      if (same) continue;
+      out.push({ path: childPath, before: maskRawDiffValue(a, secret), after: maskRawDiffValue(b, secret) });
+    }
+  }
+  function hideRawConfigDiff() {
+    const box = document.getElementById('rawConfigDiff');
+    if (!box) return;
+    box.hidden = true;
+    box.textContent = '';
+  }
+  function renderRawConfigDiff(next, response) {
+    const box = document.getElementById('rawConfigDiff');
+    if (!box) return;
+    const before = rawEditor.savedConfig && typeof rawEditor.savedConfig === 'object' ? rawEditor.savedConfig : {};
+    const rows = [];
+    try { collectRawDiff(before, next, '', rows, false); } catch (error) { rows.length = 0; }
+    if (!rows.length) { hideRawConfigDiff(); return; }
+    const rev = response && typeof response.revision === 'string' ? response.revision.slice(0, 8) : '';
+    box.hidden = false;
+    box.innerHTML = '<b>未保存的改动 ' + rows.length + (rows.length >= RAW_DIFF_LIMIT ? '+' : '') + ' 项'
+      + (rev ? '（服务器当前版本 ' + esc(rev) + '）' : '') + '</b>'
+      + rows.map(row => '<div><code>' + esc(row.path) + '</code>：' + esc(row.before) + ' → ' + esc(row.after) + '</div>').join('');
+  }
   function showRawConfigDraft() {
     const ta = document.getElementById('rawConfigText');
     const maskEl = document.getElementById('rawConfigMask');
@@ -6905,6 +7314,9 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
       const r = await api('/api/config/raw');
       if (!r || r.ok !== true) throw new Error((r && r.error) || '读取失败');
       void ensureRawConfigDocs();
+      // 后端用磁盘原文 sha256 前 16 位做 revision；旧后端没有这个字段时不带，保持兼容。
+      rawEditor.revision = typeof r.revision === 'string' && r.revision ? r.revision : null;
+      hideRawConfigDiff();
       const mask = !!document.getElementById('rawConfigMask')?.checked;
       rawEditor.savedConfig = (r.config && typeof r.config === 'object') ? r.config : {};
       // 每次从磁盘读回来的那份就是当前遮盖的源。
@@ -6912,9 +7324,12 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
       rawEditor.savedAt = Date.now();
       rawEditor.saved = rawEditor.draft = JSON.stringify(mask ? rawMask(rawEditor.savedConfig) : rawEditor.savedConfig, null, 2);
       if (status) {
-        status.textContent = Array.isArray(r.needRestart) && r.needRestart.length
-          ? '已写入。重启桥接后生效的字段：' + r.needRestart.join('、')
-          : '已读取 ' + Object.keys(r.config || {}).length + ' 个顶层字段' + (mask ? '（默认脱敏；保存时按同路径还原真实值）' : '');
+        // 读取不是写入：needRestart 是「之前改过但还没重启」的字段，照实说明。
+        // 重启范围只认后端返回的列表，页面不另存一份硬编码清单。
+        const pendingRestart = Array.isArray(r.needRestart) ? r.needRestart.filter(function (key) { return !!key; }) : [];
+        status.textContent = '已读取 ' + Object.keys(r.config || {}).length + ' 个顶层字段'
+          + (pendingRestart.length ? '；仍待重启桥接才生效的字段：' + pendingRestart.join('、') : '')
+          + (mask ? '（默认脱敏；保存时按同路径还原真实值）' : '');
       }
     } catch (error) {
       if (status) status.textContent = '读取失败：' + ((error && error.message) || error);
@@ -6958,8 +7373,20 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
     ta.readOnly = true;
     if (status) status.textContent = '保存中…';
     try {
-      const r = await api('/api/config/raw', 'POST', { config: next });
+      // 带 revision 提交：别处改过配置时后端回 409，不写盘、不改运行时。
+      // 旧后端没有 revision：那时不带这个字段，行为与以前一致。
+      const canCheckRevision = typeof rawEditor.revision === 'string' && rawEditor.revision;
+      const r = await api('/api/config/raw', 'POST', canCheckRevision ? { config: next, revision: rawEditor.revision } : { config: next });
+      if (r && (r.code === 'config_conflict' || r.conflict === true)) {
+        // 保草稿：不覆盖 textarea、不更新 saved；只把脱敏后的差异摆出来。
+        renderRawConfigDiff(next, r);
+        if (status) status.textContent = '配置已被别处修改，这次没有保存：草稿保留，先看下方差异，再点「重新读取」核对。';
+        showConsoleToast('配置已被别处修改，草稿已保留');
+        return;
+      }
       if (!r || r.ok !== true) throw new Error((r && r.error) || '保存失败');
+      hideRawConfigDiff();
+      if (typeof r.revision === 'string' && r.revision) rawEditor.revision = r.revision;
       showConsoleToast(r.note || 'config.json 已保存');
       rawEditor.savedConfig = next;
       rawEditor.maskSource = next;
@@ -6973,14 +7400,45 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
       showRawConfigDraft();
     }
   }
+  // 保存前也能看差异：复用冲突时那套脱敏渲染，绝不把真实令牌塞进 DOM。
+  function previewRawConfig() {
+    const status = document.getElementById('rawConfigStatus');
+    if (rawEditor.busy || rawEditor.draft === null) return;
+    if (!rawDraftDirty()) {
+      hideRawConfigDiff();
+      if (status) status.textContent = '草稿没有改动，无需预览';
+      return;
+    }
+    const parsed = parseRawDraft(rawEditor.draft);
+    if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
+      if (status) status.textContent = '草稿还不是合法 JSON 对象，无法预览变更';
+      return;
+    }
+    let next = parsed.value;
+    // 脱敏草稿里的占位符先按同路径还原，差异才有意义；还原不确定就宁可不预览。
+    if (rawHasPlaceholder(next)) {
+      const report = { invalid: [], deleted: [], ambiguous: [], restored: [] };
+      next = restoreRawPlaceholders(next, rawMaskSource(), '', report);
+      if (report.ambiguous.length || report.invalid.length) {
+        hideRawConfigDiff();
+        if (status) status.textContent = '脱敏占位有改动，暂时无法安全预览；取消勾选「脱敏」后可精确查看（不会写入）';
+        return;
+      }
+    }
+    renderRawConfigDiff(next, {});
+    if (status) status.textContent = '保存前预览：下面只列变更项，敏感值已隐藏，尚未写入';
+  }
   document.getElementById('rawConfigText').addEventListener('input', function () {
     if (this.readOnly) return;
     rawEditor.draft = this.value;
     const status = document.getElementById('rawConfigStatus');
     if (status) status.textContent = rawDraftDirty() ? '有未保存的修改' : '内容与已读取的配置一致';
+    // 改回与已读取一致时，把旧差异收起，避免误导「还有改动」。
+    if (!rawDraftDirty()) hideRawConfigDiff();
   });
   document.getElementById('rawConfigReload')?.addEventListener('click', function () { void loadRawConfig(true); });
   document.getElementById('rawConfigSave')?.addEventListener('click', function () { void saveRawConfig(); });
+  document.getElementById('rawConfigPreview')?.addEventListener('click', function () { previewRawConfig(); });
   document.getElementById('rawConfigMask')?.addEventListener('change', function () {
     const status = document.getElementById('rawConfigStatus');
     if (this.checked) {
@@ -7022,46 +7480,453 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
     const normalized = String(path).replace(/socialV2\.wakeConfigs\.[^.]+\./, 'socialV2.wakeConfigs.*.');
     return rawConfigDocs[normalized] || '';
   }
+  // ── 原文定位（2026-12-08）───────────────────────────────────────────────
+  // 说明里的路径是「JSON 属性完整路径」。旧实现取末段 indexOf：allow/deny 同名、
+  // 深层同名键、甚至值字符串里出现同样的文字都会跳错。这里改成解析当前草稿
+  // （只读、不改草稿、不缓存真实值），按完整路径在原文里找出键 token 的区间；
+  // 注释/尾逗号等非法 JSON 直接给明确提示，缺键说明「未配置」而不是跳同名。
+  function rawConfigKeyLineOf(text, offset) {
+    var line = 1;
+    var limit = Math.max(0, Math.min(Number(offset) || 0, text.length));
+    for (var i = 0; i < limit; i += 1) if (text.charCodeAt(i) === 10) line += 1;
+    return line;
+  }
+  // 扫描 JSON 原文：返回每个键 token 的完整路径与 [start, end) 偏移。
+  function rawConfigScanKeys(text) {
+    var source = String(text === null || text === undefined ? '' : text);
+    var at = 0;
+    var entries = [];
+    function fail(message) { throw new Error(message); }
+    function skipSpace() {
+      while (at < source.length) {
+        var code = source.charCodeAt(at);
+        if (code === 32 || code === 9 || code === 10 || code === 13) at += 1;
+        else return;
+      }
+    }
+    function readStringToken() {
+      var start = at;
+      if (source.charAt(at) !== '"') fail('这里应该是字符串（位置 ' + (at + 1) + '）');
+      at += 1;
+      while (at < source.length) {
+        var code = source.charCodeAt(at);
+        if (code === 92) { at += 2; continue; }
+        if (code === 34) {
+          at += 1;
+          var raw = source.slice(start, at);
+          var value;
+          try { value = JSON.parse(raw); } catch (error) { fail('字符串转义不合法（位置 ' + (start + 1) + '）'); }
+          return { start: start, end: at, value: value };
+        }
+        at += 1;
+      }
+      fail('字符串没有结束引号（位置 ' + (start + 1) + '）');
+    }
+    function readPrimitive() {
+      var start = at;
+      while (at < source.length) {
+        var code = source.charCodeAt(at);
+        if (code === 44 || code === 93 || code === 125 || code === 32 || code === 9 || code === 10 || code === 13) break;
+        at += 1;
+      }
+      if (at === start) fail('缺少值（位置 ' + (at + 1) + '）');
+      var raw = source.slice(start, at);
+      try { JSON.parse(raw); } catch (error) { fail('值不合法（位置 ' + (start + 1) + '）'); }
+    }
+    function readObject(segments) {
+      at += 1;
+      skipSpace();
+      if (source.charCodeAt(at) === 125) { at += 1; return; }
+      for (;;) {
+        skipSpace();
+        var key = readStringToken();
+        skipSpace();
+        if (source.charAt(at) !== ':') fail('键后面缺少冒号（位置 ' + (at + 1) + '）');
+        at += 1;
+        var childPath = segments.concat([key.value]);
+        entries.push({ segments: childPath, start: key.start, end: key.end });
+        readValue(childPath);
+        skipSpace();
+        var next = source.charAt(at);
+        if (next === ',') { at += 1; continue; }
+        if (next.charCodeAt(0) === 125) { at += 1; return; }
+        fail('对象里缺少逗号或右花括号（位置 ' + (at + 1) + '）');
+      }
+    }
+    function readArray(segments) {
+      at += 1;
+      skipSpace();
+      if (source.charCodeAt(at) === 93) { at += 1; return; }
+      var index = 0;
+      for (;;) {
+        skipSpace();
+        readValue(segments.concat([String(index)]));
+        index += 1;
+        skipSpace();
+        var next = source.charAt(at);
+        if (next === ',') { at += 1; continue; }
+        if (next.charCodeAt(0) === 93) { at += 1; return; }
+        fail('数组里缺少逗号或右方括号（位置 ' + (at + 1) + '）');
+      }
+    }
+    function readValue(segments) {
+      skipSpace();
+      var ch = source.charAt(at);
+      if (ch.charCodeAt(0) === 123) { readObject(segments); return; }
+      if (ch.charCodeAt(0) === 91) { readArray(segments); return; }
+      if (ch === '"') { readStringToken(); return; }
+      readPrimitive();
+    }
+    try {
+      skipSpace();
+      var first = source.charAt(at);
+      if (first.charCodeAt(0) !== 123 && first.charCodeAt(0) !== 91) fail('顶层应该是 JSON 对象（位置 ' + (at + 1) + '）');
+      readValue([]);
+      skipSpace();
+      if (at < source.length) fail('JSON 结束后还有多余内容（位置 ' + (at + 1) + '）');
+    } catch (error) {
+      return { ok: false, error: (error && error.message) || String(error), entries: [] };
+    }
+    // 键按出现顺序入列，一次递增计数即可，避免每个键都从文本起点重数（长配置平方复杂度）。
+    var line = 1;
+    var cursor = 0;
+    for (var i = 0; i < entries.length; i += 1) {
+      var entry = entries[i];
+      while (cursor < entry.start) {
+        if (source.charCodeAt(cursor) === 10) line += 1;
+        cursor += 1;
+      }
+      entry.line = line;
+    }
+    return { ok: true, error: '', entries: entries };
+  }
+  // 按完整路径找键：ok=唯一，missing=未配置，ambiguous=重复/歧义，invalid=草稿非法。
+  function rawConfigFindKey(text, segments) {
+    var scan = rawConfigScanKeys(text);
+    if (!scan.ok) return { status: 'invalid', error: scan.error, matches: [] };
+    var wanted = [];
+    var parts = segments || [];
+    for (var i = 0; i < parts.length; i += 1) wanted.push(String(parts[i]));
+    if (!wanted.length) return { status: 'invalid', error: '路径为空', matches: [] };
+    var matches = [];
+    for (var j = 0; j < scan.entries.length; j += 1) {
+      var entry = scan.entries[j];
+      if (entry.segments.length !== wanted.length) continue;
+      var same = true;
+      for (var k = 0; k < wanted.length; k += 1) {
+        if (String(entry.segments[k]) !== wanted[k]) { same = false; break; }
+      }
+      if (same) matches.push({ start: entry.start, end: entry.end, line: entry.line });
+    }
+    if (!matches.length) return { status: 'missing', error: '', matches: [] };
+    if (matches.length > 1) return { status: 'ambiguous', error: '', matches: matches };
+    return { status: 'ok', error: '', matches: matches };
+  }
+  // 人类可读的键路径：键里有 . 或 / 时用 ["..."] 标出来。
+  function rawConfigPathLabel(segments) {
+    var out = '';
+    var parts = segments || [];
+    for (var i = 0; i < parts.length; i += 1) {
+      var key = String(parts[i]);
+      var plain = /^[A-Za-z_$][A-Za-z0-9_$-]*$/.test(key);
+      if (!plain) out += '[' + JSON.stringify(key) + ']';
+      else out += (out ? '.' : '') + key;
+    }
+    return out;
+  }
+  function rawConfigValueAt(root, segments) {
+    var node = root;
+    var parts = segments || [];
+    for (var i = 0; i < parts.length; i += 1) {
+      if (node === null || typeof node !== 'object') return undefined;
+      if (Array.isArray(node)) {
+        var index = Number(parts[i]);
+        if (!Number.isInteger(index) || index < 0 || index >= node.length) return undefined;
+        node = node[index];
+        continue;
+      }
+      if (!Object.hasOwn(node, String(parts[i]))) return undefined;
+      node = node[String(parts[i])];
+    }
+    return node;
+  }
+  // 说明路径不含数组下标和引号；模型 id 这类键自带 . 和 /，所以按「真实键」回溯匹配。
+  // 字面带点的键和真实嵌套键可能同时满足同一条说明路径：全部返回，交调用方拒绝
+  // 歧义或让用户选择，绝不静默按长键猜。
+  function rawConfigSegmentOptions(root, docPath) {
+    var options = [];
+    var seen = {};
+    var rest0 = String(docPath === null || docPath === undefined ? '' : docPath);
+    function add(path) {
+      var id = JSON.stringify(path);
+      if (seen[id]) return;
+      seen[id] = true;
+      options.push(path);
+    }
+    function walk(node, rest, prefix) {
+      if (!rest) { add(prefix); return; }
+      if (node === null || typeof node !== 'object' || Array.isArray(node)) return;
+      var keys = Object.keys(node);
+      for (var i = 0; i < keys.length; i += 1) {
+        var key = keys[i];
+        if (rest === key) { add(prefix.concat([key])); continue; }
+        if (rest.length > key.length + 1 && rest.slice(0, key.length) === key && rest.charAt(key.length) === '.') {
+          walk(node[key], rest.slice(key.length + 1), prefix.concat([key]));
+        }
+      }
+    }
+    walk(root, rest0, []);
+    return options;
+  }
+  // 把说明路径展开成当前草稿里真实存在的属性完整路径；可能多条（模板会话，或
+  // 字面点键与嵌套键并存）。ambiguous 只表示「同一条说明路径有多种写法」。
+  function rawConfigExpandDocPath(tree, docPath) {
+    var full = String(docPath === null || docPath === undefined ? '' : docPath);
+    var star = full.indexOf('*');
+    if (star < 0) {
+      var options = rawConfigSegmentOptions(tree, full);
+      if (!options.length) return { ok: false, reason: 'missing', paths: [], ambiguous: false };
+      return { ok: true, reason: 'ok', paths: options, ambiguous: options.length > 1 };
+    }
+    var prefix = full.slice(0, star);
+    var suffix = full.slice(star + 1);
+    while (prefix.slice(-1) === '.') prefix = prefix.slice(0, -1);
+    while (suffix.charAt(0) === '.') suffix = suffix.slice(1);
+    var baseOptions = prefix ? rawConfigSegmentOptions(tree, prefix) : [[]];
+    if (!baseOptions.length) return { ok: false, reason: 'missing', paths: [], ambiguous: false };
+    var paths = [];
+    var seenPaths = {};
+    var ambiguous = baseOptions.length > 1;
+    var anyKeys = false;
+    for (var b = 0; b < baseOptions.length; b += 1) {
+      var base = baseOptions[b];
+      var node = rawConfigValueAt(tree, base);
+      if (node === null || typeof node !== 'object' || Array.isArray(node)) continue;
+      var keys = Object.keys(node);
+      if (keys.length) anyKeys = true;
+      for (var i = 0; i < keys.length; i += 1) {
+        var children = suffix ? rawConfigSegmentOptions(node[keys[i]], suffix) : [[]];
+        if (!children.length) continue;
+        if (children.length > 1) ambiguous = true;
+        for (var c = 0; c < children.length; c += 1) {
+          var candidate = base.concat([keys[i]]).concat(children[c]);
+          var id = JSON.stringify(candidate);
+          if (seenPaths[id]) continue;
+          seenPaths[id] = true;
+          paths.push(candidate);
+        }
+      }
+    }
+    if (!paths.length) return { ok: false, reason: anyKeys ? 'missing-child' : 'missing', paths: [], ambiguous: false };
+    return { ok: true, reason: 'ok', paths: paths, ambiguous: ambiguous };
+  }
+  function rawConfigJumpNote(message, kind) {
+    const note = document.getElementById('rawConfigJumpStatus');
+    if (!note) return;
+    note.textContent = message;
+    note.dataset.kind = kind || 'info';
+  }
+  // 用一次性镜像 div 量「这个偏移落在第几行、哪个像素」：真实字号/行高/自动折行都算进去。
+  // 镜像只活这一次调用，finally 里清空并移除，未脱敏原文不会长期留在 DOM；
+  // 选区仍按原文键的区间设置，单行 JSON 也能定位。
+  function rawConfigRevealKey(ta, start, end) {
+    ta.focus();
+    ta.setSelectionRange(start, end);
+    const style = window.getComputedStyle(ta);
+    const fontSize = parseFloat(style.fontSize) || 12;
+    const lineHeight = parseFloat(style.lineHeight) || Math.round(fontSize * 1.75);
+    const padLeft = parseFloat(style.paddingLeft) || 0;
+    const padRight = parseFloat(style.paddingRight) || 0;
+    const mirror = document.createElement('div');
+    mirror.setAttribute('aria-hidden', 'true');
+    mirror.style.position = 'absolute';
+    mirror.style.left = '-10000px';
+    mirror.style.top = '0';
+    mirror.style.visibility = 'hidden';
+    mirror.style.pointerEvents = 'none';
+    mirror.style.boxSizing = 'content-box';
+    mirror.style.width = Math.max(60, ta.clientWidth - padLeft - padRight) + 'px';
+    mirror.style.padding = '0';
+    mirror.style.margin = '0';
+    mirror.style.border = '0';
+    mirror.style.fontFamily = style.fontFamily;
+    mirror.style.fontSize = style.fontSize;
+    mirror.style.fontWeight = style.fontWeight;
+    mirror.style.fontStyle = style.fontStyle;
+    mirror.style.letterSpacing = style.letterSpacing;
+    mirror.style.lineHeight = style.lineHeight;
+    mirror.style.whiteSpace = 'pre-wrap';
+    mirror.style.overflowWrap = 'anywhere';
+    mirror.style.wordBreak = style.wordBreak;
+    document.body.appendChild(mirror);
+    let targetTop = 0;
+    try {
+      const before = document.createElement('span');
+      before.textContent = ta.value.slice(0, start);
+      const caret = document.createElement('span');
+      caret.textContent = String.fromCharCode(8203);
+      mirror.appendChild(before);
+      mirror.appendChild(caret);
+      targetTop = caret.offsetTop;
+    } finally {
+      mirror.textContent = '';
+      mirror.remove();
+    }
+    ta.scrollTop = Math.max(0, targetTop - lineHeight);
+    ta.setSelectionRange(start, end);
+  }
+  function rawConfigJumpTo(ta, segments) {
+    const label = rawConfigPathLabel(segments);
+    const found = rawConfigFindKey(ta.value, segments);
+    if (found.status === 'invalid') {
+      rawConfigJumpNote('草稿还不是有效 JSON：' + found.error, 'error');
+      return;
+    }
+    if (found.status === 'missing') {
+      rawConfigJumpNote('当前草稿里未配置：' + label, 'warn');
+      return;
+    }
+    if (found.status === 'ambiguous') {
+      const lines = found.matches.slice(0, 3).map(function (hit) { return '第 ' + hit.line + ' 行'; }).join('、');
+      rawConfigJumpNote('这个路径在草稿里出现了 ' + found.matches.length + ' 次（' + lines + '），无法确定要定位哪一处；请手动检查重复键：' + label, 'warn');
+      return;
+    }
+    const hit = found.matches[0];
+    rawConfigRevealKey(ta, hit.start, hit.end);
+    rawConfigJumpNote('已定位 ' + label + '（第 ' + hit.line + ' 行）', 'ok');
+  }
+  // 模板键展开出的多个具体路径：让用户自己选，绝不默认跳第一个。
+  function rawConfigRenderChoices(row, docPath, paths) {
+    const box = document.getElementById('rawConfigDocs');
+    if (box) {
+      const open = box.querySelectorAll('.raw-config-doc[aria-expanded="true"]');
+      for (const other of open) {
+        if (other === row) continue;
+        other.setAttribute('aria-expanded', 'false');
+        const stale = other.nextElementSibling;
+        if (stale && stale.classList && stale.classList.contains('raw-config-doc-choices')) stale.remove();
+      }
+    }
+    let host = row.nextElementSibling;
+    if (!host || !host.classList || !host.classList.contains('raw-config-doc-choices')) {
+      host = document.createElement('div');
+      host.className = 'raw-config-doc-choices';
+      host.setAttribute('role', 'group');
+      host.setAttribute('aria-label', '选择要定位的具体会话键');
+      row.insertAdjacentElement('afterend', host);
+    }
+    host.textContent = '';
+    row.setAttribute('aria-expanded', 'true');
+    for (const segments of paths) {
+      const child = document.createElement('button');
+      child.type = 'button';
+      child.className = 'raw-config-doc-child';
+      child.dataset.path = docPath;
+      child.dataset.segs = JSON.stringify(segments);
+      child.textContent = rawConfigPathLabel(segments);
+      host.appendChild(child);
+    }
+  }
+  function rawConfigActivateDocRow(row) {
+    const ta = document.getElementById('rawConfigText');
+    if (!ta || !row) return;
+    const docPath = String(row.dataset.path || '');
+    if (row.dataset.segs) {
+      let segments = null;
+      try { segments = JSON.parse(row.dataset.segs); } catch (error) { segments = null; }
+      if (segments) { rawConfigJumpTo(ta, segments); return; }
+    }
+    const parsed = parseRawDraft(ta.value);
+    if (!parsed.ok) {
+      rawConfigJumpNote('草稿还不是有效 JSON：' + parsed.error, 'error');
+      return;
+    }
+    const expanded = rawConfigExpandDocPath(parsed.value, docPath);
+    if (!expanded.ok) {
+      rawConfigJumpNote('当前草稿里未配置：' + docPath, 'warn');
+      return;
+    }
+    if (expanded.paths.length > 1) {
+      rawConfigRenderChoices(row, docPath, expanded.paths);
+      rawConfigJumpNote(expanded.ambiguous
+        ? '这条说明能对上 ' + expanded.paths.length + ' 种键写法（字面带点的键和同名嵌套键），请在上面选择要定位的哪一个。'
+        : '这个模板对应 ' + expanded.paths.length + ' 个具体会话键，请在上面选择要定位的哪一个。', 'info');
+      return;
+    }
+    rawConfigJumpTo(ta, expanded.paths[0]);
+  }
+  let rawConfigDocsLoading = false;
+  let rawConfigDocsError = '';
   function renderRawConfigDocs(filter) {
     const box = document.getElementById('rawConfigDocs');
     if (!box) return;
-    if (!rawConfigDocs) { box.textContent = '说明加载中…'; return; }
+    const status = document.getElementById('rawConfigDocsStatus');
+    const retry = document.getElementById('rawConfigDocsRetry');
+    const showRetry = function (visible) { if (retry) retry.hidden = !visible; };
+    if (!rawConfigDocs) {
+      if (rawConfigDocsError) {
+        showRetry(true);
+        if (status) status.textContent = '说明加载失败';
+        box.innerHTML = '<div role="alert" style="opacity:.9;line-height:1.6">说明加载失败：' + esc(rawConfigDocsError) + '</div>';
+        return;
+      }
+      showRetry(false);
+      if (status) status.textContent = rawConfigDocsLoading ? '说明加载中…' : '说明还没加载';
+      box.textContent = rawConfigDocsLoading ? '说明加载中…' : '说明还没加载';
+      return;
+    }
+    showRetry(false);
     const q = String(filter || '').trim().toLowerCase();
-    const rows = Object.keys(rawConfigDocs)
-      .filter(function (p) { return !q || p.toLowerCase().indexOf(q) >= 0 || String(rawConfigDocs[p]).toLowerCase().indexOf(q) >= 0; })
-      .sort();
+    const all = Object.keys(rawConfigDocs).sort();
+    const rows = all.filter(function (p) { return !q || p.toLowerCase().indexOf(q) >= 0 || String(rawConfigDocs[p]).toLowerCase().indexOf(q) >= 0; });
+    if (status) status.textContent = rows.length ? ('匹配 ' + rows.length + ' 条说明（共 ' + all.length + ' 条）') : ('没有匹配的参数（共 ' + all.length + ' 条）');
     box.innerHTML = rows.length
       ? rows.map(function (p) {
-          return '<div data-path="' + esc(p) + '" style="padding:4px 2px;border-bottom:1px dashed rgba(127,127,127,.22);cursor:pointer">'
+          return '<div class="raw-config-doc" role="button" tabindex="0" aria-expanded="false" data-path="' + esc(p) + '">'
             + '<code style="color:#4aa3ff">' + esc(p) + '</code>'
+            + (p.indexOf('*') >= 0 ? ' <span class="hint">（按当前配置展开）</span>' : '')
             + '<div style="opacity:.85">' + esc(rawConfigDocs[p]) + '</div></div>';
         }).join('')
       : '<div style="opacity:.7">没有匹配的参数</div>';
   }
-  async function ensureRawConfigDocs() {
-    if (rawConfigDocs) return;
+  // 说明加载失败：留在说明区提示，可重试；重试只重打 GET /api/config/docs，
+  // 不重新读取 config.json、不碰 textarea 和草稿。
+  async function ensureRawConfigDocs(force) {
+    if (rawConfigDocs && !force) return;
+    if (rawConfigDocsLoading) return;
+    rawConfigDocsLoading = true;
+    rawConfigDocsError = '';
+    renderRawConfigDocs(document.getElementById('rawConfigFilter')?.value || '');
     try {
       const d = await api('/api/config/docs');
       if (d && d.ok && d.docs) rawConfigDocs = d.docs;
-    } catch (error) { /* 说明拿不到不影响编辑 */ }
+      else throw new Error((d && d.error) || '返回内容不可用');
+    } catch (error) {
+      rawConfigDocsError = (error && error.message) || String(error);
+    } finally {
+      rawConfigDocsLoading = false;
+    }
     renderRawConfigDocs(document.getElementById('rawConfigFilter')?.value || '');
   }
   document.getElementById('rawConfigFilter')?.addEventListener('input', function (event) {
     renderRawConfigDocs(event.target.value);
   });
+  document.getElementById('rawConfigDocsRetry')?.addEventListener('click', function () {
+    void ensureRawConfigDocs(true);
+  });
   document.getElementById('rawConfigDocs')?.addEventListener('click', function (event) {
-    const row = event.target.closest('[data-path]');
+    const target = event.target;
+    const row = target && typeof target.closest === 'function' ? target.closest('[data-path]') : null;
+    if (row) rawConfigActivateDocRow(row);
+  });
+  document.getElementById('rawConfigDocs')?.addEventListener('keydown', function (event) {
+    if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return;
+    const target = event.target;
+    if (target && target.tagName === 'BUTTON') return;
+    const row = target && typeof target.closest === 'function' ? target.closest('[data-path]') : null;
     if (!row) return;
-    const ta = document.getElementById('rawConfigText');
-    if (!ta) return;
-    const leaf = String(row.dataset.path || '').split('.').pop();
-    const needle = '"' + leaf + '"';
-    const idx = ta.value.indexOf(needle);
-    if (idx < 0) { showConsoleToast('左侧没找到这个键（可能还没保存过）'); return; }
-    ta.focus();
-    ta.setSelectionRange(idx, idx + needle.length);
-    const line = ta.value.slice(0, idx).split('\n').length;
-    ta.scrollTop = Math.max(0, (line - 6) * 18);
+    event.preventDefault();
+    rawConfigActivateDocRow(row);
   });
 
 </script>
@@ -7305,7 +8170,7 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
   async function loadLoraRoles(force) {
     const live = document.getElementById('loraRolesLive');
     try {
-      const data = (typeof api === 'function') ? await api('/api/loras/list') : await fetch('/api/loras/list').then((r) => r.json());
+      const data = await api('/api/loras/list');
       if (!data || data.ok !== true) throw new Error((data && data.error) || '接口返回失败');
       const sig = String(data.sig || (data.count + ':' + (data.updatedAt || '')));
       const prevCount = items().length;
@@ -7392,12 +8257,7 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
         const file = decodeURIComponent(fill.dataset.fill);
         const t = window.prompt('给这条 LoRA 设定触发词（会同步到出图侧；留空=清除）', '');
         if (t === null) return;
-        const token = localStorage.getItem('consoleToken') || '';
-        fetch('/api/loras/trigger', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-console-token': token },
-          body: JSON.stringify({ file, trigger: t.trim() }),
-        }).then((r) => r.json()).then((d) => {
+        api('/api/loras/trigger', 'POST', { file, trigger: t.trim() }).then((d) => {
           if (d && d.ok) { showConsoleToast(t.trim() ? '已保存触发词：' + t.trim() : '已清除触发词'); void loadLoraRoles(true); }
           else showConsoleToast('保存失败：' + ((d && d.error) || '未知错误'));
         }).catch((e) => showConsoleToast('保存失败：' + e.message));
@@ -7443,6 +8303,7 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
   }
   const CACHE_KEY = 'maMembers-v2';
   const MAX_CACHED_GROUPS = 12;
+  const MEMBER_CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
   function memberDirectory({ members, count, truncated }) {
     const byId = new Map();
     const names = new Map();
@@ -7464,14 +8325,15 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
       const data = JSON.parse(localStorage.getItem(CACHE_KEY) || '[]');
       if (!Array.isArray(data)) return;
       for (const [group, cached] of data.slice(-MAX_CACHED_GROUPS)) {
-        if (/^[1-9]\d{4,14}$/.test(group) && Array.isArray(cached?.members)) state.groups.set(group, memberDirectory(cached));
+        if (/^[1-9]\d{4,14}$/.test(group) && Array.isArray(cached?.members)
+            && Date.now() - Number(cached.at || 0) < MEMBER_CACHE_TTL) state.groups.set(group, memberDirectory(cached));
       }
     } catch (e) {}
   }
   function saveCachedMembers() {
     try {
       localStorage.setItem(CACHE_KEY, JSON.stringify([...state.groups].map(([group, data]) => [group, {
-        members: [...data.byId.values()], count: data.count, truncated: data.truncated
+        members: [...data.byId.values()], count: data.count, truncated: data.truncated, at: Date.now()
       }])));
     } catch (e) {}
   }
@@ -7701,6 +8563,12 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
     } catch (e) {}
     loadCachedMembers();
     document.getElementById('maFetchMembers')?.addEventListener('click', () => void fetchMembers());
+    document.getElementById('maClearMembers')?.addEventListener('click', () => {
+      state.groups.clear();
+      try { localStorage.removeItem(CACHE_KEY); } catch (e) {}
+      render();
+      msg('已清除本机成员缓存');
+    });
     document.getElementById('maReload')?.addEventListener('click', () => void load(false));
     ensureAutoRefresh();
     document.getElementById('maAdd')?.addEventListener('click', () => {
@@ -7878,14 +8746,18 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
   document.getElementById('selfcheckRun')?.addEventListener('click', () => void run());
 })();
 
-// ── 最近视频投递（2026-12-06）：有界、只读、脱敏；不展示 URL/路径/内容/令牌/指纹 ──
-(function setupVideoDeliveriesPanel() {
+// ── 最近媒体投递（2026-12-08）：图片 / 图集 / GIF / 视频统一读新接口 ──
+// 有界、只读、脱敏；筛选在前端对已取回的事件做，不展示 URL/路径/内容/令牌/指纹。
+(function setupMediaDeliveriesPanel() {
   const state = { busy: false, last: null, at: 0, error: null, seq: 0, timer: null };
   const LABELS = {
     queued: ['已排队', 'b'], processing: ['处理中', 'b'], sending: ['发送中', 'b'],
-    sent: ['已发送', 'g'], fallback: ['替代预览', 'g'], unconfirmed: ['未确认', 'r'],
+    sent: ['已发送', 'g'], fallback: ['替代预览', 'g'], unconfirmed: ['未确认', 'y'],
     failed: ['明确失败', 'r'], deduped: ['去重命中', 'b'],
   };
+  // 后端白名单只有这四类；旧事件没有 mediaType，一律当视频。
+  const MEDIA = { image: '图片', gallery: '图集', gif: 'GIF', video: '视频' };
+  const PROCESSING = { queued: true, processing: true, sending: true };
   function clock(ts) {
     if (!ts) return '—';
     let date;
@@ -7901,36 +8773,67 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
     el.textContent = text;
     el.className = 'meta' + (kind === 'err' ? ' err' : kind === 'ok' ? ' ok' : '');
   }
+  function mediaOf(event) {
+    const type = String((event && event.mediaType) || '').toLowerCase();
+    return MEDIA[type] ? type : 'video';
+  }
+  function filterQuery() {
+    return {
+      scope: String(document.getElementById('mediaFilterScope')?.value || '').trim().toLowerCase(),
+      type: String(document.getElementById('mediaFilterType')?.value || ''),
+      status: String(document.getElementById('mediaFilterStatus')?.value || ''),
+    };
+  }
+  function matchesFilter(event, query) {
+    if (query.scope && !String(event.scope || '').toLowerCase().includes(query.scope)) return false;
+    if (query.type && mediaOf(event) !== query.type) return false;
+    if (query.status === 'processing') return !!PROCESSING[event.status];
+    if (query.status && event.status !== query.status) return false;
+    return true;
+  }
   function render(payload) {
     const list = document.getElementById('videoDeliveriesList');
     const summary = document.getElementById('videoDeliveriesSummary');
     if (!list || !summary) return;
-    const events = Array.isArray(payload.events) ? payload.events : [];
+    const all = Array.isArray(payload.events) ? payload.events : [];
+    const query = filterQuery();
+    const events = all.filter(event => matchesFilter(event, query));
     const counts = payload.counts || {};
     const parts = Object.keys(LABELS).map(key => (Number(counts[key]) > 0 ? LABELS[key][0] + ' ' + Number(counts[key]) : '')).filter(Boolean);
     const retain = Number(payload.retentionMs) > 0 ? Math.round(Number(payload.retentionMs) / 60000) + ' 分钟' : '未标明';
-    summary.textContent = '当前窗口 ' + events.length + ' 条' + (parts.length ? ' · ' + parts.join(' · ') : '')
+    const filtered = Boolean(query.scope || query.type || query.status);
+    summary.textContent = (filtered ? '筛出 ' + events.length + ' / ' : '当前窗口 ') + all.length + ' 条'
+      + (parts.length ? ' · ' + parts.join(' · ') : '')
       + ' · 事件保留 ' + retain + ' · 服务时间 ' + clock(payload.at);
     if (!events.length) {
-      list.innerHTML = '<div class="empty-state"><strong>最近没有视频投递记录</strong><p>记录随发送与去重事件产生；空白只代表这段时间没有事件。</p></div>';
+      list.innerHTML = filtered
+        ? '<div class="empty-state"><strong>没有符合筛选的投递</strong><p>清空搜索、或把类型 / 状态改回「全部」，就能看到窗口内的全部记录。</p></div>'
+        : '<div class="empty-state"><strong>最近没有媒体投递记录</strong><p>记录随发送与去重事件产生；空白只代表这段时间没有事件。</p></div>';
       return;
     }
     const rows = events.map((event) => {
       const meta = LABELS[event.status] || [String(event.status || '未知'), 'b'];
+      const unconfirmed = event.status === 'unconfirmed';
+      const failed = event.status === 'failed';
+      const statusCell = '<span class="pill ' + meta[1] + '">' + meta[0] + '</span>'
+        + (unconfirmed ? ' <span class="hint" style="color:var(--warn-fg-strong)">先核对</span>' : '');
+      const note = String(event.note || '');
+      const noteCell = failed && !note ? '失败（无脱敏说明）' : (note || '—');
       return '<tr><td class="d-time">' + clock(event.at) + '</td>'
         + '<td class="d-scope">' + esc(String(event.scope || '—')) + '</td>'
         + '<td>' + esc(String(event.source || '—')) + '</td>'
-        + '<td><span class="pill ' + meta[1] + '">' + meta[0] + '</span></td>'
-        + '<td>' + esc(String(event.note || '—')) + '</td></tr>';
+        + '<td class="media-type">' + MEDIA[mediaOf(event)] + '</td>'
+        + '<td>' + statusCell + '</td>'
+        + '<td>' + esc(noteCell) + '</td></tr>';
     }).join('');
-    list.innerHTML = '<table class="delivery-table"><thead><tr><th>时间</th><th>会话</th><th>来源</th><th>状态</th><th>脱敏原因</th></tr></thead><tbody>' + rows + '</tbody></table>';
+    list.innerHTML = '<table class="delivery-table"><thead><tr><th>时间</th><th>会话</th><th>来源</th><th>媒体</th><th>状态</th><th>脱敏原因</th></tr></thead><tbody>' + rows + '</tbody></table>';
   }
   async function refresh() {
     if (state.busy) return { ok: false, ignored: true };
     const seq = ++state.seq;
     state.busy = true;
     try {
-      const payload = await apiRead('/api/operations/video-deliveries');
+      const payload = await apiRead('/api/operations/media-deliveries');
       if (seq !== state.seq) return { ok: true, ignored: true };
       if (!payload || !Array.isArray(payload.events)) throw new Error('投递响应缺少 events');
       state.last = payload;
@@ -7969,7 +8872,22 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
     syncAuto();
     if (this.checked) void refresh();
   });
+  // 筛选是纯前端：只重画已取回的事件，不额外打接口。
+  ['mediaFilterScope', 'mediaFilterType', 'mediaFilterStatus'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { if (state.last) render(state.last); });
+  });
+  // 待处理列表的「查看投递」：切到运维页 → 填会话筛选 → 重新取一次。
+  function focusScope(key) {
+    const input = document.getElementById('mediaFilterScope');
+    if (input) input.value = String(key || '');
+    if (state.last) render(state.last);
+    void refresh();
+    try { input?.focus({ preventScroll: true }); } catch (error) {}
+  }
   window.__consoleVideoDeliveries = () => refresh();
+  window.__consoleMediaDeliveries = { refresh, focusScope };
   // 直接带 #operations 打开时，启动阶段还拿不到这个入口，这里补一次首帧。
   if (currentConsolePage === 'operations') void refresh();
 })();

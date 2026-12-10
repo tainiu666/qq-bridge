@@ -12,8 +12,8 @@
 // - 只写 refs/out 出图目录，不删不改任何已有文件。
 // - 不联网：只打 127.0.0.1:8188（本机 ComfyUI）。
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
-import os from 'node:os';
+import * as fs from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -21,6 +21,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 // 参数转译与质量判定抽在 draw-gate.js：桥接发图闸、MCP、验收脚本共用同一份口径。
 import { drawVerdict, routeDraw, translateFlowArgs, translateHq2Args } from './draw-gate.js';
+import { resolveMcpImageOutput, resolveMcpImagePath, stageMcpImageUrl, removeMcpTemporaryImage } from './mcp-image-paths.js';
 
 const REPO = fileURLToPath(new URL('../', import.meta.url));
 const FLOW = path.join(REPO, 'tools', 'comfy_flow.py');
@@ -49,6 +50,15 @@ const PY_CANDIDATES = [
 let PY = null;
 
 const TIMEOUT = 660000; // Qwen 首跑要加载模型，给足 11 分钟
+
+function errorMessage(error) {
+  if (error && typeof error.message === 'string' && error.message.trim()) return error.message;
+  if (typeof error === 'string') return error;
+  try {
+    const serialized = JSON.stringify(error);
+    return typeof serialized === 'string' ? serialized : String(error);
+  } catch { return String(error); }
+}
 
 function runScript(script, args, timeout = TIMEOUT) {
   return new Promise((resolve, reject) => {
@@ -91,15 +101,7 @@ function runComfyPy(args, timeout = 300000) {
 }
 
 function resolveEditImage(value) {
-  const image = realpathSync(path.resolve(REPO, value));
-  const rel = path.relative(realpathSync(REPO), image);
-  const withinRepo = rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
-  const qqSaved = /^ref-\d+-[a-f0-9]{8}\.(png|jpe?g|webp|gif)$/i.test(path.basename(image))
-    && path.dirname(image) === path.join(realpathSync(os.tmpdir()), 'qq-ref-images');
-  if (!(withinRepo || qqSaved) || !statSync(image).isFile() || !/\.(png|jpe?g|webp|bmp|gif)$/i.test(image)) {
-    throw new Error('请使用保存好的 QQ 原图、工作区成图，或 refs_pick 返回的参考图。');
-  }
-  return image;
+  return resolveMcpImagePath(value);
 }
 
 async function runReferenceEdit(args, input) {
@@ -386,7 +388,7 @@ server.tool(
     hand: z.boolean().optional().describe('hq2 手部重绘。手是画面重点或底图出现粘连时按需开启'),
     hand_denoise: z.number().min(0.0001).max(1).optional()
       .describe('hq2 手部重绘强度，默认 0.5。小幅修整手型时可降低'),
-    quality: z.boolean().optional().describe('hq2 省略时按 LoRA 选择是否加 Detail Slider 0.3。true 强制加，false 关闭自动叠加'),
+    quality: z.boolean().optional().describe('hq2 专用。默认不加画质 LoRA；true 加光辉细节 LoRA（0.9），false 关闭'),
     check: z.boolean().optional().describe('默认 true：出图自动技术自检'),
     fidelity: z.boolean().optional().describe('保真自检，img2img/参考图编辑默认开启：量化成图相对源图改了多少结构（脸、饰品、衣服配色、姿势）。技术分查不出这些，这一关补。'),
     min_fidelity: z.number().min(0).max(1).optional().describe('保真硬门槛：ssim 低于它就判不合格并删除成图（如 0.85）；算不出分也算不合格。与 fidelity=false 同传会直接报错，不会静默放行。不传只报告不拦。'),
@@ -429,6 +431,13 @@ server.tool(
     if (input.edit_mode && (!input.image || input.ckpt
         || input.denoise != null || input.controlnet || input.controlnet_image)) {
       return { ...text('参考编辑请传角色原图 image，省略 SDXL 底模、denoise 和 ControlNet。'), isError: true };
+    }
+    try {
+      if (input.image) input.image = resolveMcpImagePath(input.image);
+      if (input.edit_reference) input.edit_reference = resolveMcpImagePath(input.edit_reference);
+      if (input.controlnet_image) input.controlnet_image = resolveMcpImagePath(input.controlnet_image);
+    } catch (error) {
+      return { ...text('图片输入被拒绝：' + errorMessage(error)), isError: true };
     }
     if (input.controlnet && (input.controlnet_start ?? 0) >= (input.controlnet_end ?? 1)) {
       return { ...text('控制区间必须先开始、后结束。'), isError: true };
@@ -528,7 +537,7 @@ server.tool(
         allowMismatch: input.allow_mismatch,
         loraSpecs,
         loraDefaultWeight: 0.8,
-        quality: input.quality == null ? 'auto' : input.quality ? 'on' : 'off',
+        quality: input.quality === true ? 'on' : 'off',
         negative: input.negative,
         noExtraEars: input.no_extra_ears,
         steps: input.steps,
@@ -572,7 +581,9 @@ server.tool(
             // 而不是让模型自由发挥成凸出肉块。已写过类似描述就不重复塞。
             const hasSafe = /外阴|自然闭合|形状秀气/.test(String(input.prompt || ''));
             if (!hasSafe) {
-              input.prompt = String(input.prompt || '').replace(/\s*$/, '')
+              // 2026-12-09 修：这句以前写在 input.prompt 上，可真正送进 python 的是上面那个
+              // 局部 prompt 变量（--prompt 传的就是它），于是回执说「已补安全句」、模型根本没收到。
+              prompt = String(prompt || '').replace(/\s*$/, '')
                 + ' 下体画成干净整洁的外阴自然闭合、形状秀气含蓄、与周围肤色一致无明显色差。';
               add('全身/半身补了「外阴自然闭合」安全句（露骨全身不挂解剖 LoRA，挂了会凸出成肉柱）');
             } else {
@@ -623,9 +634,12 @@ server.tool(
     const got = parseJson(r.stdout);
     // python 的 resolve() 遇到「名字近似但文件不同」会把提醒写到 stderr，出图成功时也要带回去，
     // 否则写错一个字母就悄悄换成别的角色，画出来人不对还查不出原因。
-    const loraNotes = String(r.stderr || '').split('\n')
-      .map((l) => l.trim()).filter((l) => l.includes('[lora] 名字不完全匹配')
-        || l.includes('[lora] 已挂'));
+    // 只有 [lora] 前缀的模糊命中才算警告；文本编码器/底模的模糊命中由 python 侧标成
+    // [clip]/[unet]，不再冒充「LoRA 写错了」（2026-12-09）。
+    const stderrLines = String(r.stderr || '').split('\n').map((l) => l.trim());
+    const loraNotes = stderrLines.filter((l) => l.includes('[lora] 名字不完全匹配'));
+    // 「已挂 …（触发词 X，权重 Y）」是要她核对的**信息**，不是警告，单独用 ℹ️ 带出去。
+    const loraInfo = stderrLines.filter((l) => l.includes('[lora] 已挂'));
     const techFailed = checked && got && (!Number.isFinite(got.check) || got.check < 85);
     if (r.err || !got?.path || !got.preview || techFailed) {
       const msg = techFailed
@@ -692,6 +706,7 @@ server.tool(
       'BASE=' + (got.base || base),
       ...(Array.isArray(got.loras) ? ['LORA=' + (got.loras.join(', ') || '无')] : []),
       ...(loraNotes.length ? ['警告：' + loraNotes.join('；') + '（确认画的是你要的角色）'] : []),
+      ...loraInfo.map((l) => 'ℹ️ ' + l.replace(/^\[lora\]\s*/, '')),
       'CHECK=' + (got.check ?? '未检') + (got.tries > 1 ? '（尝试 ' + got.tries + ' 次）' : ''),
       ...(got.check_report ? ['CHECK_STYLE=' + got.check_report.style] : []),
       'ENGINE=' + engine,
@@ -754,6 +769,8 @@ server.tool(
     check_style: checkStyleSchema,
   },
   async ({ path: source, target, upscale_model: model, check_style: checkStyle }) => {
+    try { source = resolveMcpImagePath(source); }
+    catch (error) { return { ...text('超分输入被拒绝：' + error.message), isError: true }; }
     const args = target == null ? ['upscale'] : ['upscale', '--target', String(target)];
     if (model) args.push('--upscale-model', model);
     if (checkStyle) args.push('--check-style', checkStyle);
@@ -803,7 +820,7 @@ server.tool(
   'comfy_graph',
   '直接提交一整张 ComfyUI api-format 节点图（{ "1": {class_type, inputs}, ... }），完全由你自己搭，不经过任何封装。'
   + '必须先有 SaveImage 节点，否则拿不到图。拼之前用 comfy_nodes 核对节点签名。'
-  + '这是「自己搭工作流」的最终形态：想接新节点、想试自定义采样链，都从这走。',
+  + '仅允许标准采样与图像处理节点，文件读写节点和自定义节点会被拒绝。',
   {
     graph: z.string().describe('节点图 JSON 字符串'),
     tag: z.string().optional().describe('文件名标记'),
@@ -816,24 +833,55 @@ server.tool(
     } catch (e) {
       return { ...text('节点图不是合法 JSON：' + e.message), isError: true };
     }
-    if (g && typeof g === 'object' && g.prompt && !g['1']) g = g.prompt;
+    if (!g || typeof g !== 'object' || Array.isArray(g)) return { ...text('节点图必须是对象。'), isError: true };
+    if (g.prompt && !g['1']) g = g.prompt;
+    if (!g || typeof g !== 'object' || Array.isArray(g)) return { ...text('节点图必须是 ComfyUI 节点对象。'), isError: true };
+    const nodeTypes = new Set([
+      'CheckpointLoaderSimple', 'LoraLoader', 'CLIPTextEncode', 'EmptyLatentImage',
+      'LoadImage', 'LoadImageMask', 'VAEEncode', 'VAEDecode', 'KSampler', 'KSamplerAdvanced',
+      'ControlNetLoader', 'ControlNetApply', 'ControlNetApplyAdvanced', 'Canny', 'OpenposePreprocessor',
+      'DepthAnythingPreprocessor', 'ImageScale', 'ImageScaleBy', 'LatentUpscale', 'SaveImage',
+      'CLIPSetLastLayer', 'ConditioningCombine', 'ConditioningConcat', 'ConditioningSetArea',
+      'EmptySD3LatentImage', 'FluxGuidance', 'ModelSamplingSD3', 'BasicScheduler',
+      'KSamplerSelect', 'RandomNoise', 'BasicGuider', 'SamplerCustomAdvanced', 'VAELoader',
+      'CLIPLoader', 'UNETLoader', 'DualCLIPLoader', 'TripleCLIPLoader', 'EmptyLTXVLatentVideo',
+      'LTXVConditioning', 'LTXVImgToVideo', 'LTXVEmptyLatentVideo', 'ImageOnlyCheckpointLoader',
+    ]);
+    const graphBytes = Buffer.byteLength(JSON.stringify(g), 'utf8');
+    if (graphBytes > 2 * 1024 * 1024 || Object.keys(g).length > 200) {
+      return { ...text('节点图过大，限制为 2 MiB 且最多 200 个节点。'), isError: true };
+    }
+    for (const [id, node] of Object.entries(g)) {
+      if (!node || typeof node !== 'object' || typeof node.class_type !== 'string' || !nodeTypes.has(node.class_type)) {
+        return { ...text('节点图包含未允许的节点类型：' + String(node?.class_type || '未知') + '（节点 ' + id + '）。请使用封装出图工具或维护节点白名单。'), isError: true };
+      }
+      if (!node.inputs || typeof node.inputs !== 'object' || Array.isArray(node.inputs)) {
+        return { ...text('节点 ' + id + ' 的 inputs 必须是对象。'), isError: true };
+      }
+      if (node.class_type === 'SaveImage') {
+        const prefix = String(node.inputs.filename_prefix || '');
+      if (path.isAbsolute(prefix) || prefix.includes('..') || /[<>:"|?*]/.test(prefix)
+          || /[\\/]/.test(prefix)) {
+          return { ...text('SaveImage filename_prefix 只能使用普通文件名前缀。'), isError: true };
+        }
+      }
+    }
     const saves = Object.keys(g || {}).filter((k) => g[k]?.class_type === 'SaveImage');
     if (!saves.length) return { ...text('图里没有 SaveImage 节点，跑完拿不到图。'), isError: true };
     if (tag) {
       for (const k of saves) g[k].inputs = { ...(g[k].inputs || {}), filename_prefix: 'flow/' + String(tag).replace(/[^A-Za-z0-9_-]/g, '_') };
     }
     // 走临时文件，不走 stdin（execFile 没有 stdin，会一直挂到超时）
-    const fs = await import('node:fs/promises');
     const tmp = path.join(REPO, 'state', 'tmp', 'graph_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8) + '.json');
-    await fs.mkdir(path.dirname(tmp), { recursive: true });
-    await fs.writeFile(tmp, JSON.stringify(g), 'utf8');
+    await fs.promises.mkdir(path.dirname(tmp), { recursive: true });
+    await fs.promises.writeFile(tmp, JSON.stringify(g), { encoding: 'utf8', flag: 'wx' });
     // 【2026-11-18 修·P2】这份临时节点图原来只写不删，而 state/tmp 不在媒体缓存清理名单里，
     // 长期无上限累积（手写节点图几 KB~几十 KB，每次调用一份）。用完即删。
     let r2;
     try {
       r2 = await runFlow(['graph', '--file', tmp]);
     } finally {
-      try { await fs.rm(tmp, { force: true }); } catch {}
+      try { await fs.promises.rm(tmp, { force: true }); } catch {}
     }
     const lines = String(r2.stdout).split(/\r?\n/).filter((l) => l.startsWith('PATH='));
     if (!lines.length) {
@@ -874,17 +922,10 @@ server.tool(
     preview: z.boolean().optional().describe('附带 refs/out 成图的 JPEG 预览，供目检'),
   },
   async ({ path: p, check_style: checkStyle, preview }) => {
-    if (preview) {
-      try {
-        const root = realpathSync(path.join(REPO, 'refs', 'out'));
-        p = realpathSync(path.resolve(REPO, p));
-        const relative = path.relative(root, p);
-        if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep) || !statSync(p).isFile()) {
-          throw new Error('outside output directory');
-        }
-      } catch {
-        return { ...text('预览需要 refs/out 下的成图。'), isError: true };
-      }
+    try { p = resolveMcpImagePath(p); }
+    catch (error) { return { ...text('检查图片被拒绝：' + error.message), isError: true }; }
+    if (preview && !p.toLowerCase().startsWith(path.join(REPO, 'refs', 'out').toLowerCase() + path.sep)) {
+      return { ...text('预览需要 refs/out 下的成图。'), isError: true };
     }
     const sc = await checkScore(p, checkStyle, preview);
     if (!sc) return { ...text('读取图片或完成技术自检失败。'), isError: true };
@@ -905,9 +946,22 @@ server.tool(
     out: z.string().optional().describe('并排图输出路径（默认 refs/out/compare_*.jpg）'),
   },
   async ({ generated, reference, out }) => {
-    const args = ['--gen', String(generated), '--ref', String(reference), '--json'];
-    if (out) args.push('--out', String(out));
-    const r = await runScript(IMG_COMPARE, args, 120000);
+    let generatedPath, referencePath, output;
+    let temporaryReference = '';
+    try {
+      generatedPath = resolveMcpImagePath(generated);
+      referencePath = /^https?:\/\//i.test(reference)
+        ? (temporaryReference = await stageMcpImageUrl(reference))
+        : resolveMcpImagePath(reference);
+      output = resolveMcpImageOutput(out, 'refs/out', 'compare');
+    } catch (error) {
+      if (temporaryReference) removeMcpTemporaryImage(temporaryReference);
+      return { ...text('对照图片路径被拒绝：' + error.message), isError: true };
+    }
+    let r;
+    try {
+      r = await runScript(IMG_COMPARE, ['--gen', generatedPath, '--ref', referencePath, '--out', output.absolute, '--json'], 120000);
+    } finally { if (temporaryReference) removeMcpTemporaryImage(temporaryReference); }
     const got = parseJson(r.stdout);
     if (!got?.ok || !got.preview) {
       return { ...text('对照自检失败：\n' + (sanitizeFailure(r.stderr || r.stdout || r.err?.message) || '没有成品')), isError: true };
@@ -960,8 +1014,11 @@ server.tool(
     note: z.string().max(200).optional().describe('复核备注，例如「裆部和手都没问题」'),
   },
   async ({ path: p, out, confirm, note }) => {
-    const stem = path.basename(p).replace(/\.(png|jpe?g|webp)$/i, '');
-    const target = out || ('refs/pick/audit_' + stem + '.jpg');
+    let target;
+    try {
+      p = resolveMcpImagePath(p);
+      target = resolveMcpImageOutput(out, 'refs/pick', 'audit').absolute;
+    } catch (error) { return { ...text('审查图片路径被拒绝：' + error.message), isError: true }; }
     const r = await runScript(AUDIT, [p, '--out=' + target], 180000);
     const outText = String(r.stdout || '').trim();
     // 结构检测/拼版失败必须明确回报，不能悄悄返回一个「已出」让人以为审过了。
@@ -971,14 +1028,14 @@ server.tool(
     }
     let image = null;
     try {
-      image = readFileSync(path.resolve(REPO, target));
+      image = readFileSync(target);
     } catch (e) {
       return { ...text('审查拼版文件读不出来：' + (e?.message ?? e)
         + '\n（读不出来 = 这一关没做，别当成看过了）'), isError: true };
     }
     const payload = image.toString('base64');
     const lines = [
-      '审查拼版（九宫格 + FACE + CROTCH + HAND 共 13 块）：' + target,
+      '审查拼版（九宫格 + FACE + CROTCH + HAND 共 13 块）：' + path.relative(REPO, target),
       outText,
       '逐块看：脸（眼鼻嘴、耳朵数）、双手（指头数量/指缝粘连）、双脚（脚趾分开）、裆部（形状位置、有没有和腿粘连）、躯干髋（三条腿/糊成一坨）。',
     ];
@@ -1040,8 +1097,12 @@ server.tool(
     conf: z.number().min(0.05).max(0.95).optional().describe('检测置信度阈值，默认 0.35；漏检就调低，误检就调高'),
   },
   async ({ path: p, conf }) => {
-    const stem = path.basename(p).replace(/\.(png|jpe?g|webp)$/i, '');
-    const out = 'refs/pick/prescreen_' + stem + '.jpg';
+    try { p = resolveMcpImagePath(p); }
+    catch (error) { return { ...text('预筛图片路径被拒绝：' + error.message), isError: true }; }
+    let output;
+    try { output = resolveMcpImageOutput(undefined, 'refs/pick', 'prescreen'); }
+    catch (error) { return { ...text('预筛输出路径异常：' + error.message), isError: true }; }
+    const out = output.absolute;
     const args = [p, '--json', '--out', out];
     if (conf != null) args.push('--conf', String(conf));
     let r;
@@ -1057,7 +1118,7 @@ server.tool(
     ];
     const response = { content: [{ type: 'text', text: lines.join('\n') }] };
     try {
-      response.content.push({ type: 'image', data: readFileSync(path.resolve(REPO, out)).toString('base64'), mimeType: 'image/jpeg' });
+      response.content.push({ type: 'image', data: readFileSync(out).toString('base64'), mimeType: 'image/jpeg' });
     } catch {}
     return response;
   }

@@ -75,10 +75,10 @@ for (const id of ['restartAllBtn', 'restartAllMsg', 'restartAllBox']) {
 }
 ok(/getElementById\('restartAllBtn'\)\.addEventListener\('click'/.test(html), '重启全部按钮已绑定点击');
 ok(/api\('\/api\/services\/restart-all', 'POST'/.test(html), '点击后调 POST /api/services/restart-all');
-ok(/api\('\/api\/services\/restart-all\/status'\)/.test(html), '轮询 GET /api/services/restart-all/status');
+ok(/apiRead\('\/api\/services\/restart-all\/status',\s*\{\s*timeoutMs:\s*\d+\s*\}\)/.test(html), '有界轮询 GET /api/services/restart-all/status');
 // 桥接自己就是被重启的对象，断连必须当"还没回来"，不许弹错误框打断用户。
 ok(/catch \{ st = null; \}/.test(html) && /桥接正在重启，等待恢复/.test(html), '断连静默重试、不打断');
-ok(/setTimeout\(\(\) => pollRestartAll\(tries \+ 1\), 2000\)/.test(html), '轮询间隔 2 秒');
+ok(/setTimeout\(\(\) => pollRestartAll\(tries \+ 1, tracking\), 2000\)/.test(html), '轮询间隔 2 秒');
 ok(/RESTART_ALL_RESULT/.test(html) && /RESTART_ALL_PHASE/.test(html), '有阶段/结果文案映射');
 const restartConfirm = html.match(/restartAllBtn'\)\.addEventListener\('click', async \(\) => \{\s*if \(!confirm\('([^']+)'\)\)/)?.[1] || '';
 ok(/DSH 将继续运行[^。]+保留/.test(restartConfirm) && /停选定服务.*等端口.*按依赖序启动.*逐个探活/.test(restartConfirm), '确认框写明 DSH 会话保留与重启顺序');
@@ -94,7 +94,7 @@ ok(/function probeBridgeUp\(/.test(html) && /\/api\/status/.test(html), '探活�
 ok(/res\.status === 401/.test(html), '401 也算桥接活着（只是令牌过期）');
 ok(/function watchBridgeBack\(/.test(html) && /桥接已恢复/.test(html), '有「已恢复（N 秒）」提示');
 ok(/watchBridgeBack\(msg, startedAt/.test(html), '点完立刻开始回连轮询');
-ok(/r\.upgraded[\s\S]{0,80}pollRestartAll/.test(html), '无守护被升级时转去看重启全部进度');
+ok(/r\.upgraded[\s\S]{0,80}trackRestartAll/.test(html), '无守护被升级时转去看重启全部进度');
 ok(/正在下发重启指令/.test(html), '点击后先写「正在下发」再等结果');
 
 console.log(bad === 0 ? '\n全部通过' : `\n${bad} 项失败`);

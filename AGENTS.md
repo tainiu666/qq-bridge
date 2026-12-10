@@ -44,9 +44,31 @@ $PY tools/comfy_flow.py catalog --kind lora     # 查模型 / 底座标签 / LoR
 ```
 
 出图落在 `refs/out/`，末行打印绝对路径；`--json` 给机器读，`--check` 出完图自动打分（及格线与重画规则见「出图自检」，不在这里重复）。
-QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_video`，收到明确交接或要交付自制视频时再调用发送工具。视频、转 GIF 和图集的视频按会话共用处理状态和 10 分钟发送记录。QQ 回执未确认时先核对消息，确认发送失败后才考虑换预览形式。
+QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_video`，收到明确交接或要交付自制视频时再调用发送工具。
+
+> **无声视频真因（2026-12-10 查清并修）**：桥接发的 B 站视频一直没声音，**不是**下载少了音频，是**没合并**。
+> `state/bili/` 里每条 B 站视频都躺着两个分片：`xxx.f100026.mp4`（纯视频）＋ `xxx.f30280.m4a`（纯音频 1-12MB）。
+> ffprobe 实测发出去的那个 .mp4 只有 1 条 video 流，一条 audio 流都没有。
+> 根因链：ffmpeg 只装在 `tools/ffmpeg/`、**不在 PATH 上**（`which -a ffmpeg` 为空）→ `bili-video.js` / `ytdlp-video.js`
+> 调 yt-dlp 时**没传 `--ffmpeg-location`** → yt-dlp 打印 "merging but ffmpeg is not installed" 警告
+> （又被 `--no-warnings` 吞掉）→ 原样留下两个分片、**退出码仍是 0** → 末尾"找落盘文件"只认
+> `.mp4/.mkv/...`，`.m4a` 不在白名单，于是挑走了最大的**纯视频分片**。
+> 修法：新增 `src/ytdlp-merge.js`（`resolveFfmpegDir` / `pickDownloadedParts` / `mergeParts` / `hasAudioStream` / `finalizeDownload`），
+> 两个下载器都补 `--ffmpeg-location`，下载后统一走 `finalizeDownload`：优先用 yt-dlp 合并好的成品，
+> 只剩分片就自己 `-c copy` 合并（失败再退"视频直拷+音频转 AAC"），最后 ffprobe 验音轨；
+> `uploadVideoToQQ` 发之前再查一次，没有音轨就明确打 `[视频] ⚠ 这条本身没有音轨`，不再静默。
+> 对照：走第三方站（`dyx-*.mp4`）和 fx 直链（`xg-*.mp4`）下来的文件**一直是有音轨的**（aac），
+> 所以症状是"有时有声音"，B 站直连那条 100% 无声。
+
+视频、转 GIF 和图集的视频按会话共用处理状态和 10 分钟发送记录。QQ 回执未确认时先核对消息，确认发送失败后才考虑换预览形式。
 姿势检索仍走 `tools/refs.py list|stage`，拿到线稿后喂 `comfy_flow.py draw --image`（img2img）或 `--controlnet canny`；`draw_hq2.py` 不接源图。
 
+- **显式「发GIF/转GIF」= 格式指令（2026-12-07）**：链接后面紧贴「发GIF」「转GIF」「发个动图」时，整条链路（自动下载 → 并发排队 → 唤醒后补发 → MCP）都按 GIF 走，默认分享仍发视频，X 原生 GIF 仍转真 GIF。转换失败（ffmpeg 起不来 / 输入坏 / 真超限）要照实说原因，**不许拿 MP4 顶替**；回执未确认时**不许换格式补发**。`qq_video_to_gif` 暴露 `fps` / `startSec` / `seconds` / `width` / `maxMB`，越界值直接报错不静默改写。
+- **X 图集续发（2026-12-07）**：单条推文的图集默认最多发 4 张，发完补一条说明（「原帖 N 张，这次发了 M 张，还剩 K 张，要全部发就引用这条说『都发』」）。群员**引用这条自家说明**说「都发 / 剩下的 / 补齐」时，桥接只补「没试过 / 明确失败」的图；QQ 回执未确认的单独计数并提示先核对，**不当失败重发**。引用别人的消息、别的图集、别的群一律不串；同一条链接再次抓取也不会从第一张重发。判定只看这条消息**自己的文字**：引用她的说明 + @她 的「都发」照认，粘了链接就先把链接剥掉再验指令，@ 了别的成员（@全体除外）一律不算给她的指令。真实发送点（图已下载、马上发）会再查一次账本并当场声明这张，初发/续发/MCP 并发也不会重复同一张；已明确失败的才可重试。
+- **回执未知 ≠ 失败（2026-12-07）**：发图时 QQ 超时、发送后断链、没拿到回执，一律按「未确认」记账——图片很可能已经进群，**绝不当失败重发**，只提示先核对群消息。
+- **视频别交图片通道（2026-12-07）**：`/api/images/send-file` 与图集按**文件头**认视频（MP4/MOV 的 `ftyp`、WebM/MKV 的 EBML），视频直接走视频通道（≤200MB），超过就说清楚「转 GIF 或截短」；图片通道超 12MB 的报错会明确写「这是图片通道，视频请用 qq_send_local_image 传路径或 qq_video_to_gif」。
+- **AVIF/HEIF 不算视频（2026-12-07）**：ftyp 容器里 major brand 是 avif/heic/heix/mif1/msf1 等一律按图片处理，不许当 MP4 塞视频通道；QQ 图片通道只收 PNG/JPEG/GIF/WebP，报错直接说「先转 PNG」。
+- **图片回执未确认 ≠ 已发送（2026-12-07）**：`/api/images/send-file` 的本地图、网图直链和 GIF 原样三条路，收到 `null` / 没有合法 `message_id` 时返回 `sendStatus=unconfirmed` + 「先核对」，`ok` 不为 true；她那边看到的回执也不许当发送成功。
 - **挂了 LoRA ≠ 角色对（2026-12-01 实测踩坑）**：hq2/comfy_flow 会自动把 LoRA 的触发词补到正向最前面——先查调校表 `trigger`，没有就回落 `lora-meta.json` 的 `triggers`（取第一个像角色名的短词，跳过 1girl/baseout/looking at viewer 这类）。心月狐的触发词是 **`hsinwuwa`**，漏了它就画成泛泛的蓝毛狐狸（额心红纹、金耳饰全没）。`qa.py` 的身份关会对这种情况报警，**汇总时务必把 warns 打出来，别只打 reasons**
 - **画 LoRA 角色先查触发词再写提示词（2026-12-06 主人要求）**：顺序固定为 ①`comfy_catalog(kind="lora", query=角色)` 看触发词/推荐权重/底座 → ②按角色设定写发色瞳色服饰标志物 → ③出图。工具只自动补触发词，**补不了你写错的外观**（白毛角色写成蓝发，LoRA 会被提示词压过去）。回执里 `[lora] 已挂 …（触发词 X，权重 Y）` 是要核对的那一行：触发词空 = 该 LoRA 无角色词（如露西/艾莲/卡芙卡那 6 条），只能靠文字描述；权重 0.7~1.0 最稳。**自检身份关用的触发词已改成「实际注入的那个」**（覆盖表 → `state/lora-triggers.json` → `lora-meta.json` 兜底），不再拿整串训练词误判。
 - **LoRA 目录变了就跑一次同步**：`$PY tools/lora_sync.py`。它同时管三张表（`lora-meta.json` / `lora-aliases.json` / **`lora-cn.json`——桥接给大肥鱼看中文名的那张**），清残留、补 base/触发词、补别名。
@@ -67,7 +89,7 @@ QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_
   - 文件名是乱码（如 `norma v0.9 illustrious-000022.safetensors`）时自动建表只能补到 Civitai 官方名；中文名仍可能缺，看日志「仍未标注中文名」那几行手工补 `state/lora-cn.json`。
   - **中文名二次匹配（2026-12-03 加）**：Civitai 官方名是英文时，`lora_sync.py` 会自动做第二跳——先用 AniList 角色库（`name.full` 与英文名做词序无关比对，命中后取 `name.native` 的中文原名和作品的官方中文名），AniList 没收录的再走萌娘百科站内搜索，且**必须打开条目在开头 40KB 里找到这个英文名**才采信，防止「搜到个角色就当成它」。命中规则：候选从 Civitai 名 → trainedWords → 文件名切词（先剔除训练器噪声词和 `SERIES_ZH` 里的作品名）逐级尝试。结果缓存 `state/lora-zh-cache.json`（正结果永久、负结果 7 天后重试），查不到的写 `state/lora-cn-pending.json` 等人工，日志打「仍待人工 N 条」。**坑**：萌娘百科对完整 Chrome UA 返回 403，必须用短 `Mozilla/5.0`；它的 MediaWiki API 对匿名调用是 `action-notallowed`，只能解析 HTML 搜索页。
   - **控制台「创作 → LoRA 角色表」**（2026-12-03 加）：按角色列出全部 LoRA，含触发词、底座、大小、评分，点触发词即复制。支持分类（角色/风格画质/姿势表情/服装/解剖/视频）与作品胶囊筛选、卡片/表格双视图、25 秒自动轮询；接口按「目录指纹」缓存（文件列表+大小+mtime+三张表 mtime），没变化就回缓存，变化才重读文件头。触发词三级优先：`state/lora-trigger-overrides.json`（控制台卡片上「补」按钮手填，POST `/api/loras/trigger`）＞ `state/lora-triggers.json`（由 `lora_watch.py` 调 `comfy_flow.py --dump-triggers` 从 `LORA_TUNING` 导出）＞ `lora-meta.json` 的训练词。**角色卡改触发词改 `LORA_TUNING`，非角色临时固定用控制台手填**，手填值不会被 `lora_sync` 覆盖，且 `comfy_flow.lora_trigger_override()` 会让出图侧同步生效。风格/画质/解剖/视频类 LoRA 本来就没有触发词，控制台单独统计为「无需触发词」，不算缺。
-  - **画质增强 LoRA 实测结论（2026-12-03）**：只推荐 `非角色\风格画质\add_detail_slider_illustrious_v1.2.safetensors` 挂 **0.9 权**（高频细节 +9%、锐度 +7%，画风不变）；`detail_tweaker_illustrious_v3` 会把画风推成半写实、线条变软（权重 ≤0.5 才用）；`aqm_masterpiece_illustrious_v1` / `aqm_best_quality_illustrious_v1` / `eye_focus_illustrious` / `dark_eye_detail_illustrious` 实测与基线持平，默认不挂。详细数据见 `docs/DRAW-SDXL.md` 的同名小节。
+  - **画质增强 LoRA 实测结论（2026-12-03）**：命令行与 MCP 默认不叠加画质 LoRA。需要加强细节时显式开启，只推荐 `非角色\风格画质\add_detail_slider_illustrious_v1.2.safetensors` 挂 **0.9 权**（高频细节 +9%、锐度 +7%，画风不变）；`detail_tweaker_illustrious_v3` 会把画风推成半写实、线条变软（权重 ≤0.5 才用）；`aqm_masterpiece_illustrious_v1` / `aqm_best_quality_illustrious_v1` / `eye_focus_illustrious` / `dark_eye_detail_illustrious` 实测与基线持平，默认不挂。详细数据见 `docs/DRAW-SDXL.md` 的同名小节。
   - **底座分区（2026-12-03 加）**：`lora_organize.py` 现在读 `lora-meta.json` 的 `base`，凡是底座含 `qwen` 的自动落到 `非角色/千问-<用途>`（风格画质 / 解剖特写 / 视频），其余照旧。理由很硬：千问 LoRA 挂到光辉上直接废图，混在一个目录里迟早挂错。控制台的底座筛选也是同一套判据。**唯一例外是视频**：MiniMax H3 的 turbo LoRA 文件头写的是 `qwen_image_2`（H3 底层基于 Qwen-Image 架构），但它只能配 H3 视频模型，所以 `视频·` 前缀的 LoRA 一律留在 `非角色/视频`、不参与千问分流；控制台单独给它一个「H3 视频」底座分组（2026-12-03 定）。
   - **控制台底座筛选（2026-12-03 加）**：LoRA 页在分类下面多一排「全部底座 / 光辉 SDXL / 千问 qwen21 / 其他底座」，卡片和表格的底座徽标按底座上色（光辉蓝、千问紫），统计条单列光辉与千问条数。底座判定三级：文件头 `ss_base_model_version` → `lora-meta.json` 的 `base` → 文件名兜底（`_il` / `illustrious` 算光辉，含 `qwen` 算千问）；绝区零那 8 张作者只写了 `_IL` 后缀，就靠最后一层兜出光辉。
   - **混挂守卫（2026-12-04 加）**：底座不匹配一律在提交前拦下，不再靠人记。判定函数 `lora_base_kind()` 三级（文件头 `ss_base_model_version` → `lora-meta.json` 的 `base` → 文件名 `_il`/`illustrious`/`qwen`/`minimax`），**一份判定、一份文案、四条路**（2026-12-04 统一）：`guard_lora_base()` 接在 `comfy_flow.py` 的文生图、图生图、`draw_hq2.py`（只认光辉）三处；`guard_graph_loras()` 接在 `comfy_flow.py graph`（手写节点图按 `lora_name` 扫，混底座直接拦）。**MCP 不再自己写校验**（原来那三套「只适用于千问 / 需要光辉底模 / 请使用 comfy_video」已删），非零退出时 stderr 原样回传，所以命令行和 QQ 侧看到的字一模一样。报错格式固定为「LoRA 底座不匹配，已拦下（挂上去只会出废图）：当前底模 → 逐条要哪个底模 → 怎么换」，`--allow-mismatch`（MCP 是 `allow_mismatch: true`）才放行。**上线前实测**：千问 LoRA + `--base illustrious` 拦、绝区零角色卡 + `--base qwen21` 拦、H3 + 光辉 拦、画质滑块（底座未知→文件名兜底为光辉）放行。控制台 LoRA 页也加了「当前底模」下拉，选千问时所有光辉卡立刻标红「底模不匹配 · 需要 光辉」，点「复制调用」还会弹警告。
@@ -90,7 +112,8 @@ QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_
 - **例外仍走光辉**：显式 `--base illustrious`、带 `--denoise`（SDXL img2img）、`--controlnet`/`--cn-image`（千问不支持 ControlNet）、`--ckpt`。
 **qwen21 不要删**——云端 dashscope 遇露骨词必 400 被绿网拦，写实又要尺度只剩本地这条。
 
-**千问一律不用 hires（2026-12-03 主人定，写实也一样）**：`comfy_flow.py` 现在收到 `--hires` 会直接忽略并打印 `[hires] 千问不用二次采样`——它的画风靠**直出大尺寸**，二次采样只会把发丝和皮肤糊成块。要更大就改 `--size`，定稿档 `1024x1536`（尺寸已不参与自检判分，选竖版只为构图）。
+**千问一律不用 hires（2026-12-03 主人定，写实也一样）**：`comfy_flow.py` 现在收到 `--hires` 会直接忽略并打印 `[hires] 千问不用二次采样`——它的画风靠**直出大尺寸**，二次采样只会把发丝和皮肤糊成块。要更大就改 `--size`，定稿档 `1024x1536`（尺寸已不参与自检判分，选竖版只为构图）。**upscale 同理（2026-12-09 对齐）**：MCP 在千问下直接不传 `--upscale`，回执写「upscale 对千问无效」；以前注入文案说它「真生效」，是文案错了，已改。
+**别把 2048 当目标（2026-12-09 实测）**：同 prompt，1360x2048（约 2.8MP）技术分只有 **75.2**，低于 85 线要重画；1024x1536 / 832x1216 都是 100。超过约 2MP 工具会打 `[尺寸]` 警告。`MAX_SIDE=2048` 是「能画到」不是「该画到」。
 
 **千问默认画幅 1024×1536（2026-12-03 改）**：原来是 `PROFILES["qwen21"]["size"]=(1024,1024)` 的方图，人像压扁、脸占比过大；现在兜底改竖版 `1024x1536`，显式 `--size` 仍优先。**光辉默认 `896x1216` + hires ×1.68 → 输出 1504×2040**（`draw_hq2.py` 的 `--size/--hires-scale/--hires-denoise/--hires-steps` 默认值）。
 **千问的尺寸天花板是 2048 长边**（`comfy_flow` 的 `MAX_SIDE`）：请求 1440x2160 实测被压成 1360x2048。桥接发图上限 2560，所以 2048 的图发群不会被缩。4K 画不出也发不出，别折腾。
@@ -158,6 +181,66 @@ QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_
   （第一刀之前是 87 个 / 50,285 字 / 实到约 43.4K）。
 - **没动但知道死着的**：`compress` / `decompress` / `search_context` / `acp_*`（billion-context 注册，
   QQ 预设没挂那个插件，白名单里是空转）——它们不在 schema 里，也吃不到 token，留着只是名单噪声。
+
+### 语音链路重构（2026-12-08，主人要求「全部开工优化好」）
+
+一句话：**说话走 [voice:] 标记 + 后台队列；唱歌走 [sing:] 标记；工具组继续默认关**。开关语义没变（sendVoice=false = 11 个工具不注册），变的是「她开口不再依赖工具」。
+
+- **异步出站队列**（`src/bridge.js` 的 `voiceOutbox`）：正文发完立即返回，语音条在后台串行补发（并发 1，防 8G 卡互踩）。原来合成 + 三道自检（ASR/声纹/MOS 各起一个 python）串在 `onebotSend` 里，冷启动 35 秒也堵在响应路径上。语音-only（没有正文）那条仍同步，因为它要回执。
+- **唱歌队列**（`singOutbox`）：`[sing:歌名或链接]` 独立串行，一首歌几分钟不堵说话；开唱先发一句「在录了」，每段 ≤60 秒依次发，整首共用一次额度。
+- **预热**：`thisRoundWantsVoiceV2` 命中「想听她说/唱」就 `ensureCloneService` 不 await 地踢一脚，35 秒冷启动藏进打字时间窗（60 秒节流）。
+- **自检分级**（`socialV2.voice.tts.review.reviewMode`）：默认嗓子 + 语速 2~6.2 字/秒 → 跳过声纹与 MOS（各起一个 python 是延迟大头）；非默认嗓子 / 语速可疑 / `reviewMode: "full"` → 全跑。缓存命中不再重跑完整 `reviewOne`，只做 ffmpeg 时长 ≥0.4s 抽查。
+- **降级可见**：克隆失败回退 edge 时打 `[voice] ⚠ 降级为 edge 通用音色（原因）`，并在回执与 `voice-stats.jsonl` 留痕，不再静默换嗓。
+- **短句不随情绪重算**：`COMMON_VOICE_PHRASES` 里的短句在缓存指纹里忽略 moodBias，避免每换情绪档就把「嗯」「好呀」重合成一遍；队列跑空且 TTS 仍热（10 分钟内合成过）时顺手补热 12 句常用语（30 分钟节流，**绝不为此唤醒服务**）。
+- **标记参数**：`[voice:sweet:文本]` 指定音色档（daily/sweet/spicy/explain）、`[voice:ja:文本]` 指定语种（zh/ja/en），可叠加写成 `[voice:sweet:ja:文本]`；只有白名单词才当参数，其余整段照旧念。
+- **优雅停 + GPU 租约**（`src/voice-ensure.js`）：唱歌前走 `stopCloneServiceGraceful`（先 `POST /control {"command":"exit"}`，6 秒不退才硬杀）；`state/gpu-lease.json` 记 holder（tts/sing），唱歌期间 `ensureCloneService` 等它让位（最多 90 秒），`singing.js` 的 finally 释放。
+- **TTS 不常驻（2026-12-08 主人要求）**：空闲回收从 `scripts/gsv-idle.mjs`（常驻 node 守护、每 60 秒 tick、默认 5 分钟）**搬进桥接进程**——`armVoiceIdleStop()` 每次 `touchVoiceService` 重排计时，默认 **2 分钟**没人用就 `stopCloneServiceGraceful` 优雅停 api_v2；阈值读 `socialV2.voice.tts.idleStopMinutes`（0.5~60，config 已显式写 2）。`scripts/start-all.mjs` 不再拉起 gsv-idle（脚本保留给手动/兜底，常驻进程少一个）。判据抽成纯函数 `shouldReapVoiceService()`，`scripts/test-voice-idle.mjs` 11 条用例覆盖阈值边界/心跳缺失不误杀/到点真调用回收（注入依赖）。`touchVoiceService` 里自动 arm，所以 ensure 刚起服务就开始计时，不会出现「拉起来就没人管」。
+  **三处兜底（2026-12-08 主人问「回收都生效吗」后补，全部实测）**：①**桥接启动自检** `reconcileVoiceState()`（`main()` 开头调用）——端口不在听却还挂着 `state/gpu-lease.json` → 当场清掉（否则唱歌要白等租约 90 秒）；在听 → 重新排计时。②**心跳缺失兜底**——原来 `at=0` 直接 return，心跳文件被清就等于服务永久占 2.5GB；现在给 15 分钟宽限（`NO_HEARTBEAT_GRACE_MS`），过了按「端口在听但长期无记录」回收，心跳一回来立刻清零。③**guard 看门狗** `ttsWatchdog()`（每 15 秒 tick 里跑）——当时的回收定时器活在桥接进程里，桥接/guard 一挂就丢（11:27 那次就是这么丢的，留下 stale 租约）；现在守护侧接管：15080 在听 + 心跳超 5 分钟 → `taskkill /T /F` 并删租约；端口不在听但租约还在 → 直接清。实测记录：`13:14:23 [tts] 启动自检：15080 没在听，清掉残留租约（holder=tts）`、`13:21:29 [guard] [tts] 看门狗停掉 api_v2 pid=4656（空闲 6 分钟）`（端口归零、租约删除）。`scripts/test-voice-idle.mjs` 扩到 **14 条**（新增启动自检两种分支 + 无心跳宽限期过后才回收）。**测试方法注意**：用 `run_code`/后台 job 起 TTS 会被宿主的进程树清理解掉（`child.unref()` 也挡不住），想验证长命服务必须走桥接自己的 spawn。
+  **审计后修订**：桥接、守护和精简控制台统一采用配置的语音端口与空闲阈值。有效的唱歌租约阻止语音服务抢占显存，也不会被 TTS 停止或启动对账清掉。
+  **2026-12-08 真实场景实测**（主人在 QQ 私聊说了句想听语音）：`[voice] 预热完成（intent）` → 冷启动后合成 31 字 → `自检通过 合格 98 分｜人声 7.3 秒 / 总长 9.5 秒` → `深度复核 跳过(默认嗓子且语速正常)`（分级生效）→ `已发送标记语音 c1e2fe38ce22943d.wav`，`voice-stats.jsonl` 记 `degraded:null, cached:false, ok:true`；**1 分 47 秒后 `gsv-lazy.log` 打出 `空闲 2 分钟回收，强制结束`，15080 归零**。注意那条是「只有 `[voice:]` 没正文」，走的是同步 inline 分支（要回执），所以 `outbox.done` 仍是 0 —— 队列路径要靠「正文+语音」同时出现才算走过。另外实测 `POST /control` 被回 405，已改成 **GET `/control?command=exit` 优先**；旧写法会一律落到硬杀。
+- **空语音条 bug（2026-12-08 主人当场发现「语音什么内容都没有」）**：新加的直发路径 `sendVoiceDirectV2` 把 `audio/tts/x.wav` 这种**相对路径**塞进 record 段的 `file`，OneBot 进程按**它自己的 CWD** 解析 → 找不到文件 → 发出一条**空语音气泡**；而桥接本地的 `inspectAudio` 因为自己的 CWD 正确，一路显示「已发送」。老路径 `sendVoiceV2` 过了 `processAudioVolume` 才拿到绝对路径，所以只有这条新路径漏了。修法：新增 `absoluteVoicePath()`（raw → ROOT/raw → ROOT/audio/raw 三档探测），record 段一律用绝对路径，日志也打绝对路径便于排查。**教训：跨进程传文件路径必须绝对化，本地校验通过不等于对端能拿到。**
+- **观测**：`state/voice-stats.jsonl` 记 send/sing/prewarm 事件（字数、缓存、降级、耗时、成败）；`GET /api/voice/stats` 返回队列积压 + 最近 50 条。
+- **文案已改口**：两份预设的语音行改为「标记法常开 + 工具组看不见是正常状态」；`bridge.js` 的 `VOICE_HOOK_LINE_V2` 与 `voiceLine` 新增 `sendVoice=false` 分支（不再教她调不存在的 `qq_voice_*` / `qq_sing_song`）。`test-qq-preset-contract.mjs` 的断言同步换成新关键词。
+- **没做的（诚实记账）**：原计划「三个自检合并成一个常驻 python 进程」没落地——每个检查依赖不同的模型加载方式，合并要重写 `scripts/*.py`，风险大于收益；用「分级 + 缓存轻量检查」拿到了主要延迟收益。
+- **可测性（2026-12-08 补）**：标记解析抽到 `src/voice-marks.js`、出站队列抽到 `src/voice-outbox.js`（依赖注入），`node scripts/test-voice-chain.mjs` 有 12 条用例（标记语法/白名单参数/空标记/200 字上限/入队上限/串行并发=1/失败不中断/空入队/meta 透传）。这轮它当场抓出三个真 bug：只写空格的标记会入队并触发一次无意义冷启动；`[voice:]` 空标记原来不被剥掉、会原样发进群；`enqueue` 返回「队列剩余长度」导致回执数字被已出队的第一条吃掉。
+### 控制台（小肥鱼）2026-12-08 体检与加固
+
+- **两个控制台，别混**：`7799` 是 `scripts/console-ui.mjs` 的精简版（只有 4 条路由：整页 / `/api/state` / `/api/logs` / `/api/action` 重启-启动-停止，由计划任务 `QQBridge-Console` 拉起）；`3100` 是桥接内置的**完整控制台**（`public/console.html` 455KB，145 条精确路由 + 10 个前缀）。只双击 `start-console.vbs` 会进精简版，看着像"功能丢了"。
+- **vbs 已改优先开完整版**：先探 `3100`，**200 或 401 都算活着**（401 只是要令牌，页面自己 prompt 并存 localStorage），通了直接开；桥接没起来才回落 7799 并尝试拉起计划任务。
+- **前端 `api()` 加固**：原来 `return res.json()`，桥接抛错返回非 JSON 时界面只剩一行 `Unexpected token '<'`；现在先 text→JSON，非 2xx 统一返回 `{ok:false, error:'HTTP xxx：服务端原话'}`，**调用方原有的 `data.ok` 判断继续有效**（不改控制流，只换可读性）。`apiRead()` 本来就做得完整（超时/401 重试/!res.ok 抛错），没动。
+- **两处裸 `fetch` 收拢到 `api()`**：`loadLoraRoles` 的 `typeof api === 'function'` 兼容分支（永远为真，纯噪声）、`/api/loras/trigger` 的 `fetch().then(r=>r.json())`（401 时会解析失败，只提示"Unexpected token"）。
+- **实测结论（当天）**：3100 的 29 个读接口 **24×200**，其余 5 个是缺参数或 POST-only（`tokens/turns`、`social/state` 只收 POST；`socialV2/state`、`socialV2/memory` 缺 `?key=`；`avatar` 缺 `?qq=`）——**无 5xx、无超时**。前端 79 个路径 vs 后端 145 路由，**幽灵端点 0 个**（`/api/slang/` 只是模板前缀，展开的 clear/extract/research/batch-* 全在）。`POST /api/voice/send` 空 body 回 400"target 格式应为…"、7799 `/api/action` 空 body 回 400"未知动作"，兜底正常。
+- **注意**：`sendVoice:false` 只关 MCP 工具注册，**控制台的 `/api/voice/send` 没被关**（实测 400 而非 403），手动发语音照旧可用。
+- **没测的**：所有有副作用的 POST（`/api/mode`、`/api/roles/create`、`/api/workspace/reset`、`/api/services/restart-all`、`/api/slang/batch-*`）——留给 `node scripts/test-console-operations.mjs`。
+- **「空闲管家没在跑」是假警报（2026-12-08 主人问出来后修）**：`console-ui.mjs` 原来按 `proc.idle`（`gsv-idle.mjs` 进程数）判卡片，0 个就写 **"没在跑！语音服务将永不被回收，显存会一直被占"** 并标红；面板还照抄 `state/gsv-idle.log`。可回收早就搬进桥接了，那个常驻守护退役、日志不再更新 → 面板永远是「—」，看着就像整条链没生效。现在：**卡片看真正干活的两个**（`proc.bridge` → 「桥接内置」ok；桥接没起但 `proc.guard` 在 → 守护按同一空闲阈值接管；两个都没有才判 bad），**面板现场合成**：生效阈值（读 config 的 `idleStopMinutes`）+ 兜底策略 + 最近心跳（`state/gsv-lastuse.json` 距今多久）+ GPU 租约（`state/gpu-lease.json` 被谁占）+ 旧管家日志**仅作对照并标注「退役」**。改完重启了 7799（`schtasks /run /tn QQBridge-Console`），实测 `/api/logs` 返回上面那几行。**教训：机制搬家后，老面板的判据必须一起搬，否则它会把「正常退役」报成「故障+显存泄漏」。**
+- **7799 页面性能（2026-12-08 主人要求专项优化后）**：体检发现 `/api/state` 实测 **1.42~1.51 秒/次**，而前端 **每 3 秒**就拉一次——等于半个 CPU 核常年耗在状态面板上。根因四个，全部已修：
+  ① **每次刷新 spawn 三个进程**：两次 `Get-CimInstance Win32_Process` 全表扫（一次算进程数、一次算最早 PID）+ 一次 `nvidia-smi`。现在 `psJson` 带 **8 秒缓存 + 单飞**（并发共享同一 pending），`getVram` 同样缓存；桥接的 `/api/status`（4 秒）/`/api/selfcheck`（30 秒，它要跑完整套探测）/`get_login_info`（5 秒）也走 `fetchJsonCached`。`/api/action` 一进来就清全部缓存（动作会让进程和端口大变）。
+  ② **`tailFile` 整文件读**：原来每次 `readFileSync` 整个日志再 split，而 `bridge-stdout.log` 已 2.4MB、`gsv-task.log` 2.8MB，日志只会更大。现在只读**尾部 128KB**（`statSync` + `readSync` 定位），并丢掉跨行截断的半个字。
+  ③ **前端每 3 秒全量重建 13 张卡片**：选中文本被清、hover 闪、整块重排。现在 `setHtml()` 用元素上的 `_h` 记住上次 HTML，**一模一样就跳过**；日志同理走 `setLog()`。
+  ④ **轮询不看可见性 + `Promise.all` 一起 reject**：现在前台 5 秒 / 后台 15 秒（`visibilitychange` 切回立刻补一次），日志读失败只留旧内容、不再拖垮整页状态。
+  **实测对比**：`/api/state` 冷 **1.46s** → 热 **3~6ms**（命中缓存）；每 3 秒 3 个进程 → 8 秒最多 3 个；估算单核占用 50% → 约 17%。
+  **第二轮（同日晚些时候，主人说「继续做优化」）**：加了**缓存预热**——服务自己每 15 秒强制真采一次（清缓存再采，不是"命中就跳过"，否则 TTL 边界会出现 8 秒空窗，实测就是这么漏出 1.34 秒的），启动后 2 秒再补一次；一分钟没人看就停。`PS_TTL` 从 8 秒拉到 **20 秒**（预热 15 秒 < TTL，缓存永不空窗）。`tailFile` 再加 **size+mtime 缓存**（日志不动就不读）。还加了 `/api/state?timing=1`（回传 `total/ps/fetch/vram` 分项耗时）和 `?fresh=1`（强制清缓存）两个诊断开关——**没这两个开关就会一直被浏览器轮询的缓存骗**，我第一轮就差点误判成"预热没生效"。
+  **最终实测**：连续 42 秒采样 14 次（3 秒间隔），除服务刚起那一下 1.4 秒外**全部 3~7 毫秒**；`/api/logs` 3~9ms。单核占用从 50% 降到 **约 9%**（15 秒一次 1.4 秒真探测）。
+  **还没做（诚实记账）**：①两次 `Get-CimInstance` 可以合并成一条 PowerShell 一次扫表同时出 count + firstPid（能把那 1.4 秒再砍一半，但要重写那段四层反斜杠转义的长脚本，风险大于收益，先留着）；②`setHtml` 对 cards 的命中率其实不高——「语音心跳」卡片里有 `N 秒前` 这种实时值，5 秒就变一次，所以整块 HTML 照样重建（成本约 1ms，不影响性能，但"选中文本被清"只在内容真不变时才不丢）；③移动端**其实已经适配**（`viewport` + 1200/900/1600 三个断点），上一轮我说"没做"是没查就写的，这里更正。
+- **卡片排布重做（2026-12-08 主人说「界面布局有点丑」后）**：用 ego-browser 截 7799 实图才看清丑在哪——**12 张卡等权平铺，宽屏 4 列时最后一行孤零零一张；状态点被 `justify-between` 甩到卡片右上角，孤零零一个绿点像脏东西；卡片高度 213/185 参差不齐；名称和值挤在同一水平带，扫一眼分不清哪个是标题**。改法：
+  ① **12 张拆成 3 组 × 4 张**（账号与链路 / 能力 / 守护与资源），每组一个小标题（前面一条粉橙渐变竖条），正好排满每一行、不留孤卡；
+  ② **卡内改成纵向 flex**：`[状态点+名称 小灰] → [值 20px 黑] → [说明 小灰 2 行截断] → [拉起时间·启动耗时 11.5px 贴底]`，`margin-top:auto` 让底部那行贴底 → **同组卡片等高（实测统一 132px）、底部对齐**；
+  ③ 状态点从右上角挪到**名称左边**（8px）；`.name` 必须显式 `justify-content:flex-start`，因为基础样里是 `space-between`（不覆盖就会把名称推到最右边，我第一版就踩了，截图里看着像标题跑丢）；
+  ④ 组标题加 `padding-left:17px` 与卡片内文字左对齐（卡片 padding 18px），否则标题比正文左出一截；
+  ⑤ 删掉外层那个多余的 `<h2>服务</h2>`（下面已有三个组标题，多一层纯占位）；
+  ⑥ 顺手修「安全重启进度」表：停止/启动两列原来被挤到 20px，`was-down` 竖着断成两行把整行撑到 60px+，现在这三列 `white-space:nowrap`。
+  **坑**：`<div class="grid" id="cards">` 自己带 `.grid` 类，往里面塞 `.cgroup` 会被当成网格项压成 112px 宽（实测 `grid-template-columns` 变成 `112.35px × 4`）；必须 `#cards{display:block}` 还原成普通块，分组靠内层 `.grid`。
+  **数据**：卡片高度集合 `[213,185]` → `[132]`；重启表超高行 9 → 0；整页 3231 → 2726px。截图在 `.dispatch-tmp/console-now.png`（改前）与 `.dispatch-tmp/console-v5.png`（改后）。
+- **控制台交互升级（2026-12-08 主人「再看看还有没有可以优化升级的地方」后）**：卡排完还剩三个真问题——**长表格全展开把页面撑到 3231px**、**只能干等轮询没法手动刷**、**异常只能靠左侧 3px 色条辨认**。这轮补的：
+  ① **分区折叠**：`section.fold > h2` 点击折叠（标题前 ▾/▸，收起时标题后自动跟「（点击展开）」）。「安全重启进度」由 `renderRestart` 管——**进行中自动展开、结束后只在「进行中→结束」这一次切换时折叠**（用 `dataset.running` 记上一帧状态，用户手动展开后不会被下一轮刷新再收起来）。「接口指向」「健康检查」折叠状态写 **localStorage `qqb-console-folds`**，刷新页面不会弹回。`restartSec` 刻意不记忆（它是事件区不是常驻区）。
+  ② **工具栏右侧加「立即刷新」「暂停」**（`button.ghost` 透明描边，视觉上是次要操作）：暂停后 `refresh()` 直接 `return`，`setInterval` 也清掉，按钮变「继续」并加 `.on` 橙色高亮。
+  ③ **键盘快捷键**：`R` 立即刷新、`P` 暂停/继续（`input/textarea/select` 里打字不拦）。
+  ④ **异常染色**：`.card.bad .val{color:var(--bad)}`、`.card.warn .val{color:var(--warn)}` —— 原来只有左侧色条，扫一眼抓不到。
+  ⑤ 分区标题加 `border-bottom` 细线；`pre` 高度 210→150；健康检查行高 44→**32px**；`.bar` 里三个实心键 + 两个幽灵键高度统一 **37px**；`title` 旁加 🐟 favicon（data URI，不额外请求）。
+  ⑥ 超宽屏（≥2200px）`body{max-width:2040px;margin:0 auto}` 居中，免得 2K/4K 全屏时内容贴左边长一条。
+  **数据**：整页 **3231 → 1997px**（默认；再把「健康检查」收起是 1602px，-50%）。
+  **量宽度别被截图骗**：ego-browser 的 `fullPage` 截图会把图幅拉到比视口宽（这次 2048 视口出 3095px 的图），看着像"右侧一大片空白"，实测 `innerWidth=2048 / bodyW=2038 / gridW=1978` 其实是铺满的。**判断布局是否铺满只能看 `getBoundingClientRect`，不能看截图空白。**
+- **沙箱注意**：`node scripts/restart-all.mjs` 在受限沙箱里会 `spawn EPERM`（写 `state/restart-all.json.tmp` 被拒），改用 `Stop-Process -Id <bridgePid> -Force` 让 guard 5 秒后自动重拉即可。
 
 ## 硬约束
 

@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { safeFetchRawToFile } from './safe-fetch.js';
 
 const STATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'state');
 
@@ -90,32 +91,17 @@ function refererFor(url) {
 /** 单个直链下载到指定文件，超体积立刻中止。 */
 async function downloadTo(url, outFile, opts = {}) {
   const maxBytes = Number(opts.maxBytes) || GALLERY_DEFAULTS.maxImageBytes;
-  const ac = new AbortController();
-  const timer = setTimeout(() => { try { ac.abort(); } catch {} }, Number(opts.timeoutMs) || GALLERY_DEFAULTS.downloadTimeoutMs);
   try {
-    const headers = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' };
     const ref = refererFor(url);
-    if (ref) headers.referer = ref;
-    const res = await fetch(url, { headers, signal: ac.signal, redirect: 'follow' });
-    if (!res.ok) return { ok: false, error: 'HTTP ' + res.status };
-    const total = Number(res.headers.get('content-length') || 0);
-    if (total > maxBytes) return { ok: false, error: '文件 ' + (total / 1048576).toFixed(1) + 'MB，超过上限' };
-    if (!res.body) return { ok: false, error: '响应没有正文' };
-    const chunks = [];
-    let written = 0;
-    for await (const chunk of res.body) {
-      written += chunk.length;
-      if (written > maxBytes) { try { ac.abort(); } catch {} return { ok: false, error: '下载中断：超过 ' + (maxBytes / 1048576).toFixed(0) + 'MB' }; }
-      chunks.push(chunk);
-    }
-    const buf = Buffer.concat(chunks);
-    if (buf.length < 1024) return { ok: false, error: '内容过小（' + buf.length + 'B）' };
-    fs.writeFileSync(outFile, buf);
-    return { ok: true, bytes: buf.length };
+    const fetched = await safeFetchRawToFile(url, outFile, maxBytes, {
+      timeoutMs: Number(opts.timeoutMs) || GALLERY_DEFAULTS.downloadTimeoutMs,
+      referer: ref || undefined,
+      maxRedirects: 5,
+      minBytes: 1024
+    });
+    return { ok: true, bytes: fetched.bytes };
   } catch (error) {
     return { ok: false, error: String(error?.message ?? error).slice(0, 120) };
-  } finally {
-    clearTimeout(timer);
   }
 }
 

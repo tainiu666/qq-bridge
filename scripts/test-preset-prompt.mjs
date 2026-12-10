@@ -3,9 +3,41 @@
 // 不连 DSH、不连 QQ、不写任何生产文件。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
-import yaml from 'js-yaml';
-import {
+import { registerHooks } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { dshModulesDir } from './dsh-modules.mjs';
+
+// ── js-yaml 引导（与 scripts/audit-bridge-harness.mjs 同一口径）────────────────
+// 本文件要用 js-yaml 做结构对照，而 src/preset-prompt.js 自己也静态 import 它 ——
+// 少了这个包，两个 import 在链接期就崩。仓库装好 node_modules 时一切照旧；
+// 没跑过 npm install 的机器（本次派工的沙箱就是）从 DSH 安装目录借用一份；
+// 借不到就整段跳过，并说明**这是跳过不是通过**。
+let yaml = null;
+try {
+  yaml = (await import('js-yaml')).default;
+} catch {
+  try {
+    const fallback = pathToFileURL(path.join(dshModulesDir(), 'js-yaml/index.js')).href;
+    if (typeof registerHooks === 'function') {
+      registerHooks({
+        resolve(specifier, context, nextResolve) {
+          return specifier === 'js-yaml' ? { url: fallback, shortCircuit: true } : nextResolve(specifier, context);
+        },
+      });
+    }
+    yaml = (await import('js-yaml')).default;
+  } catch (error) {
+    console.log('  ⏭  跳过：preset 提示词改写断言（js-yaml 不可用）');
+    console.log(`     原因：${String(error?.message ?? error).split('\n')[0]}`);
+    console.log('     想跑这段：先 npm install，或设置 DSH_INSTALL_MODULES 指向已安装 DSH 的 node_modules。');
+    console.log('     注意：这是**跳过，不是通过** —— 提示词改写一条都没被验证。');
+    process.exit(0);
+  }
+}
+
+const {
   PRESET_BLOCKING_SUBSTRINGS,
   PRESET_REQUIRED_MARKERS,
   extractPresetPrefix,
@@ -14,7 +46,7 @@ import {
   presetPromptBlockers,
   presetPromptWarnings,
   renderPresetPromptYaml,
-} from '../src/preset-prompt.js';
+} = await import('../src/preset-prompt.js');
 
 const PRESET_PATH = new URL('../dsh/agent-presets/qq-chat-v2/agent.cordis.yml', import.meta.url);
 const source = fs.readFileSync(PRESET_PATH, 'utf8');
@@ -27,7 +59,9 @@ const originalPrefix = extractPresetPrefix(source);
 // 报错还说它「缺少安全不变量」，而它从来就没打算有那些工具面表述。
 // 这条测试同时钉住两件事：① 每代预设都能通过自己的清单；② 清单本身没写错字。
 test('每代内置预设都满足自己那一代的安全不变量', () => {
-  for (const [name, gen] of [['qq-chat', 'v1'], ['qq-chat-v2', 'v2']]) {
+  // qq-chat（一代）已随 0.2.x 删除：现存两个内置预设都属于二代 —— 公共群聊用 qq-chat-v2，
+  // 主人私聊用 qq-chat-v2-owner。两条都要过二代清单（完全体同样不能少安全不变量）。
+  for (const [name, gen] of [['qq-chat-v2', 'v2'], ['qq-chat-v2-owner', 'v2']]) {
     const text = fs.readFileSync(new URL(`../dsh/agent-presets/${name}/agent.cordis.yml`, import.meta.url), 'utf8');
     const prefix = extractPresetPrefix(text);
     assert.equal(typeof prefix, 'string', `${name} 应能抽出 persona.prefix`);

@@ -255,7 +255,7 @@ export async function ensureStickerFile(item) {
   // safeFetchRawBuffer 在 URL 校验失败（内网/协议/端口）时是 throw 而不是返回 ok:false，必须包住。
   let buf;
   try {
-    const got = await safeFetchRawBuffer(url, STICKER_MAX_BYTES, { headers: { 'user-agent': UA } });
+    const got = await safeFetchRawBuffer(url, STICKER_MAX_BYTES, { userAgent: UA });
     if (!got || got.ok === false) throw new Error(got?.error || '未知原因');
     buf = got.buffer;
   } catch (error) {

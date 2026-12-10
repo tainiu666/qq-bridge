@@ -187,7 +187,7 @@ export function translateHq2Args(input = {}) {
   if (input.allowMismatch) args.push('--allow-mismatch');
   args.push('--loras', (input.loraSpecs || []).join(','),
     '--lora-default-weight', String(input.loraDefaultWeight ?? 0.8),
-    '--quality', String(input.quality ?? 'auto'));
+    '--quality', String(input.quality ?? 'off'));
   if (input.negative) args.push('--extra-negative=' + String(input.negative));
   if (input.noExtraEars) args.push('--no-extra-ears');
   if (input.steps) args.push('--steps', String(input.steps));
@@ -227,9 +227,9 @@ export function translateHq2Args(input = {}) {
   return { args, notes };
 }
 
-/** MCP comfy_draw → tools/comfy_flow.py draw 的 argv（不含 --json/--preview）。 */
+/** MCP comfy_draw → tools/comfy_flow.py draw 的 argv（不含子命令 'draw'，也不含 --json/--preview；调用方已补 draw）。 */
 export function translateFlowArgs(input = {}) {
-  const args = ['draw'];
+  const args = [];
   const notes = [];
   if (input.base) args.push('--base', String(input.base));
   if (input.ckpt) args.push('--ckpt', String(input.ckpt));

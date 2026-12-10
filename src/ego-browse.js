@@ -6,10 +6,69 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { humanLevel } from './human-drive.js';
+import { validateBrowserNavigation, validateBrowserRequest } from './web-request-guard.js';
 
 import { findEgoExe } from './ego-executable.js';
 
 export { findEgoExe };
+
+export async function handleEgoRequestEvent(page, event, requestValidator = validateBrowserRequest) {
+  if (event?.method !== 'Fetch.requestPaused') return 'ignored';
+  const params = event.params || {};
+  const url = String(params.request?.url || '');
+  try {
+    if (params.resourceType === 'Document') {
+      const parsed = new URL(url);
+      if (parsed.href !== 'about:blank' && !['http:', 'https:'].includes(parsed.protocol)) {
+        throw new Error('浏览器导航仅允许 HTTP(S)');
+      }
+    }
+    await requestValidator(url);
+    await page.cdp('Fetch.continueRequest', { requestId: params.requestId });
+    return 'continued';
+  } catch {
+    const blockedNavigation = params.resourceType === 'Document';
+    await page.cdp('Fetch.failRequest', {
+      requestId: params.requestId,
+      errorReason: 'BlockedByClient',
+    }).catch(() => {});
+    return blockedNavigation ? 'blocked-navigation' : 'blocked';
+  }
+}
+
+export function egoBrowserScriptPaths(links = []) {
+  return (Array.isArray(links) ? links : []).map((link) => {
+    const pathname = String(link?.url || '').split(/[?#]/, 1)[0];
+    return { pathname, type: String(link?.type || '') };
+  }).filter((item) => item.pathname && /^(?:\.m?js|\.cjs|\.css|\.png|\.jpe?g|\.webp|\.svg|\.woff2?)$/i.test(pathnameExtension(item.pathname)));
+}
+
+function pathnameExtension(pathname) {
+  const dot = String(pathname).lastIndexOf('.');
+  return dot >= 0 ? pathname.slice(dot).toLowerCase() : '';
+}
+
+export function egoPopupPolicy(event) {
+  return event === 'popup' ? 'block' : 'allow-download-only';
+}
+
+function requestGuardLines(requestGuardModuleUrl) {
+  return [
+    '  const { validateBrowserNavigation, validateBrowserRequest } = await import(' + JSON.stringify(requestGuardModuleUrl) + ');',
+    '  const handleRequestEvent = ' + handleEgoRequestEvent.toString() + ';',
+    '  guardActive = true;',
+    '  guardLoop = (async () => {',
+    '    while (guardActive) {',
+    '      const events = await page.events();',
+    '      for (const event of Array.isArray(events) ? events : []) {',
+    '        const outcome = await handleRequestEvent(page, event, validateBrowserRequest);',
+    '        if (outcome === "blocked-navigation") blockedNavigations += 1;',
+    '      }',
+    '      if (guardActive) await page.waitForTimeout(20);',
+    '    }',
+    '  })().catch(() => { if (guardActive) blockedNavigations += 1; guardActive = false; });',
+  ];
+}
 
 function runEgo(exe, script, timeoutMs) {
   return new Promise((resolve) => {
@@ -36,6 +95,8 @@ export async function browseViaEgo(url, opts) {
   opts = opts || {};
   const target = String(url || '').trim();
   if (!target) return { ok: false, error: '缺少 url', apis: [], shots: [] };
+  try { await validateBrowserNavigation(target); }
+  catch (error) { return { ok: false, error: '浏览器地址被拒绝：' + error.message, apis: [], shots: [] }; }
   const exe = findEgoExe();
   if (!exe) return { ok: false, error: '找不到 ego-browser.exe（ego lite 未安装或路径变了）', apis: [], shots: [] };
   const timeoutMs = Math.max(15000, Math.min(180000, Number(opts.timeoutMs) || 60000));
@@ -53,16 +114,22 @@ export async function browseViaEgo(url, opts) {
   }
   const steps = human ? rndInt(2, 4) : 2;
   const humanModuleUrl = new URL('./human-drive.js', import.meta.url).href;
+  const requestGuardModuleUrl = new URL('./web-request-guard.js', import.meta.url).href;
   const shotPath = path.join(os.tmpdir(), 'ego-shot-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7) + '.jpg');
   const marker = '__EGO_RESULT__';
   const script = [
+    'let task = null, page = null, guardActive = false, guardLoop = Promise.resolve(), blockedNavigations = 0;',
     'try {',
-    '  const task = await taskSpace("qqbrowse-" + Date.now() + "-" + Math.random().toString(36).slice(2,7));',
-    '  const page = task.page("p1");',
+    '  task = await taskSpace("qqbrowse-" + Date.now() + "-" + Math.random().toString(36).slice(2,7));',
+    '  page = task.page("p1");',
+    '  const popupWait = page.waitForEvent("popup").then(async (popup) => { try { await popup.close(); } catch (e) {} }).catch(() => {});',
+    ...requestGuardLines(requestGuardModuleUrl),
+    '  await page.cdp("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });',
     '  const H = await import(' + JSON.stringify(humanModuleUrl) + ');',
     '  try { await page.cdp("Page.addScriptToEvaluateOnNewDocument", { source: H.STEALTH_SOURCE }); } catch (e) {}',
     '  let gotoErr = "";',
     '  try { await page.goto(' + JSON.stringify(target) + ', { timeout: ' + timeoutMs + ' }); } catch (e) { gotoErr = e && e.message ? e.message : String(e); }',
+    '  try { await validateBrowserNavigation(page.url()); } catch (e) { gotoErr = "浏览导航被安全策略阻止"; }',
     '  const drv = H.egoDriver(page);',
     '  try { const vp = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })); if (vp && vp.width) drv.viewport = vp; } catch (e) {}',
     '  let humanStats = null;',
@@ -110,27 +177,38 @@ export async function browseViaEgo(url, opts) {
     '  if (extraText) data.text = String(data.text || "") + "\\n\\n[补充文本]\\n" + extraText;',
     '  let shotOk = false;',
     '  try { await page.screenshot({ path: ' + JSON.stringify(shotPath) + ' }); shotOk = true; } catch (e) {}',
-    '  console.log(' + JSON.stringify(marker) + ' + JSON.stringify({ gotoErr, data, shotOk, spaceId: task.spaceId, humanStats }));',
+    '  guardActive = false;',
+    '  await guardLoop.catch(() => {});',
+    '  console.log(' + JSON.stringify(marker) + ' + JSON.stringify({ gotoErr, data, shotOk, blockedNavigations, spaceId: task.spaceId, humanStats }));',
     '  await task.finish({ keep: [] });',
     '} catch (e) {',
+    '  guardActive = false;',
+    '  await guardLoop.catch(() => {});',
+    '  try { await task?.finish({ keep: [] }); } catch (cleanupError) {}',
     '  console.log(' + JSON.stringify(marker) + ' + JSON.stringify({ fatal: e && e.message ? e.message : String(e) }));',
     '}',
   ].join('\n');
 
   const r = await runEgo(exe, script, timeoutMs + 25000);
+  const removeShot = () => { try { fs.unlinkSync(shotPath); } catch {} };
   const combined = (String(r.out || '') + '\n' + String(r.err || '')) + '\n' + String(r.err || '');
   const line = combined.split('\n').reverse().find((l) => l.indexOf(marker) >= 0);
-  if (!line) return { ok: false, error: 'ego 无输出（' + String((r.err || r.out) || '').slice(-200) + '）', apis: [], shots: [] };
+  if (!line) { removeShot(); return { ok: false, error: 'ego 无输出（' + String((r.err || r.out) || '').slice(-200) + '）', apis: [], shots: [] }; }
   let payload = null;
-  try { payload = JSON.parse(line.slice(line.indexOf(marker) + marker.length)); } catch (e) { return { ok: false, error: 'ego 输出解析失败', apis: [], shots: [] }; }
-  if (payload.fatal) return { ok: false, error: 'ego 异常：' + String(payload.fatal).slice(0, 200), apis: [], shots: [] };
+  try { payload = JSON.parse(line.slice(line.indexOf(marker) + marker.length)); } catch (e) { removeShot(); return { ok: false, error: 'ego 输出解析失败', apis: [], shots: [] }; }
+  if (payload.fatal) { removeShot(); return { ok: false, error: 'ego 异常：' + String(payload.fatal).slice(0, 200), apis: [], shots: [] }; }
+  if (payload.blockedNavigations > 0 || payload.gotoErr === '浏览导航被安全策略阻止') {
+    removeShot();
+    return { ok: false, error: 'ego 的导航或重定向目标被安全策略阻止', apis: [], shots: [] };
+  }
   const d = payload.data || {};
   if (!d.title && !d.text && !(d.cards && d.cards.length)) {
+    removeShot();
     return { ok: false, error: 'ego 页面没取到内容' + (payload.gotoErr ? '（' + String(payload.gotoErr).slice(0, 120) + '）' : ''), apis: [], shots: [] };
   }
   const shots = [];
   try { if (payload.shotOk && fs.existsSync(shotPath)) shots.push(fs.readFileSync(shotPath).toString('base64')); } catch (e) {}
-  try { fs.unlinkSync(shotPath); } catch (e) {}
+  removeShot();
   const baseCards = Array.isArray(d.cards) ? d.cards.slice() : [];
   const imgs = Array.isArray(d.imgs) ? d.imgs : [];
   const imgCards = [];
@@ -175,31 +253,42 @@ export async function getVideoDirect(url, opts) {
   opts = opts || {};
   const target = String(url || '').trim();
   if (!target) return { ok: false, error: '缺少 url' };
+  try { await validateBrowserNavigation(target); }
+  catch (error) { return { ok: false, error: '浏览器地址被拒绝：' + error.message }; }
   const exe = findEgoExe();
   if (!exe) return { ok: false, error: '找不到 ego-browser.exe' };
   const timeoutMs = Math.max(15000, Math.min(150000, Number(opts.timeoutMs) || 60000));
+  const requestGuardModuleUrl = new URL('./web-request-guard.js', import.meta.url).href;
   const marker = '__EGO_VID__';
   const script = [
+    'let task = null, page = null, guardActive = false, guardLoop = Promise.resolve(), blockedNavigations = 0;',
     'try {',
-    '  const task = await taskSpace("qqvid-" + Date.now() + "-" + Math.random().toString(36).slice(2,7));',
-    '  const page = task.page("p1");',
+    '  task = await taskSpace("qqvid-" + Date.now() + "-" + Math.random().toString(36).slice(2,7));',
+    '  page = task.page("p1");',
+    '  const popupWait = page.waitForEvent("popup").then(async (popup) => { try { await popup.close(); } catch (e) {} }).catch(() => {});',
+    ...requestGuardLines(requestGuardModuleUrl),
+    '  await page.cdp("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });',
     '  let ge=""; try { await page.goto(' + JSON.stringify(target) + ', { timeout: ' + timeoutMs + ' }); } catch(e){ ge=e&&e.message?e.message:String(e); }',
     '  try { await page.waitForTimeout(2600); } catch(e){}',
+    '  try { await validateBrowserNavigation(page.url()); } catch (e) { ge = "浏览导航被安全策略阻止"; }',
     '  const info = await page.evaluate(() => {',
     '    const vs = Array.from(document.querySelectorAll("video"));',
     '    let src = "";',
     '    for (const v of vs) { const s = String(v.currentSrc || v.src || ""); if (s && s.indexOf("blob:") !== 0) { src = s; break; } }',
     '    return { src, title: document.title, url: location.href };',
     '  });',
-    '  console.log(' + JSON.stringify(marker) + ' + JSON.stringify({ ge, info, spaceId: task.spaceId }));',
+    '  guardActive = false;',
+    '  await guardLoop.catch(() => {});',
+    '  console.log(' + JSON.stringify(marker) + ' + JSON.stringify({ ge, info, blockedNavigations, spaceId: task.spaceId }));',
     '  await task.finish({ keep: [] });',
-    '} catch(e){ console.log(' + JSON.stringify(marker) + ' + JSON.stringify({ fatal: e&&e.message?e.message:String(e) })); }',
+    '} catch(e){ guardActive = false; await guardLoop.catch(() => {}); try { await task?.finish({ keep: [] }); } catch (cleanupError) {} console.log(' + JSON.stringify(marker) + ' + JSON.stringify({ fatal: e&&e.message?e.message:String(e) })); }',
   ].join('\n');
   const r = await runEgo(exe, script, timeoutMs + 25000);
   const line = (String(r.out || '') + '\n' + String(r.err || '')).split('\n').reverse().find((l) => l.indexOf(marker) >= 0);
   if (!line) return { ok: false, error: 'ego 无输出（' + String(r.err || '').slice(-240) + '）' };
   let p = null; try { p = JSON.parse(line.slice(line.indexOf(marker) + marker.length)); } catch(e){ return { ok: false, error: 'ego 输出解析失败' }; }
   if (p.fatal) return { ok: false, error: String(p.fatal).slice(0, 200) };
+  if (p.blockedNavigations > 0 || p.ge === '浏览导航被安全策略阻止') return { ok: false, error: 'ego 的导航或重定向目标被安全策略阻止' };
   const info = p.info || {};
   if (!info.src) return { ok: false, error: '页面没找到 <video> 直链' + (p.ge ? '（' + String(p.ge).slice(0, 100) + '）' : '') };
   return { ok: true, src: info.src, title: String(info.title || ''), url: String(info.url || target) };

@@ -1030,6 +1030,134 @@ try {
     assert.equal(fixture.requests.filter((r) => r.path === '/api/config/raw' && r.method === 'POST').length, postCount, '占位符位置不对时不得发保存请求');
   });
 
+  if (!original) await test('全部设置：参数说明按完整路径定位（同名/深层/模板/键盘/反馈），草稿不丢', async () => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await navigate('raw-config');
+    await page.waitForFunction(() => document.getElementById('rawConfigText').value.length > 10);
+    await page.waitForFunction(() => document.querySelectorAll('#rawConfigDocs [data-path]').length > 0);
+    const savedDraft = await page.locator('#rawConfigText').inputValue();
+    const draft = {
+      allow: { groups: ['1'], private: ['100001'] },
+      deny: { groups: [], private: [] },
+      pricing: { models: { 'opencode-go/deepseek-v4.1-flash': { label: 'Flash', off: { cacheHit: 0.02 } } } },
+      socialV2: { wakeConfigs: { 'group:123456789': { mode: 'diving', triggers: { probability: 0.1 } }, 'private:100001': { mode: 'awake', triggers: { probability: 0.2 } } } },
+    };
+    const text = JSON.stringify(draft, null, 2);
+    const caret = () => page.evaluate(() => {
+      const ta = document.getElementById('rawConfigText');
+      return { value: ta.value, start: ta.selectionStart, end: ta.selectionEnd, focused: document.activeElement === ta, scrollTop: ta.scrollTop, note: document.getElementById('rawConfigJumpStatus').textContent };
+    });
+    await page.locator('#rawConfigText').fill(text);
+    assert.ok((await page.locator('#rawConfigStatus').textContent()).includes('未保存'), '合成草稿应处于未保存状态');
+
+    // 1) allow/deny 同名：必须落到 deny 自己的 private，而不是原文第一个（old leaf indexOf 会错）
+    await page.locator('#rawConfigFilter').fill('deny.private');
+    await page.waitForFunction(() => document.querySelectorAll('#rawConfigDocs [data-path="deny.private"]').length === 1);
+    assert.ok((await page.locator('#rawConfigDocsStatus').textContent()).includes('匹配 '), '搜索应显示匹配数');
+    await page.locator('#rawConfigDocs [data-path="deny.private"]').click();
+    const denyCaret = await caret();
+    assert.equal(denyCaret.start, text.indexOf('"private"', text.indexOf('"deny"')), 'deny.private 应定位到 deny 里的键');
+    assert.ok(denyCaret.start > text.indexOf('"private"'), '不能停在 allow 里的同名键');
+    assert.equal(denyCaret.value, text, '定位不得改动草稿');
+    assert.equal(denyCaret.value.slice(denyCaret.start, denyCaret.end), '"private"', '选区应覆盖键 token');
+    assert.ok(denyCaret.focused, '定位后焦点应回到编辑器');
+    assert.ok(denyCaret.note.includes('deny.private'), '反馈应带实际路径');
+    assert.ok(denyCaret.note.includes('行'), '反馈应带行号');
+
+    // 2) 深层同名 + 带点和斜杠的模型 key：定位到模型自己的 label，并按真实行高滚动
+    await page.locator('#rawConfigFilter').fill('opencode-go');
+    await page.locator('#rawConfigDocs [data-path="pricing.models.opencode-go/deepseek-v4.1-flash.label"]').click();
+    const priceCaret = await caret();
+    assert.equal(priceCaret.start, text.indexOf('"label"', text.indexOf('opencode-go')), '应定位到这个模型自己的 label');
+    assert.ok(priceCaret.note.includes('["opencode-go/deepseek-v4.1-flash"]'), '反馈应标出带点和斜杠的真实键边界');
+    assert.ok(priceCaret.scrollTop > 0, '深键应滚动到可见位置（真实行高不是固定 18px）');
+    assert.equal(priceCaret.value, text, '滚动定位同样不得改动草稿');
+
+    // 3) 键盘：Enter 与点击等价
+    await page.locator('#rawConfigFilter').fill('deny.private');
+    const denyRow = page.locator('#rawConfigDocs [data-path="deny.private"]');
+    await denyRow.focus();
+    await page.keyboard.press('Enter');
+    const keyCaret = await caret();
+    assert.equal(keyCaret.start, text.indexOf('"private"', text.indexOf('"deny"')), '键盘定位结果应与点击一致');
+    assert.ok(keyCaret.note.includes('deny.private'), '键盘定位也要有路径反馈');
+
+    // 4) 模板：wakeConfigs.*.mode 必须展开成当前会话键；多个时让用户选，不能默认第一个
+    await page.locator('#rawConfigFilter').fill('wakeConfigs.*.mode');
+    const beforeTemplate = (await caret()).start;
+    await page.locator('#rawConfigDocs [data-path="socialV2.wakeConfigs.*.mode"]').click();
+    const choices = page.locator('.raw-config-doc-choices .raw-config-doc-child');
+    assert.equal(await choices.count(), 2, '两个会话应各出一条真实路径');
+    assert.ok((await page.locator('#rawConfigJumpStatus').textContent()).includes('2 个具体会话键'), '多个会话时要提示选择');
+    assert.equal((await caret()).start, beforeTemplate, '模板不能自己跳到第一个');
+    await choices.nth(1).click();
+    const choiceCaret = await caret();
+    assert.equal(choiceCaret.value.slice(choiceCaret.start, choiceCaret.end), '"mode"', '选中具体会话后应定位到它的 mode');
+    assert.ok(choiceCaret.note.includes('private:100001'), '反馈里要出现真实会话键');
+    assert.equal(choiceCaret.value, text, '展开选择同样不得改动草稿');
+
+    // 5) 缺键：明确「未配置」，不跳到同名的其它键
+    await page.locator('#rawConfigFilter').fill('sleepUntil');
+    const beforeMissing = (await caret()).start;
+    await page.locator('#rawConfigDocs [data-path="socialV2.wakeConfigs.*.sleepUntil"]').click();
+    assert.ok((await page.locator('#rawConfigJumpStatus').textContent()).includes('未配置'), '缺键应提示未配置');
+    assert.equal((await caret()).start, beforeMissing, '缺键不能跳到同名的其它键');
+
+    // 6) 无结果与非法 JSON：都要有明确反馈，且草稿保持原样
+    await page.locator('#rawConfigFilter').fill('zzz-no-such-param');
+    assert.ok((await page.locator('#rawConfigDocsStatus').textContent()).includes('没有匹配的参数'), '搜索无结果要有反馈');
+    assert.ok((await page.locator('#rawConfigDocs').textContent()).includes('没有匹配的参数'), '说明区也要显示无结果');
+    await page.locator('#rawConfigFilter').fill('allow.private');
+    await page.locator('#rawConfigText').fill('{ "allow": }');
+    await page.locator('#rawConfigDocs [data-path="allow.private"]').click();
+    assert.ok((await page.locator('#rawConfigJumpStatus').textContent()).includes('有效 JSON'), '非法 JSON 要给语法提示');
+    assert.equal(await page.locator('#rawConfigText').inputValue(), '{ "allow": }', '无效草稿必须原样保留');
+
+    // 7) 窄屏：搜索和说明排在编辑器之前
+    await page.locator('#rawConfigText').fill(text);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const ordered = await page.evaluate(() => {
+      const docs = document.getElementById('rawConfigDocsPanel').getBoundingClientRect();
+      const editor = document.getElementById('rawConfigText').getBoundingClientRect();
+      return docs.height > 0 && editor.height > 0 && docs.top < editor.top;
+    });
+    assert.ok(ordered, '窄屏时搜索与说明应排在编辑器之前');
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // 还原：清空过滤并恢复原草稿，避免影响后面的用例
+    await page.locator('#rawConfigFilter').fill('');
+    await page.locator('#rawConfigText').fill(savedDraft);
+    assert.equal(await page.locator('#rawConfigText').inputValue(), savedDraft, '测试结束应还原草稿');
+  });
+
+  if (!original) await test('全部设置：说明加载失败明确提示，可从说明区重试且不重读配置/不动草稿', async () => {
+    fixture.state.failures['/api/config/docs'] = 503;
+    try {
+      await page.reload();
+      await navigate('raw-config');
+      await page.waitForFunction(() => document.getElementById('rawConfigText').value.length > 10);
+      const readStatus = await page.locator('#rawConfigStatus').textContent();
+      assert.match(readStatus, /已读取/, '打开页面应说「已读取」');
+      assert.doesNotMatch(readStatus, /已写入/, '读取不得声称已写入');
+      if (fixture.state.rawConfig.consolePort !== 3100) assert.match(readStatus, /仍待重启/, '有待重启字段时要说明');
+      await page.waitForFunction(() => document.getElementById('rawConfigDocsStatus').textContent.includes('说明加载失败'), null, { timeout: 8000 });
+      const draftBefore = await page.locator('#rawConfigText').inputValue();
+      const rawGetsBefore = fixture.requests.filter((r) => r.path === '/api/config/raw' && r.method === 'GET').length;
+      assert.ok((await page.locator('#rawConfigDocs').textContent()).includes('说明加载失败'), '说明区要写明失败原因');
+      assert.equal(await page.locator('#rawConfigDocsRetry').isVisible(), true, '失败后要能从说明区重试');
+      delete fixture.state.failures['/api/config/docs'];
+      await page.locator('#rawConfigDocsRetry').click();
+      await page.waitForFunction(() => document.querySelectorAll('#rawConfigDocs [data-path]').length > 0, null, { timeout: 8000 });
+      assert.equal(await page.locator('#rawConfigDocsRetry').isVisible(), false, '重试成功后重试入口应收起');
+      assert.ok((await page.locator('#rawConfigDocsStatus').textContent()).includes('匹配'), '重试成功后应显示匹配数');
+      assert.equal(await page.locator('#rawConfigText').inputValue(), draftBefore, '重试不得覆盖草稿');
+      assert.equal(fixture.requests.filter((r) => r.path === '/api/config/raw' && r.method === 'GET').length, rawGetsBefore, '重试不得重新读取配置');
+      assert.ok(fixture.requests.filter((r) => r.path === '/api/config/docs').length >= 2, '重试应重新请求说明接口');
+    } finally {
+      delete fixture.state.failures['/api/config/docs'];
+    }
+  });
+
   if (!original) await test('手机 390px：外号按条堆叠，名字/外号/备注与保存都可见可编辑', async () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await navigate('member-aliases');
@@ -1067,22 +1195,31 @@ try {
     delete fixture.state.failures['/api/selfcheck'];
   });
 
-  if (!original) await test('最近视频投递：展示会话/来源/状态/脱敏原因/时间，不泄漏 URL 与指纹', async () => {
+  if (!original) await test('最近媒体投递：四类媒体、筛选、未确认先核对，不泄漏 URL 与指纹', async () => {
     await navigate('operations');
-    await Promise.all([
-      page.waitForResponse((r) => new URL(r.url()).pathname === '/api/operations/video-deliveries'),
-      page.locator('#videoDeliveriesRefresh').click(),
-    ]);
-    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 5);
+    // 进入运维页本身就会拉一次新接口；刷新按钮再点一次，不依赖「点击必发请求」的时序。
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 7);
+    await page.locator('#videoDeliveriesRefresh').click();
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 7);
     const text = await page.locator('#videoDeliveriesList').textContent();
-    for (const label of ['已发送', '去重命中', '替代预览', '明确失败', '已排队']) {
+    for (const label of ['已发送', '去重命中', '未确认', '明确失败', '已排队', '图片', '图集', 'GIF', '视频']) {
       assert.ok(text.includes(label), label + ' 应显示');
     }
+    assert.ok(text.includes('先核对'), '未确认记录应提示先核对');
     assert.match(text, /group:123456789/);
     assert.match(text, /B站/);
     assert.equal(/https?:\/\//.test(text), false, '面板不得出现来源 URL');
     assert.equal(/[0-9a-f]{32,}/.test(text), false, '面板不得出现指纹');
     assert.match(await page.locator('#videoDeliveriesSummary').textContent(), /事件保留 120 分钟/);
+    await page.selectOption('#mediaFilterType', 'gif');
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 1);
+    assert.match(await page.locator('#videoDeliveriesList').textContent(), /GIF/);
+    await page.selectOption('#mediaFilterType', '');
+    await page.selectOption('#mediaFilterStatus', 'unconfirmed');
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 1);
+    assert.match(await page.locator('#videoDeliveriesSummary').textContent(), /筛出 1 \/ 7/);
+    await page.selectOption('#mediaFilterStatus', '');
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 7);
   });
 
   if (!original) await test('慢响应但成功：4 秒的 /api/status 不被 3 秒轮询判成永久过期', async () => {

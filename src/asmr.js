@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { safeFetchRawBuffer } from './safe-fetch.js';
 
 export const ASMR_BASE = process.env.ASMR_BASE || 'https://api.asmr.one';
 export const ASMR_WEB = 'https://asmr.one';
@@ -185,6 +186,11 @@ export async function getWork(workId) {
  */
 export async function fetchAudioHead(root, { url, maxBytes = 10 * 1024 * 1024, tag = 'clip' } = {}) {
   if (!url) throw new Error('缺少音频直链');
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > 40 * 1024 * 1024) {
+    throw new Error('音频头部大小必须在 1 到 40 MiB 之间');
+  }
+  const parsed = new URL(String(url));
+  if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('音频地址仅允许 HTTP(S)');
   const dir = abs(root, CACHE_REL);
   ensureDir(dir);
   const safeTag = String(tag).replace(/[^\w.-]/g, '_').slice(0, 60);
@@ -203,19 +209,21 @@ export async function fetchAudioHead(root, { url, maxBytes = 10 * 1024 * 1024, t
     for (const o of olds.slice(8)) { try { fs.unlinkSync(path.join(dir, o.f)); } catch {} }
   } catch {}
   const out = path.join(dir, `${safeTag}-${Date.now().toString(36)}${ext}`);
-  const res = await fetch(url, {
-    headers: { 'user-agent': UA, range: `bytes=0-${Math.max(0, maxBytes - 1)}` },
-    signal: AbortSignal.timeout(120000)
+  const fetched = await safeFetchRawBuffer(parsed.toString(), maxBytes, {
+    timeoutMs: 120000,
+    userAgent: UA,
+    range: `bytes=0-${maxBytes - 1}`,
+    maxRedirects: 5
   });
-  if (!res.ok && res.status !== 206) throw new Error(`音频下载 HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
+  if (![200, 206].includes(fetched.statusCode)) throw new Error(`音频下载 HTTP ${fetched.statusCode}`);
+  const buf = fetched.buffer;
   if (buf.length < 20000) throw new Error(`音频太小（${buf.length} 字节），直链可能要登录`);
   fs.writeFileSync(out, buf);
   return {
     path: out,
     bytes: buf.length,
-    partial: res.status === 206,
-    contentType: String(res.headers.get('content-type') || ''),
+    partial: fetched.statusCode === 206,
+    contentType: fetched.contentType,
     ext
   };
 }

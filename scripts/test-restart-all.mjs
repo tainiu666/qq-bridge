@@ -233,7 +233,7 @@ console.log('## 桥接侧：没有守护窗口时不能裸退');
   ok(/import \{ guardAlreadyRunning \} from '\.\.\/guard\.mjs'/.test(bridgeSrc), '复用守护的进程归属检查');
   ok(/if \(!guardAlreadyRunning\(\)\)/.test(bridgeSrc), '/api/restart 先确认本项目守护再退出');
   ok(/upgraded: true/.test(bridgeSrc), '无守护时升级成安全重启（前端可识别 upgraded）');
-  ok(/armRestartTask\('bridge'\)/.test(bridgeSrc), '升级路径走计划任务');
+  ok(/armRestartTask\('bridge', upgradedAttempt\)/.test(bridgeSrc), '升级路径将本次编号传给计划任务');
   ok(/function restartTaskRegistered\(\)/.test(bridgeSrc), '计划任务注册状态有统一检测');
 }
 console.log(bad === 0 ? '\n全部通过' : '\n' + bad + ' 项失败');

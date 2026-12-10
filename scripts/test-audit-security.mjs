@@ -23,7 +23,7 @@ dns.promises.lookup = async (host) => {
   throw new Error(`Unexpected DNS lookup in offline test: ${host}`);
 };
 let fetchModule;
-try { fetchModule = await import('../src/safe-fetch.js'); }
+try { fetchModule = await import('../src/safe-fetch.js?fixture=security-audit'); }
 finally { dns.promises.lookup = originalLookup; }
 const { isPrivateIp, safeFetch, safeFetchBuffer, validateFetchUrl } = fetchModule;
 

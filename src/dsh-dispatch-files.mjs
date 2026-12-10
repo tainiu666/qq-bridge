@@ -262,16 +262,83 @@ export class DispatchFiles {
   review(job, snapshot) {
     const before = path.join(this.directory(job.id), 'original');
     const missing = process.platform === 'win32' ? 'NUL' : '/dev/null';
+
+    // 2026-12-08：这台机器上根本没装 git，原来 review 直接抛「spawnSync git ENOENT」，
+    // 审查/验收两条链路全断。现在先找 git（环境变量 → PATH → 常见安装路径），
+    // 找不到就用内置行级对比兜底，并在产物头部写明「这不是 git 的正式 diff」。
+    function resolveGit() {
+      const cands = [
+        process.env.QQB_GIT,
+        process.env.GIT_EXE,
+        'git',
+        'C:/Program Files/Git/cmd/git.exe',
+        'C:/Program Files/Git/bin/git.exe',
+        'C:/Program Files (x86)/Git/cmd/git.exe'
+      ];
+      for (const c of cands) {
+        if (!c) continue;
+        const r = spawnSync(c, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+        if (!r.error && r.status === 0) return c;
+      }
+      return null;
+    }
+
+    function fallbackDiff(from, to, name, why) {
+      const read = (p) => {
+        if (p === 'NUL' || p === '/dev/null') return null;
+        try { return fs.readFileSync(p, 'utf8'); } catch { return null; }
+      };
+      const a = read(from);
+      const b = read(to);
+      const head = `# ${name}: ${why}，改用内置行级对比（不是 git 的正式 diff）\n`;
+      if (a === null && b === null) return head + '# 两个状态都没有这个文件\n';
+      const al = a === null ? null : a.split(/\r?\n/);
+      const bl = b === null ? null : b.split(/\r?\n/);
+      if ((al && al.length > 1200) || (bl && bl.length > 1200)) {
+        const size = (x) => (x === null ? 'absent' : x.length + 'B');
+        return head + `# 文件超过 1200 行，只给尺寸：original=${size(a)} current=${size(b)}\n`;
+      }
+      const A = al ?? [];
+      const B = bl ?? [];
+      const n = A.length;
+      const m = B.length;
+      const w = m + 1;
+      const dp = new Int32Array((n + 1) * w);
+      for (let i = n - 1; i >= 0; i -= 1) {
+        for (let j = m - 1; j >= 0; j -= 1) {
+          dp[i * w + j] = A[i] === B[j]
+            ? dp[(i + 1) * w + j + 1] + 1
+            : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+        }
+      }
+      const out = [];
+      let i = 0;
+      let j = 0;
+      while (i < n && j < m) {
+        if (A[i] === B[j]) { out.push(' ' + A[i]); i += 1; j += 1; }
+        else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) { out.push('-' + A[i]); i += 1; }
+        else { out.push('+' + B[j]); j += 1; }
+      }
+      while (i < n) { out.push('-' + A[i]); i += 1; }
+      while (j < m) { out.push('+' + B[j]); j += 1; }
+      return head + out.join('\n') + '\n';
+    }
+
+    const git = resolveGit();
+    const diffOne = (from, to, name) => {
+      if (git) {
+        const r = spawnSync(git, ['diff', '--no-index', '--no-color', '--', from, to], {
+          encoding: 'utf8', timeout: 15000, maxBuffer: 16 * 1024 * 1024, windowsHide: true
+        });
+        if (!r.error && (r.status === 0 || r.status === 1)) return r.stdout;
+      }
+      return fallbackDiff(from, to, name, git ? 'git 调用失败' : '这台机器没有 git');
+    };
+
     const output = this.withSnapshot(job, snapshot, (frozen) => snapshot.changes.map((entry) => {
       const from = entry.original === null ? missing : path.join(before, entry.name);
       const to = entry.current === null ? missing : path.join(frozen, entry.name);
-      const diff = spawnSync('git', ['diff', '--no-index', '--no-color', '--', from, to], {
-        encoding: 'utf8', timeout: 15000, maxBuffer: 16 * 1024 * 1024, windowsHide: true
-      });
-      if (diff.error || (diff.status !== 0 && diff.status !== 1)) {
-        throw new Error(`生成 ${entry.name} 的 diff 失败：${diff.error?.message || diff.stderr}`);
-      }
-      return diff.stdout;
+      return diffOne(from, to, entry.name);
     }).join(''));
     const artifact = `review-${snapshot.digest}.diff`;
     this.saveArtifact(job.id, artifact, output);

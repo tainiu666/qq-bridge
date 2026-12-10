@@ -152,7 +152,7 @@ export async function materialize(root, data) {
   const src = path.join(dir, `${crypto.createHash('sha1').update(url).digest('hex').slice(0, 16)}${ext}`);
   if (!fs.existsSync(src) || fs.statSync(src).size < 500) {
     const fetched = await safeFetchRawBuffer(String(url), 30 * 1024 * 1024, {
-      headers: { 'user-agent': UA },
+      userAgent: UA,
       allowPorts: [80, 443, 8080, 8443]
     });
     const buf = fetched && fetched.buffer;

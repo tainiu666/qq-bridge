@@ -10,12 +10,18 @@ public class ConHide {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder buf, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder buf, int n);
 }
 '@
 # Only these window titles get hidden. Deliberately narrow: never touch your own terminals.
+# 2026-12-07 补 GPT-SoVITS：voice-ensure.js 按需拉 api_v2，窗口标题就是可执行文件路径，
+# 而且它会写成正斜杠（F:/tts/gsv/Scripts/python.exe），反斜杠那条匹配不到。两种都收。
 $patterns = @(
   'E:\SnowLuma\node.exe',
-  'E:\SnowLuma\launcher'
+  'E:\SnowLuma\launcher',
+  'E:/SnowLuma/node.exe',
+  'F:\tts\gsv\Scripts\python.exe',
+  'F:/tts/gsv/Scripts/python.exe'
 )
 function Hide-Matching {
   $script:hiddenCount = 0
@@ -26,7 +32,15 @@ function Hide-Matching {
       [void][ConHide]::GetWindowText($h, $t, 512)
       $title = $t.ToString()
       foreach ($p in $patterns) {
-        if ($title -like ('*' + $p + '*')) { [void][ConHide]::ShowWindow($h, 0); $script:hiddenCount++; break }
+        if ($title -like ('*' + $p + '*')) {
+          # 2026-12-07：Windows 11 默认把控制台托管给 Windows Terminal，这类窗口
+          # 的类名是 CASCADIA_HOSTING_WINDOW_CLASS，SW_HIDE 完全无效（实测 ShowWindow(0)
+          # 返回 False、窗口照旧可见）。只有 SW_MINIMIZE 有效，所以按类名分流。
+          $cls = New-Object System.Text.StringBuilder 256
+          [void][ConHide]::GetClassName($h, $cls, 256)
+          $nCmdShow = if ($cls.ToString() -eq 'CASCADIA_HOSTING_WINDOW_CLASS') { 6 } else { 0 }
+          [void][ConHide]::ShowWindow($h, $nCmdShow); $script:hiddenCount++; break
+        }
       }
     }
     return $true

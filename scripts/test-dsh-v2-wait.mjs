@@ -20,7 +20,11 @@ async function main() {
       prefix: cfg.dsh?.authPrefix
     };
   } catch {}
-  const api = new NodeApiClient('http://127.0.0.1:3080', undefined, auth);
+  let base = process.env.DSH_BASE_URL || '';
+  if (!base) {
+    try { base = String(JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8')).dsh?.baseUrl || ''); } catch {}
+  }
+  const api = new NodeApiClient((base || 'http://127.0.0.1:3080').replace(/\/+$/, ''), undefined, auth);
   // 探测会话的 cwd 用系统临时目录：state/ 的 ACL 被 harden-state-acl.mjs 收紧过，
   // 沙箱里写不进去（见 scripts/probe-auth.mjs 的同款说明）。
   const cwd = path.join(os.tmpdir(), 'qq-bridge-self-test-v2-wait');

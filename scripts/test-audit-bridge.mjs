@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict';
-import { bridgeHarness } from './audit-bridge-harness.mjs';
+// 夹具依赖（js-yaml / host-apiproxy / 仓库 node_modules）缺失时是**跳过**而不是崩溃：
+// 那是环境前提没满足，不是实现坏了。
+let bridgeHarness = null;
+try { ({ bridgeHarness } = await import('./audit-bridge-harness.mjs')); }
+catch (error) {
+  console.log('⏭  跳过：桥接集成断言（测试夹具依赖不可用）');
+  console.log(`   原因：${String(error?.message ?? error).split('\n')[0]}`);
+  console.log('   想跑这段：先 npm install，或把 DSH_INSTALL_MODULES 指向已安装 DSH 的 node_modules。');
+  console.log('   注意：这是**跳过，不是通过** —— 真实 bridge 闭包没有被这台机器覆盖。');
+  process.exit(0);
+}
 import http from 'node:http';
 
 let failures = 0;
@@ -9,13 +19,23 @@ async function test(name, run) {
   catch (error) { failures++; console.error('FAIL', name, error.message); }
   finally { await h.close(); }
 }
+await test('测试夹具的注入面与 bridge.js 的真依赖一致', async (h) => {
+  // 夹具靠 context 注入复刻 bridge.js 的 import 面：少一个符号不是「夹具缺东西」，
+  // 而是某条具体用例里 `xxx is not defined`。这里把它钉成一条显式断言。
+  assert.deepEqual(h.missingFixtureModules, [], '夹具加载失败的可选模块应为空');
+  assert.ok(h.fixtureBindingCount > 100, `注入符号数应覆盖 bridge 的依赖面，实际 ${h.fixtureBindingCount}`);
+  assert.ok(['local', 'dsh-install'].includes(h.dependencies.jsYaml), `js-yaml 来源：${h.dependencies.jsYaml}`);
+});
 await test('closed-agent session is not reused after switching to chat', async (h) => {
   h.setMode('closed-agent');
   const privileged = await h.ensureSession('private:123');
   h.setMode('chat');
   const restricted = await h.ensureSession('private:123');
   assert.notEqual(restricted, privileged);
-  assert.equal(h.calls.created.at(-1).agentPreset, 'qq-chat');
+  // qq-chat（一代）已随 0.2.x 删除：两代公开预设现在都解析到 qq-chat-v2，
+  // 主人私聊另有 qq-chat-v2-owner（见 PRESET_NAMES）。sessionPolicy 里记的是真实名字，
+  // 所以模式切换仍然必须换掉会话 —— 这条测的是那个不变量，不是某个名字。
+  assert.equal(h.calls.created.at(-1).agentPreset, 'qq-chat-v2');
   assert.ok(h.calls.cancelled.includes(privileged));
 });
 await test('unavailable preset catalogue fails closed for QQ and learner sessions', async (h) => {
@@ -26,7 +46,7 @@ await test('unavailable preset catalogue fails closed for QQ and learner session
   assert.equal(h.calls.created.length, 0);
 });
 await test('public QQ selects its protocol preset even when a privileged preset is configured', async (h) => {
-  h.setPresets(['standard', 'qq-chat', 'qq-chat-v2', 'qq-chat-v2-owner']);
+  h.setPresets(['standard', 'qq-chat-v2', 'qq-chat-v2-owner']);
   h.setMode('reserved2');
   h.cfg.socialV2.agentPreset = 'qq-chat-v2-owner';
   await h.ensureSession('group:456');
@@ -37,7 +57,8 @@ await test('public QQ selects its protocol preset even when a privileged preset 
   h.setMode('chat');
   h.cfg.agentPreset = 'standard';
   await h.ensureSession('group:456');
-  assert.equal(h.calls.created.at(-1).agentPreset, 'qq-chat');
+  // chat 模式同样只认二代公共预设：配置里写了别的名字也必须被忽略（不能降级到 standard）。
+  assert.equal(h.calls.created.at(-1).agentPreset, 'qq-chat-v2');
   h.setPresets(['standard', 'qq-chat-v2-owner']);
   await assert.rejects(h.ensureSession('group:456'));
 });

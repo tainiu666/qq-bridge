@@ -4,9 +4,31 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { spawnSync } from 'node:child_process';
 import { compactModelMessage, compactModelData, serializeModelData, sanitizeUntrustedText } from '../src/qq-model-view.js';
+
+// MCP 端到端那一条要真起子进程 + 真 SDK。两者缺任何一样都是**前提没满足**（不是实现坏了）：
+//   · @modelcontextprotocol/sdk 没装（干净 clone 上得先 npm install）；
+//   · 当前环境禁止 spawn（受限沙箱会把子进程创建拦成 EPERM）。
+// 所以先探一次，缺就整段 skip 并说明怎么真正跑；纯函数断言照旧全跑。
+let Client = null;
+let StdioClientTransport = null;
+let mcpFixtureSkip = '';
+try {
+  ({ Client } = await import('@modelcontextprotocol/sdk/client/index.js'));
+  ({ StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js'));
+} catch (error) {
+  mcpFixtureSkip = `@modelcontextprotocol/sdk 不可用（${String(error?.message ?? error).split('\n')[0]}）`;
+}
+if (!mcpFixtureSkip) {
+  const probe = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+  if (probe.error) mcpFixtureSkip = `当前环境禁止起子进程（${probe.error.code ?? probe.error.message}）`;
+}
+if (mcpFixtureSkip) {
+  console.log(`  ⏭  跳过：MCP 端到端断言（${mcpFixtureSkip}）`);
+  console.log('     想跑这段：npm install 并允许起子进程，然后 node --test scripts/test-qq-model-view.mjs。');
+  console.log('     注意：这是**跳过，不是通过** —— 真实 MCP 子进程没有被这台机器覆盖。');
+}
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const shortMessage = {
@@ -178,7 +200,8 @@ test('synthetic payload size comparison (characters, not measured token usage)',
   console.log(`Synthetic 40-message payload: ${before} -> ${after} characters (${(after / before * 100).toFixed(1)}% remaining); minified-only=${minifiedOnly}. This is not a billing/token benchmark.`);
 });
 
-test('MCP validates/forwards read watermarks and wait purposes against an isolated local API', async () => {
+test('MCP validates/forwards read watermarks and wait purposes against an isolated local API',
+  { skip: mcpFixtureSkip || false }, async () => {
   const requests = [];
   const api = http.createServer(async (req, res) => {
     let raw = '';
@@ -197,9 +220,7 @@ test('MCP validates/forwards read watermarks and wait purposes against an isolat
     // Descendant modules resolve the project's dependencies; no credentials,
     // live config or user runtime state are copied into this test fixture.
     fixture = await fs.mkdtemp(path.join(ROOT, '.tmp-model-view-test-'));
-    await fs.mkdir(path.join(fixture, 'src'));
-    await Promise.all(['mcp-snowluma-safe.js', 'qq-model-view.js', 'sensitive.js'].map((name) =>
-      fs.copyFile(path.join(ROOT, 'src', name), path.join(fixture, 'src', name))));
+    await fs.cp(path.join(ROOT, 'src'), path.join(fixture, 'src'), { recursive: true });
     await fs.writeFile(path.join(fixture, 'config.json'), JSON.stringify({ consolePort: api.address().port }));
     const transport = new StdioClientTransport({
       command: process.execPath,

@@ -152,6 +152,7 @@
       "memory": true,
       "slangQuery": true,
       "slangSubmit": true,
+      "aliasRemember": true,
       "getImages": true,
       "getForwardMsg": true,
       "sendPoke": true,
@@ -162,6 +163,7 @@
       "stickerNote": true,
       "collectSticker": true,
       "getSelfImage": true,
+      "generateImage": true,
       "sendVoice": false
     },
     "wake": {

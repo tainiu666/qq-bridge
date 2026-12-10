@@ -11,6 +11,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { cdpDriver, humanWheel, humanRead, humanMove } from './human-drive.js';
 import { parseCookiesFile, writeCookiesFile } from './web-read-cookies.js';
 import { createCaptchaSolver } from './web-captcha.js';
+import { validateBrowserRequest } from './web-request-guard.js';
 
 function pickPort() {
   return new Promise((resolve, reject) => {
@@ -190,6 +191,8 @@ function defaultTimeoutFor(url) {
 }
 
 export async function browseWithCookies(browserPath, url, opts = {}) {
+  try { await validateBrowserRequest(url); }
+  catch (error) { return { ok: false, error: '浏览器地址被拒绝：' + error.message }; }
   const started = Date.now();
   const timeoutMs = Number(opts.timeoutMs) || defaultTimeoutFor(url);
   const scrolls = Number(opts.scrolls) || 8;
@@ -325,6 +328,18 @@ export async function browseWithCookies(browserPath, url, opts = {}) {
       } catch {}
     };
 
+    onEvent((msg) => {
+      if (msg.method === 'Fetch.requestPaused') {
+        const params = msg.params || {};
+        void validateBrowserRequest(String(params.request?.url || '')).then(() =>
+          send('Fetch.continueRequest', { requestId: params.requestId }))
+          .catch((error) => {
+            try { opts.onBlockedRequest?.(String(params.request?.url || ''), error.message); } catch {}
+            return send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' });
+          }).catch(() => {});
+      }
+    });
+
     const respMeta = new Map();
     ws.addEventListener('message', (ev) => {
       let msg;
@@ -359,6 +374,7 @@ export async function browseWithCookies(browserPath, url, opts = {}) {
       }
     });
 
+    await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
     await send('Network.enable', { maxTotalBufferSize: 200 * 1024 * 1024, maxResourceBufferSize: 40 * 1024 * 1024 });
     await send('Page.enable', {});
     try { await send('Network.setCacheDisabled', { cacheDisabled: true }); } catch {}

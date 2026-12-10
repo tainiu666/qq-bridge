@@ -166,6 +166,10 @@ await test('保存视频的三个下载分支均先校验，只落盘；名单�
     return { ok: true, file, bytes };
   }
   const h = await bridgeHarness({ globals: {
+    // The media-save path validates the URL through the shared SSRF resolver
+    // before dispatching to a downloader. Keep this offline regression
+    // deterministic instead of depending on the host DNS configuration.
+    validateFetchUrl: async raw => ({ url: new URL(raw), ip: '93.184.216.34', addresses: ['93.184.216.34'] }),
     downloadDouyinVideo: async () => ({ ok: true, buffer: Buffer.alloc(bytes) }),
     downloadWithYtDlp: async (url, { dir }) => url.endsWith('fallback') ? { ok: false } : video(dir, 'regular'),
     fetchVideoViaEgo: async (_url, { dir }) => video(dir, 'fallback')

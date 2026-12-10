@@ -72,9 +72,33 @@ const activeServices = () => (WITH_DSH ? SERVICES : SERVICES.filter((s) => s.key
 // 真实来源写进 state/restart-trigger.json，编排器启动时认领一次就删掉；
 // 超过 2 分钟没人认领当过期，免得上一轮的残留在下一次自动触发时串味。
 const TRIGGER_HINT_PATH = path.join(STATE_DIR, 'restart-trigger.json');
+// 【本次新增】计划任务下发结果的回执（bridge 侧写）：{ attempt, ok, error?, at }。
+//   页面点了"安全重启"但 schtasks 没拉起来时，只有这份回执能把失败说出来。
+const LAUNCH_PATH = path.join(STATE_DIR, 'restart-all-launch.json');
+const LAUNCH_READ_LIMIT = 64 * 1024;
+
+// 【本次新增】提示文件里 attempt 的合法形状：小写字母/数字/短横线，1~40 字。
+//   为什么限死：它会原样进报告、被页面拿去和 launch 回执对齐，什么都收就等着串味。
+export const ATTEMPT_RE = /^[a-z0-9-]{1,40}$/;
+
+/** 从提示文件对象里取合法 attempt，拿不到就是 null（纯函数，无 IO，方便离线测）。 */
+export function reportAttemptOf(hint) {
+  if (!hint || typeof hint !== 'object') return null;
+  const raw = hint.attempt;
+  if (typeof raw !== 'string') return null;
+  const attempt = raw.trim();
+  return ATTEMPT_RE.test(attempt) ? attempt : null;
+}
+
+// 本轮真正从提示文件认领到的原象（认领失败/被命令行覆盖时为 null）。
+//   为什么不改 resolveTrigger 的返回类型：scripts/test-restart-all.mjs 是冻结的验收测试，
+//   只认"返回来源名字"这一种语义；新增的 attempt 走旁路模块变量，零侵入。
+let RESOLVED_HINT = null;
 
 export function resolveTrigger(cliTrigger, opts = {}) {
   const hintPath = opts.hintPath || TRIGGER_HINT_PATH;
+  // 每次调用先清空：本函数可能被测试反复调用，旁路变量绝不能残留上一轮的结果。
+  RESOLVED_HINT = null;
   const now = Number.isFinite(opts.now) ? opts.now : Date.now();
   const maxAgeMs = Number.isFinite(opts.maxAgeMs) ? opts.maxAgeMs : 120_000;
   const fallback = String(cliTrigger || 'cli');
@@ -87,7 +111,46 @@ export function resolveTrigger(cliTrigger, opts = {}) {
   const fresh = Number.isFinite(at) && now - at >= 0 && now - at <= maxAgeMs;
   // 不论认不认领都清掉：过期或非法的残留留着只会误导下一次
   try { fs.rmSync(hintPath, { force: true }); } catch {}
-  return /^[a-z0-9_-]{1,32}$/i.test(name) && fresh ? name : fallback;
+  // 只有"真认领"（名字合法 + 时间新鲜）才算数：这时才记下 hint，
+  //   报告里的 attempt 也只在此时才有值，命令行/回落值一律当没有本次尝试。
+  if (!(/^[a-z0-9_-]{1,32}$/i.test(name) && fresh)) return fallback;
+  RESOLVED_HINT = hint;
+  return name;
+}
+
+/**
+ * 判断"本轮被计划任务下发失败"（纯函数，无 IO）。
+ * 只认 attempt 完全相等且 ok === false 的回执：别的轮次/旧文件的失败跟我们无关，
+ * 拿它会把这一轮误判成失败。返回 null 或 { ok:false, error, at }。
+ */
+export function launchFailureOf(launch, attempt) {
+  if (typeof attempt !== 'string' || attempt === '') return null;
+  if (!launch || typeof launch !== 'object' || Array.isArray(launch)) return null;
+  if (launch.attempt !== attempt) return null;
+  if (launch.ok !== false) return null;
+  const error = typeof launch.error === 'string' ? launch.error.trim().slice(0, 300) : '';
+  const at = Number.isFinite(Number(launch.at)) ? Number(launch.at) : null;
+  return { ok: false, error: error || '未知错误', at };
+}
+
+/**
+ * 防御性读下发回执：文件不存在 / 超大 / 坏 JSON / 字段类型不对，一律当没有。
+ * 只读前 64KB：这文件本该只有几百字节，超出部分必然是垃圾，没必要整个吞进内存。
+ */
+function readLaunchFile(filePath = LAUNCH_PATH) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(LAUNCH_READ_LIMIT);
+    const n = fs.readSync(fd, buf, 0, LAUNCH_READ_LIMIT, 0);
+    const text = buf.subarray(0, n).toString('utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* 关不掉也不影响判定 */ } }
+  }
 }
 
 const TRIGGER = resolveTrigger((argv.find((a) => a.startsWith('--trigger=')) || '--trigger=cli').slice('--trigger='.length) || 'cli');
@@ -283,6 +346,11 @@ const report = {
   schema: 1,
   phase: 'init',
   result: null,
+  // 【本次新增】"本次尝试"的关联 id：只有真的认领了提示文件才有值，否则 null。
+  //   为什么：3100 页面拿 attempt 对齐本轮，旧报告的 result 不会再被当成本次结果，
+  //   也就不会出现"刚点完就显示上一轮已结束/全部正常"。
+  //   schema 仍是 1：纯增量字段，旧客户端只读旧字段，完全兼容。
+  attempt: reportAttemptOf(RESOLVED_HINT),
   trigger: TRIGGER,
   dryRun: DRY_RUN,
   startedAt: new Date().toISOString(),
@@ -359,7 +427,21 @@ async function run() {
   }
 
   try {
-    log(`===== 安全重启开始（trigger=${TRIGGER}${DRY_RUN ? '，dry-run' : ''}）=====`);
+    log(`===== 安全重启开始（trigger=${TRIGGER}${DRY_RUN ? '，dry-run' : ''}，attempt=${report.attempt ?? '无'}）=====`);
+
+    // 【本次新增】先看计划任务下发回执：连任务都没拉起来，这一轮其实没发生。
+    //   立刻收尾成 failed + 写明原因，比让页面一直转圈"永远等本轮"清楚得多。
+    //   只认 attempt 与本轮相同的那份回执，旧回执一律无视。
+    const launchFailure = launchFailureOf(readLaunchFile(), report.attempt);
+    if (launchFailure) {
+      const why = `计划任务下发失败：${launchFailure.error}`;
+      report.startScript = { ok: false, skipped: true, error: why };
+      report.warnings.push(why);
+      setPhase('done', { result: 'failed', finishedAt: new Date().toISOString(), durationMs: Date.now() - Date.parse(report.startedAt) });
+      log(why);
+      emit(report);
+      return exitCodeFor('failed');
+    }
 
     // B) 基线：先看清"现在谁在跑"，停完才知道哪些本来就该关着的
     report.baseline = await Promise.all(STOP_PORTS.map(async (p) => ({ port: p, open: await isOpen(p) })));

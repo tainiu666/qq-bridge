@@ -20,7 +20,7 @@ dns.promises.lookup = async (host) => {
 let fetchModule;
 let searchModule;
 try {
-  fetchModule = await import('../src/safe-fetch.js');
+  fetchModule = await import('../src/safe-fetch.js?fixture=network-boundaries');
   searchModule = await import('../src/web-search.js');
 } finally {
   dns.promises.lookup = originalLookup;

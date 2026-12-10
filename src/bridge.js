@@ -44,16 +44,19 @@ import { fileURLToPath } from 'node:url';
 import { SnowLumaWebSocketClient, text } from '@snowluma/sdk';
 import { createReplyOriginTracker } from './reply-origin.js';
 import { NodeApiClient, unwrap, createTurnCollector, discoverDshLaunchToken, resolveLiveDshBaseUrl } from './dsh-client.js';
-import { ensureCloneService, touchVoiceService } from './voice-ensure.js';
+import { ensureCloneService, touchVoiceService, setVoiceIdleMinutes, armVoiceIdleStop, reconcileVoiceState } from './voice-ensure.js';
+import { parseVoiceMarkers, VOICE_MARK_PROFILES } from './voice-marks.js';
+import { createVoiceOutbox } from './voice-outbox.js';
 // 桌面版每次启动换随机端口：这条链路扫候选端口找到真实 baseUrl（cfg.dsh.baseUrl 只当线索）。
 import { discoverDshBaseUrl } from './dsh-endpoint.js';
 import { mdToPlain, splitForQQ, truncateText, truncateTextTail } from './md-to-plain.js';
 import { listProfiles, switchPatch, learnAndInstall } from './voice-clone.js';
 import { resolveVoicePlan } from './voice-plan.js';
 import { reviewVoiceAudio, trimVoiceSilence } from './voice-review.js';
-import { speakerSimilarity, speakerSimilarityEres, textCoverage, mosScore } from './voice-quality.js';
+import { speakerSimilarity, speakerSimilarityEres, textCoverage, mosScore, probeReference } from './voice-quality.js';
 import { singSong } from './singing.js';
 import { runSelfcheck } from './selfcheck.js';
+import { normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from './social-tool-flags.js';
 import { guardAlreadyRunning } from '../guard.mjs';
 import { SENSITIVE_RE } from './sensitive.js';
 import { validateFetchUrl } from './safe-fetch.js';
@@ -61,11 +64,12 @@ import { looksLikeUnfinished } from './v2-wait.js';
 import { compactModelMessage, describeAge, sanitizeUntrustedText } from './qq-model-view.js';
 import { safeFetchBuffer, safeFetchRawBuffer, looksLikeImageBuffer } from './safe-fetch.js';
 import { normalizeImageForModel } from './media-normalize.js';
-import { extractBiliUrls, extractBiliUrlsFromSegments, downloadBiliVideo, cleanupBiliCache, sanitizeVideoUrl, BILI_LIMITS } from './bili-video.js';
+import { extractBiliUrls, extractBiliUrlsFromSegments, downloadBiliVideo, cleanupBiliCache, sanitizeVideoUrl, BILI_LIMITS, makeVideoThumb } from './bili-video.js';
 import { fetchVideoViaDyx } from './dyx-video.js';
 import { fetchVideoViaEgo } from './dyx-video-ego.js';
 import { getXMediaViaFx, getXVideoViaFx, xStatusId } from './x-video-fx.js';
 import { downloadWithYtDlp, ytdlpPlatform } from './ytdlp-video.js';
+import { hasAudioStream, resolveFfmpegDir } from './ytdlp-merge.js';
 import { videoToFrameGrid, VIDEO_DEFAULTS, looksLikeVideo } from './video-frames.js';
 import { dumpEgoCookiesNetscape } from './ego-cookies.js';
 // 智能体「自己上网看」：贴吧这类必须过 JS 挑战的站点走 headless 浏览器，外链视频走 yt-dlp+抽帧。
@@ -74,8 +78,8 @@ import { browseWithCookies, extractItems, itemsFromText } from './web-browse.js'
 import { browseAttached, cdpAlive } from './chrome-attach.js';
 import { browseViaEgo } from './ego-browse.js';
 import { downloadVideo } from './media-fetch.js';
-import { videoToGif } from './video-gif.js';
-import { createVideoDeliveryTracker, videoFileId, videoSourceId } from './video-delivery.js';
+import { videoToGif, detectGifIntent, gifFailureText } from './video-gif.js';
+import { createVideoDeliveryTracker, videoFileId, videoSourceId, albumUrlHash, confirmedMessageId, imageReceiptStatus } from './video-delivery.js';
 import { fetchGallery, downloadGalleryUrls } from './gallery-dl.js';
 import { xTweetMediaEgo } from './x-tweet-ego.js';
 import { downloadDouyinVideo, isDouyinUrl, makePlayCache, pairPlayUrls, resolveDouyinUrl, douyinAwemeId, douyinPostKind, downloadDouyinImages } from './douyin.js';
@@ -631,6 +635,28 @@ function migrateSettingsToConfigV2(cfgRef, socialV2Ref) {
   }
 }
 
+/**
+ * 从**同一次读取**里同时得到 config 与 revision（sha256 十六进制前 16 位）。
+ * 关键：版本号必须描述「这份解析结果」本身。以前先 readConfigObject 再单独 readFileSync
+ * 求 hash，两次读取之间若有人写盘，就会把**新版本号配给旧配置**，旧标签页的覆盖保护因此失效。
+ * BOM 兼容与「顶层必须是对象」的校验沿用 readJsonSafe / readConfigObject 的口径。
+ * 只回版本号，绝不回显配置内容或令牌。
+ */
+function readConfigSnapshot(file) {
+  const raw = fs.readFileSync(file);
+  const revision = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  let text = raw.toString('utf8');
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  let parsed;
+  try { parsed = JSON.parse(text); }
+  catch (error) { throw new Error(`配置文件读取/解析失败：${file}（${error?.message ?? error}）`); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const kind = parsed === null ? 'null' : Array.isArray(parsed) ? '数组' : typeof parsed;
+    throw new Error(`config.json 顶层不是对象（实际是 ${kind}），已拒绝改写以免覆盖整份配置：${file}`);
+  }
+  return { config: parsed, revision };
+}
+
 function readConfigObject(file) {
   const parsed = readJsonSafe(file, null, true);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -1163,6 +1189,8 @@ const KNOWN_AGENT_TOKENS = new Set();
 // 一定保留当前代（活令牌必然可脱敏）与上一代（模型上下文里最可能残留的那一个）；会话被删除
 // 时用 forgetAgentToken() 整体摘除。第三代已经在两次轮换之前，不可能还在上下文里，直接丢弃。
 const CONVERSATION_TOKENS = new Map();
+const voiceListenLimits = new Map();
+let voiceListenActive = 0;
 const MAX_KNOWN_AGENT_TOKENS = 512;
 
 /**
@@ -1465,35 +1493,7 @@ function loadConfig(file = readJsonSafe(CONFIG_JSON_FILE, null, true), { startup
       autoReplyCheckMs: 30000,
       agentPreset: 'qq-chat-v2',
       provideRecommendations: true,
-      tools: {
-        getPrompt: true,
-        getUnread: true,
-        getRecent: true,
-        socialState: true,
-        sendGroup: true,
-        sendPrivate: true,
-        reply: true,
-        sendBurst: true,
-        sendMessage: true,
-        waitMessages: true,
-        feedback: true,
-        getMyRecent: true,
-        getMessageDetail: true,
-        getActiveMembers: true,
-        setWakeConfig: true,
-        markRead: true,
-        memory: true,
-        getImages: true,
-        getForwardMsg: true,
-        sendPoke: true,
-        listStickers: true,
-        getStickerImage: true,
-        sendSticker: true,
-        setStickerRemark: false,
-        stickerNote: true,
-        collectSticker: true,
-        getSelfImage: true
-      },
+      tools: { ...SOCIAL_TOOL_DEFAULTS },
       wake: {
         defaultMode: 'diving',
         preSleepWaitEnabled: true,      // 沉睡前强制观察窗口开关：防止 AI 聊两句就潜水
@@ -1596,40 +1596,7 @@ function loadConfig(file = readJsonSafe(CONFIG_JSON_FILE, null, true), { startup
 
   // socialV2.tools 需要与默认值深度合并：旧 config.json 若缺少新增工具开关，
   // 不能因为外层 spread 覆盖而丢失默认开关。
-  cfg.socialV2.tools = {
-    getPrompt: true,
-    getUnread: true,
-    getRecent: true,
-    socialState: true,
-    sendGroup: true,
-    sendPrivate: true,
-    reply: true,
-    sendBurst: true,
-    sendMessage: true,
-    waitMessages: true,
-    feedback: true,
-    getMyRecent: true,
-    getMessageDetail: true,
-    getActiveMembers: true,
-    setWakeConfig: true,
-    markRead: true,
-    memory: true,
-    slangQuery: true,
-    slangSubmit: true,
-    aliasRemember: true,
-    getImages: true,
-    getForwardMsg: true,
-    sendPoke: true,
-    listStickers: true,
-    getStickerImage: true,
-    sendSticker: true,
-    setStickerRemark: false,
-    stickerNote: true,
-    collectSticker: true,
-    getSelfImage: true,
-    sendVoice: false,
-    ...(cfg.socialV2.tools ?? {})
-  };
+  cfg.socialV2.tools = normalizeSocialToolFlags(cfg.socialV2.tools);
 
   // socialV2.voice：语音发送（把准备好的音频文件当 QQ 语音发出去）。
   // dir 为相对仓库根目录的语音库路径；AI 的 qq_send_voice 默认只能从这个目录取文件，
@@ -1983,8 +1950,217 @@ function releaseLock() {
   } catch { /* 锁文件不存在或不可读：无需释放 */ }
 }
 
+// ── 重启归因 / 有界读 / 语音持久化 / 清空工作区（2026-12-09）────────────────────
+// 这几个函数放在顶层、依赖全部注入：scripts/test-functional-recovery.mjs 会从本文件
+// 里取出函数源码直接跑，测的就是线上真正执行的那一份，而不是另抄一版近似实现。
+
+/**
+ * 一次安全重启的关联 id。前端点了「安全重启」之后只认这次 id 的报告，
+ * 避免上一轮的历史报告把轮询提前结束。
+ */
+function makeRestartAttempt(now = Date.now(), rand = Math.random) {
+  const tail = Math.floor(Math.abs(Number(rand())) * 36 ** 4).toString(36).padStart(4, '0');
+  return 'a-' + Number(now).toString(36) + '-' + tail.slice(-4);
+}
+
+/**
+ * 计划任务下发结果的只读视图。
+ * ok=false 才代表「这次根本没跑起来」（schtasks 报错），页面要明确告诉人；
+ * 文件缺失/超龄/坏数据都返回 null = 没有可用的下发结论，前端继续等报告。
+ */
+function restartLaunchView(raw, now = Date.now(), staleMs = 10 * 60 * 1000) {
+  if (!raw || typeof raw !== 'object') return null;
+  const at = Number(raw.at);
+  if (!Number.isFinite(at) || at <= 0) return null;
+  const age = now - at;
+  if (age < 0 || age > staleMs) return null;
+  const attempt = typeof raw.attempt === 'string' && /^[a-z0-9-]{1,40}$/.test(raw.attempt) ? raw.attempt : null;
+  return {
+    attempt,
+    ok: raw.ok === true,
+    error: typeof raw.error === 'string' ? raw.error.slice(0, 300) : '',
+    at
+  };
+}
+
+/** 有界读 JSON：文件缺失、超大、坏 JSON 都是「读不到」，绝不抛错。 */
+function readJsonBoundedFile(file, fsLike, maxBytes = 512 * 1024) {
+  try {
+    const st = fsLike.statSync(file);
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
+    const text = fsLike.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    return JSON.parse(text);
+  } catch { return null; }
+}
+
+/**
+ * 语音出站队列的持久化实现（state/voice-outbox.json）。
+ * 读写整份有界快照，写入采用同目录临时文件加原子替换。
+ */
+function createVoiceOutboxStore({ file, fs: fsLike, maxBytes = 256 * 1024, log = () => {} } = {}) {
+  const read = () => {
+    const parsed = readJsonBoundedFile(file, fsLike, maxBytes);
+    const rows = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.jobs) ? parsed.jobs : []);
+    return rows.filter((row) => row && typeof row === 'object');
+  };
+  const write = (rows) => {
+    const tmp = file + '.tmp';
+    try {
+      const list = (Array.isArray(rows) ? rows : []).filter((row) => row && typeof row === 'object');
+      let payload = JSON.stringify({ v: 1, at: Date.now(), jobs: list });
+      if (Buffer.byteLength(payload) > maxBytes) {
+        const unfinished = list.filter((row) => ['queued', 'synthesizing', 'sending'].includes(row.status));
+        payload = JSON.stringify({ v: 1, at: Date.now(), jobs: unfinished });
+        if (Buffer.byteLength(payload) > maxBytes) throw new Error('待发语音超过队列文件容量');
+      }
+      const fd = fsLike.openSync(tmp, 'w');
+      try { fsLike.writeSync(fd, payload); try { fsLike.fsyncSync(fd); } catch {} } finally { fsLike.closeSync(fd); }
+      fsLike.renameSync(tmp, file);
+      return true;
+    } catch (error) {
+      try { fsLike.unlinkSync(tmp); } catch {}
+      log('[voice] 写队列状态失败（本次发送会因此被放弃）：' + String(error && error.message ? error.message : error).slice(0, 160));
+      return false;
+    }
+  };
+  return { read, write };
+}
+
+/**
+ * 语音任务「还能不能发」的判定（纯函数，无 IO）。
+ *
+ * 为什么不用进程内 sessionEpoch：它每次启动都从 0 重新数，两个进程里的 0 永远是 0，
+ * 拿它当跨进程身份等于永远相等。这里只认**落盘过**的三样：
+ *   account        机器人账号（SnowLuma 的 self_id）
+ *   workspaceEpoch 工作区代际（state.json 持久化，清空工作区成功才 +1）
+ *   binding        会话绑定（会话 id + 策略串，state.json 持久化；重置会话就变）
+ * 任何一项对不上都返回 ok:false + reason，调用方直接丢弃、不发送。
+ */
+function voiceJobAuthorized(job, { account = null, workspaceEpoch = null, binding = null, allowSend = null } = {}) {
+  if (!job || typeof job !== 'object' || !job.key) return { ok: false, reason: '任务不完整' };
+  if (job.account != null && account != null && String(job.account) !== String(account)) {
+    return { ok: false, reason: '机器人账号已变化' };
+  }
+  if (job.workspaceEpoch != null && workspaceEpoch != null && Number(job.workspaceEpoch) !== Number(workspaceEpoch)) {
+    return { ok: false, reason: '工作区已重置' };
+  }
+  if (job.binding != null && binding != null && String(job.binding) !== String(binding)) {
+    return { ok: false, reason: '会话绑定已变化' };
+  }
+  if (typeof allowSend === 'function') {
+    let allowed = false;
+    try { allowed = allowSend() === true; } catch { allowed = false; }
+    if (!allowed) return { ok: false, reason: '当前模式不允许发送' };
+  }
+  return { ok: true, reason: '' };
+}
+/**
+ * 清空「QQ 聊天」工作区的核心流程。依赖全部注入，所以离线回归能真的跑一遍。
+ *
+ * 规则（每一条都对应一次线上踩过的坑）：
+ *   1. 先备份，备份失败什么都不动；
+ *   2. DSH 会话列表读不到 → 一个都不清，本地映射/令牌/日志全部保留；
+ *   3. 逐个「先停 → 停成功才归档」：停不下来就绝不归档（归档只隐藏，停止才真正止损）；
+ *   4. 归档必须过 unwrap 才算数：接口回了个空的 ok 不能记成已归档；
+ *   5. 有任何一步失败 → 返回准确失败 + 部分结果，本地清理一步都不推进，方便原地下次重试；
+ *   6. 全部成功才 bumpEpoch + clearLocal（清映射、令牌、活动日志）。
+ */
+async function runWorkspaceReset({
+  api,
+  unwrap,
+  withTimeout,
+  timeoutMs,
+  isUnderState,
+  backup,
+  clearLocal,
+  bumpEpoch,
+  log = () => {}
+} = {}) {
+  const messageOf = (error) => String((error && error.message) || error || '未知错误').slice(0, 200);
+
+  // 1) 备份：失败就不清，连列表都不读（读列表也算「动了这一轮」）
+  try {
+    await backup();
+  } catch (error) {
+    return { ok: false, code: 'backup_failed', error: '工作区状态备份失败，未清空任何会话：' + messageOf(error) };
+  }
+
+  // 2) 列表：读不到就明确失败，绝不「当空列表处理」—— 那会把本地映射清成孤儿
+  let list = null;
+  try {
+    list = unwrap(await withTimeout(api.sessions.list({}), timeoutMs, 'sessions.list'), 'session.list');
+  } catch (error) {
+    return { ok: false, code: 'list_failed', error: '读取 DSH 会话列表失败，未清空任何会话：' + messageOf(error) };
+  }
+  if (!list || !Array.isArray(list.items)) {
+    return { ok: false, code: 'list_invalid', error: 'DSH 会话列表结构异常（缺 items），未清空任何会话' };
+  }
+
+  // 3) 先停、再归档
+  const failures = [];
+  let archivedCount = 0;
+  let stoppedCount = 0;
+  let candidates = 0;
+  for (const item of list.items) {
+    if (!item || typeof item !== 'object') continue;
+    // 子代理会话由父会话管理，误归档会把父会话的活干废
+    if (item.origin === 'subagent' || item.parentSessionId) continue;
+    if (!isUnderState(item.cwd)) continue;
+    candidates += 1;
+    const sessionId = String(item.sessionId || '');
+    if (!sessionId) {
+      failures.push({ sessionId: '', stage: 'stop', error: '会话缺少 sessionId' });
+      continue;
+    }
+    try {
+      await withTimeout(api.stopSessionWork(sessionId), timeoutMs, 'stopSessionWork');
+      stoppedCount += 1;
+    } catch (error) {
+      // 停不掉就绝不归档：归档只隐藏，真在烧 token 的是这个会话的排队工作
+      failures.push({ sessionId, stage: 'stop', error: messageOf(error) });
+      continue;
+    }
+    try {
+      unwrap(await withTimeout(api.workspace.archiveSession({ sessionId }), timeoutMs, 'archiveSession'), 'archiveSession');
+      archivedCount += 1;
+    } catch (error) {
+      failures.push({ sessionId, stage: 'archive', error: messageOf(error) });
+    }
+  }
+
+  // 4) 部分失败：准确报告，本地不动
+  if (failures.length) {
+    const touch = failures.slice(0, 5)
+      .map((f) => f.sessionId + '(' + (f.stage === 'stop' ? '停止失败' : '归档失败') + ')')
+      .join('、');
+    return {
+      ok: false,
+      code: 'partial_failure',
+      error: failures.length + ' 个会话没能停止或归档（' + touch + (failures.length > 5 ? ' 等' : '') + '），本地映射、令牌与日志保持不变',
+      archivedCount,
+      stoppedCount,
+      candidates,
+      failures: failures.slice(0, 20)
+    };
+  }
+
+  // 5) 全部成功才推进本地清理
+  try { bumpEpoch(); } catch (error) { log('清空工作区：代际推进失败（继续清理本地）：' + messageOf(error)); }
+  clearLocal();
+  return { ok: true, archivedCount, stoppedCount, candidates };
+}
 // ── 重启链路的小工具（控制台用）──────────────────────────────────────────────
 const RESTART_TASK = 'QQBridge-Restart';
+let restartSubmissionPending = false;
+// 计划任务下发结果：schtasks 真失败时页面要能看见（桥接没被杀，所以还读得到）
+const RESTART_LAUNCH_FILE = path.join(STATE_DIR, 'restart-all-launch.json');
+function writeRestartLaunch(record) {
+  try {
+    const tmp = RESTART_LAUNCH_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(record), 'utf8');
+    fs.renameSync(tmp, RESTART_LAUNCH_FILE);
+  } catch {}
+}
 const RESTART_TRIGGER_HINT = path.join(STATE_DIR, 'restart-trigger.json');
 
 /** 计划任务有没有注册（没注册时 /run 只会失败，提前说清楚）。 */
@@ -2002,15 +2178,26 @@ function restartTaskRegistered() {
  * trigger 会写进 state/restart-trigger.json，由 restart-all.mjs 认领，
  * 报告里就能看出这次到底是 7799 控制台还是 3100 页面点的。
  */
-function armRestartTask(trigger) {
-  try {
-    fs.writeFileSync(RESTART_TRIGGER_HINT, JSON.stringify({ trigger: String(trigger || 'bridge'), at: Date.now() }), 'utf8');
-  } catch {}
-  execFile('schtasks.exe', ['/run', '/tn', RESTART_TASK], { timeout: 15000, windowsHide: true },
-    (error, stdout, stderr) => {
-      if (error) log('控制台：安全重启指令下发失败：' + String(stderr || error.message || '').trim().slice(0, 300));
-      else log('控制台：已下发安全重启全部服务（' + trigger + '）');
-    });
+function armRestartTask(trigger, attempt) {
+  if (restartSubmissionPending) {
+    throw Object.assign(new Error('已有重启指令正在下发'), { statusCode: 409 });
+  }
+  atomicWriteJson(RESTART_TRIGGER_HINT, { trigger, attempt, at: Date.now() });
+  restartSubmissionPending = true;
+  const onResult = (error, _stdout, stderr) => {
+    restartSubmissionPending = false;
+    if (error) {
+      const detail = String(stderr || error.message || 'schtasks 下发失败').trim().slice(0, 300);
+      writeRestartLaunch({ attempt, ok: false, error: detail, at: Date.now() });
+      log('控制台：安全重启指令下发失败：' + detail);
+    } else {
+      log('控制台：已下发安全重启全部服务（' + trigger + '）');
+    }
+  };
+  setTimeout(() => {
+    try { execFile('schtasks.exe', ['/run', '/tn', RESTART_TASK], { timeout: 15000, windowsHide: true }, onResult); }
+    catch (error) { onResult(error); }
+  }, 400);
 }
 
 // ── 工具 ────────────────────────────────────────────────────────────────────
@@ -2409,6 +2596,8 @@ function isAgentCall(req) {
 }
 
 async function main() {
+  // 【2026-12-08】启动即对账：上次进程死掉可能留下 stale gpu-lease / 无人回收的 TTS。
+  void reconcileVoiceState().catch(() => {});
   const cfg = loadConfig();
   // 情绪库是模块加载时读/迁移的（那时 log() 还不能用：LOG_LINE_MAX 在 TDZ 里），
   // 所以迁移结果攒到这里才报，启动日志里能看见「搬了几个人的记仇分」。
@@ -3361,6 +3550,11 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     // 【2026-11-29】语音按需：GSV 空闲 20 分钟被 scripts/gsv-idle.mjs 回收，
     // 这里先确认端口在听，不在就拉起并等就绪（实测冷启动 9~35 秒）。
     // 唤醒失败不在这里抛，交给后面的 fetch 自然失败，走原有的 edge 降级。
+    // 【2026-12-08】TTS 不常驻：每次要合成前按配置重设空闲阈值并排好回收计时。
+    // 默认 2 分钟没人用就优雅停（socialV2.voice.tts.idleStopMinutes）；
+    // 常驻的 gsv-idle 管家已不再由 start-all 拉起，回收改由桥接自己负责。
+    setVoiceIdleMinutes(Number(tc.idleStopMinutes) > 0 ? Number(tc.idleStopMinutes) : 2);
+    armVoiceIdleStop();
     try { await ensureCloneService(tc); } catch (e) { log('[tts] 唤醒语音服务失败：' + e.message); }
     // 2026-11-27 修：voiceSendChecks 里用 DEFAULT_VOICE_REF 判「是不是默认嗓子」，
     // 但这只是别的函数里的局部常量，本作用域没有 → 每次发送都抛 ReferenceError 被吞，
@@ -3377,9 +3571,11 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     fs.mkdirSync(outDir, { recursive: true });
     // 用哪国语言念：配置写成 auto（或留空且文本明显是日语）就现场判
     const autoLang = detectSpeechLang(plain);
-    const textLang = (tc.cloneTextLang === 'auto' || (autoLang === 'ja' && tc.cloneTextLang === 'zh'))
+    let textLang = (tc.cloneTextLang === 'auto' || (autoLang === 'ja' && tc.cloneTextLang === 'zh'))
       ? (autoLang || 'zh')
       : tc.cloneTextLang;
+    // [voice:ja:...] 这类标记指定的语种优先于配置（2026-12-08）。
+    if (['zh', 'ja', 'en'].includes(String(opts.langOverride || '').trim())) textLang = String(opts.langOverride).trim();
     // 合成后自检：不合格的音频一律不发（成因与判据见 voice-review.js 顶部注释）。
     const reviewOne = (file) => reviewVoiceAudio(file, { text: plain, lang: textLang, ffmpegPath: voiceCfg().ffmpegPath, cfg: ttsReviewCfg() });
     // 发送前复核（2026-11-27）：① ASR 回读覆盖率 ② 声纹比对。任一不合格都不发。
@@ -3400,6 +3596,18 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     const voiceSendChecks = async (file, reviewed) => {
       const rvCfg = ttsReviewCfg();
       const out = { ok: true, checks: [] };
+      // 【2026-12-08】自检分级：默认嗓子 + 语速正常时，声纹与 MOS 各要起一个 python 加载模型，
+      // 是发送延迟的大头。此时视为可信只做轻检；非默认嗓子、语速可疑、或显式
+      // reviewMode: 'full' 时照旧全跑 —— 宁可慢，也不能把「不是她的嗓子」放过去。
+      const hotDefaultVoice = path.resolve(ROOT, String(tc.cloneRef || '')) === path.resolve(ROOT, 'state/voices/cute77/ref.wav');
+      const hotCps = (() => {
+        const c = Number(reviewed?.metrics?.chars) || 0;
+        const s = Number(reviewed?.metrics?.speech) || 0;
+        return c > 0 && s > 0 ? c / s : 0;
+      })();
+      const hotNormalSpeed = hotCps === 0 || (hotCps >= 2 && hotCps <= 6.2);
+      const deepCheck = rvCfg.reviewMode === 'full' || !hotDefaultVoice || !hotNormalSpeed;
+      if (!deepCheck) out.checks.push({ name: '深度复核', value: null, skipped: '默认嗓子且语速正常（reviewMode=auto）' });
       // 默认 auto：只有语速异常（太快=丢字，太慢=被裁狠了/结巴）才跑 ASR。
       // 每条都跑会让冷启动的转写卡在发送链上几十秒，聊天里等不起。
       const asrChars = Number(reviewed?.metrics?.chars) || 0;
@@ -3452,7 +3660,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           out.checks.push({ name: '回读覆盖率', value: null, skipped: String(error?.message ?? error).slice(0, 80) });
         }
       }
-      if (rvCfg.speakerCheck !== false && tc.cloneRef) {
+      if (rvCfg.speakerCheck !== false && tc.cloneRef && deepCheck) {
         try {
           // 2026-11-28：ERes2NetV2 做主判（同人 0.75+ / 换人 0.22），CAM++ 只做后备。
           let sim = speakerSimilarityEres(path.resolve(ROOT, tc.cloneRef), [file], { root: ROOT, pythonPath: 'F:/tts/gsv/Scripts/python.exe' });
@@ -3475,7 +3683,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         }
       }
       // 2026-11-28：DNSMOS 兜底闸。它抓不到「音色发机器人」，但能抓带宽损失、爆音、糊成一团这类硬缺陷。
-      if (rvCfg.mosCheck !== false) {
+      if (rvCfg.mosCheck !== false && deepCheck) {
         try {
           const mos = mosScore(file, { root: ROOT });
           if (mos.ok) {
@@ -3568,11 +3776,16 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         const moodStr = String(plan.meta.mood || '');
         const intentStr = String(plan.meta.intent || '');
         const spicyHits = (plain.match(/[啊嗯呀嘛啦哟呜…♡~～]/g) || []).length;
-        let name = 'daily';
-        if (/soft|ja-soft|gentle|coquettish/.test(intentStr) || /sweet|love|affection/.test(moodStr)) name = 'sweet';
-        // 收紧：普通撒娇也会带一堆「啊呀嘛…」，不能都算骚话档（temp 1.22/cut0 用错地方会更假）。
-        if (/horny|lust/.test(moodStr) || (spicyHits >= 4 && plain.length <= 30)) name = 'spicy';
-        if (name === 'daily' && plain.length >= 60) name = 'explain';
+        // [voice:sweet:...] 这类标记显式指定音色档时优先于自动判断（2026-12-08）。
+        const wantProfile = String(opts.profileOverride || '').trim();
+        const useForced = VOICE_MARK_PROFILES.includes(wantProfile);
+        let name = useForced ? wantProfile : 'daily';
+        if (!useForced) {
+          if (/soft|ja-soft|gentle|coquettish/.test(intentStr) || /sweet|love|affection/.test(moodStr)) name = 'sweet';
+          // 收紧：普通撒娇也会带一堆「啊呀嘛…」，不能都算骚话档（temp 1.22/cut0 用错地方会更假）。
+          if (/horny|lust/.test(moodStr) || (spicyHits >= 4 && plain.length <= 30)) name = 'spicy';
+          if (name === 'daily' && plain.length >= 60) name = 'explain';
+        }
         const prof = profs[name];
         if (prof && typeof prof === 'object') {
           for (const k of ['speed_factor', 'temperature', 'top_k', 'top_p', 'repetition_penalty']) {
@@ -3633,8 +3846,13 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         }
       }
     } catch {}
+    // 常用短句忽略情绪签名（2026-12-08）：短句不随情绪变，让它们永远命中同一份缓存，
+    // 否则每换一次情绪档就把「嗯」「好呀」整个重合成一遍，白烧几十秒。
+    const moodSig = (!moodBias || COMMON_VOICE_PHRASES.includes(plain))
+      ? '-'
+      : moodBias.mode + ':' + moodBias.band + '@' + (moodBias.grudgeHeat || 0) + '/' + (moodBias.warmth || 0) + '/' + (moodBias.chill || 0) + '/' + (moodBias.targetUserId || '-');
     const planSig = JSON.stringify({ synth: plan.synth, intent: plan.meta.intent, mood: plan.meta.mood || null });
-    const stamp = crypto.createHash('sha1').update(plain + '|' + textLang + '|' + tc.engine + '|' + tc.voice + '|' + tc.edgeRate + '|' + tc.pitch + '|' + tc.voiceMatch + '|' + tc.rate + '|' + tc.volume + '|' + tc.cloneRef + '|' + refSig + '|' + tc.cloneTopK + '|' + tc.cloneTopP + '|' + tc.cloneTemperature + '|' + tc.cloneSpeed + '|' + tc.cloneRepPenalty + '|' + tc.clonePromptLang + '|' + tc.cloneUrl + '|' + tc.clonePrompt + '|' + tc.cloneStyle + '|' + styleSig + '|' + planSig + '|' + auxSignature + '|' + (needBreath ? 'breath' + tc.cloneBreathGain : 'nobreath') + '|' + (needWet ? 'wet' + tc.wetProbability + '_' + tc.wetGain : 'nowet') + '|' + (needBright ? 'bright' + (tc.cloneBrightGain == null ? 1.5 : tc.cloneBrightGain) : 'nobright') + '|breathclean1|postv2' + '|' + (moodBias ? moodBias.mode + ':' + moodBias.band + '@' + (moodBias.grudgeHeat || 0) + '/' + (moodBias.warmth || 0) + '/' + (moodBias.chill || 0) + '/' + (moodBias.targetUserId || '-') : '-')).digest('hex').slice(0, 16);
+    const stamp = crypto.createHash('sha1').update(plain + '|' + textLang + '|' + tc.engine + '|' + tc.voice + '|' + tc.edgeRate + '|' + tc.pitch + '|' + tc.voiceMatch + '|' + tc.rate + '|' + tc.volume + '|' + tc.cloneRef + '|' + refSig + '|' + tc.cloneTopK + '|' + tc.cloneTopP + '|' + tc.cloneTemperature + '|' + tc.cloneSpeed + '|' + tc.cloneRepPenalty + '|' + tc.clonePromptLang + '|' + tc.cloneUrl + '|' + tc.clonePrompt + '|' + tc.cloneStyle + '|' + styleSig + '|' + planSig + '|' + auxSignature + '|' + (needBreath ? 'breath' + tc.cloneBreathGain : 'nobreath') + '|' + (needWet ? 'wet' + tc.wetProbability + '_' + tc.wetGain : 'nowet') + '|' + (needBright ? 'bright' + (tc.cloneBrightGain == null ? 1.5 : tc.cloneBrightGain) : 'nobright') + '|breathclean1|postv2' + '|' + moodSig).digest('hex').slice(0, 16);
     const ext = tc.engine === 'clone' ? '.wav' : '.mp3';
     let rel = 'tts/' + stamp + ext;
     let outPath = path.join(outDir, stamp + ext);
@@ -3643,9 +3861,12 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       if (st0.size > 2000) {
         const cachedTrim = trimVoiceSilence(outPath, { ffmpegPath: voiceCfg().ffmpegPath });
         if (cachedTrim.trimmed) log('[tts] 缓存音频裁掉首尾空白（' + (cachedTrim.beforeBytes || 0) + '→' + (cachedTrim.afterBytes || 0) + ' 字节）');
-        const cachedReview = await reviewOne(outPath);
-        if (cachedReview.ok) return { path: outPath, rel: rel, cached: true, moodBias };
-        log('[tts] 缓存音频未过自检（' + cachedReview.verdict + '），删掉重新合成：' + rel);
+        // 【2026-12-08】缓存命中不再跑完整 reviewOne：stamp 里含全部参数与参考音指纹，
+        // 能落盘就说明当时已经过闸；再分析一遍只会让「重复说同一句」白等十几秒。
+        // 只做一次 ffmpeg 时长达标检查（约 200ms），防止文件被外部截断后当成品发出去。
+        const cachedProbe = probeReference(outPath, { ffmpegPath: voiceCfg().ffmpegPath });
+        if (cachedProbe.ok && Number(cachedProbe.duration) >= 0.4) return { path: outPath, rel: rel, cached: true, moodBias, degraded: null };
+        log('[tts] 缓存音频时长异常（' + (cachedProbe.ok ? cachedProbe.duration + 's' : cachedProbe.reason) + '），删掉重新合成：' + rel);
         try { fs.unlinkSync(outPath); } catch {}
       }
     } catch {}
@@ -6305,7 +6526,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             // 2026-10-31 同批修复：ASMR 学语气 + 语音转文字也是她自己的只读面，
             // 没带令牌（模型常忘传）时不该被一起打死。
             '/api/asmr/',
-            '/api/voice/listen'
+            // /api/voice/listen 需要会话令牌并核验消息归属，不能作为免令牌代理开放。
           ];
           const tokenlessAgentAllowed = url.pathname === '/api/status'
             || url.pathname.startsWith('/api/send/')
@@ -6367,7 +6588,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         // 让 AI 自己读/改等于把控制台的管理输入（以及未来可能写入的其它群信息）交给会话主体。
         // 2026-11-09 修复：retire-slot 是「跨会话破坏性」端点、resolve-scope 能跨会话读发送者/管理员身份，
         // 两者原来漏在这里，任意会话令牌都能调（管理员私聊已允许带令牌的其它端点不受影响）。
-        const adminOnlyV2Paths = ['/api/operations/video-deliveries', '/api/config/raw', '/api/socialV2/config', '/api/socialV2/activity', '/api/socialV2/reset', '/api/socialV2/states', '/api/socialV2/wake', '/api/socialV2/initial-prompt', '/api/socialV2/retire-slot', '/api/socialV2/resolve-scope', '/api/socialV2/emotion-replay', '/api/socialV2/moods', '/api/socialV2/relations', '/api/socialV2/mood', '/api/socialV2/relation'];
+        const adminOnlyV2Paths = ['/api/operations/media-deliveries', '/api/operations/video-deliveries', '/api/config/raw', '/api/socialV2/config', '/api/socialV2/activity', '/api/socialV2/reset', '/api/socialV2/states', '/api/socialV2/wake', '/api/socialV2/initial-prompt', '/api/socialV2/retire-slot', '/api/socialV2/resolve-scope', '/api/socialV2/emotion-replay', '/api/socialV2/moods', '/api/socialV2/relations', '/api/socialV2/mood', '/api/socialV2/relation'];
         // 【2026-11-18 修·P0】原来只认 x-agent-token：MCP 之外任何「带 x-agent-call 但不带令牌」的
         // 调用会整段跳过本闸门，直接落到后面的前缀白名单（那里恰好全是自查薄弱的端点）。
         if (isAgentCall(req) && (adminOnlyV2Paths.includes(url.pathname) || (url.pathname === '/api/socialV2/feedback' && req.method === 'GET') || (url.pathname === '/api/socialV2/tool-log' && req.method === 'GET'))) {
@@ -7139,6 +7360,14 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             // 【单槽 2026-10-29】群里只有一个槽，标签不再分管理员/群友。
             const slotLabel = slot === 'guest' ? '群友槽'
               : slot === 'owner' ? '群聊' : '私聊';
+            // 控制台要一眼分清「这是谁 / 多久没动静 / 现在忙不忙」：
+            // 三样全部复用已有缓存与回合状态，这里绝不发起 QQ 或 DSH 的网络调用。
+            // busy 复刻 collectors.has() 这个「会话是否繁忙」的唯一口径；DSH 没就绪给 null（未知）。
+            const label = sessionTitleCache.get(sessionId) || '';
+            const lastActivityAt = lastActivityAtOf(key);
+            const busy = dshReady
+              ? (collectors.has(sessionId) || Boolean(deliveryCursors.get(sessionId)?.inflightTurn))
+              : null;
             list.push({
               key,
               sessionId,
@@ -7146,7 +7375,10 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
               baseKey: baseKeyOfConv(key),
               slot,
               slotLabel,
-              role: typeof injected[key] === 'string' ? injected[key] : ''
+              role: typeof injected[key] === 'string' ? injected[key] : '',
+              label,
+              lastActivityAt,
+              busy
             });
           }
           sendJson({ sessions: list });
@@ -7160,6 +7392,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
               key,
               kind: p.kind,
               sessionId: p.sessionId,
+              // 控制台要显示「等了多少分钟」；老条目没有这个字段时补当前时刻，不丢行。
+              createdAt: Number.isFinite(Number(p.createdAt)) ? Number(p.createdAt) : Date.now(),
               ...(p.kind === 'approval' ? { toolName: p.toolName, reason: p.reason, approvalId: p.approvalId } : {}),
               ...(p.kind === 'question' ? { questions: p.questions } : {})
             });
@@ -7176,9 +7410,30 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             return;
           }
           try {
-            sendJson({ ok: true, ...videoDelivery.snapshot({ limit: 60 }) });
+            // 旧路由保持旧口径：只回视频与视频的 GIF 预览，不把 image/gallery 混进来。
+            sendJson({ ok: true, ...videoDelivery.snapshot({ limit: 60, mediaTypes: ['video', 'gif'], countsFiltered: true }) });
           } catch (error) {
             // 监听已开、投递跟踪器尚未初始化完（TDZ）时也不能 500 风暴：明确 503 + 可重试。
+            sendJson({ ok: false, error: '投递记录尚未就绪，请稍后重试' }, 503);
+          }
+          return;
+        }
+        // ── 运维：最近媒体投递（只读，仅控制台）2026-12-08 ────────────────────
+        // 与上面旧的 video-deliveries 同权：控制台令牌 + 拒绝 agent 身份 + 未就绪 503。
+        // 多出来的是 query 筛选（mediaType / status / scope）与每行 mediaType；旧接口语义不变。
+        if (req.method === 'GET' && url.pathname === '/api/operations/media-deliveries') {
+          if (isAgentCall(req)) {
+            sendJson({ ok: false, error: '该接口仅控制台可用' }, 403);
+            return;
+          }
+          try {
+            const mediaType = String(url.searchParams.get('mediaType') ?? '').trim();
+            const status = String(url.searchParams.get('status') ?? '').trim();
+            const scope = String(url.searchParams.get('scope') ?? '').trim();
+            // 只有新媒体接口显式带出 mediaType；旧 video-deliveries 与默认 snapshot 保持旧字段集合。
+            sendJson({ ok: true, ...videoDelivery.snapshot({ limit: 60, mediaType, status, scope, includeMediaType: true }) });
+          } catch (error) {
+            // 与旧接口一致：跟踪器尚未初始化完（TDZ）时明确 503 + 可重试，不 500 风暴。
             sendJson({ ok: false, error: '投递记录尚未就绪，请稍后重试' }, 503);
           }
           return;
@@ -7632,8 +7887,9 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         }
         if (req.method === 'GET' && url.pathname === '/api/config/raw') {
           try {
-            const file = readConfigObject(CONFIG_JSON_FILE);
-            sendJson({ ok: true, file: 'config.json', config: file, needRestart: [...pendingRestartConfig.keys()] });
+            // config 与 revision 必须来自同一次读取快照，否则可能把新版本号配给旧配置。
+            const snapshot = readConfigSnapshot(CONFIG_JSON_FILE);
+            sendJson({ ok: true, file: 'config.json', config: snapshot.config, revision: snapshot.revision, needRestart: [...pendingRestartConfig.keys()] });
           } catch (error) {
             sendJson({ ok: false, error: String(error?.message ?? error) }, 500);
           }
@@ -7641,12 +7897,27 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         }
         if (req.method === 'POST' && url.pathname === '/api/config/raw') {
           const body = await readBody();
+          // 乐观锁：控制台带上次 GET 拿到的 revision 回来。不匹配说明别处已经改过盘上的配置，
+          // 这时绝不写盘（否则把别人的改动覆盖掉）、也不改运行时，只让前端重新读取再保存。
+          // 旧调用不带 revision，行为与以前完全一致；任何错误响应都不回显配置内容或令牌。
+          const sentRevision = typeof body?.revision === 'string' ? body.revision.trim() : '';
+          // 冲突判定与下面写盘前的 previous 用**同一份**快照：版本号与配置必须能对上。
+          const disk = readConfigSnapshot(CONFIG_JSON_FILE);
+          if (sentRevision && sentRevision !== disk.revision) {
+            sendJson({
+              ok: false,
+              code: 'config_conflict',
+              error: '配置已被其他改动更新，请重新读取后再保存',
+              revision: disk.revision
+            }, 409);
+            return;
+          }
           const next = body?.config;
           if (!next || typeof next !== 'object' || Array.isArray(next)) {
             sendJson({ ok: false, error: 'config 必须是 JSON 对象' }, 400);
             return;
           }
-          const previous = readConfigObject(CONFIG_JSON_FILE);
+          const previous = disk.config;
           const required = ['dsh', 'allow', 'socialV2'];
           const records = [...required, 'snowluma', 'deny', 'ignore', 'role', 'social', 'slang', 'security'];
           const invalid = records.filter((key) => {
@@ -7698,6 +7969,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           log(`[config] 控制台保存整份 config.json（新增 ${added.length} 项，移除 ${removed} 项）`);
           sendJson({
             ok: true,
+            // 保存成功后回新的 revision：前端直接拿它做下一次保存的乐观锁基准。
+            revision: readConfigSnapshot(CONFIG_JSON_FILE).revision,
             added,
             removed,
             needRestart,
@@ -7748,13 +8021,14 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             const n = Number(merged.autoReplyCheckMs);
             merged.autoReplyCheckMs = Number.isFinite(n) ? Math.max(1000, Math.round(n)) : (current.autoReplyCheckMs ?? 30000);
           }
-          // tools：只接受布尔开关
-          const toolFlags = ['getPrompt', 'getUnread', 'getRecent', 'socialState', 'sendGroup', 'sendPrivate', 'reply', 'sendBurst', 'sendMessage', 'recallMessage', 'waitMessages', 'feedback', 'getMyRecent', 'getMessageDetail', 'getActiveMembers', 'getGroupMembers', 'setWakeConfig', 'markRead', 'memory', 'slangQuery', 'slangSubmit', 'getImages', 'getForwardMsg', 'sendPoke', 'listStickers', 'getStickerImage', 'sendSticker', 'setStickerRemark', 'stickerNote', 'collectSticker', 'getSelfImage', 'sendVoice'];
-          if (body.tools && typeof body.tools === 'object') {
-            merged.tools = { ...(current.tools ?? {}), ...body.tools };
-            for (const k of toolFlags) {
-              if (typeof merged.tools[k] !== 'boolean') merged.tools[k] = current.tools?.[k] !== false;
+          if (body.tools && typeof body.tools === 'object' && !Array.isArray(body.tools)) {
+            for (const [flag, value] of Object.entries(body.tools)) {
+              if (Object.hasOwn(SOCIAL_TOOL_DEFAULTS, flag) && typeof value !== 'boolean') {
+                sendJson({ ok: false, error: `工具开关 ${flag} 必须是布尔值` }, 400);
+                return;
+              }
             }
+            merged.tools = normalizeSocialToolFlags({ ...cfg.socialV2.tools, ...body.tools });
           }
           // wake：数值与字符串数组归一化
           if (body.wake && typeof body.wake === 'object') {
@@ -8015,8 +8289,6 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             getUnread: 'qq_get_unread_messages',
             getRecent: 'qq_get_recent_messages',
             socialState: 'qq_social_state',
-            sendGroup: 'qq_send_group_message',
-            sendPrivate: 'qq_send_private_message',
             reply: 'qq_reply',
             sendBurst: 'qq_send_burst',
             sendMessage: 'qq_send_message',
@@ -8026,11 +8298,14 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             getMyRecent: 'qq_get_my_recent_messages',
             getMessageDetail: 'qq_get_message_detail',
             getActiveMembers: 'qq_get_active_members',
+            getGroupMembers: 'qq_get_group_members',
             setWakeConfig: 'qq_set_wake_config',
             markRead: 'qq_mark_read',
             memory: 'qq_memory_append / qq_memory_query / qq_memory_remove / qq_memory_clear',
             slangQuery: 'qq_slang_query',
             slangSubmit: 'qq_slang_submit',
+            aliasRemember: 'qq_alias_remember',
+            generateImage: 'qq_send_local_image',
             getImages: 'qq_get_message_images',
             getForwardMsg: 'qq_get_forward_msg',
             sendPoke: 'qq_send_poke',
@@ -8781,7 +9056,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             for (let i = 0; i < messages.length; i++) st.sendTimes.push(now);
             if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
             const delays = computeGapsV2(messages, 'auto', undefined, undefined, sendCfg);
-            const sentMessages = await sendMessagesV2(key, messages, delays);
+            const { sent: sentMessages, results } = await sendMessagesV2(key, messages, delays);
             recordSentMessagesV2(key, sentMessages);
             st.lastAiReplyAt = now;
             st.lastActionAt = now;
@@ -8793,22 +9068,9 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             const burstHint = messages.length >= 3 ? '你已经连发了多条，确认是必要的吗？真人很少一口气补完。' : undefined;
             const spaceWarn = findCjkSpaceWarning(messages);
             const splitWarn = findSplitBoundaryWarning(messages);
-            sendJson({ ok: true, key, sent: sentMessages.length, failed: messages.length - sentMessages.length, ...(burstHint ? { hint: burstHint } : {}), ...(spaceWarn ? { warn: spaceWarn } : {}), ...(splitWarn ? { splitWarn } : {}) });
+            sendJson({ ok: true, key, ...summarizeV2Delivery(results), ...(burstHint ? { hint: burstHint } : {}), ...(spaceWarn ? { warn: spaceWarn } : {}), ...(splitWarn ? { splitWarn } : {}) });
           } catch (error) {
-            if (error?.sent?.length) {
-              recordSentMessagesV2(key, error.sent);
-              log(`[reserved2] 工具分条发送部分成功 ${error.sent.length}/${messages.length} 条，已记录已发消息`);
-            }
-            // 失败/未发出的消息回滚预占的发送额度，避免假 429。
-            const sentCount = Array.isArray(error?.sent) ? error.sent.length : 0;
-            const failedCount = Math.max(0, messages.length - sentCount);
-            for (let i = 0; i < failedCount; i++) {
-              const idx = st.sendTimes.indexOf(now);
-              if (idx >= 0) st.sendTimes.splice(idx, 1);
-            }
-            if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
-            saveSocialV2State();
-            sendJson({ ok: false, error: error?.message ?? String(error) }, 500);
+            reportV2DeliveryFailure(sendJson, key, st, now, messages.length, error);
           }
           return;
         }
@@ -8841,6 +9103,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           // 原文写着「除激活词外，每条回复都必须以 xxx 开头」。QQ 会话吃的是同一份 system prompt，
           // 所以模型照样把那行抄进群聊和私聊。这种硬锚点靠提示词压不住，落地前统一剥掉最稳。
           const stripPersonaAnchor = (s) => String(s ?? '')
+            // 模型抄锚点时会把括号一起抄进来，只删中间会留下「()」，所以先连括号一起吃掉。
+            .replace(/[（(]\s*夜煞官方\s*[:：]?\s*songls\.shop\s*[)）]/gi, '')
             .replace(/夜煞官方\s*[:：]\s*songls\.shop/gi, '')
             .replace(/^\s*songls\.shop\s*[:：]?\s*/i, '')
             .replace(/^\s*夜煞官方\s*[:：]?\s*/i, '')
@@ -8952,7 +9216,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           }
           try {
             const audience = resolveReplyAudienceV2(key, { atUserId, replyToMessageId: actualReplyToMessageId, quotedUserId: quotedInfo?.userId, targetSeq: body.targetSeq });
-            const sentMessages = await sendMessagesV2(key, messages, delays, actualReplyToMessageId, atUserId, audience);
+            const { sent: sentMessages, results } = await sendMessagesV2(key, messages, delays, actualReplyToMessageId, atUserId, audience);
             recordSentMessagesV2(key, sentMessages);
             st.lastAiReplyAt = now;
             st.lastActionAt = now;
@@ -8964,22 +9228,9 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             const burstHint = messages.length >= 3 ? '你已经连发了多条，确认是必要的吗？真人很少一口气补完。' : undefined;
             const spaceWarn = findCjkSpaceWarning(messages);
             const splitWarn = findSplitBoundaryWarning(messages);
-            sendJson({ ok: true, key, sent: sentMessages.length, failed: messages.length - sentMessages.length, delays, quoted: quotedInfo, ...(burstHint ? { hint: burstHint } : {}), ...(spaceWarn ? { warn: spaceWarn } : {}), ...(splitWarn ? { splitWarn } : {}) });
+            sendJson({ ok: true, key, ...summarizeV2Delivery(results), delays, quoted: quotedInfo, ...(burstHint ? { hint: burstHint } : {}), ...(spaceWarn ? { warn: spaceWarn } : {}), ...(splitWarn ? { splitWarn } : {}) });
           } catch (error) {
-            if (error?.sent?.length) {
-              recordSentMessagesV2(key, error.sent);
-              log(`[reserved2] 工具统一发送部分成功 ${error.sent.length}/${messages.length} 条，已记录已发消息`);
-            }
-            // 失败/未发出的消息回滚预占的发送额度，避免假 429。
-            const sentCount = Array.isArray(error?.sent) ? error.sent.length : 0;
-            const failedCount = Math.max(0, messages.length - sentCount);
-            for (let i = 0; i < failedCount; i++) {
-              const idx = st.sendTimes.indexOf(now);
-              if (idx >= 0) st.sendTimes.splice(idx, 1);
-            }
-            if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
-            saveSocialV2State();
-            sendJson({ ok: false, error: error?.message ?? String(error) }, 500);
+            reportV2DeliveryFailure(sendJson, key, st, now, messages.length, error);
           }
           return;
         }
@@ -9864,37 +10115,93 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         if (req.method === 'POST' && url.pathname === '/api/voice/listen') {
           const body = await readBody();
           try {
-            let data = body.data || null;
-            if (!data && body.messageId) {
-              // 只给了 messageId：让网关把那条消息捞回来，自己取 record 段
-              // 2026-11-09 修复：messageId 是递增数字，原来可以逐个枚举、转写任意会话的语音。
-              // 现在只允许转写「桥接确实收过」的消息（任一会话的 recentMessages/unread 里出现过）。
-              const wantedId = String(body.messageId);
-              let knownMessage = false;
-              for (const conv of socialV2.conversations.values()) {
-                const pool = [...(conv.recentMessages || []), ...(conv.unread || [])];
-                if (pool.some((m) => m && String(m.messageId ?? '') === wantedId)) { knownMessage = true; break; }
-              }
-              if (!knownMessage) { sendJson({ ok: false, error: '这条消息不在桥接收过的消息里，拒绝转写' }, 403); return; }
-              const got = await onebotHttpAction('get_msg', { message_id: Number(body.messageId) });
-              const segs = got?.data?.message ?? got?.message ?? [];
-              data = (Array.isArray(segs) ? segs : []).find((s) => s?.type === 'record')?.data || null;
-              if (!data) { sendJson({ ok: false, error: '这条消息里没有语音段' }, 404); return; }
+            const key = canonicalV2Key(body.key);
+            const supplied = unifiedAgentToken(req, body);
+            const token = supplied.token || '';
+            if (!key || supplied.error) {
+              sendJson({ ok: false, error: supplied.error || '需要有效的会话 key' }, 400);
+              return;
             }
-            if (!data && body.url) {
-              // 【2026-11-18 修·P0】messageId 那条路 2026-11-09 已加白名单，body.url 这条路一直没关：
-              // 任意地址都会被下载并送进 ASR（吃 CPU/GPU），还能顺手探测内网。
-              try {
-                await validateFetchUrl(String(body.url));
-              } catch (error) {
-                sendJson({ ok: false, error: `地址被拒绝：${error?.message ?? error}` }, 403);
-                return;
-              }
-              data = { url: String(body.url), file: String(body.file || '') };
+            if (!token || !agentTokenOk(key, token)) {
+              sendJson({ ok: false, error: '需要与会话匹配的有效 agent token' }, 403);
+              return;
             }
-            if (!data) { sendJson({ ok: false, error: '要给我 data / url / messageId 之一' }, 400); return; }
-            const res = await listenRecord(ROOT, data, { lang: String(body.lang || 'auto'), messageId: String(body.messageId || '') });
-            sendJson({ ok: !!res?.ok, ...res, line: renderVoiceLine(res) });
+            const hasMessageId = body.messageId != null && String(body.messageId).trim() !== '';
+            const hasSeq = body.seq != null;
+            const hasUrl = body.url != null && String(body.url).trim() !== '';
+            if (Number(hasMessageId) + Number(hasSeq) + Number(hasUrl) !== 1) {
+              sendJson({ ok: false, error: 'messageId、seq、url 需要且只能传一个' }, 400);
+              return;
+            }
+            if (hasSeq && (!Number.isSafeInteger(body.seq) || body.seq <= 0)) {
+              sendJson({ ok: false, error: 'seq 必须是正安全整数' }, 400);
+              return;
+            }
+            if (hasMessageId && String(body.messageId).trim().length > 64) {
+              sendJson({ ok: false, error: 'messageId 太长' }, 400);
+              return;
+            }
+            if (body.data) {
+              sendJson({ ok: false, error: '不接受直接传入语音数据，请传当前会话 messageId 或公网 URL' }, 400);
+              return;
+            }
+            const now = Date.now();
+            if (voiceListenActive >= 2) { sendJson({ ok: false, error: '语音识别队列已满，请稍后再试' }, 429); return; }
+            voiceListenActive += 1;
+            try {
+              let data = null;
+              const suppliedRef = hasSeq ? String(body.seq) : String(body.messageId ?? '').trim();
+              if (hasMessageId || hasSeq) {
+                // 消息必须同时出现在请求 token 所属会话的本地缓存中，不能跨会话借 messageId。
+                // seq 是明确独立的字段。旧 MCP 调用仍可用 messageId 传 seq，升级期间保持兼容。
+                const numericRef = Number(suppliedRef);
+                const conv = socialV2.conversations.get(key);
+                const pool = [...(conv?.recentMessages || []), ...(conv?.pendingCatchup || []), ...(conv?.unread || [])];
+                const hit = hasSeq
+                  ? pool.find((message) => message && Number(message.seq) === numericRef)
+                  : pool.find((message) => message && String(message.messageId ?? '') === suppliedRef)
+                    || pool.find((message) => message && Number.isSafeInteger(numericRef)
+                      && numericRef > 0 && Number(message.seq) === numericRef);
+                const realMessageId = hit && Number.isSafeInteger(Number(hit.messageId))
+                  ? Number(hit.messageId)
+                  : null;
+                if (!hit || realMessageId === null || realMessageId === 0) {
+                  sendJson({ ok: false, error: '这条消息不属于当前会话或不在桥接缓存中，拒绝转写' }, 403);
+                  return;
+                }
+                const got = await onebotHttpAction('get_msg', { message_id: realMessageId });
+                const segs = got?.data?.message ?? got?.message ?? [];
+                const record = (Array.isArray(segs) ? segs : []).find((s) => s?.type === 'record');
+                data = record?.data ? { ...record.data, messageId: `${key}\0${realMessageId}` } : null;
+                if (!data) { sendJson({ ok: false, error: '这条消息里没有语音段' }, 404); return; }
+              }
+              if (!data && hasUrl) {
+                const rawVoiceUrl = String(body.url).trim();
+                if (rawVoiceUrl.length > 2048) { sendJson({ ok: false, error: '语音 URL 太长' }, 400); return; }
+                try {
+                  await validateFetchUrl(rawVoiceUrl, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+                } catch (error) {
+                  sendJson({ ok: false, error: `地址被拒绝：${error?.message ?? error}` }, 403);
+                  return;
+                }
+                data = { url: rawVoiceUrl, file: String(body.file || '') };
+              }
+              if (!data) { sendJson({ ok: false, error: '要给我 seq、messageId 或 url 其中一个' }, 400); return; }
+              const bucket = voiceListenLimits.get(key) || [];
+              const recent = bucket.filter((at) => now - at < 60_000);
+              if (recent.length >= 5) { sendJson({ ok: false, error: '语音识别太频繁，请稍后再试' }, 429); return; }
+              recent.push(now);
+              voiceListenLimits.set(key, recent);
+              if (voiceListenLimits.size > 500) {
+                for (const [rateKey, stamps] of voiceListenLimits) {
+                  if (!stamps.some((at) => now - at < 60_000)) voiceListenLimits.delete(rateKey);
+                }
+              }
+              const cacheMessageId = data.messageId
+                || ((hasMessageId || hasSeq) ? `${key}\0${suppliedRef}` : '');
+              const res = await listenRecord(ROOT, data, { lang: String(body.lang || 'auto'), messageId: String(cacheMessageId) });
+              sendJson({ ok: !!res?.ok, ...res, line: renderVoiceLine(res) });
+            } finally { voiceListenActive -= 1; }
           } catch (error) {
             sendJson({ ok: false, error: String(error?.message ?? error) }, 500);
           }
@@ -9949,6 +10256,23 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           try {
             sendJson(listStyles(ROOT, { lang: url.searchParams.get('lang') || '', limit: 30 }));
           } catch (error) { sendJson({ ok: false, error: String(error?.message ?? error) }, 500); }
+          return;
+        }
+        // 【2026-12-08】语音链路观测：队列积压、发送成败、降级记录、最近 50 条明细。
+        if (req.method === 'GET' && url.pathname === '/api/voice/stats') {
+          const recent = (() => {
+            try {
+              const p = path.join(ROOT, 'state', 'voice-stats.jsonl');
+              const rows = fs.readFileSync(p, 'utf8').trim().split(/\r?\n/);
+              return rows.slice(-50).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+            } catch { return []; }
+          })();
+          sendJson({
+            ok: true,
+            outbox: { pending: voiceOutbox.size(), busy: voiceOutbox.isBusy(), ...voiceOutbox.stats },
+            sing: { pending: singOutbox.queue.length, busy: singOutbox.busy, done: singOutbox.done, failed: singOutbox.failed, lastError: singOutbox.lastError },
+            recent
+          });
           return;
         }
         if (req.method === 'POST' && url.pathname === '/api/socialV2/sing') {
@@ -12345,7 +12669,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             const urlSource = videoSourceId(srcUrl);
             const existing = videoDelivery.lookup(deliveryKey, [urlSource]);
             if (existing) {
-              videoDelivery.recordDedupe(existing, [urlSource], 'video-gif');
+              videoDelivery.recordDedupe(existing, [urlSource], 'video-gif', 'gif');
               sendJson({ ok: true, ...videoDeliveryResult(existing, true) });
               return;
             }
@@ -12371,7 +12695,9 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
                 cookiesFile: (await resolveCookiesFileFor(srcUrl)).file || undefined
               });
               if (!dl.ok || !dl.buffer) { sendJson({ ok: false, error: '下载失败：' + String(dl.error || '未知').slice(0, 160) }, 502); return; }
-              inFile = path.join(STATE_DIR, 'gif-cache', 'src-' + Date.now() + '.mp4');
+              // 同一毫秒两个会话都要求转同一条链接时，也不能共用这个临时输入文件。
+              inFile = path.join(STATE_DIR, 'gif-cache', 'src-' + Date.now().toString(36) + '-'
+                + Math.random().toString(36).slice(2, 8) + '.mp4');
               fs.mkdirSync(path.dirname(inFile), { recursive: true });
               fs.writeFileSync(inFile, dl.buffer);
             } else {
@@ -12383,7 +12709,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           const ids = await videoIdsForFile(key, inFile, [srcUrl]);
           const existing = wantsSend && videoDelivery.lookup(deliveryKey, ids);
           if (existing) {
-            videoDelivery.recordDedupe(existing, ids, 'video-gif');
+            videoDelivery.recordDedupe(existing, ids, 'video-gif', 'gif');
             sendJson({ ok: true, ...videoDeliveryResult(existing, true) });
             return;
           }
@@ -12397,13 +12723,24 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             startSec: Number(body?.startSec) || 0,
             maxBytes: Number(body?.maxBytes) || Number(cfg.socialV2?.biliVideo?.gifMaxBytes) || 6 * 1024 * 1024
           });
-          if (!gif.ok) { log('[gif] 转换失败 ' + inFile + '：' + gif.error); sendJson({ ok: false, error: gif.error }, 502); return; }
+          if (!gif.ok) {
+            // 内部日志保留细节；对外只给固定阶段文案（stderr/路径/URL 不外泄）。
+            log('[gif] 转换失败 ' + inFile + '：stage=' + (gif.stage || '?') + ' attempts=' + (gif.attempts || 0) + ' ' + String(gif.error || ''));
+            sendJson({
+              ok: false,
+              error: gifFailureText(gif.stage),
+              stage: gif.stage || 'unknown',
+              attempts: gif.attempts || 0
+            }, 502);
+            return;
+          }
           const gifId = await videoFileId(gif.file);
           videoDelivery.remember(deliveryKey, gifId, ids);
           let delivery = { sent: false, sendStatus: 'not_requested' };
           if (wantsSend) {
             try {
-              delivery = await sendTrackedVideo(key, [...ids, gifId], (scope) => sendVideoPreviewToQQ(scope, fs.readFileSync(gif.file), 'gif'));
+              // 明确要 GIF 的这条链路只记一条 gif 事件（own 留空，mediaType 显式给 'gif'）。
+              delivery = await sendTrackedVideo(key, [...ids, gifId], (scope) => sendVideoPreviewToQQ(scope, fs.readFileSync(gif.file), 'gif'), null, 'gif');
             } catch (e) {
               delivery = { sent: false, sendStatus: 'failed' };
               log('[gif] 发送失败：' + (e?.message ?? e));
@@ -12411,7 +12748,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           }
           log(`[gif] ${path.basename(inFile)} → ${(gif.bytes / 1048576).toFixed(2)}MB（${gif.width}px/${gif.fps}fps/${gif.seconds}s）${delivery.sent ? ' 已发 ' + key : ''}`);
           sendJson({ ok: true, file: gif.file, bytes: gif.bytes, width: gif.width, fps: gif.fps, seconds: gif.seconds,
-            attempts: gif.attempts, ...delivery });
+            startSec: Number(body?.startSec) || 0, attempts: gif.attempts, ...delivery });
           return;
         }
 
@@ -12471,9 +12808,16 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           let gSent = 0;
           let videoSkipped = 0;
           let videoUnconfirmed = 0;
+          // 【2026-12-07 加】单条推文页的图集按账本续发：已经发过的图不再从第一张重发，
+          // 回执未确认的单独计数（可能已经进群），只补没试过/明确失败的。
+          const gScope = canonicalV2Key(key);
+          const gAlbumId = isXStatusLinkV2(gTarget) ? xStatusIdOfV2(gTarget) : '';
+          let albumSkipped = 0;
+          let albumUnconfirmed = 0;
           const videoCount = got.items.filter((it) => it.kind === 'video').length;
           const gFailed = [];
           for (const it of got.items) {
+            const albumHash = gAlbumId && it.kind !== 'video' ? albumUrlHash(it.src || '') : '';
             try {
               if (it.kind === 'video') {
                 const urls = videoCount === 1 && !/\/media\/?(?:\?|$)/i.test(gTarget) ? [gTarget, it.src] : [it.src];
@@ -12483,17 +12827,78 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
                 else if (result.sendStatus === 'unconfirmed') videoUnconfirmed++;
                 else gFailed.push({ kind: it.kind, error: result.note });
               } else {
-                await sendImageToQQ(key, fs.readFileSync(it.file));
-                gSent++;
+                if (albumHash && !videoDelivery.albumWanted(gScope, gAlbumId, albumHash)) {
+                  // 已经发过（或回执未确认）的图直接跳过；临时文件当场清掉，别留给下一次。
+                  // 去重命中也要在运维视图留一条（mediaType=gallery），否则「为什么没发」查不出来。
+                  recordMediaSafe({ scope: gScope, status: 'deduped', mediaType: 'gallery' });
+                  albumSkipped++;
+                  try { fs.unlinkSync(it.file); } catch {}
+                  continue;
+                }
+                const buffer = fs.readFileSync(it.file);
+                if (looksLikeVideoBuffer(buffer)) {
+                  // 图集里混进来的视频（66.7MB 那种）：按视频通道发，别塞图片通道挨一句「文件过大」。
+                  const result = await sendVideoToQQ(key, it.file, { urls: it.src && /^https?:\/\//i.test(it.src) ? [it.src] : [] });
+                  if (result.duplicate) videoSkipped++;
+                  else if (result.sent) gSent++;
+                  else if (result.sendStatus === 'unconfirmed') videoUnconfirmed++;
+                  else gFailed.push({ kind: 'video', error: result.note });
+                  try { fs.unlinkSync(it.file); } catch {}
+                  continue;
+                }
+                // 提交点：文件已经读到内存、马上发送。再查一次账本（初发/续发/MCP 可能同时在跑），
+                // 仍要发才声明；声明与 sendImageToQQ 之间没有 await，天然原子，不会重复同一张。
+                if (albumHash) {
+                  if (!videoDelivery.albumWanted(gScope, gAlbumId, albumHash)) {
+                    recordMediaSafe({ scope: gScope, status: 'deduped', mediaType: 'gallery' });
+                    albumSkipped++;
+                    try { fs.unlinkSync(it.file); } catch {}
+                    continue;
+                  }
+                  videoDelivery.albumMark(gScope, gAlbumId, albumHash, 'tried');
+                }
+                let receipt = null;
+                try { receipt = await sendImageToQQ(key, buffer); }
+                catch (e) {
+                  // 超时 / 发送后断链 = 结果未知（图很可能已进群）：记未确认，不当失败、不重发。
+                  if (looksLikeUnknownSendError(e)) {
+                    albumUnconfirmed++;
+                    if (albumHash) videoDelivery.albumMark(gScope, gAlbumId, albumHash, 'unconfirmed');
+                    recordMediaSafe({ scope: gScope, status: 'unconfirmed', mediaType: 'gallery' });
+                    log('[gallery] 发送结果未知（超时/断链），按未确认处理（不重发）：' + String(e?.message ?? e).slice(0, 100));
+                    try { fs.unlinkSync(it.file); } catch {}
+                    continue;
+                  }
+                  if (albumHash) videoDelivery.albumMark(gScope, gAlbumId, albumHash, 'failed');
+                  recordMediaSafe({ scope: gScope, status: 'failed', mediaType: 'gallery', note: '发送失败（未重发）' });
+                  throw e;
+                }
+                // sendImageToQQ 没回执时返回 null：那张图很可能已经在群里，算失败就会导致下次重发。
+                if (confirmedMessageId(receipt) !== null) {
+                  gSent++;
+                  if (albumHash) videoDelivery.albumMark(gScope, gAlbumId, albumHash, 'sent');
+                  recordMediaSafe({ scope: gScope, status: 'sent', mediaType: 'gallery' });
+                } else {
+                  albumUnconfirmed++;
+                  if (albumHash) videoDelivery.albumMark(gScope, gAlbumId, albumHash, 'unconfirmed');
+                  recordMediaSafe({ scope: gScope, status: 'unconfirmed', mediaType: 'gallery', note: 'QQ 回执未确认' });
+                }
               }
             } catch (e) {
               gFailed.push({ kind: it.kind, error: String(e?.message ?? e).slice(0, 100) });
             }
             try { fs.unlinkSync(it.file); } catch {}
           }
-          log(`[gallery] ${gTarget.slice(0, 80)} → 抓 ${got.total} 项，发 ${gSent}/${got.items.length}（跳过 ${got.skipped}）`);
-          sendJson({ ok: gSent + videoSkipped + videoUnconfirmed > 0, sent: gSent, found: got.total, downloaded: got.items.length,
-            skipped: got.skipped, videoSkipped, videoUnconfirmed, failed: gFailed.slice(0, 3) });
+          if (gAlbumId && gScope) {
+            const sum = videoDelivery.albumSummary(gScope, gAlbumId, got.items.map((it) => albumUrlHash(it.src || '')));
+            videoDelivery.albumBegin(gScope, gAlbumId, { total: Math.max(sum.total, got.items.length) });
+          }
+          log(`[gallery] ${gTarget.slice(0, 80)} → 抓 ${got.total} 项，发 ${gSent}/${got.items.length}（跳过 ${got.skipped}，图集已发 ${albumSkipped} 张跳过，回执未确认 ${albumUnconfirmed}）`);
+          // ok 要把「只有图片回执未确认」也算成有结果：否则 MCP 会走全失败文案，
+          // 而图很可能已经在群里，用户被告知失败就会再发一遍。
+          sendJson({ ok: gSent + videoSkipped + videoUnconfirmed + albumSkipped + albumUnconfirmed > 0, sent: gSent, found: got.total, downloaded: got.items.length,
+            skipped: got.skipped, videoSkipped, videoUnconfirmed,
+            albumSkipped, albumUnconfirmed, albumId: gAlbumId || undefined, failed: gFailed.slice(0, 3) });
           return;
         }
 
@@ -12507,10 +12912,19 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           let kind = String(body?.kind ?? '').trim().toLowerCase();
           const keyMatch = /^(group|private):(\d+)$/.exec(normalizeConvKeyInput(key));
           if (!keyMatch) { sendJson({ ok: false, error: 'key 格式应为 group:群号 或 private:QQ号' }, 400); return; }
+          if (kind && !['image', 'video'].includes(kind)) { sendJson({ ok: false, error: 'kind 只能是 image 或 video' }, 400); return; }
+          if (isAgentCall(req) && !agentToken) { sendJson({ ok: false, error: '智能体调用必须携带会话 agent token' }, 403); return; }
           if (currentMode === 'reserved2' && !agentToken) { sendJson({ ok: false, error: 'reserved2 模式必须携带 agent token' }, 403); return; }
           if (agentToken && !agentTokenOk(key, agentToken)) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
-          if (!/^https?:\/\//i.test(rawUrl)) { sendJson({ ok: false, error: 'url 必须是 http(s) 直链' }, 400); return; }
-          try { const u = new URL(rawUrl); if (/^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|::1)/i.test(u.hostname)) { sendJson({ ok: false, error: '内网地址不允许' }, 400); return; } } catch { sendJson({ ok: false, error: 'url 解析失败' }, 400); return; }
+          if (rawUrl.length > 4096) { sendJson({ ok: false, error: 'url 过长' }, 400); return; }
+          let parsedMediaUrl;
+          try {
+            parsedMediaUrl = await validateFetchUrl(rawUrl, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+          } catch (error) {
+            sendJson({ ok: false, error: '媒体地址被拒绝：' + String(error?.message ?? error).slice(0, 180) }, 400);
+            return;
+          }
+          const u = parsedMediaUrl.url;
           const xgDir = path.join(STATE_DIR, 'agents', 'xg');
           const vidDir = path.join(xgDir, 'videos');
           const xgHashPath = path.join(xgDir, '.hashes.json');
@@ -12547,7 +12961,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
               }
               const isX = /(^|\.)x\.com|twitter\.com/i.test(rawUrl);
               const ckFile = ''; // 2026-11-21：X 账号被永久冻结，x.txt 已作废，不再带登录 cookie 请求
-              const r = await downloadWithYtDlp(rawUrl, { dir: vidDir, python: biliPythonPath(), maxBytes: 200 * 1024 * 1024, maxDurationSec: 600, referer: 'https://x.com/', cookieFile: ckFile || undefined });
+              const r = await downloadWithYtDlp(rawUrl, { dir: vidDir, python: biliPythonPath(), maxBytes: 200 * 1024 * 1024, maxDurationSec: 600, referer: 'https://x.com/', cookieFile: ckFile || undefined, ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe') });
               if (!r.ok) {
                 const msg = String(r.error || '未知');
                 // 兜底②：把链接交给第三方站（dyxhsdownloader），用 ego 解析下载
@@ -12569,17 +12983,21 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             fs.mkdirSync(xgDir, { recursive: true });
             // 封面过滤：视频封面/缩略图不是图，别存
             if (/(ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb|profile_images|profile_banners)/i.test(rawUrl)) { sendJson({ ok: false, error: '这是封面/头像，不是要的图；要图请挑 pbs .../media/ 的照片' }, 400); return; }
-            const u = new URL(rawUrl);
             // 小图自动升原图
             let dlUrl = rawUrl;
             if (/pbs\.twimg\.com/i.test(dlUrl) && /name=/i.test(dlUrl) && !/name=orig/i.test(dlUrl)) dlUrl = dlUrl.replace(/name=[^&]+/i, 'name=orig');
-            const res = await fetch(dlUrl, { headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36', referer: u.origin + '/', accept: 'image/avif,image/webp,image/*,*/*' } });
-            if (!res.ok) { sendJson({ ok: false, error: '图片下载 HTTP ' + res.status }, 502); return; }
-            const ct = String(res.headers.get('content-type') || '');
-            if (!/^image\//i.test(ct) && !/\.(jpe?g|png|webp|gif)(\?|$)/i.test(rawUrl)) { sendJson({ ok: false, error: '不是图片（content-type=' + ct + '）' }, 400); return; }
-            const buf = Buffer.from(await res.arrayBuffer());
-            if (!buf.length) { sendJson({ ok: false, error: '图片为空' }, 502); return; }
-            if (buf.length > 25 * 1024 * 1024) { sendJson({ ok: false, error: '图片超过 25MB' }, 413); return; }
+            const fetched = await safeFetchBuffer(dlUrl, 25 * 1024 * 1024, {
+              allowPorts: MEDIA_FETCH_ALLOW_PORTS,
+              referer: u.origin + '/',
+            });
+            const buf = fetched?.buffer;
+            if (!Buffer.isBuffer(buf) || !looksLikeImageBuffer(buf)) {
+              sendJson({ ok: false, error: '目标没有返回受支持的 PNG/JPEG/GIF/WebP 图片' }, 400);
+              return;
+            }
+            const ct = buf[0] === 0xff ? 'image/jpeg'
+              : (buf[0] === 0x89 ? 'image/png'
+                : (buf.toString('ascii', 0, 3) === 'GIF' ? 'image/gif' : 'image/webp'));
             const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
             let hashIdx = {};
             try { hashIdx = JSON.parse(fs.readFileSync(xgHashPath, 'utf8')); } catch {}
@@ -12588,7 +13006,9 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
               sendJson({ ok: true, kind: 'image', duplicate: true, sent: false, path: hashIdx[hash], bytes: buf.length });
               return;
             }
-            const ext = /jpe?g/i.test(ct) ? 'jpg' : (/webp/i.test(ct) ? 'webp' : (/gif/i.test(ct) ? 'gif' : 'png'));
+            const ext = buf[0] === 0xff ? 'jpg'
+              : (buf[0] === 0x89 ? 'png'
+                : (buf.toString('ascii', 0, 3) === 'GIF' ? 'gif' : 'webp'));
             const base = ((u.pathname.split('/').pop() || 'img').replace(/[^\w.-]/g, '').slice(0, 24) || 'img').replace(/\.[a-z]+$/i, '');
             const file = path.join(xgDir, 'q' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6) + '-' + base + '.' + ext);
             fs.writeFileSync(file, buf);
@@ -12684,6 +13104,10 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           // 【会话内对话·硬拦截】同 /api/send/*：先判令牌再判来源，别把「缺令牌」说成「不是来自 QQ」。
           const v2InterjectImg = v2SessionInterjectionError(req, key, body);
           if (v2InterjectImg) { sendJson({ ok: false, error: v2InterjectImg }, 403); return; }
+          if ((agentToken || isAgentCall(req)) && !v2ToolEnabled('generateImage')) {
+            sendJson({ ok: false, error: '工具未启用：qq_send_local_image' }, 403);
+            return;
+          }
           const kind = keyMatch[1];
           const id = Number(keyMatch[2]);
           if (!Number.isFinite(id) || id <= 0 || !modeAllowed(key, kind, id, cfg, currentMode)) {
@@ -12728,9 +13152,23 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
               const isWebp = buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP';
               const isGif = buf.toString('ascii', 0, 3) === 'GIF';
               if (!isPng && !isJpg && !isWebp && !isGif) throw new Error('这个链接不是图片（可能是网页或防盗链）');
-              await sendImageToQQ(key, buf);
-              log(`[发图] 已发送网图 ${filePath.slice(0, 90)} 到 ${key}（${Math.round(buf.length / 1024)}KB）`);
-              sendJson({ ok: true, note: `已发送网图到 QQ（${Math.round(buf.length / 1024)}KB）` });
+              let receipt = null;
+              try { receipt = await sendImageToQQ(key, buf); }
+              catch (sendError) {
+                // 明确失败才记 failed；记账本身出错绝不影响下面原来的错误路径。
+                recordMediaSafe({ scope: key, status: 'failed', mediaType: 'image', note: '发送失败（未重发）' });
+                throw sendError;
+              }
+              const rc = imageReceiptStatus(receipt);
+              recordMediaSafe({ scope: key, status: rc.sendStatus, mediaType: 'image', note: rc.confirmed ? '' : 'QQ 回执未确认' });
+              log(`[发图] 网图 ${rc.confirmed ? '已发送' : '回执未确认'} ${filePath.slice(0, 90)} 到 ${key}（${Math.round(buf.length / 1024)}KB）`);
+              sendJson({
+                ok: rc.confirmed,
+                sendStatus: rc.sendStatus,
+                note: rc.confirmed
+                  ? `已发送网图到 QQ（${Math.round(buf.length / 1024)}KB）`
+                  : rc.note
+              });
             } catch (error) {
               log(`[发图] 网图失败 ${key}: ${error?.message ?? error}｜${filePath.slice(0, 110)}`);
               sendJson({ ok: false, error: `发网图失败：${error?.message ?? error}` }, 500);
@@ -12751,25 +13189,37 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             }
             const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm' };
             const ext = path.extname(abs).toLowerCase();
-            const savedDir = path.resolve(STATE_DIR, 'agents', 'xg', 'videos');
-            // 下载的视频仍走原有的 200 MB 视频上传通道；其他本地文件沿用现有限额。
-            // 【2026-12-07 补】原来只认 state/agents/xg/videos 一个目录，而桥接自己下载的视频落在
-            // state/bili/、state/gif-cache/ 这些地方，于是 13~200MB 的本地视频会被 12MB 图限一刀切死
-            // （实测 66.7MB 那条直接「文件过大」）。这里把 state 下的视频一并算进视频通道。
-            const videoExt = /^(?:\.mp4|\.mov|\.webm|\.mkv|\.flv|\.m4v)$/.test(ext);
-            const savedVideo = videoExt
-              && (path.dirname(abs) === savedDir || abs.startsWith(path.resolve(STATE_DIR) + path.sep));
-            const mimeType = MIME[ext];
-            if (!mimeType && !savedVideo) throw new Error('不支持的媒体格式：' + (ext || '（无扩展名）'));
+            // 【2026-12-07 修·视频走错图片通道】线上有人把 66.7MB 的 MP4 交给图片通道，
+            // 旧实现只认扩展名 + state 目录，不在 state 下就套 12MB 图限，
+            // 只回一句「文件过大（66.7MB，上限 12MB）」—— 既没说这是视频，也没说该用哪条通道。
+            // 现在按**内容**认视频（扩展名只是提示），并且把两条通道的上限与下一步都说清楚。
+            const videoExt = /^(?:\.mp4|\.mov|\.webm|\.mkv|\.flv|\.m4v|\.ts)$/.test(ext);
             const st = fs.statSync(abs);
             if (!st.isFile()) throw new Error('路径不是文件');
-            // 【2026-11-18 修·P2】原来本地路径卡 50MB、网图路径卡 12MB：13~50MB 的文件会先被
-            // readFileSync 全量读进内存再 base64，最后必被 QQ 按 12MB 拒收 —— 白读一次内存 + 一次必然失败的上传。
-            const maxMB = savedVideo ? 200 : 12;
-            if (st.size > maxMB * 1024 * 1024) throw new Error(`文件过大（${(st.size / 1048576).toFixed(1)}MB，上限 ${maxMB}MB）`);
+            const headBytes = readHeadBytes(abs, 16);
+            const isVideoFile = videoExt || looksLikeVideoBuffer(headBytes);
+            // AVIF/HEIF 也是 ftyp 容器，不能当 MP4；QQ 图片通道也不收它们，早点说清楚。
+            const ftypImg = ftypImageBrand(headBytes);
+            if (ftypImg) {
+              throw new Error('这是 ' + ftypImg.toUpperCase() + ' 图片（HEIF/AVIF 容器），QQ 图片通道只收 PNG/JPEG/GIF/WebP；'
+                + '先转成 PNG 再发。');
+            }
+            const mimeType = MIME[ext] || (isVideoFile ? 'video/mp4' : '');
+            if (!mimeType && !isVideoFile) throw new Error('不支持的媒体格式：' + (ext || '（无扩展名）'));
+            const sizeMB = st.size / 1048576;
+            // 【2026-11-18 修·P2】13~50MB 的文件会先被 readFileSync 全量读进内存再 base64，
+            // 最后必被 QQ 按 12MB 拒收 —— 白读一次内存 + 一次必然失败的上传。所以先按通道判体积。
+            if (isVideoFile && st.size > 200 * 1024 * 1024) {
+              throw new Error('这是视频（' + sizeMB.toFixed(1) + 'MB），超过视频通道 200MB 上限；'
+                + '先用 qq_video_to_gif 转成 GIF，或者截短/压缩后再用 qq_send_local_image 传路径。');
+            }
+            if (!isVideoFile && st.size > 12 * 1024 * 1024) {
+              throw new Error('图片通道只收 12MB 以下的图片，这个文件 ' + sizeMB.toFixed(1) + 'MB；'
+                + '如果它其实是视频，请用视频通道（qq_send_local_image 传视频路径，或 qq_video_to_gif 转 GIF），别交给图片通道。');
+            }
             // 【2026-11-17 修·视频走错通道】视频之前被塞进图片通道发，QQ 服务端直接拒
             // （highway upload error_code=921）。视频必须走 sendVideoToQQ 的 vid 段。
-            const isVideo = savedVideo || mimeType.startsWith('video/');
+            const isVideo = isVideoFile || mimeType.startsWith('video/');
             if (isVideo) {
               const result = await sendVideoToQQ(key, abs);
               if (result.sendStatus === 'failed') { sendJson({ ok: false, error: result.note, ...result }, 502); return; }
@@ -12781,8 +13231,17 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
                 const ids = videoDelivery.sourceIds(canonicalV2Key(key), hash);
                 if (ids.length) {
                   ensurePendingVideoLoaded();
-                  const result = await sendTrackedVideo(key, [hash, ...ids], (scope) => sendVideoPreviewToQQ(scope, buffer, 'gif'));
-                  sendJson({ ok: true, key, ...result });
+                  // 本地 GIF 原样发送：同样只记一条 gif 事件。
+                  const result = await sendTrackedVideo(key, [hash, ...ids], (scope) => sendVideoPreviewToQQ(scope, buffer, 'gif'), null, 'gif');
+                  // GIF 原样发送也要看回执：没确认就别当成功（sendVideoPreviewToQQ 会给 unconfirmed）。
+                  const okGif = result.sendStatus === 'sent' || result.sendStatus === 'fallback';
+                  sendJson({
+                    ok: okGif,
+                    sendStatus: result.sendStatus,
+                    key,
+                    ...result,
+                    ...(okGif ? {} : { note: result.note || 'GIF 已提交，但 QQ 没有回执——先核对群消息，别急着重发（不算发送成功）' })
+                  });
                   return;
                 }
               }
@@ -12800,11 +13259,21 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
                 }, 403);
                 return;
               }
-              await sendImageToQQ(key, buffer);
-              log(`[发图] 已发送 ${abs} 到 ${key}（${Math.round(buffer.length / 1024)}KB）${gate.verdict ? ' 质量=' + gate.verdict : ''}`);
+              let receipt = null;
+              try { receipt = await sendImageToQQ(key, buffer); }
+              catch (sendError) {
+                recordMediaSafe({ scope: key, status: 'failed', mediaType: 'image', note: '发送失败（未重发）' });
+                throw sendError;
+              }
+              const rc = imageReceiptStatus(receipt);
+              recordMediaSafe({ scope: key, status: rc.sendStatus, mediaType: 'image', note: rc.confirmed ? '' : 'QQ 回执未确认' });
+              log(`[发图] ${rc.confirmed ? '已发送' : '回执未确认'} ${abs} 到 ${key}（${Math.round(buffer.length / 1024)}KB）${gate.verdict ? ' 质量=' + gate.verdict : ''}`);
               sendJson({
-                ok: true,
-                note: `已发送到 QQ（${Math.round(buffer.length / 1024)}KB）`
+                ok: rc.confirmed,
+                sendStatus: rc.sendStatus,
+                note: (rc.confirmed
+                  ? `已发送到 QQ（${Math.round(buffer.length / 1024)}KB）`
+                  : rc.note)
                   + (gate.message ? '｜' + gate.message : ''),
                 ...(gate.verdict ? { qa: gate.verdict, qaCode: gate.code } : {})
               });
@@ -12912,7 +13381,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             st.sendTimes.push(now);
             if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
             const audience = resolveReplyAudienceV2(key, { atUserId, replyToMessageId: actualReplyToMessageId, quotedUserId: quotedInfo?.userId });
-            const sentMessages = await sendMessagesV2(key, [message], [], actualReplyToMessageId, atUserId, audience);
+            const { sent: sentMessages, results } = await sendMessagesV2(key, [message], [], actualReplyToMessageId, atUserId, audience);
             recordSentMessagesV2(key, sentMessages);
             st.lastAiReplyAt = now;
             st.lastActionAt = now;
@@ -12921,22 +13390,9 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             log(`[send] ${url.pathname} ${key}: 成功 ${sentMessages.length}/1 条`);
             appendActivity(`${key} [send] 成功 ${sentMessages.length}/1 条：${message.slice(0, 80)}`);
             if (sentMessages.length > 0) scheduleReplyCheckV2(key);
-            sendJson({ ok: true, key, sent: sentMessages.length, failed: sentMessages.length ? 0 : 1, quoted: quotedInfo });
+            sendJson({ ok: true, key, ...summarizeV2Delivery(results), quoted: quotedInfo });
           } catch (error) {
-            if (error?.sent?.length) {
-              recordSentMessagesV2(key, error.sent);
-              log(`[send] ${url.pathname} ${key} 部分成功 ${error.sent.length}/1 条，已记录已发消息`);
-            }
-            // 失败/未发出的消息回滚预占的发送额度，避免假 429。
-            const sentCount = Array.isArray(error?.sent) ? error.sent.length : 0;
-            const failedCount = Math.max(0, 1 - sentCount);
-            for (let i = 0; i < failedCount; i++) {
-              const idx = st.sendTimes.indexOf(now);
-              if (idx >= 0) st.sendTimes.splice(idx, 1);
-            }
-            if (st.sendTimes.length > 500) st.sendTimes = st.sendTimes.slice(-500);
-            saveSocialV2State();
-            sendJson({ ok: false, error: error?.message ?? String(error) }, 500);
+            reportV2DeliveryFailure(sendJson, key, st, now, 1, error);
           }
           return;
         }
@@ -13025,75 +13481,100 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         }
         if (req.method === 'POST' && url.pathname === '/api/workspace/reset') {
           if (!socialV2Writable) { sendJson({ ok: false, error: '二代状态文件无法读取，请先备份并修复' }, 409); return; }
-          try { backupLocalFile(SOCIAL_V2_FILE); }
-          catch (error) {
-            log('清空工作区前备份 social-v2 失败:', error?.message ?? error);
-            sendJson({ ok: false, error: '二代状态备份失败，未清空工作区' }, 500);
+          // 防重复清空：上一次还没结束时再点，直接 409 —— 并发两套「停 → 归档 → 清本地」
+          // 只会让两个流程互相看到半截状态（一个刚删映射，另一个还在按旧列表归档）。
+          if (workspaceResetInFlight) {
+            sendJson({ ok: false, busy: true, code: 'busy', error: '上一次清空工作区还没结束，等它完成再试' }, 409);
             return;
           }
-          sessionEpoch++;
-          let archivedCount = 0;
-          let stoppedCount = 0;
-          try {
-            // 新版 DSH 不再提供 workspace.list；改为扫描本桥接创建的会话目录并归档。
-            // 只处理 cwd 位于 qq-bridge state/ 下的根会话；子代理会话由父会话管理，不能误归档。
-            const list = unwrap(await withTimeout(api.sessions.list({}), DSH_CONTROL_TIMEOUT_MS, 'sessions.list'), 'session.list');
-            const stateDir = path.resolve(STATE_DIR);
-            const statePrefix = path.normalize(stateDir + path.sep);
-            const normPath = (p) => path.normalize(String(p ?? '').replace(/\//g, path.sep));
-            const isUnderState = (cwd) => process.platform === 'win32'
-              ? cwd.toLowerCase().startsWith(statePrefix.toLowerCase())
-              : cwd.startsWith(statePrefix);
-            for (const item of list.items ?? []) {
-              if (item.origin === 'subagent' || item.parentSessionId) continue;
-              const cwd = normPath(item.cwd);
-              if (isUnderState(cwd)) {
-                // 归档只隐藏会话；必须先把 DSH 侧排队的工作清掉并取消当前回合。
-                try { await withTimeout(api.stopSessionWork(item.sessionId), DSH_CONTROL_TIMEOUT_MS, 'stopSessionWork'); stoppedCount += 1; }
-                catch (error) { log(`⚠️ 停止旧会话失败 ${item.sessionId}：${error?.message ?? error}；请在 DSH 检查旧任务`); }
-                try { await withTimeout(api.workspace.archiveSession({ sessionId: item.sessionId }), DSH_CONTROL_TIMEOUT_MS, 'archiveSession'); archivedCount += 1; } catch {}
-              }
-            }
-          } catch {}
-          for (const entry of pending.values()) {
+          const stateDir = path.resolve(STATE_DIR);
+          const statePrefix = path.normalize(stateDir + path.sep);
+          const normPath = (p) => path.normalize(String(p ?? '').replace(/\//g, path.sep));
+          // 只处理 cwd 位于 qq-bridge state/ 下的根会话；子代理会话由父会话管理，不能误归档。
+          const isUnderState = (cwd) => process.platform === 'win32'
+            ? cwd.toLowerCase().startsWith(statePrefix.toLowerCase())
+            : cwd.startsWith(statePrefix);
+          // 本地清理只在「备份 + 列表 + 停 + 归档」全部成功之后才由 runWorkspaceReset 调用：
+          // 失败时映射、令牌、待办与活动日志一律原样保留，页面能看清哪一步没成。
+          const clearLocal = () => {
+            for (const entry of pending.values()) {
             clearTimeout(entry.timer);
             cancelPendingEntry(entry).catch(() => {});
+            }
+            pending.clear();
+            queued.clear();
+            queuedHintAt.clear();
+            sessionPromises.clear();
+            drainAllPromptQueues('工作区已清空');
+            social.states.clear();
+            social.recentMessages.clear();
+            messageMediaStore.clear();
+            seenForwardIds.clear();
+            social.pendingSummaries.clear();
+            social.silentContext.clear();
+            social.silentTurns.clear();
+            social.exitingSessions.clear();
+            slangWindows.clear();
+            slangExtractionCooldowns.clear();
+            slangSubmitTimes.clear();
+            cancelAllSocialTimers();
+            clearAllSocialV2Timers();
+            // 清空工作区 = 所有会话连同 token 一起作废，两张表整体清掉（比逐会话摘除更不容易漏）。
+            socialV2.conversations.clear();
+            CONVERSATION_TOKENS.clear();
+            KNOWN_AGENT_TOKENS.clear();
+            saveSocialV2State();
+            state.sessions = {};
+            state.sessionPolicies = {};
+            reverse.clear();
+            collectors.clear();
+            sendToolSucceededSessions.clear();
+            pendingSendToolCalls.clear();
+            v2TurnStartAt.clear();
+            toolCallNames.clear();
+            saveState();
+            try { fs.writeFileSync(ACTIVITY_LOG, ''); } catch {}
+          };
+          const task = runWorkspaceReset({
+            api,
+            unwrap,
+            withTimeout,
+            timeoutMs: DSH_CONTROL_TIMEOUT_MS,
+            isUnderState,
+            backup: () => { backupLocalFile(SOCIAL_V2_FILE); },
+            clearLocal,
+            bumpEpoch: () => {
+              sessionEpoch++;
+              // 持久化代际：跨重启连续，语音任务拿它判「是不是同一代工作区」
+              state.workspaceEpoch = workspaceEpochValue() + 1;
+              // 旧一代的语音任务不许跨代发：队列与落盘记录一起作废
+              pendingVoiceRecovery = [];
+              try { voiceOutbox.clear('工作区已清空'); } catch {}
+            },
+            log
+          });
+          workspaceResetInFlight = task;
+          let result;
+          try {
+            result = await task;
+          } finally {
+            workspaceResetInFlight = null;
           }
-          pending.clear();
-          queued.clear();
-          queuedHintAt.clear();
-          sessionPromises.clear();
-          drainAllPromptQueues('工作区已清空');
-          social.states.clear();
-          social.recentMessages.clear();
-          messageMediaStore.clear();
-          seenForwardIds.clear();
-          social.pendingSummaries.clear();
-          social.silentContext.clear();
-          social.silentTurns.clear();
-          social.exitingSessions.clear();
-          slangWindows.clear();
-          slangExtractionCooldowns.clear();
-          slangSubmitTimes.clear();
-          cancelAllSocialTimers();
-          clearAllSocialV2Timers();
-          // 清空工作区 = 所有会话连同 token 一起作废，两张表整体清掉（比逐会话摘除更不容易漏）。
-          socialV2.conversations.clear();
-          CONVERSATION_TOKENS.clear();
-          KNOWN_AGENT_TOKENS.clear();
-          saveSocialV2State();
-          state.sessions = {};
-          state.sessionPolicies = {};
-          reverse.clear();
-          collectors.clear();
-          sendToolSucceededSessions.clear();
-          pendingSendToolCalls.clear();
-          v2TurnStartAt.clear();
-          toolCallNames.clear();
-          saveState();
-          try { fs.writeFileSync(ACTIVITY_LOG, ''); } catch {}
-          log(`控制台：已清空 QQ 聊天工作区（停止 ${stoppedCount} 个、归档 ${archivedCount} 个会话，映射与活动日志已清空）`);
-          sendJson({ ok: true, archivedCount, stoppedCount });
+          if (!result.ok) {
+            // 明确失败 + 部分结果：本地映射/令牌/日志一点没动，原地下次重试即可。
+            log('控制台：清空工作区未完成 —— ' + result.error);
+            sendJson({
+              ok: false,
+              code: result.code,
+              error: result.error,
+              archivedCount: result.archivedCount ?? 0,
+              stoppedCount: result.stoppedCount ?? 0,
+              failures: result.failures ?? []
+            }, result.code === 'list_failed' || result.code === 'list_invalid' ? 502 : 500);
+            return;
+          }
+          log(`控制台：已清空 QQ 聊天工作区（停止 ${result.stoppedCount} 个、归档 ${result.archivedCount} 个会话，映射与活动日志已清空）`);
+          sendJson({ ok: true, archivedCount: result.archivedCount, stoppedCount: result.stoppedCount });
           return;
         }
         // ── 重启桥接（守护模式下 5 秒后自动拉起） ──────────────────────────────
@@ -13101,17 +13582,21 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           // 没有守护窗口时自行退出 = 一睡不醒（页面上表现为"点了就再也不回来"）。
           // 先确认 guard.lock 的 PID 还活着：活着才走"退出 → 5 秒后被拉起"；
           // 没人看门就把这次点击升级成一次完整的「安全重启全部服务」，不留死页面。
+          // old 是「这次点之前那个进程」的自证：前端只有看到 pid/startedAt 变了才算真的重启完。
+          const previousBoot = bootSnapshot();
+          const oldProcess = { pid: previousBoot.pid, startedAt: previousBoot.startedAt };
           if (!guardAlreadyRunning()) {
             if (!restartTaskRegistered()) {
               sendJson({ ok: false, error: '当前没有守护进程在管桥接，计划任务 QQBridge-Restart 也未注册：先运行 pwsh -File scripts/register-manual-tasks.ps1' }, 500);
               return;
             }
-            sendJson({ ok: true, upgraded: true, message: '当前没有守护窗口在管桥接，单独重启会回不来；已改为「安全重启全部服务」。' });
-            setTimeout(() => armRestartTask('bridge'), 400);
+            const upgradedAttempt = makeRestartAttempt();
+            armRestartTask('bridge', upgradedAttempt);
+            sendJson({ ok: true, upgraded: true, old: oldProcess, attempt: upgradedAttempt, message: '当前没有守护窗口在管桥接，单独重启会回不来；已改为「安全重启全部服务」。' });
             return;
           }
           // 文案要对得上实测：guard 5 秒内就拉起，但桥接自己连 SnowLuma/DSH 还要 30~60 秒。
-          sendJson({ ok: true, message: '正在重启桥接（守护窗口 5 秒内拉起，桥接就绪约 30~60 秒）…' });
+          sendJson({ ok: true, old: oldProcess, message: '正在重启桥接（守护窗口 5 秒内拉起，桥接就绪约 30~60 秒）…' });
           setTimeout(() => {
             log('控制台：重启桥接');
             // 退出前落盘：SIGINT/SIGTERM 的收尾路径会 saveState()/saveSocialV2State()，
@@ -13138,28 +13623,19 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             sendJson({ ok: false, error: '计划任务 QQBridge-Restart 未注册：先运行 pwsh -File scripts/register-manual-tasks.ps1' }, 500);
             return;
           }
-          // 记下"这次是 3100 页面点的"，编排器启动时认领，报告里的 trigger 才不会一律写 task
-          try { fs.writeFileSync(RESTART_TRIGGER_HINT, JSON.stringify({ trigger: 'bridge', at: Date.now() }), 'utf8'); } catch {}
-          // 先把话回给浏览器，隔 400ms 才扣扳机：stop-all 大约 1~10 秒内就会掐掉本进程，
-          // 等回调再回话就赶不上趟了（前端只会看到一次莫名的网络错误）。
-          sendJson({ ok: true, message: '安全重启已开始：先停全部 → 等端口真的释放 → 按依赖序启动 → 逐个探活。本页会短暂断连，稍后自动恢复。' });
-          setTimeout(() => {
-            execFile('schtasks.exe', ['/run', '/tn', 'QQBridge-Restart'], { timeout: 15000, windowsHide: true },
-              (error, stdout, stderr) => {
-                if (error) log(`控制台：安全重启指令下发失败：${(stderr || error.message || '').trim().slice(0, 300)}`);
-                else log('控制台：已下发安全重启全部服务（计划任务 QQBridge-Restart）');
-              });
-          }, 400);
+          // attempt = 本次尝试的关联 id：报告带它，页面只认它（旧报告不能提前结束轮询）。
+          const attempt = makeRestartAttempt();
+          armRestartTask('bridge', attempt);
+          sendJson({ ok: true, attempt, message: '正在下发安全重启指令，等待本次重启报告。' });
           return;
         }
         // 重启进度：只读 state/restart-all.json + 锁。桥接重启期间本端点会短暂不可达，
         // 前端把"请求失败"当"还没回来"处理，不弹错误。
         if (req.method === 'GET' && url.pathname === '/api/services/restart-all/status') {
-          const readJsonQuiet = (p) => {
-            try { return JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch { return null; }
-          };
-          const report = readJsonQuiet(path.join(ROOT, 'state', 'restart-all.json'));
-          const lock = readJsonQuiet(path.join(ROOT, 'state', 'restart-all.lock'));
+          // 有界读：报告/锁只是状态快照，坏文件或异常大文件一律当「没有」，不拖住轮询。
+          const report = readJsonBoundedFile(path.join(ROOT, 'state', 'restart-all.json'), fs, 512 * 1024);
+          const lock = readJsonBoundedFile(path.join(ROOT, 'state', 'restart-all.lock'), fs, 16 * 1024);
+          const launch = restartLaunchView(readJsonBoundedFile(RESTART_LAUNCH_FILE, fs, 16 * 1024));
           let running = false;
           if (lock && Number.isFinite(Number(lock.pid))) {
             const age = Date.now() - Number(lock.startedAt || 0);
@@ -13168,7 +13644,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
               catch (error) { running = error?.code === 'EPERM'; }
             }
           }
-          sendJson({ ok: true, running, report });
+          // attempt 让前端只认本次报告；launch 让 schtasks 下发失败能被看见（旧字段一个不动）
+          sendJson({ ok: true, running, report, attempt: (report && typeof report.attempt === 'string') ? report.attempt : null, launch });
           return;
         }
         sendJson({ ok: false, error: 'not found' }, 404);
@@ -13238,6 +13715,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
 
   // 会话代际：reset/清空工作区时递增，防止在途 ensureSession 把旧会话"复活"
   let sessionEpoch = 0;
+  // 正在进行的「清空工作区」：防重复点击，也是本地清理不推进的判据
+  let workspaceResetInFlight = null;
 
   // 待应答的提问/审批：convKey -> pending
   const pending = new Map(); // key -> { kind, rpcId, sessionId, ... }
@@ -13497,6 +13976,10 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     const [kind, id] = sendAddressOfKey(key);
     const parts = splitForQQ(safeMsg);
     const texts = [];
+    // 【2026-12-07 加·图集续发】说明消息要能被「引用 + 都发」认回来，所以这里开始回传 messageId。
+    // 以前这里把网关返回值直接丢掉，桥接自己发的那句「已发 4 张」在本地没有任何身份，
+    // 群员引用它说「都发」时桥接都不知道指的是哪一组图。
+    const messageIds = [];
     let sent = 0;
     let failed = 0;
     for (const part of parts) {
@@ -13504,8 +13987,11 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         .then(async () => {
           assertSendAllowed();
           const outText = varyIfRepeated(key, part, { commit: false });
-          if (kind === 'private') await withTimeout(bot.sendPrivateMessage(Number(id), text(escapeCqText(outText))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
-          else await withTimeout(bot.sendGroupMessage(Number(id), text(escapeCqText(outText))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
+          const delivered = kind === 'private'
+            ? await withTimeout(bot.sendPrivateMessage(Number(id), text(escapeCqText(outText))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`)
+            : await withTimeout(bot.sendGroupMessage(Number(id), text(escapeCqText(outText))), SEND_TIMEOUT_MS, `QQ发送 ${kind}:${id}`);
+          const mid = delivered?.message_id;
+          if (mid !== undefined && mid !== null) messageIds.push(mid);
           // 2026-11-05 审计修复：记的是改写前的 part，实际发的是 varyIfRepeated 的 outText，
           // 复读护栏的基准与实际内容不一致（会连续两次发同一句）。
           rememberSentText(key, outText);
@@ -13532,7 +14018,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           log('[表情包] 发送失败', key, error?.message ?? error);
         });
     }
-    return rememberSendChain(key, sendChain).then(() => ({ sent, failed, texts }));
+    return rememberSendChain(key, sendChain).then(() => ({ sent, failed, texts, messageIds }));
   }
 
   // ── 真人式分条发送 ──────────────────────────────────────────────────────
@@ -13831,19 +14317,28 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     return out;
   }
 
+  /**
+   * 视频封面。
+   *
+   * 【2026-11-12 修】这里原来写 ffmpegPath —— 它是别的函数里的**局部变量**，本作用域没有，
+   * 运行时直接 ReferenceError（日志：封面异常：ffmpegPath is not defined），封面永远生成不了。
+   * 【2026-12-07 修】17:07 那条不足 1 秒的媒体：固定 seek 1 秒取不到帧 + MJPEG 只吃
+   * full-range YUV。取样/回退/像素格式统一交给 bili-video.makeVideoThumb（可离线单测）。
+   */
   async function makeVideoThumbV2(videoPath) {
     try {
       const dir = path.join(STATE_DIR, 'bili');
       fs.mkdirSync(dir, { recursive: true });
       const out = path.join(dir, path.basename(videoPath, path.extname(videoPath)) + '.thumb.jpg');
-      // 【2026-11-12 修】这里原来写 ffmpegPath —— 它是 10152 行那个函数里的**局部变量**，
-      // 本函数作用域里根本没有，运行时直接 ReferenceError（实测日志：封面异常：ffmpegPath is not defined），
-      // 于是封面永远生成不了、视频照样没封面发出去。改成自己从环境/配置取。
-      const ff = String(process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe'));
-      const r = spawnSync(ff, ['-v', 'error', '-y', '-ss', '1', '-i', videoPath, '-frames:v', '1', '-vf', 'scale=360:-1', '-q:v', '4', out], { encoding: 'utf8', timeout: 60000 });
-      if (r.status === 0 && fs.existsSync(out) && fs.statSync(out).size > 2000) return out;
-      log('[bili] 封面生成失败：' + String((r.stderr || '').trim()).slice(0, 120));
-      return '';
+      const got = await makeVideoThumb(videoPath, {
+        out,
+        width: 360,
+        ffmpegPath: String(process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath
+          || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe')),
+        log: (line) => log(line)
+      });
+      if (!got) log('[bili] 封面生成失败：1 秒取样与首帧都没取到');
+      return got || '';
     } catch (error) {
       log('[bili] 封面异常：' + (error?.message ?? error));
       return '';
@@ -13982,24 +14477,35 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       failed: '视频和替代预览均未发出。',
     };
     const { status, format, messageId } = result;
+    // 明确失败时把真实原因带出去（转 GIF 失败、输入坏、ffmpeg 起不来都不一样），
+    // 别让调用方只看到一句「视频和替代预览均未发出」就去猜。
+    const detail = typeof result.error === 'string' ? result.error.trim() : '';
     return { sendStatus: status, sent: !duplicate && (status === 'sent' || status === 'fallback'),
-      duplicate, format, messageId, note: notes[status] };
+      duplicate, format, messageId, note: status === 'failed' && detail ? detail : notes[status], error: detail || undefined };
+  }
+
+  // 记账失败绝不能影响发送结果与去重决策：所有「补记一条事件」的调用都走这一层。
+  function recordMediaSafe({ scope, ids = [], status, mediaType, note = '' } = {}) {
+    try { videoDelivery.recordMedia({ scope, ids, status, mediaType, note }); }
+    catch (error) { log('[video] 记录媒体事件失败：' + (error?.message ?? error)); }
   }
 
   // 自动回传、手动发文件、GIF 和图集共用同一份发送记录。
-  async function sendTrackedVideo(key, ids, deliver, own) {
+  // mediaType 只影响运维事件里「这次发的是什么」（默认 'video' 保持旧行为），
+  // 不参与去重与发送决策：claim/finish 的语义、返回值一个字都没变。
+  async function sendTrackedVideo(key, ids, deliver, own, mediaType = 'video') {
     const scope = canonicalV2Key(key);
     if (!scope) throw new Error('会话 key 格式应为 group:群号 或 private:QQ号');
     captureSendGuard(scope, { ai: true })();
-    const { record, existing } = videoDelivery.claim(scope, ids, 'sending', own);
+    const { record, existing } = videoDelivery.claim(scope, ids, 'sending', own, mediaType);
     if (existing) return videoDeliveryResult(existing, true);
     let result;
     try { result = await deliver(scope); }
     catch (error) {
-      videoDelivery.finish(record, { status: 'failed' });
+      videoDelivery.finish(record, { status: 'failed' }, mediaType);
       throw error;
     }
-    videoDelivery.finish(record, result);
+    videoDelivery.finish(record, result, mediaType);
     return videoDeliveryResult(result);
   }
 
@@ -14010,8 +14516,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
 
   async function sendVideoPreviewToQQ(key, buffer, format, status = 'sent') {
     try {
-      const receipt = await sendImageToQQ(key, buffer);
-      if (receipt?.message_id) return { status, format, messageId: receipt.message_id };
+      const messageId = confirmedMessageId(await sendImageToQQ(key, buffer));
+      if (messageId !== null) return { status, format, messageId };
     } catch (error) {
       const code = error?.cause?.code || error?.code || '';
       if (!['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_SOCKET'].includes(code)
@@ -14020,8 +14526,52 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     return { status: 'unconfirmed', format };
   }
 
-  async function sendVideoToQQ(key, filePath, { urls = [], own } = {}) {
+  /** 转 GIF 的默认参数（config 可覆盖）；显式「发 GIF」和自动兜底共用这一份。 */
+  function gifOptionsFor(extra = {}) {
+    return {
+      ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null,
+      maxBytes: Number(cfg.socialV2?.biliVideo?.gifMaxBytes) || 6 * 1024 * 1024,
+      maxSeconds: Number(cfg.socialV2?.biliVideo?.gifSeconds) || 8,
+      fps: Number(cfg.socialV2?.biliVideo?.gifFps) || undefined,
+      ...extra
+    };
+  }
+
+  /**
+   * 明确要求「发 GIF / 转 GIF」：整条链路只出 GIF。
+   *
+   * 【2026-12-07 新增】线上复现：群员把 X 链接和「发GIF」贴在一起，桥接按 MP4 发了。
+   * 这里把「明确要 GIF」的语义钉死：
+   *   · 转换失败（ffmpeg 起不来 / 输入坏 / 真超限）→ failed + 真实原因，**不改发 MP4**；
+   *   · QQ 回执未知 → unconfirmed，**不再补发视频或抽帧**，先让人核对群消息。
+   */
+  async function sendGifToQQ(key, filePath, { ids, own, gifOpts = {} } = {}) {
     ensurePendingVideoLoaded();
+    const scope0 = canonicalV2Key(key);
+    const list = ids || await videoIdsForFile(key, filePath);
+    return sendTrackedVideo(key, list, async (scope) => {
+      const gif = await videoToGif(filePath, gifOptionsFor(gifOpts));
+      if (!gif.ok) {
+        // 原始 stderr / 路径 / 下载 URL 只进内部日志；对外（QQ 文本、接口、MCP 回执）
+        // 一律用固定阶段文案，别把内部细节漏出去。
+        log('[video] 转 GIF 失败（明确要求 GIF，不改发视频）：stage=' + (gif.stage || '?')
+          + ' attempts=' + (gif.attempts || 0) + ' ' + String(gif.error || '').slice(0, 140));
+        return { status: 'failed', format: 'gif', stage: gif.stage || 'unknown', error: gifFailureText(gif.stage) };
+      }
+      try {
+        const gifId = await videoFileId(gif.file);
+        videoDelivery.remember(scope0, gifId, list);
+        return await sendVideoPreviewToQQ(scope, fs.readFileSync(gif.file), 'gif');
+      } finally { try { fs.unlinkSync(gif.file); } catch {} }
+    }, own, 'gif');
+  }
+
+  async function sendVideoToQQ(key, filePath, { urls = [], own, asGif = false, gifOpts = {} } = {}) {
+    ensurePendingVideoLoaded();
+    if (asGif) {
+      const ids = await videoIdsForFile(key, filePath, urls);
+      return sendGifToQQ(key, filePath, { ids, own, gifOpts });
+    }
     const ids = await videoIdsForFile(key, filePath, urls);
     return sendTrackedVideo(key, ids, (scope) => uploadVideoToQQ(scope, filePath), own);
   }
@@ -14044,6 +14594,14 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     // SnowLuma 已打过 tools/patch-snowluma-video-meta.py 补丁（透传这三个字段），
     // 所以这里用 ffprobe 读真实值一起发出去。
     const meta = probeVideoMetaV2(filePath);
+    // 【2026-12-10 加】发之前再确认一次有没有音轨：yt-dlp 合并失败时留下的是纯视频分片，
+    // 以前一路静默发出去、群里只看到"视频没声音"。现在至少日志里能对上号。
+    try {
+      const audioOk = hasAudioStream(filePath, {
+        ffmpegDir: resolveFfmpegDir(process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe')),
+      });
+      if (audioOk === false) log('[视频] ⚠ 这条本身没有音轨（ffprobe 确认），发出去就是无声的：' + path.basename(filePath));
+    } catch (err) { log('[视频] 音轨检查异常：' + (err?.message ?? err)); }
     const data = { file: filePath };
     if (thumb) data.thumb = thumb;
     if (meta.duration) data.duration = meta.duration;
@@ -14082,8 +14640,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           break;
         }
         const body = await res.json().catch(() => null);
-        const messageId = body?.data?.message_id;
-        if (res.ok && body?.status === 'ok' && body.retcode === 0 && messageId) {
+        const messageId = confirmedMessageId(body?.data);
+        if (res.ok && body?.status === 'ok' && body.retcode === 0 && messageId !== null) {
           recordOutboundMessageId(key, messageId, { kind: 'video', preview: '[视频]' });
           return { status: 'sent', format: 'video', messageId };
         }
@@ -14131,11 +14689,11 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           try {
             if (!fs.existsSync(frame) || fs.statSync(frame).size <= 2048) continue;
             const sent = await sendVideoPreviewToQQ(key, fs.readFileSync(frame), 'frames', 'fallback');
-            if (!sent.messageId) return { status: delivered ? 'fallback' : 'unconfirmed', format: 'frames', messageId: delivered };
-            delivered ||= sent.messageId;
+            if (sent.messageId == null) return { status: delivered != null ? 'fallback' : 'unconfirmed', format: 'frames', messageId: delivered };
+            delivered ??= sent.messageId;
           } catch (error) { log('[video] 抽帧发送失败：' + (error?.message ?? error)); }
         }
-        if (delivered) return { status: 'fallback', format: 'frames', messageId: delivered };
+        if (delivered != null) return { status: 'fallback', format: 'frames', messageId: delivered };
       } finally {
         for (const frame of framePaths) { try { fs.unlinkSync(frame); } catch {} }
       }
@@ -14249,7 +14807,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         const { record: delivery } = videoDelivery.claim(key, ids, 'queued');
         if (!delivery) continue;
         const cur = biliPending.get(key) || [];
-        cur.push({ file, title: String(it.title || ''), uploader: String(it.uploader || ''), durationSec: Number(it.durationSec || 0), at, ids, delivery });
+        cur.push({ file, title: String(it.title || ''), uploader: String(it.uploader || ''), durationSec: Number(it.durationSec || 0), asGif: it.asGif === true, at, ids, delivery });
         biliPending.set(key, cur);
         kept++;
       }
@@ -14291,12 +14849,13 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       void sendToQQ(key, text, { ai: true }).catch(() => {});
     } catch {}
   }
-  function videoLinkPush(key, lane, url, senderId) {
+  function videoLinkPush(key, lane, url, senderId, asGif = false) {
     const k = String(key) + '|' + String(lane || 'bili');
     const { record } = videoDelivery.claim(key, [videoSourceId(url)], 'queued');
     if (!record) return;
     const list = (videoLinkPending.get(k) || []).filter((x) => Date.now() - x.at < BILI_PENDING_TTL_MS);
-    list.push({ url, senderId, at: Date.now(), delivery: record });
+    // 排队的链接也要带着「这条要发 GIF」的意图，否则并发命中一转排队就退回 MP4。
+    list.push({ url, senderId, asGif: asGif === true, at: Date.now(), delivery: record });
     while (list.length > 8) {
       const drop = list.shift();
       videoDelivery.release(drop.delivery);
@@ -14318,7 +14877,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     const start = lane === 'bili' ? startBiliVideoJob : startDyxVideoJob;
     for (let next = videoLinkShift(key, lane); next; next = videoLinkShift(key, lane)) {
       videoDelivery.release(next.delivery);
-      if (start(key, next.url, next.senderId)) return;
+      if (start(key, next.url, next.senderId, { asGif: next.asGif === true })) return;
     }
   }
 
@@ -14379,18 +14938,28 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
   }
 
   async function deliverAutoVideo(key, item, delivery) {
-    const result = await sendVideoToQQ(key, item.file, { own: delivery });
+    // item.asGif 来自这两处：消息里明确说了「发GIF/转GIF」，或待发队列落盘时带着这个意图。
+    const asGif = item.asGif === true;
+    const result = await sendVideoToQQ(key, item.file, { own: delivery, asGif });
     if (result.sent) {
       appendActivity(key + ' [video] 已发出 ' + result.format + ' ' + String(item.title || '').slice(0, 40));
       biliNoteIntroV2(key, { ...item, kind: result.format === 'video' ? 'video' : 'preview' });
       if (result.format === 'video') await sendBiliIntroNoteV2(key, item);
       void nudgeVideoCommentaryV2(key);
+    } else if (result.sendStatus === 'unconfirmed') {
+      // 回执未知 = 可能已经发出去了。此时换格式补发就是群里两条不同格式的重复内容，
+      // 所以只记一行日志，让人先核对消息。
+      log('[video] ' + key + ' 回执未确认，保持原格式不补发：' + String(result.note || '').slice(0, 80));
     } else if (result.sendStatus === 'failed') {
       for (const source of delivery.ids) {
         biliRecent.delete(key + '|' + source);
         dyxRecent.delete(key + '|' + source);
       }
-      await sendToQQ(key, '这条视频和预览都没发出去，需要的话可以重新发链接。', { ai: true }).catch(() => {});
+      // result.note 是固定阶段文案（转 GIF 失败：…），不带 stderr/路径/URL。
+      const why = String(result.note || '').slice(0, 120);
+      await sendToQQ(key, asGif
+        ? (why || '转 GIF 失败：原因不明') + '\n需要的话我可以再试一次，或者你说一声按视频发。'
+        : '这条视频和预览都没发出去，需要的话可以重新发链接。', { ai: true }).catch(() => {});
     }
     return result;
   }
@@ -14398,8 +14967,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
   function queueAutoVideo(key, item, delivery) {
     const { record } = videoDelivery.claim(key, delivery.ids, 'queued', delivery);
     if (!record) return;
-    const { file, title, uploader, durationSec } = item;
-    biliQueuePush(key, { file, title, uploader, durationSec, at: Date.now(), ids: record.ids, delivery: record });
+    const { file, title, uploader, durationSec, asGif } = item;
+    biliQueuePush(key, { file, title, uploader, durationSec, asGif: asGif === true, at: Date.now(), ids: record.ids, delivery: record });
   }
 
   function biliIsAwake(key) {
@@ -14421,7 +14990,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       ];
     } catch { return; }
     if (!urls.length) return;
-    startBiliVideoJob(key, urls[0], senderId);
+    // 「发GIF/转GIF」这类显式要求跟链接一起进来时，整条链路按 GIF 走（下载→排队→唤醒补发都带着）。
+    startBiliVideoJob(key, urls[0], senderId, { asGif: detectGifIntent(text) });
   }
 
   /**
@@ -14432,7 +15002,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
    *   ③ 失败也写进 10 分钟去重表 → 重发直接被吞。
    * 现在：失败回滚占位并进 60 秒冷却，并发转排队，记账只在真正开工时发生。
    */
-  function startBiliVideoJob(key, url, senderId) {
+  function startBiliVideoJob(key, url, senderId, opts = {}) {
+    const asGif = opts.asGif === true;
     ensurePendingVideoLoaded();
     const source = videoSourceId(url);
     const vid = key + '|' + (source || url);
@@ -14449,7 +15020,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       log('[video] ' + key + ' 链接在失败冷却中，跳过：' + String(url).slice(0, 90));
       return false;
     }
-    if (biliBusy.has(key)) { videoLinkPush(key, 'bili', url, senderId); return false; }
+    if (biliBusy.has(key)) { videoLinkPush(key, 'bili', url, senderId, asGif); return false; }
     const gate = videoSenderCheck(key, senderId, 'bili');
     if (!gate.allowed) {
       log('[video] ' + key + ' 发送者 ' + String(senderId ?? '?') + ' 触发过频，跳过（' + gate.winMin + ' 分钟内上限 ' + gate.max + ' 次）');
@@ -14470,7 +15041,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       const dir = path.join(STATE_DIR, 'bili');
       log('[video] ' + key + ' stage=download result=start platform=bilibili url=' + String(url).slice(0, 120));
       try {
-        const r = await downloadBiliVideo(url, { dir, python: biliPythonPath(), log });
+        const r = await downloadBiliVideo(url, { dir, python: biliPythonPath(), log, ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe') });
         if (!r.ok) {
           biliRecent.delete(vid);
           videoFailCooldown.set(vid, Date.now());
@@ -14482,6 +15053,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         }
         const claimed = videoDelivery.claim(key, [videoSourceId(r.sourceUrl)], 'processing', delivery);
         if (!claimed.record) { try { fs.unlinkSync(r.file); } catch {} return; }
+        r.asGif = asGif;
         appendActivity(key + ' [bili] 下载完成 ' + (r.bytes / 1048576).toFixed(1) + 'MB ' + String(r.title || '').slice(0, 40));
         // 【2026-11-12】不再一到就发：醒着就发，睡着就排队等下一次唤醒
         if (biliIsAwake(key)) {
@@ -14545,9 +15117,20 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
   const X_STATUS_RE = /(?:^|\/\/|\.)(?:x|twitter)\.com\/[^/?#]+\/status\/\d{8,25}/i;
   const X_IMAGE_RE = /(?:https?:\/\/)?pbs\.twimg\.com\/(?:media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/[^\s"'<>]+/gi;
 
+  /**
+   * 从 X 链接里取状态号。
+   * 生产用 x-video-fx 的解析；VM 夹具里那条 import 不会注入，所以给一条同义回退，
+   * 别让「取 id」这一步把整条入站链路打挂（历史坑：xStatusId is not defined）。
+   */
+  function xStatusIdOfV2(url) {
+    const raw = String(url || '');
+    const viaFx = typeof xStatusId === 'function' ? xStatusId(raw) : '';
+    return viaFx || (/\/status(?:es)?\/(\d{1,25})/.exec(raw) || [])[1] || '';
+  }
+
   /** 这条链接是不是 X 推文页（status/数字）。 */
   function isXStatusLinkV2(url) {
-    return X_STATUS_RE.test(String(url || '')) && !!xStatusId(url);
+    return X_STATUS_RE.test(String(url || '')) && !!xStatusIdOfV2(url);
   }
 
   /** 从文本/消息段里抽裸图片直链（pbs.twimg.com/media/...）。 */
@@ -14614,24 +15197,42 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     return pick;
   }
 
-  /** 下载并发送一条 X 图集；返回 {sent,total,tried,failed}。默认最多 4 张（socialV2.biliVideo.xAlbumMax 可调，硬顶 9）。 */
-  async function sendXPhotosV2(key, photos) {
-    const cap = Math.max(1, Math.min(9, Number(cfg.socialV2?.biliVideo?.xAlbumMax) || 4));
+  /**
+   * 下载并发送一条 X 图集。
+   *
+   * 默认最多 4 张（socialV2.biliVideo.xAlbumMax 可调，硬顶 9）；续发（mode='continue'）不受 4 张限制。
+   *
+   * 【2026-12-07 修·图集续发】旧实现每次调用都从第一张开始发，于是线上出现两件事：
+   *   ① 17:11 群员引用「已发 4 张」说「都发」，桥接没有补齐；
+   *   ② 17:40 MCP 再抓一次又从第一张重发，其中一张还缺 QQ 回执（被当成失败就更容易重发）。
+   * 现在按 (会话, 推文) 记账：只补「没试过 / 明确失败」的图；QQ 回执未确认的单独计数，
+   * 先核对消息，绝不当失败重发。
+   */
+  async function sendXPhotosV2(key, photos, { albumId = '', mode = 'initial' } = {}) {
+    const scope = canonicalV2Key(key);
     const all = Array.isArray(photos) ? photos : [];
-    // 去重（同一条推文偶发重复 URL）+ 限张
     const seen = new Set();
-    const list = [];
+    const urls = [];
     for (const p of all) {
       const u = String((p && p.url) || '');
       if (!/^https?:\/\//i.test(u) || seen.has(u)) continue;
       seen.add(u);
-      list.push(p);
-      if (list.length >= cap) break;
+      urls.push(u);
     }
+    const led = scope && albumId ? true : false;
+    if (led) videoDelivery.albumBegin(scope, albumId, { total: urls.length });
+    const wanted = urls.filter((u) => !led || videoDelivery.albumWanted(scope, albumId, albumUrlHash(u)));
+    const cap = mode === 'continue'
+      ? wanted.length
+      : Math.max(1, Math.min(9, Number(cfg.socialV2?.biliVideo?.xAlbumMax) || 4));
+    const list = wanted.slice(0, cap);
     let sent = 0;
+    let unconfirmed = 0;
     const failed = [];
-    for (const p of list) {
-      const orig = xPhotoOrigUrl(p.url);
+    let claimed = 0;
+    for (const target of list) {
+      const h = albumUrlHash(target);
+      const orig = xPhotoOrigUrl(target);
       // 先取原图；原图超单图上限（默认 8MB，X 原图常见 >8MB）或取失败，退 2048 的 large，再退 medium
       const tries = [orig, orig.replace(/([?&])name=[^&]*/i, '$1name=large'), orig.replace(/([?&])name=[^&]*/i, '$1name=medium')];
       let okBuf = null;
@@ -14645,11 +15246,95 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           break;
         } catch (e) { /* 这张这个档位失败，继续下一档 */ }
       }
-      if (!okBuf) { failed.push(String(p.url).slice(0, 60)); log('[dyx] X 图集单张三档都失败：' + String(p.url).slice(0, 80)); continue; }
-      try { await sendImageToQQ(key, okBuf); sent += 1; }
-      catch (e) { failed.push(String(p.url).slice(0, 60)); log('[dyx] X 图集发送失败：' + String(e?.message ?? e).slice(0, 110)); }
+      if (!okBuf) {
+        failed.push(String(target).slice(0, 60));
+        if (led) videoDelivery.albumMark(scope, albumId, h, 'failed');
+        log('[dyx] X 图集单张三档都失败：' + String(target).slice(0, 80));
+        continue;
+      }
+      // 【2026-12-07 复核】真正的提交点在这里（图片已下载到内存、马上发送）：
+      // 初发 / 续发 / MCP 可能同时跑，彼此只看 loop 开始时的快照会撞车。
+      // 所以发送前再查一次账本，仍要发才「声明这张归我」（标 tried），
+      // 声明与发送之间没有 await，天然原子。进程中途挂掉 → tried 算未知，下次不再重发。
+      if (led) {
+        if (!videoDelivery.albumWanted(scope, albumId, h)) {
+          recordMediaSafe({ scope, status: 'deduped', mediaType: 'gallery' });
+          log('[dyx] X 图集这张已被别的路径认领，跳过不重发：' + String(target).slice(0, 70));
+          continue;
+        }
+        videoDelivery.albumMark(scope, albumId, h, 'tried');
+      }
+      claimed += 1;
+      try {
+        const receipt = await sendImageToQQ(key, okBuf);
+        // sendImageToQQ 在「SDK 超时 / 没拿到回执」时返回 null —— 图片往往已经进群了。
+        // 这时算失败就是给下一次重发开门，所以单独计 unconfirmed。
+        const mid = confirmedMessageId(receipt);
+        if (mid !== null) {
+          sent += 1;
+          if (led) videoDelivery.albumMark(scope, albumId, h, 'sent');
+          recordMediaSafe({ scope, status: 'sent', mediaType: 'gallery' });
+        } else {
+          unconfirmed += 1;
+          if (led) videoDelivery.albumMark(scope, albumId, h, 'unconfirmed');
+          recordMediaSafe({ scope, status: 'unconfirmed', mediaType: 'gallery', note: 'QQ 回执未确认' });
+          log('[dyx] X 图集这张没拿到 QQ 回执，按未确认处理（不重发）：' + String(target).slice(0, 70));
+        }
+      } catch (e) {
+        // 超时 / 发送后断链 = 结果未知，图片很可能已经进群：计未确认，绝不当失败重发。
+        if (looksLikeUnknownSendError(e)) {
+          unconfirmed += 1;
+          if (led) videoDelivery.albumMark(scope, albumId, h, 'unconfirmed');
+          recordMediaSafe({ scope, status: 'unconfirmed', mediaType: 'gallery', note: 'QQ 回执未确认' });
+          log('[dyx] X 图集发送结果未知（超时/断链），按未确认处理（不重发）：' + String(e?.message ?? e).slice(0, 100));
+        } else {
+          failed.push(String(target).slice(0, 60));
+          if (led) videoDelivery.albumMark(scope, albumId, h, 'failed');
+          recordMediaSafe({ scope, status: 'failed', mediaType: 'gallery', note: '发送失败（未重发）' });
+          log('[dyx] X 图集发送失败：' + String(e?.message ?? e).slice(0, 110));
+        }
+      }
     }
-    return { sent, total: all.length, tried: list.length, failed };
+    const summary = led ? videoDelivery.albumSummary(scope, albumId, urls.map(albumUrlHash)) : null;
+    return {
+      sent,
+      unconfirmed,
+      total: urls.length,
+      // tried 只数真正声明并尝试发送的（被别的路径抢先认领的不算）。
+      tried: claimed,
+      failed,
+      skipped: Math.max(0, wanted.length - list.length),
+      remaining: summary ? summary.remaining : Math.max(0, wanted.length - list.length),
+      albumSent: summary ? summary.sent : sent,
+      albumUnconfirmed: summary ? summary.unconfirmed : unconfirmed,
+    };
+  }
+
+  /**
+   * 图集说明消息：写清「这次发了几张 / 还剩几张 / 哪张没回执」，
+   * 并把这条说明的 messageId 记到账本上 —— 群员引用它说「都发」才能对上同一组图。
+   */
+  async function sendXAlbumNoteV2(key, albumId, album, { mixed = false } = {}) {
+    // 说明消息可以用 socialV2.biliVideo.xAlbumNote=false 关掉（关掉就没有可引用的锚点，
+    // 续发仍可用「链接 + 都发」，只是少了「引用这条」的便利）。
+    if (cfg.socialV2?.biliVideo?.xAlbumNote === false) return null;
+    const scope = canonicalV2Key(key);
+    const sentNow = Number(album.sent) || 0;
+    const unconf = Number(album.unconfirmed) || 0;
+    const failN = (album.failed || []).length;
+    const left = Math.max(0, Number(album.remaining) || 0);
+    const parts = [mixed
+      ? '这条 X 是「图+视频」混合帖；图 ' + Number(album.total || 0) + ' 张，这次发了 ' + sentNow + ' 张'
+      : '这条 X 是图集，不是视频；原帖 ' + Number(album.total || 0) + ' 张，这次发了 ' + sentNow + ' 张'];
+    if (failN) parts.push(failN + ' 张取不到');
+    if (unconf) parts.push(unconf + ' 张回执未确认（先核对群消息，别急着重发）');
+    if (left) parts.push('还剩 ' + left + ' 张，要全部发就引用这条说「都发」');
+    const text = parts.join('，') + '。';
+    let mid = null;
+    try { mid = (await sendToQQ(key, text, { ai: true }))?.messageIds?.[0] ?? null; }
+    catch (error) { log('[dyx] 图集说明发送失败：' + String(error?.message ?? error).slice(0, 90)); }
+    if (mid !== null && mid !== undefined && scope && albumId) videoDelivery.albumNote(scope, albumId, mid);
+    return mid;
   }
 
   /** 裸 X 图片直链：下一张原图发群（不是视频，别走视频链路）。 */
@@ -14677,6 +15362,121 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       } catch (e) { log('[dyx] X 图片直链异常：' + String(e?.message ?? e).slice(0, 130)); }
     })();
     return true;
+  }
+
+  // ── X 图集续发（2026-12-07 新增）────────────────────────────────────────
+  // 线上复现：17:11 群员引用桥接那句「已发 4 张」说「都发」，桥接当普通聊天处理，一张没补。
+  // 现在的规则：
+  //   · 必须能对上**本群自家那条说明消息**（引用它），或消息里带同一条推文链接且确实记过账；
+  //   · 只补「没试过 / 明确失败」的图，QQ 回执未确认的不当失败重发；
+  //   · 引用别人的消息、别的图集、别的群一律不串（albumByNote 里做了 scope 校验）；
+  //   · 会话/发送者限制照旧（频率闸 + 同一组图串行）。
+  const albumBusy = new Set(); // scope|albumId 正在续发
+
+  /** 「都发 / 剩下的 / 补齐」这类续发指令（短句、不反问才认）。 */
+  function matchXAlbumContinueV2(text) {
+    const s = String(text ?? '').replace(/[\s，。,.!！~～、]/g, '');
+    if (!s || s.length > 16) return false;
+    if (/[?？]|吗|嘛|么|呢|没有|是不是|发过/.test(s)) return false;
+    return /^(?:(?:都|全|全部|所有|剩下的|剩下|其余的|其余|还有|别的)(?:的)?(?:发|发吧|发了吧|发了|发一下|发完|发全|补|补齐|补上|一起发|都发|给我发)?|(?:继续|接着)发(?:吧|一下|完|下去)?|补(?:齐|上|完))$/.test(s);
+  }
+
+  /**
+   * 从文本里剥掉链接，只留人说的话。
+   *
+   * 「https://x.com/…/status/1 都发」这种句子里，指令是「都发」，链接只是指路。
+   * 先剥链接再验指令：链接不影响判定，粘了几条也不会把「都发」挤掉。
+   */
+  function stripLinksV2(text) {
+    return String(text ?? '').replace(/https?:\/\/[^\s]+/gi, ' ');
+  }
+
+  /**
+   * 认领「都发」。
+   * @param {string} text 本条消息**自己的文字**（commandText：已去掉 @ 段和引用原文）
+   * @param {object} [opts] mentionsOther：这条 @ 的是别人就不是给她的指令，直接不认领
+   */
+  function claimXAlbumContinueV2(key, text, segments, senderId, quotedRef, opts = {}) {
+    if (cfg.socialV2?.biliVideo?.enabled === false) return null;
+    // @ 了别人 = 这话不是说给她听的（哪怕句子里有「都发」），别抢别人的活。
+    if (opts.mentionsOther) return null;
+    const scope = canonicalV2Key(key);
+    if (!scope) return null;
+    // 先剥链接再验指令：「链接 + 都发」照样认，纯粹的链接（没有指令词）不认。
+    if (!matchXAlbumContinueV2(stripLinksV2(text))) return null;
+    let albumId = '';
+    if (quotedRef) albumId = videoDelivery.albumByNote(scope, String(quotedRef));
+    if (!albumId) {
+      // 直接扫文本里的链接：只认 X 状态链接，且这组图必须已经发过（台账有记录），
+      // 免得任何「都发」都被当成续发。不依赖平台提取器，带参数/带尾随中文都能认。
+      const links = String(text ?? '').match(/https?:\/\/[^\s<>"']+/gi) || [];
+      let hit = '';
+      for (const u of links) {
+        if (!isXStatusLinkV2(u)) continue;
+        const id = xStatusIdOfV2(u);
+        if (id && videoDelivery.albumSummary(scope, id).attempted > 0) { hit = id; break; }
+      }
+      if (!hit) return null;
+      albumId = hit;
+    }
+    if (!albumId) return null;
+    const sum = videoDelivery.albumSummary(scope, albumId);
+    const gate = videoSenderCheck(key, senderId, 'dyx');
+    if (!gate.allowed) {
+      log('[dyx] ' + key + ' 续发请求过频，跳过（' + gate.winMin + ' 分钟内上限 ' + gate.max + ' 次）');
+      notifyVideoGate(key, '续发太频繁了（' + gate.winMin + ' 分钟内最多 ' + gate.max + ' 次），过会儿再说。');
+      return null;
+    }
+    const busyKey = scope + '|' + albumId;
+    if (albumBusy.has(busyKey)) {
+      log('[dyx] ' + key + ' 同一组图正在续发，忽略重复请求：album=' + albumId);
+      return null;
+    }
+    albumBusy.add(busyKey);
+    videoSenderCommit(key, senderId, 'dyx');
+    log('[dyx] ' + key + ' 图集续发请求：album=' + albumId + ' 已发=' + sum.sent + ' 未确认=' + sum.unconfirmed + ' 失败=' + sum.failed + ' 记录总数=' + sum.total);
+    return { scope, albumId };
+  }
+
+  async function runXAlbumContinuationV2(key, request) {
+    const { scope, albumId } = request || {};
+    if (!scope || !albumId) return;
+    const busyKey = scope + '|' + albumId;
+    try {
+      // getXMediaViaFx 直接吃推文 id：不依赖消息里还留着链接，也不怕链接带参被净化。
+      let probe = null;
+      try { probe = await getXMediaViaFx(albumId, { timeoutMs: 12000 }); }
+      catch (error) { probe = { ok: false, photos: [], error: String(error?.message ?? error) }; }
+      const photos = Array.isArray(probe?.photos) ? probe.photos : [];
+      if (!photos.length) {
+        const why = String(probe?.error || '接口没返回图片').slice(0, 80);
+        log('[dyx] 图集续发抓不到图：album=' + albumId + ' ' + why);
+        await sendToQQ(key, '这条图集我现在抓不到图了（' + why + '），没办法补齐；抓得到时我再补。', { ai: true }).catch(() => {});
+        return;
+      }
+      const album = await sendXPhotosV2(key, photos, { albumId, mode: 'continue' });
+      const sum = videoDelivery.albumSummary(scope, albumId, photos.map((p) => albumUrlHash(p.url)));
+      if (album.sent > 0 || album.unconfirmed > 0) {
+        appendActivity(key + ' [dyx] X 图集续发 ' + album.sent + ' 张，累计 ' + sum.sent + '/' + album.total);
+        log('[dyx] X 图集续发 ' + album.sent + ' 张，累计已发 ' + sum.sent + '，未确认 ' + sum.unconfirmed + '，失败 ' + sum.failed + '，剩余 ' + sum.remaining);
+        biliNoteIntroV2(key, { kind: 'album', title: 'X 图集续发 ' + sum.sent + '/' + album.total + ' 张', uploader: probe.author || '', durationSec: 0 });
+        await sendXAlbumNoteV2(key, albumId, album);
+        return;
+      }
+      if (album.tried === 0) {
+        log('[dyx] 图集续发没有新的要发：album=' + albumId + ' 已发=' + sum.sent + ' 未确认=' + sum.unconfirmed + ' 失败=' + sum.failed);
+        await sendToQQ(key, '这条 X 图集已经全发过了（共 ' + album.total + ' 张）'
+          + (sum.unconfirmed ? '；另有 ' + sum.unconfirmed + ' 张回执没确认，先核对群消息' : '')
+          + (sum.failed ? '；上次明确失败的 ' + sum.failed + ' 张这次也没补上' : '') + '。', { ai: true }).catch(() => {});
+        return;
+      }
+      log('[dyx] 图集续发这次一张都没发出去：album=' + albumId + ' 试过 ' + album.tried + ' 张，取不到 ' + (album.failed || []).length + ' 张');
+      await sendToQQ(key, '这次一张都没发出去（试了 ' + album.tried + ' 张，取不到 ' + (album.failed || []).length + ' 张）；原帖 ' + album.total + ' 张，累计已发 ' + sum.sent + ' 张。', { ai: true }).catch(() => {});
+    } catch (error) {
+      log('[dyx] 图集续发异常：' + String(error?.message ?? error).slice(0, 140));
+    } finally {
+      albumBusy.delete(busyKey);
+    }
   }
 
   /**
@@ -14739,7 +15539,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       if (imgs.length) startXImageJob(key, imgs[0], senderId);
       return;
     }
-    startDyxVideoJob(key, urls[0], senderId);
+    startDyxVideoJob(key, urls[0], senderId, { asGif: detectGifIntent(text) });
   }
 
   /** 平台名（失败提示里要写清是哪家的锅，别只回一句「弄不下来」）。 */
@@ -14762,7 +15562,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
    * 【2026-11-17 修·P0】和 B 站那条同样的三个坑（先记账后干活 / 并发丢链接 / 失败也占去重），
    * 另外：失败进 60 秒冷却可重试，提示带平台名。
    */
-  function startDyxVideoJob(key, url, senderId) {
+  function startDyxVideoJob(key, url, senderId, opts = {}) {
+    const asGif = opts.asGif === true;
     ensurePendingVideoLoaded();
     const source = videoSourceId(url);
     const jobId = key + '|' + (source || url);
@@ -14779,7 +15580,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       log('[video] ' + key + ' 链接在失败冷却中，跳过：' + String(url).slice(0, 90));
       return false;
     }
-    if (dyxBusy.has(key)) { videoLinkPush(key, 'dyx', url, senderId); return false; }
+    if (dyxBusy.has(key)) { videoLinkPush(key, 'dyx', url, senderId, asGif); return false; }
     const gate = videoSenderCheck(key, senderId, 'dyx');
     if (!gate.allowed) {
       log('[video] ' + key + ' 发送者 ' + String(senderId ?? '?') + ' 触发过频，跳过（' + gate.winMin + ' 分钟内上限 ' + gate.max + ' 次）');
@@ -14831,7 +15632,17 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
                 for (const u of imgs.images.slice(0, 9)) {
                   try {
                     const fetched = await safeFetchBuffer(u, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
-                    if (fetched && fetched.buffer && acceptImageBuffer(fetched.buffer, '抖音图文')) { await sendImageToQQ(key, fetched.buffer); sent++; }
+                    if (fetched && fetched.buffer && acceptImageBuffer(fetched.buffer, '抖音图文')) {
+                      let dyReceipt = null;
+                      try { dyReceipt = await sendImageToQQ(key, fetched.buffer); }
+                      catch (dyError) {
+                        recordMediaSafe({ scope: key, status: looksLikeUnknownSendError(dyError) ? 'unconfirmed' : 'failed', mediaType: 'gallery', note: looksLikeUnknownSendError(dyError) ? 'QQ 回执未确认' : '发送失败（未重发）' });
+                        throw dyError;
+                      }
+                      sent++;
+                      const confirmed = confirmedMessageId(dyReceipt) !== null;
+                      recordMediaSafe({ scope: key, status: confirmed ? 'sent' : 'unconfirmed', mediaType: 'gallery', note: confirmed ? '' : 'QQ 回执未确认' });
+                    }
                   } catch (e) { log('[dyx] 图文取图失败：' + String(e?.message ?? e).slice(0, 100)); }
                 }
               }
@@ -14885,20 +15696,34 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
                 await handoffMediaToAgentV2(key, url, 'X 图集（自动发图已关）', '桥接侧自动发图被关掉，交给她自己决定发不发');
                 return;
               }
-              const album = await sendXPhotosV2(key, probe.photos);
-              if (album.sent > 0) {
-                appendActivity(key + ' [dyx] X 图集已发 ' + album.sent + '/' + album.total + ' 张');
+              const xAlbumId = xStatusId(url);
+              const album = await sendXPhotosV2(key, probe.photos, { albumId: xAlbumId, mode: 'initial' });
+              if (album.sent > 0 || album.unconfirmed > 0) {
+                appendActivity(key + ' [dyx] X 图集已发 ' + album.sent + '/' + album.total + ' 张'
+                  + (album.unconfirmed ? '（' + album.unconfirmed + ' 张未确认）' : ''));
                 // B 档：不插话，但必须给自己留痕——否则她被问到「这组图是不是你发的」会懵或否认。
-                biliNoteIntroV2(key, { kind: 'album', title: 'X 图集 ' + album.sent + '/' + album.total + ' 张', uploader: probe.author || '', durationSec: 0 });
+                biliNoteIntroV2(key, { kind: 'album', title: 'X 图集 ' + album.albumSent + '/' + album.total + ' 张', uploader: probe.author || '', durationSec: 0 });
                 log('[dyx] X 图集已发 ' + album.sent + '/' + album.total + ' 张：《' + String(probe.title || '').slice(0, 30) + '》');
-                if (cfg.socialV2?.biliVideo?.xAlbumNote !== false) {
-                  const failN = (album.failed || []).length;
-                  await sendToQQ(key, '这条 X 是图集，不是视频；原帖 ' + album.total + ' 张，我发了 ' + album.sent + ' 张' + (failN ? '，' + failN + ' 张取不到' : '') + '。', { ai: true }).catch(() => {});
-                }
+                await sendXAlbumNoteV2(key, xAlbumId, album);
                 return;
               }
-              log('[video] ' + key + ' stage=parse result=fail X 图集一张都没发出去');
-              await handoffMediaToAgentV2(key, url, 'X 图集', '图集直链全都没下下来（试过 ' + album.tried + ' 张）');
+              if (album.total > 0 && album.tried === 0) {
+                // 一张都没尝试，只可能是「之前已经发过」：这不是失败，既不重发也不交接。
+                const sum = videoDelivery.albumSummary(canonicalV2Key(key), xAlbumId);
+                log('[video] ' + key + ' stage=parse result=skip X 图集没有新的要发：已发 ' + sum.sent
+                  + ' 未确认 ' + sum.unconfirmed + ' 失败 ' + sum.failed);
+                await sendToQQ(key, '这条 X 图集我之前发过 ' + sum.sent + ' 张'
+                  + (sum.unconfirmed ? '，另有 ' + sum.unconfirmed + ' 张回执没确认（先核对群消息，别急着重发）' : '')
+                  + (sum.failed ? '，' + sum.failed + ' 张上次没取到，这次会再补' : '') + '。', { ai: true }).catch(() => {});
+                return;
+              }
+              log('[video] ' + key + ' stage=parse result=fail X 图集这次一张都没发出去（试过 ' + album.tried + ' 张，取不到 ' + (album.failed || []).length + ' 张）');
+              if (album.unconfirmed > 0) {
+                // 有未确认的图：可能已经进群了，别再交接一遍让人重复发。
+                await sendXAlbumNoteV2(key, xAlbumId, album);
+                return;
+              }
+              await handoffMediaToAgentV2(key, url, 'X 图集', '图集直链这次全都没下下来（试过 ' + album.tried + ' 张）');
               return;
             }
             if (probe && probe.kind === 'none') {
@@ -14910,16 +15735,14 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
             if (probe && probe.kind === 'mixed' && probe.photos && probe.photos.length) {
               const mixedAlbumOff = (cfg.socialV2?.biliVideo?.autoXAlbumImages === false) || process.env.QQB_X_ALBUM === '0';
               if (!mixedAlbumOff) {
-                const album = await sendXPhotosV2(key, probe.photos);
-                if (album.sent > 0) {
-                  appendActivity(key + ' [dyx] X 混合帖图已发 ' + album.sent + '/' + album.total + ' 张');
-                  biliNoteIntroV2(key, { kind: 'album', title: 'X 混合帖图 ' + album.sent + '/' + album.total + ' 张', uploader: probe.author || '', durationSec: 0 });
-                  if (cfg.socialV2?.biliVideo?.xAlbumNote !== false) {
-                    const failN = (album.failed || []).length;
-                    await sendToQQ(key, '这条 X 是「图+视频」混合帖；图 ' + album.total + ' 张我发了 ' + album.sent + ' 张' + (failN ? '，' + failN + ' 张取不到' : '') + '，视频随后发。', { ai: true }).catch(() => {});
-                  }
+                const mixedAlbumId = xStatusId(url);
+                const album = await sendXPhotosV2(key, probe.photos, { albumId: mixedAlbumId, mode: 'initial' });
+                if (album.sent > 0 || album.unconfirmed > 0) {
+                  appendActivity(key + ' [dyx] X 混合帖图已发 ' + album.sent + '/' + album.total + ' 张' + (album.unconfirmed ? '（' + album.unconfirmed + ' 张未确认）' : ''));
+                  biliNoteIntroV2(key, { kind: 'album', title: 'X 混合帖图 ' + album.albumSent + '/' + album.total + ' 张', uploader: probe.author || '', durationSec: 0 });
+                  await sendXAlbumNoteV2(key, mixedAlbumId, album, { mixed: true });
                 } else {
-                  log('[video] ' + key + ' stage=parse result=skip X 混合帖图一张都没发出去');
+                  log('[video] ' + key + ' stage=parse result=skip X 混合帖图这次没有新的要发（试过 ' + album.tried + ' 张）');
                 }
               }
             }
@@ -14945,7 +15768,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
                       let result;
                       try {
                         const ids = await videoIdsForFile(key, gif.file, [gifUrl]);
-                        result = await sendTrackedVideo(key, ids, (scope) => sendVideoPreviewToQQ(scope, fs.readFileSync(gif.file), 'gif', 'fallback'), delivery);
+                        // 这条兜底发的就是 GIF：事件记 gif，但 own/去重账本照旧（delivery）。
+                        result = await sendTrackedVideo(key, ids, (scope) => sendVideoPreviewToQQ(scope, fs.readFileSync(gif.file), 'gif', 'fallback'), delivery, 'gif');
                       } finally { try { fs.unlinkSync(gif.file); } catch {} }
                       if (!result.sent) return;
                       appendActivity(key + ' [dyx] X 动图已发 ' + (gif.bytes / 1048576).toFixed(2) + 'MB');
@@ -14989,7 +15813,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
                 python: biliPythonPath(),
                 cookieFile: ytCk,
                 maxBytes: BILI_LIMITS.maxBytes,
-                maxDurationSec: BILI_LIMITS.maxDurationSec
+                maxDurationSec: BILI_LIMITS.maxDurationSec,
+                ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe')
               });
               if (yt.ok) {
                 got = { ok: true, file: yt.file, bytes: yt.bytes, title: yt.title, author: yt.uploader, durationSec: yt.durationSec, sourceUrl: yt.sourceUrl, source: 'ytdlp' };
@@ -15046,7 +15871,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         }
         const probe = probeVideoMetaV2(got.file);
         const durationSec = Number(got.durationSec) || Number(probe.duration) || 0;
-        const r = { file: got.file, title: got.title, uploader: got.author, durationSec };
+        const r = { file: got.file, title: got.title, uploader: got.author, durationSec, asGif };
         if (!videoDelivery.claim(key, [videoSourceId(got.sourceUrl)], 'processing', delivery).record) {
           try { fs.unlinkSync(got.file); } catch {}
           return;
@@ -15083,7 +15908,20 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     return true;
   }
 
-  async function sendVoiceDirectV2(key, filePath, leadingSegments = []) {
+  /** 语音文件必须是绝对路径再交给 OneBot：相对路径会被对端按它自己的 CWD 解析，结果是空语音条。 */
+  function absoluteVoicePath(filePath) {
+    const raw = String(filePath || '');
+    const candidates = [
+      raw,
+      path.resolve(ROOT, raw),
+      path.resolve(ROOT, 'audio', raw)
+    ];
+    for (const c of candidates) {
+      try { if (fs.statSync(c).isFile()) return c; } catch {}
+    }
+    return path.resolve(ROOT, raw);
+  }
+  async function sendVoiceDirectV2(key, filePath, leadingSegments = [], beforePosting) {
     const assertAllowed = captureSendGuard(key, { ai: true });
     const voice = voiceCfg();
     assertAllowed();
@@ -15093,28 +15931,240 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       if (!probe.ok) throw new Error(probe.error || '音频不合规');
       assertAllowed();
       const [kind, id] = sendAddressOfKey(key);
-      const message = [...leadingSegments, { type: 'record', data: { file: filePath } }];
-      const sent = await onebotPostMessage(kind, id, message, 60000);
+      // 【2026-12-08 修：语音条没声音】原来这里直接把相对路径（audio/tts/x.wav）塞进 record 段，
+      // OneBot 进程按**它自己的**工作目录解析，找不到文件 → 发出一条空语音气泡（本地 inspectAudio
+      // 却通过了，因为桥接自己的 CWD 是对的）。老路径 sendVoiceV2 过 processAudioVolume 会拿到绝对
+      // 路径，所以只有这条新加的直发路径漏了。统一转绝对，并对两种可能的根做兜底探测。
+      const absFile = absoluteVoicePath(filePath);
+      const message = [...leadingSegments, { type: 'record', data: { file: absFile } }];
+      beforePosting?.();
+      let sent;
+      try { sent = await onebotPostMessage(kind, id, message, 60000); }
+      catch (error) {
+        if (!looksLikeUnknownSendError(error)) throw error;
+      }
+      if (confirmedMessageId(sent) === null) {
+        log('[voice] ' + key + ' 标记语音回执未确认，请先核对会话消息');
+        return { sendStatus: 'unconfirmed' };
+      }
       finishBudget(true);
-      log('[voice] ' + key + ' 已发送标记语音 ' + path.basename(filePath));
+      log('[voice] ' + key + ' 已发送标记语音 ' + absFile);
       return sent;
     } finally {
       finishBudget();
     }
   }
 
-  // 正文里的 [voice:要说的话] / [语音:要说的话]：桥接用本机 TTS 合成后单独发语音条。
+  // ── 语音出站队列（2026-12-08）────────────────────────────────────────────
+  // 改造前：[voice:] 的合成 + 三道自检 + 发送全部 sync 串在 onebotSend 里 —— 正文已经送达，
+  // 调用方却要等语音条发完才返回；冷启动 35 秒 + 三个 python 自检能拖到一分钟。
+  // 现在正文立即返回，语音条在这里串行补发（并发 1，防止 8G 卡上几条语音互踩显存）。
+  // 队列骨架在 src/voice-outbox.js（有单测），这里只注入真实动作。
+  // 持久化：state/voice-outbox.json（原子替换 + 有界读）。
+  // 队列在「排队 / 合成中 / 发送中」三个阶段都落盘，重启后只补发还没发出去的；
+  // sending 说明已经进了 OneBot 调用，回执未知 —— 去重，绝不重发。
+  const voiceOutboxStore = createVoiceOutboxStore({ file: path.join(STATE_DIR, 'voice-outbox.json'), fs, log });
+  let pendingVoiceRecovery = voiceOutboxStore.read();
+  const voiceOutbox = createVoiceOutbox({
+    synthesize: (text, opts) => synthesizeVoiceForV2(text, opts),
+    // 发送点守卫：就贴在 sendVoiceDirectV2（内部马上 onebotPostMessage）之前再复核一次。
+    send: (key, filePath, job) => sendVoiceDirectV2(key, filePath, [], () => {
+      if (!voiceJobStillAllowed(job)) throw new Error('会话或账号已变化，放弃发送这条语音');
+    }),
+    log,
+    stat: voiceStatLine,
+    onIdle: () => maybePrewarmPhrasesV2(),
+    store: { write: (rows) => voiceOutboxStore.write([...pendingVoiceRecovery, ...rows]) },
+    canResume: (job) => voiceJobStillAllowed(job),
+    // 队列内再复核一次：合成完成后先看记录还在不在，再在这里确认账号/会话没变。
+    beforeSend: (job) => voiceJobStillAllowed(job),
+    makeId: () => 'v-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+    after: (job, made) => { if (job.meta?.audience) emotionReplay.reply(job.key, job.meta.audience, 'voice', made.moodBias); }
+  });
+  function voiceStatLine(rec) {
+    try {
+      const file = path.join(ROOT, 'state', 'voice-stats.jsonl');
+      fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n', 'utf8');
+      try {
+        const st = fs.statSync(file);
+        if (st.size > 4 * 1024 * 1024) fs.renameSync(file, file + '.1');
+      } catch {}
+    } catch { /* 统计写不了绝不影响说话 */ }
+  }
+  function enqueueVoiceV2(key, items, meta = {}) {
+    // 入队时就把「哪个机器人账号 / 哪一代工作区 / 哪个会话绑定」钉在任务上：
+    // 三个都来自落盘状态，所以跨重启仍然可比；恢复/发送前任何一项对不上都不发。
+    return voiceOutbox.enqueue(key, items, {
+      ...meta,
+      account: selfUserId || undefined,
+      workspaceEpoch: workspaceEpochValue(),
+      binding: sessionBindingOf(key),
+      sessionId: state.sessions[key] ?? undefined
+    });
+  }
+  // 工作区代际：落盘在 state.json（state.workspaceEpoch），清空工作区成功才 +1。
+  // 与进程内 sessionEpoch 的区别：它跨重启连续，能证明「这是不是同一代工作区」；
+  // sessionEpoch 每次启动从 0 数，只用于进程内防「在途 ensureSession 复活旧会话」。
+  function workspaceEpochValue() {
+    const n = Number(state.workspaceEpoch);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  }
+  /** 会话绑定：会话 id + 会话策略（模式/预设/owner 都在策略串里）。存进 state.json，跨重启稳定。 */
+  function sessionBindingOf(key) {
+    const sid = String(state.sessions[key] ?? '');
+    const policy = String(state.sessionPolicies[key] ?? '');
+    return sid + '|' + policy;
+  }
+  /**
+   * 恢复前 / 发送前的授权复核：账号、工作区代际、会话绑定、当前模式四项都成立才允许发。
+   * 这就是「工作区重置成功 / 会话重建后，旧任务不能跨代发」的落点；
+   * 判定逻辑在顶层纯函数 voiceJobAuthorized 里，离线回归直接跑它。
+   */
+  function voiceJobStillAllowed(job) {
+    try {
+      return voiceJobAuthorized(job, {
+        account: selfUserId || null,
+        workspaceEpoch: workspaceEpochValue(),
+        binding: sessionBindingOf(job.key),
+        allowSend: () => isSessionAllowedInCurrentMode(job.key)
+      }).ok;
+    } catch { return false; }
+  }
+  function restoreVoiceOutboxWhenReady() {
+    if (!pendingVoiceRecovery.length || !snowlumaHealth.connected || !selfUserId || SELF_GUARD.mismatch) return;
+    const rows = pendingVoiceRecovery;
+    pendingVoiceRecovery = [];
+    try {
+      const result = voiceOutbox.restore(rows, {
+        canResume: (job) => Boolean(job.sessionId) && job.account === selfUserId
+          && isCurrentSession(job.key, job.sessionId) && voiceJobStillAllowed(job),
+        account: selfUserId
+      });
+      log('[voice] 重启后恢复语音队列：补发 ' + result.resume + ' 条，去重 ' + result.dedupe + ' 条，丢弃 ' + result.dropped + ' 条');
+    } catch (error) {
+      log('[voice] 语音队列恢复失败（不影响后续新语音）：' + String(error?.message ?? error).slice(0, 140));
+    }
+  }
+  // 唱歌队列：一首歌要几分钟，绝不能和语音队列共用，否则后面的话全堵死。
+  const singOutbox = { queue: [], busy: false, done: 0, failed: 0, lastError: '' };
+  function enqueueSingV2(key, sources) {
+    const list = (Array.isArray(sources) ? sources : []).slice(0, 1);
+    let added = 0;
+    for (const s of list) {
+      const src = String(s || '').trim();
+      if (!src) continue;
+      singOutbox.queue.push({ key, source: src, at: Date.now() });
+      added += 1;
+    }
+    if (!added) return 0;
+    log('[sing] 唱歌入队 ' + key + '：' + String(list[0]).slice(0, 60));
+    void drainSingOutboxV2();
+    return singOutbox.queue.length;
+  }
+  async function drainSingOutboxV2() {
+    if (singOutbox.busy) return;
+    singOutbox.busy = true;
+    try {
+      while (singOutbox.queue.length) {
+        const job = singOutbox.queue.shift();
+        const t0 = Date.now();
+        try {
+          await sendToQQ(job.key, '在录了，等我一会…', { ai: true }).catch(() => {});
+          const info = await singSong(ROOT, { source: job.source, onLog: (m) => log(m) });
+          const segs = (Array.isArray(info?.segments) && info.segments.length)
+            ? info.segments
+            : [{ name: info?.name, seconds: info?.seconds }];
+          // 一首歌按一次额度记：逐条发但共用一次 budget，跟 /api/socialV2/sing 的口径一致。
+          const vcSing = voiceCfg();
+          const finishBudget = voiceBudgetCheck(job.key, { ...vcSing, maxPerMinute: Math.max(vcSing.maxPerMinute, segs.length), maxPerHour: Math.max(vcSing.maxPerHour, segs.length) });
+          let landed = 0;
+          try {
+            for (let i = 0; i < segs.length; i += 1) {
+              try {
+                await sendVoiceForV2(job.key, segs[i].name, { label: '[唱歌 ' + (i + 1) + '/' + segs.length + ']', skipBudget: true });
+                landed += 1;
+              } catch (error) {
+                log('[sing] 第 ' + (i + 1) + ' 段发送失败：' + String(error?.message || error).slice(0, 120));
+              }
+              if (i < segs.length - 1) await new Promise((r) => setTimeout(r, 6000));
+            }
+          } finally {
+            finishBudget(landed > 0);
+          }
+          if (!landed) throw new Error('唱完了但一段都没发出去');
+          singOutbox.done += 1;
+          log('[sing] 队列唱完并发送 ' + landed + '/' + segs.length + ' 段，用了 ' + Math.round((Date.now() - t0) / 1000) + ' 秒');
+          voiceStatLine({ ev: 'sing', key: job.key, source: job.source.slice(0, 80), segs: segs.length, landed, ms: Date.now() - t0, ok: true });
+        } catch (error) {
+          singOutbox.failed += 1;
+          singOutbox.lastError = String(error?.message || error).slice(0, 160);
+          log('[sing] 队列失败 ' + job.key + '：' + singOutbox.lastError);
+          voiceStatLine({ ev: 'sing', key: job.key, source: job.source.slice(0, 80), ms: Date.now() - t0, ok: false, err: singOutbox.lastError });
+          await sendToQQ(job.key, '这首没唱成：' + singOutbox.lastError.slice(0, 60), { ai: true }).catch(() => {});
+        }
+      }
+    } finally {
+      singOutbox.busy = false;
+    }
+  }
+  // 预热：意图命中「想听她说/唱」时提前把 TTS 拉起来，把 35 秒冷启动藏进她打字的时间窗。
+  let voicePrewarmAt = 0;
+  function prewarmVoiceServiceV2(reason = 'wake') {
+    try {
+      if (!voiceCfg().enabled) return;
+      const tc = ttsCfg();
+      if (!tc.enabled || tc.engine !== 'clone') return;
+      const now = Date.now();
+      if (now - voicePrewarmAt < 60000) return;
+      voicePrewarmAt = now;
+      ensureCloneService(tc)
+        .then(() => { touchVoiceService('prewarm'); log('[voice] 预热完成（' + reason + '）'); })
+        .catch((e) => log('[voice] 预热失败（不影响正文）：' + String(e?.message || e).slice(0, 100)));
+    } catch { /* 预热永远不该影响正文 */ }
+  }
+  // 常用短句：命中率最高的一批。它们进缓存时忽略情绪签名（短句本来不随情绪变），
+  // 这样「嗯」「好呀」永远是同一个缓存文件，不再因为情绪档变化重算一遍。
+  const COMMON_VOICE_PHRASES = ['嗯，我在呢', '好呀', '晚安啦', '知道啦', '让我看看', '等一下哦', '真的假的', '谢谢你', '好哒', '不客气', '早呀', '抱抱'];
+  let phrasePrewarmAt = 0;
+  function maybePrewarmPhrasesV2() {
+    try {
+      const now = Date.now();
+      if (now - phrasePrewarmAt < 30 * 60000) return;
+      // 只在「刚才真的合成过」的 10 分钟内补热，服务已经凉了就不许为它单独唤醒（那会白占 2GB）。
+      if (!voiceOutbox.stats.lastAt || now - voiceOutbox.stats.lastAt > 10 * 60000) return;
+      if (voiceOutbox.size() || singOutbox.busy) return;
+      const tc = ttsCfg();
+      if (!tc.enabled || tc.engine !== 'clone') return;
+      phrasePrewarmAt = now;
+      const convKey = voiceOutbox.stats.lastKey || '';
+      (async () => {
+        let fresh = 0;
+        let reused = 0;
+        for (const p of COMMON_VOICE_PHRASES) {
+          if (voiceOutbox.size() || singOutbox.busy) break;
+          try {
+            const r = await synthesizeVoiceForV2(p, { convKey, prewarm: true });
+            if (r?.cached) reused += 1; else fresh += 1;
+          } catch (e) {
+            log('[voice] 短句预合成中断：' + String(e?.message || e).slice(0, 80));
+            break;
+          }
+        }
+        log('[voice] 常用短句预热：新合成 ' + fresh + ' 条，已有 ' + reused + ' 条');
+        voiceStatLine({ ev: 'prewarm', made: fresh, cached: reused });
+      })();
+    } catch {}
+  }
+  // 正文里的 [voice:要说的话] / [语音:要说的话] / [sing:歌名或链接]：
+  // 桥接用本机 TTS 合成后单独发语音条，唱歌走后台唱完分段发。
   // 作用是给模型一条「不需要额外工具就能开口」的路——MCP 侧 qq_send_voice 是否挂在
   // 她的工具面里取决于 MCP 进程启动时的开关，标记法不受这个限制。
+  //
+  // 可选参数（2026-12-08）：[voice:sweet:文本] 指定音色档、[voice:ja:文本] 指定语种，
+  // 可叠加 [voice:sweet:ja:文本]。只有白名单里的词才当参数，其余整段照旧当正文念。
+  // 解析器在 src/voice-marks.js（纯函数、有单测）；这里只保留 bridge 内的旧别名。
   function parseVoiceMarkersV2(text) {
-    const src = String(text ?? '');
-    const texts = [];
-    const re = /\[(?:voice|语音)\s*[:：]\s*([^\]]{1,200})\]/gi;
-    const out = src
-      .replace(re, (m0, t) => { const v = String(t ?? '').trim(); if (v) texts.push(v); return ''; })
-      .replace(/[ \t]{2,}/g, ' ')
-      .trim();
-    return { text: out, texts };
+    return parseVoiceMarkers(text);
   }
 
   async function onebotSend(kind, id, message, replyToMessageId, atUserId = null, audience = null) {
@@ -15143,20 +16193,43 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     const stickerSplit = parseStickerMarkers(voiceSplit.text);
     const plainMessage = varyIfRepeated(kind + ':' + id, stickerSplit.text, { commit: false });
     if (plainMessage) segments.push({ type: 'text', data: { text: escapeCqText(plainMessage) } });
+    // 只有唱歌标记、没有正文：入队后台唱，正文不必发空气泡（回执说明已排队）。
+    if (!plainMessage && stickerSplit.refs.length === 0 && voiceSplit.songs.length > 0 && voiceSplit.texts.length === 0) {
+      if (!voiceCfg().enabled) throw new Error('语音发送已关闭');
+      enqueueSingV2(kind + ':' + id, voiceSplit.songs);
+      return { singing: true, queued: true, key };
+    }
     // 只有语音标记、没有正文：直接发语音，不要发一条空气泡。
     if (!plainMessage && stickerSplit.refs.length === 0 && voiceSplit.texts.length > 0) {
       if (!voiceCfg().enabled) throw new Error('语音发送已关闭');
       let firstDelivery = null;
       let firstError = null;
-      for (const t of voiceSplit.texts.slice(0, 2)) {
+      // 这条路径要回执（工具调用方在等 sent），所以保持同步；正文+语音那条已改后台队列。
+      for (const item of voiceSplit.texts.slice(0, 2)) {
         try {
-          const made = await synthesizeVoiceForV2(t, { convKey: kind + ':' + id, atUserId, replyToMessageId, audience });
+          const made = await synthesizeVoiceForV2(item.text, {
+            convKey: kind + ':' + id,
+            atUserId,
+            replyToMessageId,
+            audience,
+            profileOverride: item.profile,
+            langOverride: item.lang
+          });
+          // 【2026-12-08】降级不再静默：克隆失败回退 edge 时嗓子已经换人了，必须留痕。
+          if (made.degraded) log('[voice] ⚠ 降级为 edge 通用音色（' + String(made.degraded.reason || made.degraded).slice(0, 80) + '）：' + key);
           const delivery = await sendVoiceDirectV2(kind + ':' + id, made.path, firstDelivery ? [] : segments);
-          if (audience) emotionReplay.reply(key, audience, 'voice', made.moodBias);
-          firstDelivery ??= { ...delivery, voiceOnly: true };
+          const unconfirmed = delivery.sendStatus === 'unconfirmed';
+          if (!unconfirmed && audience) emotionReplay.reply(key, audience, 'voice', made.moodBias);
+          voiceStatLine({ ev: 'send', key, chars: item.text.length, profile: item.profile || null, lang: item.lang || null, cached: !!made.cached, degraded: made.degraded ? String(made.degraded.reason || made.degraded).slice(0, 100) : null, ok: !unconfirmed, sendStatus: unconfirmed ? 'unconfirmed' : 'sent', inline: true });
+          firstDelivery ??= { ...delivery, voiceOnly: true, ...(made.degraded ? { degraded: String(made.degraded.reason || made.degraded).slice(0, 120) } : {}) };
+          if (unconfirmed) {
+            // 第一条或后续语音都可能已抵达。暂停本批，让调用方先核对再决定是否补发。
+            return { ...firstDelivery, sendStatus: 'unconfirmed' };
+          }
         } catch (error) {
           firstError ??= error;
           log('[voice] 标记语音发送失败: ' + (error?.message || error));
+          voiceStatLine({ ev: 'send', key, chars: item.text.length, ok: false, inline: true, err: String(error?.message || error).slice(0, 140) });
         }
       }
       if (!firstDelivery) throw firstError;
@@ -15180,25 +16253,31 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       },
       body: JSON.stringify(params),
       signal: AbortSignal.timeout(15000)
+    }).catch((error) => {
+      if (!looksLikeUnknownSendError(error)) throw error;
+      return null;
     });
+    if (!res) return { sendStatus: 'unconfirmed' };
     const body = await res.json().catch(() => ({}));
+    if (res.ok && (body.status === 'async' || body.retcode === 1)) return { sendStatus: 'unconfirmed' };
     if (!res.ok || body.status !== 'ok' || body.retcode !== 0) {
       const hint = res.status === 426 ? '（HTTP 426：snowluma.httpUrl 可能指向了 WebSocket 端口，请检查 config.json 的 snowluma.httpUrl 是否为 OneBot HTTP API 地址）' : '';
       throw new Error(`OneBot ${action} 失败: ${body.wording || body.retcode || res.status}${hint}`);
     }
+    if (confirmedMessageId(body.data) === null) return { sendStatus: 'unconfirmed' };
     // 正文发出去了，再补语音条（最多两条，失败只记日志，不影响已送达的正文）。
     if (plainMessage) {
       rememberSentText(key, stickerSplit.text);
       if (audience) emotionReplay.reply(key, audience, 'text');
     }
+    // 【2026-12-08】正文已经送达，语音条改走后台队列：不再让调用方等「合成 + 三道自检」，
+    // 冷启动 35 秒也彻底移出正文的响应路径。队列串行 1 并发，避免几条语音同时拉模型。
     if (voiceCfg().enabled && voiceSplit.texts.length > 0) {
-      for (const t of voiceSplit.texts.slice(0, 2)) {
-        try {
-          const made = await synthesizeVoiceForV2(t, { convKey: kind + ':' + id, atUserId, replyToMessageId, audience });
-          await sendVoiceDirectV2(kind + ':' + id, made.path);
-          if (audience) emotionReplay.reply(key, audience, 'voice', made.moodBias);
-        } catch (e) { log('[voice] 标记语音发送失败: ' + (e?.message || e)); }
-      }
+      enqueueVoiceV2(kind + ':' + id, voiceSplit.texts, { atUserId, replyToMessageId, audience });
+    }
+    // [sing:歌名或链接]：正文照常发，唱歌在另一个串行队列里跑（一首歌几分钟，不能堵住说话）。
+    if (voiceCfg().enabled && voiceSplit.songs.length > 0) {
+      enqueueSingV2(kind + ':' + id, voiceSplit.songs);
     }
     // 正文发出去了，再补表情：一条回复最多带一张，失败只记日志，不影响已经送达的正文。
     if (stickerSplit.refs.length > 0) {
@@ -15357,6 +16436,8 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       cols: m.videoCols ?? VIDEO_DEFAULTS.cols,
       rows: m.videoRows ?? VIDEO_DEFAULTS.rows,
       tileWidth: m.videoTileWidth ?? VIDEO_DEFAULTS.tileWidth,
+      // 抽帧临时目录：默认由 video-frames.js 自己挑 state/media-tmp，配置里可显式指定。
+      tmpDir: m.videoTmpDir || null,
       ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null
     };
   })();
@@ -15419,6 +16500,56 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
   }
 
   /** 校验一张图片字节：格式、大小（调用方已限）、像素上限；不通过返回 null。 */
+  /**
+   * 视频文件头：MP4/MOV 的 `ftyp`（offset 4）与 WebM/MKV 的 EBML（1A 45 DF A3）。
+   *
+   * 【2026-12-07 加·走错通道】线上有人把 66.7MB 的 MP4 交给图片通道，旧实现只按扩展名判、
+   * 不是 state 下的一律套 12MB 图限，回一句「文件过大（66.7MB，上限 12MB）」——
+   * 既没说这是视频，也没告诉人该用哪条通道。现在按内容认视频，直接分流到视频/GIF 通道。
+   */
+  // 【2026-12-07 复核】ftyp 不是视频专属：AVIF/HEIF 图片同样是 ftyp 容器。
+  // 不排除它们就会把一张 AVIF 当 MP4 塞进视频通道（必失败），或者反过来把视频当图片。
+  const FTYP_IMAGE_BRANDS = new Set(['avif', 'avis', 'heic', 'heix', 'hevc', 'heim', 'heis', 'mif1', 'msf1', 'heif']);
+
+  function looksLikeVideoBuffer(buf) {
+    if (!buf || buf.length < 12) return false;
+    if (buf.toString('ascii', 4, 8) === 'ftyp') {
+      const brand = buf.toString('ascii', 8, 12).trim().toLowerCase();
+      return !FTYP_IMAGE_BRANDS.has(brand);
+    }
+    return buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+  }
+
+  /** ftyp 容器如果是图片（AVIF/HEIF），返回品牌名；否则空串。 */
+  function ftypImageBrand(buf) {
+    if (!buf || buf.length < 12 || buf.toString('ascii', 4, 8) !== 'ftyp') return '';
+    const brand = buf.toString('ascii', 8, 12).trim().toLowerCase();
+    return FTYP_IMAGE_BRANDS.has(brand) ? brand : '';
+  }
+
+  function readHeadBytes(file, n = 16) {
+    try {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const buf = Buffer.alloc(n);
+        const read = fs.readSync(fd, buf, 0, n, 0);
+        return buf.subarray(0, read);
+      } finally { fs.closeSync(fd); }
+    } catch { return Buffer.alloc(0); }
+  }
+
+  /** 只读文件头 16 字节判视频，别为了一次判断把 66MB 读进内存。 */
+  function sniffFileIsVideo(file) {
+    try {
+      const fd = fs.openSync(file, 'r');
+      try {
+        const buf = Buffer.alloc(16);
+        const read = fs.readSync(fd, buf, 0, 16, 0);
+        return looksLikeVideoBuffer(buf.subarray(0, read));
+      } finally { fs.closeSync(fd); }
+    } catch { return false; }
+  }
+
   function acceptImageBuffer(buf, label = '图片') {
     if (!buf || !buf.length) return null;
     if (!looksLikeImageBuffer(buf)) {
@@ -15598,18 +16729,27 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
 
   /** 视频 → 模型可消费的帧拼图。返回 { buffer, mimeType, note } 或 { error }。 */
   async function videoMediaPart(media) {
+    const label = String(media?.file || media?.url || '').slice(0, 80);
     let fetched;
     try {
       fetched = await fetchOneBotVideo(media);
     } catch (error) {
+      // 失败必须留痕：原来这里是静默的，线上只能听到她一句「视频看不到」，
+      // 既分不清下载失败还是 ffmpeg 失败，也不知道试过哪些地址、卡在哪个目录。
+      log(`[media] 视频下载失败 ${label}：${error?.message ?? error}`);
       return { error: `视频下载失败：${error?.message ?? error}` };
     }
+    const mb = ((fetched.buffer?.length || 0) / 1048576).toFixed(1);
     const grid = await videoToFrameGrid(fetched.buffer, {
       ...videoLimits,
       mimeType: fetched.mimeType || 'video/mp4',
       file: media.file
     });
-    if (!grid.ok) return { error: `视频抽帧失败：${grid.error}` };
+    if (!grid.ok) {
+      log(`[media] 视频抽帧失败 ${label}（${mb}MB）：${grid.error}`);
+      return { error: `视频抽帧失败：${grid.error}` };
+    }
+    log(`[media] 视频抽帧成功 ${label}（${mb}MB）：${grid.note}`);
     return { buffer: grid.buffer, mimeType: grid.mimeType, note: grid.note };
   }
 
@@ -15724,6 +16864,26 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       try { fs.unlinkSync(tmpOut); } catch {}
     }
   }
+  /**
+   * 发送结果未知：SDK 超时、发送后断链、没有回执。
+   *
+   * 【2026-12-07 加】withTimeout 抛的是中文「QQ 发送图片 超时」，socket 断了抛的是
+   * ECONNRESET / EPIPE / WebSocket not open 这类；以前只认英文 receipt，中文超时和断链
+   * 会被当**失败**继续往上抛，图集续发就会把「其实已经进群」的图再发一遍。
+   * 现在统一归到「未知」：不重发、只记未确认。
+   */
+  // 回执判定统一走 video-delivery 的 imageReceiptStatus（普通图/网图/GIF 三条路共用，可单测）。
+
+  function looksLikeUnknownSendError(error) {
+    const code = error?.cause?.code || error?.code;
+    if (['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_SOCKET'].includes(code)) return true;
+    const msg = String(error?.message ?? error ?? '');
+    if (!msg) return false;
+    return /receipt|not confirmed|回执/i.test(msg)
+      || /超时|timeout|timed out/i.test(msg)
+      || /ECONNRESET|EPIPE|ECONNABORTED|socket hang up|WebSocket[^。]{0,20}(?:closed|not open|已断开)|连接[^。]{0,10}(?:关闭|断开|重置)|已断开|未连接/i.test(msg);
+  }
+
   async function sendImageToQQ(key, buffer) {
     const m = /^(group|private):(\d+)$/.exec(normalizeConvKeyInput(key));
     if (!m) throw new Error('会话 key 格式应为 group:群号 或 private:QQ号');
@@ -15744,12 +16904,12 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       // 以前这里无脑 2.5 秒后重发，群里就会看到同一张图两遍。改成记「未知态」不再重发，
       // 代价只是拿不到 message_id（这张撤不回来），但绝不再重复轰炸。
       const msg = String(error?.message ?? error);
-      if (!/receipt|not confirmed/i.test(msg)) throw error;
-      log('[发图] 没拿到回执，按未知态处理（不重发）：' + msg.slice(0, 90));
+      if (!looksLikeUnknownSendError(error)) throw error;
+      log('[发图] 没拿到回执/发送后断链，按未知态处理（不重发）：' + msg.slice(0, 90));
       recordOutboundMessageId(key, null, { kind: 'image', preview: '[图片]' });
       return null;
     }
-    recordOutboundMessageId(key, sent?.message_id ?? null, { kind: 'image', preview: '[图片]' });
+    recordOutboundMessageId(key, confirmedMessageId(sent), { kind: 'image', preview: '[图片]' });
     return sent;
   }
 
@@ -15835,6 +16995,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       signal: AbortSignal.timeout(timeoutMs)
     });
     const body = await res.json().catch(() => ({}));
+    if (res.ok && (body.status === 'async' || body.retcode === 1)) throw new Error('QQ 回执未确认');
     if (!res.ok || body.status !== 'ok' || body.retcode !== 0) {
       throw new Error('OneBot ' + action + ' 失败: ' + (body.wording || body.retcode || res.status));
     }
@@ -16560,6 +17721,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
     const [kind, id] = sendAddressOfKey(key);
     const sent = [];
     const failed = [];
+    const results = [];
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i];
       const useReply = i === 0 ? replyToMessageId : null;
@@ -16568,7 +17730,16 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
         .then(async () => {
           assertSendAllowed();
           const sendData = await onebotSend(kind, id, msg, useReply, useAt, audience);
-          const sentId = sendData?.message_id ?? null;
+          if (sendData?.queued === true) {
+            results.push({ index: i + 1, status: 'queued' });
+            return;
+          }
+          const sentId = confirmedMessageId(sendData);
+          if (sendData?.sendStatus === 'unconfirmed' || sentId === null) {
+            results.push({ index: i + 1, status: 'unconfirmed' });
+            return;
+          }
+          results.push({ index: i + 1, status: 'sent', messageId: sentId });
           if (!sendData?.stickerOnly) recordOutboundMessageId(key, sentId, { kind: sendData?.voiceOnly ? 'record' : 'text', preview: msg });
           sent.push({ text: msg, messageId: sentId });
         })
@@ -16576,6 +17747,7 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
           try { qqNoteRiskReply(error?.message ?? error); } catch {}
           log(`QQ 发送失败 (${key}):`, error?.message ?? error);
           failed.push(error);
+          results.push({ index: i + 1, status: 'failed' });
         });
       if (i < delays.length) {
         const d = delays[i];
@@ -16583,13 +17755,48 @@ const catchupRetryTimers = new Map();  // key -> 补看重试定时器（开窗�
       }
     }
     return rememberSendChain(key, sendChain).then(() => {
-      if (failed.length > 0) {
-        const err = new Error(`QQ 发送失败 ${failed.length}/${messages.length} 条：${failed[0]?.message ?? '未知错误'}`);
+      if (failed.length > 0 || results.some((item) => item.status === 'unconfirmed')) {
+        const err = new Error(failed[0]?.message ?? 'QQ 回执未确认');
         err.sent = sent.slice();
+        err.results = results;
         throw err;
       }
-      return sent;
+      return { sent, results };
     });
+  }
+
+  function summarizeV2Delivery(results) {
+    const counts = { sent: 0, failed: 0, queued: 0, unconfirmed: 0 };
+    for (const item of results) counts[item.status] += 1;
+    return { ...counts, results };
+  }
+
+  function reportV2DeliveryFailure(sendJson, key, state, reservedAt, requested, error) {
+    const delivery = error?.results ? summarizeV2Delivery(error.results) : null;
+    if (error?.sent?.length) {
+      recordSentMessagesV2(key, error.sent);
+      state.lastAiReplyAt = reservedAt;
+      state.lastActionAt = reservedAt;
+      state.wakeConfig.noActionCount = 0;
+      scheduleReplyCheckV2(key);
+    }
+    // 只退还明确失败的额度。回执未知时消息可能已经送达。
+    for (let i = 0; i < (delivery?.failed ?? requested); i++) {
+      const index = state.sendTimes.indexOf(reservedAt);
+      if (index >= 0) state.sendTimes.splice(index, 1);
+    }
+    saveSocialV2State();
+    if (!delivery) {
+      sendJson({ ok: false, error: error?.message ?? String(error) }, 500);
+      return;
+    }
+    log(`QQ 发送未全部确认 (${key})：${error.message}`);
+    const message = delivery.unconfirmed
+      ? 'QQ 有回执未确认，请先核对会话。仅对明确失败的条目决定是否补发。'
+      : delivery.sent || delivery.queued
+        ? '仅部分条目失败。请按 results 的序号核对，仅补明确失败的条目。'
+        : '操作失败，请查看本机 state/bridge.log 排查。';
+    sendJson({ ok: false, key, code: 'qq_delivery_incomplete', ...delivery, error: message }, 500, { safeError: true });
   }
 
   // 审计范围：closed-agent 仅对 owner 私聊跳过；其余模式/会话一律审计
@@ -19980,7 +21187,7 @@ function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {
   const IMAGE_INTENT_RE_V2 = /画|立绘|自拍|头像|照片|cos|换装|姿势|出图|生图|改图|修图|p图|参考图|线稿|模型|lora|denoise|comfy|image|整张|来一张|再来一张/i;
   // 【2026-11-26 按需注入】语音规则 1400 字（念法、换嗓子、唱歌、失败不许编）原来每轮都塞，
   // 大多轮次根本用不上；只在对方提到「语音/说句话/唱/听听」时才全量给，其余轮次一行钩子。
-  const VOICE_HOOK_LINE_V2 = '【语音】想开口时正文里写 [voice:要说的话]，一条消息最多两条；唱歌用 qq_sing_song。\n\n';
+  const VOICE_HOOK_LINE_V2 = '【语音】想开口时正文里写 [voice:要说的话]（可加档位 [voice:sweet:...]、语种 [voice:ja:...]），一条消息最多两条；唱歌写 [sing:歌名或链接]。\n\n';
   const VOICE_INTENT_RE_V2 = /语音|说句话|说给我听|念|听听|声音|叫一声|哄|唱|开口|录|嗓子|音色|voice|audio/i;
   // 【2026-11-26】被点名「锐评/点评/怎么看」时强制全量注入人格卡：
   // 人格卡默认每 injectEveryNWakes 轮才全量一次，其余轮次只有一行提醒；锐评是突发场景，
@@ -20007,7 +21214,11 @@ function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {
       if (trig) texts.push(String(trig.text ?? trig.plain ?? ''));
       const u = pick(st.unread); if (u) texts.push(String(u.text ?? u.plain ?? ''));
       const r = pick(st.recentMessages); if (r) texts.push(String(r.text ?? r.plain ?? ''));
-      return VOICE_INTENT_RE_V2.test(texts.join(' '));
+      const wants = VOICE_INTENT_RE_V2.test(texts.join(' '));
+      // 【2026-12-08】命中「想听她说/唱」就提前把 TTS 拉起来：35 秒冷启动藏进她打字的时间窗，
+      // 真正发语音时端口已经在听。失败只记日志，绝不影响本轮回复。
+      if (wants) prewarmVoiceServiceV2('intent');
+      return wants;
     } catch { return false; }
   }
   function thisRoundWantsImageV2(key, triggeredSeq) {
@@ -20059,12 +21270,12 @@ function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {
       + '- LoRA 目录按底座分开了：光辉（SDXL/Illustrious）的在 角色/… 与 非角色/风格画质… 下，千问（qwen21）图像专用的在 非角色/千问-* 两个目录（千问-风格画质 / 千问-解剖特写）；视频 LoRA 单独放 非角色/视频。混挂会被工具直接拦下，名字写错会警告，别自己绕过。\n'
       + '- 画自己的二次元新场景用 loras=["大肥鱼"]，点胡桃用 loras=["胡桃"]。工具自动采用推荐权重并补角色触发词。女仆装可在 comfy_catalog(kind="lora", query="大肥鱼") 取 outfit_trigger 加进 prompt。换装省略服装词，保原裙长和脸型时用官方立绘低强度重绘。其他 LoRA 可查 qq_list_loras 的 baseKind 和 usage，按清单选择底座和工具。\n'
       + '- 换装/换动作/改图默认走千问 qwen21，用 edit_mode（outfit、pose 或 restyle），脸和发型保得住；换装换动作的第二张参考填 edit_reference。只有主人在文生图上点名、或要光辉 img2img 时才用 image=角色原图+denoise（光辉换装不可靠）+Canny 线稿锁姿势。QQ 图片用 qq_save_message_image 保存，改图后用 comfy_compare 对照原图。\n'
-      + '- 画质增强 LoRA 实测（2026-12-03，同角色同 seed 同提示词）：只有「非角色\\风格画质\\add_detail_slider_illustrious_v1.2.safetensors」值得挂，权重 0.9（高频细节 +9%、锐度 +7%，发丝和衣褶更清楚，画风不变）；其余画质类（detail_tweaker / aqm_* / eye_focus）实测不提分或会改画风，默认别挂。画质类没有触发词，别编。\n'
+      + '- 光辉默认不叠加画质 LoRA。需要加强细节时按 comfy_draw 的 quality 说明选择，已有手动权重就保留。画质类没有触发词。\n'
 
       + '- 千问写实人像禁写「成熟 / 身材丰满 / 丰满的大乳房 / 乳头挺立」：这几个词会把人物推成 40+ 微胖、双下巴、胸下垂（2026-12-04 实测）。写「二十多岁的年轻女性、脸型清秀、身材匀称、胸部自然」。工具已自动补抗丑负向，命中这些词还会打 [写实] 警告，照警告改。\n'
       + '- 千问画裸体/露骨图，先看是**特写还是全身**，两套配方别混：①**特写**（裆部占画面大半）才挂解剖 LoRA（非角色\\千问-解剖特写\\...:0.75）；②**全身/半身**绝对不挂解剖 LoRA——挂了会把裆部推成凸出肉柱（2026-12-05 实测 ref1nude 事故），改成正向写"干净整洁的外阴自然闭合、形状秀气含蓄、与周围肤色一致无明显色差"，负面用 dark patch / black patch / dark blob / fused blob / smeared anatomy / protruding / swollen。两套都：步数 26、尺寸 832x1216（超过约 1MP 会把比例拉坏）；描述别写"detailed pussy, labia, uncensored"这种词，会画成夸张凸起。工具已按构图自动分流并在回执说明，别改回去。\n'
       + '- **只有千问画写实风女性才自动补妆**（2026-12-06 主人定）：眼影、上挑细眼线、根根分明的睫毛、眉毛填色、腮红、哑光唇色。**二次元（光辉 SDXL / 动漫风提示词 / Q 版）一律不补，男性也不补**——二次元素颜画风更好看，加妆会脏，别自己往上加妆句。写实女性你写了妆工具就不重复补；要素颜就写「素颜」或传 no_makeup。\n'
-      + '- 千问 hires 无效（会被忽略并提示）；upscale 真生效，但要更大优先改 size（上限 2048）。\n'
+      + '- 千问 **hires 和 upscale 都无效**（都会被忽略并提示，别指望超分）：要更大只能改 size，上限 2048，但**超过约 1MP 会掉分**（实测 1360x2048 只有 75 分，低于 85 线就要重画）——常规就用 1024x1536（人像）或 832x1216（裸体/全身）。\n'
       + '- **画 LoRA 角色的顺序（2026-12-06 主人要求）：先查触发词，再想提示词。** 第一步 comfy_catalog(kind="lora", query=角色名) 看清触发词/推荐权重/底座；第二步按角色设定写发色、瞳色、服饰、标志物；第三步才出图。别凭印象写外观——角色是白毛你写蓝发，LoRA 会被提示词压过去，画出来就不像。出图回执会有 [lora] 已挂 …（触发词 X，权重 Y），不像时先核对这行：触发词空 = 这条 LoRA 没有角色词，只能靠文字描述；权重 0.7~1.0 之间最稳。\n'
       + '- 只用姿势稿引导新图构图时，用 refs_pick 的 PATH 填 controlnet_image。refs_search(kind="depth") 找深度图，配 depth；kind="anime_line" 找二次元线稿，轮廓稿配 Canny。\n'
       + '- 要搭自己的节点图，可用 comfy_nodes 查输入输出、comfy_graph 提交。复现时一起保留 seed 和其他参数。\n\n'
@@ -20443,8 +21654,13 @@ function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {
     // 语音：她本来就能发语音（qq_send_voice + 本机 TTS），但工具描述不会主动告诉她
     // 「什么时候该开口」，所以唤醒提示里点名触发条件，否则她永远只会打字。
     const voiceEnabled = voiceCfg().enabled;
+    // 语音工具组默认关（sendVoice=false 时 11 个工具根本不注册）；关闭时只能走标记法，
+    // 提示词不能再去教她调 qq_voice_switch / qq_sing_song —— 那是撞空气。
+    const agentVoiceTools = cfg.socialV2?.tools?.sendVoice !== false;
     const voiceLine = voiceEnabled && !thisRoundWantsVoiceV2(key, triggeredSeq) ? VOICE_HOOK_LINE_V2 : voiceEnabled && compactGroup
       ? '【语音】需要语音时用 [voice:要说的话] 或 qq_send_voice，写成简短口语。换音色用 qq_voice_profiles / qq_voice_switch，唱歌用 qq_sing_song；耗时任务先接一句。\n\n'
+      : voiceEnabled && !agentVoiceTools
+      ? '【语音·标记法】（语音工具当前没开，用标记就行）想开口直接写 [voice:要说的话]，一条消息最多两条；指定音色档写 [voice:sweet:...]（daily/sweet/spicy/explain），指定日语写 [voice:ja:...]，只能写这两个参数。想唱歌写 [sing:歌名或链接]，桥接后台唱完切成每条不超过 60 秒的语音条依次发，开唱前先跟对方说一句「在录了」。他说「发语音/说句话/叫一声/用声音说/让我听听」就真的发一条，别只回文字；撒娇、道晚安、哄人也主动发一条。语音要像刚张嘴：一句话 8~40 字、全口语、至少一个语气词（啊/嘛/啦/呀/哦/诶/哼/呜/欸），句尾别堆整齐句号，允许「…」「～」拖音；不念 emoji/颜文字/数字/英文缩写，不念书面长句。频率克制：普通闲聊十句最多一条。TTS 冷启动要十几秒，语音会晚一点到，别催也别当没发出去。\n\n'
       : voiceEnabled
       ? '【语音】你不是只能打字，你有两条路开口：① 正文里直接写 [voice:要说的话]（或 [语音:要说的话]），桥接会用本机中文女声合成一条语音条发出去，方括号标记不会出现在气泡里，一条消息最多带两条语音；② 工具 qq_send_voice 的 text 参数也能现场合成（如果它在你工具面里）。他说「发语音/说句话/叫一声/用声音说/让我听听」就一定要真的发一条语音出来，别只回文字；撒娇、道晚安、哄人也可以主动发一条。语音要像刚张嘴说话：一句话 8~40 字、全用口语词、至少带一个语气词（啊/嘛/啦/呀/哦/诶/哼/呜/欸），句尾不要堆整齐的句号，允许「…」「～」表示拖音；情绪靠词带出来（撒娇就软、开心就快带笑音、生气就短促带「哼」），不要写括号旁白、不要念 emoji/颜文字/数字/英文缩写、不要念书面长句和列表，别把大段话念成播报。想换嗓子：qq_voice_profiles 看你现在有哪些嗓子，qq_voice_switch 换一个（几秒生效，不用重启桥接），qq_voice_learn 传链接或音频文件就能学一个新的；对方说「用谁谁的声音说话」「换个声音」「学一下这个人」就直接办，别说你只有一种声音。想唱歌：qq_sing_song 传歌名或链接或语音库里的文件名，它会换成你的嗓子清唱出来（默认只留人声、去掉伴奏、自动跳过前奏空白，从开口第一句开始），整首唱完会自动切成每条不超过 60 秒的语音条依次发出去，你不用再手动 qq_send_voice；对方说「唱一个/唱首歌/唱完整首/你唱」就直接调用它，传了链接就是整首，别只念歌词糊弄，别自己按 60 秒截断——不填 maxSeconds 就是整首。一首歌要跑几分钟，开唱前先跟对方说一声「在录了」。频率克制：普通闲聊十句里最多一条，不要连着刷。\n\n'
         + '【工具诊断】本地媒体工具报错或有人要求查服务时，用 qq_selfcheck，传当前会话 key 和 token，按返回的检查项说明结果。qq_read_page / qq_watch_video / comfy_draw / comfy_audit 返回错误或空结果时照实说明。只依据真实返回描述内容。'
@@ -20576,6 +21792,25 @@ function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {
   // 注意：唤醒时 key 常常是**不带后缀的群 key**（群友槽也是用 base key 投递、只换 scope），
   // 所以槽绝不能靠 key 后缀猜，必须用调用方给的这个槽的 scopeOwner，否则会把群友槽的
   // 「管理员槽(小鲸鱼)」写到管理员槽会话头上（2026-10-29 实测踩过）。
+  /**
+   * 最近活动时间（Unix 毫秒）：只读已有社交状态，不发任何网络请求。
+   * 二代会话看 recentMessages 最后一条的 time，一代看 states.lastActiveMessageAt，取大的那个；
+   * 两边都没有就给 null（控制台显示「未知」），绝不拿「现在」糊弄。
+   */
+  function lastActivityAtOf(key) {
+    let last = 0;
+    // 二代会话状态挂在**会话 key**上（不是 DSH sessionId）；槽位后缀也要折回基础 key。
+    const conv = socialV2.conversations.get(baseKeyOfConv(key)) || socialV2.conversations.get(key);
+    const recent = Array.isArray(conv?.recentMessages) ? conv.recentMessages : [];
+    for (let i = recent.length - 1; i >= 0; i -= 1) {
+      const at = Number(recent[i]?.time);
+      if (Number.isFinite(at) && at > 0) { last = at; break; }
+    }
+    const stamp = Number(social.states.get(key)?.lastActiveMessageAt);
+    if (Number.isFinite(stamp) && stamp > last) last = stamp;
+    return last > 0 ? last : null;
+  }
+
   const sessionTitleCache = new Map();
   function injectedRoleOf(slotKey) {
     try {
@@ -20676,8 +21911,13 @@ function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {
     // 她知道「我刚才发了什么」，才能顺口补一句解说，而不是被问到时否认。
     {
       text += usesCompactGroupWakeV2(key, reason)
-        ? '\n\n【视频分享】桥接负责自动回传链接。想看就用 qq_watch_video，等桥接明确交接再手动发。QQ 回执未确认时先核对消息。'
-        : '\n\n【视频分享】桥接负责下载并自动回传支持的视频链接，正常发出后可补标题等信息。你想看画面就用 qq_watch_video。桥接明确交接、自动回传已关闭，或你在交付自己生成的视频时，可手动发送。工具回执显示排队、处理、发送中、已发、已有预览或未确认时，按该状态回应。未确认时先核对消息。';
+        ? '\n\n【视频分享】桥接负责自动回传链接。想看就用 qq_watch_video，等桥接明确交接再手动发。'
+          + '有人把链接和「发GIF/转GIF」写在一起时桥接会直接发 GIF；回执未确认时先核对消息，别改发视频或抽帧顶替。'
+          + 'X 图集默认最多发 4 张并留一条说明；有人引用那条说「都发/剩下的」桥接只补没发过的，缺回执的那几张先核对别重发。'
+        : '\n\n【视频分享】桥接负责下载并自动回传支持的视频链接，正常发出后可补标题等信息。你想看画面就用 qq_watch_video。桥接明确交接、自动回传已关闭，或你在交付自己生成的视频时，可手动发送。'
+          + '工具回执显示排队、处理、发送中、已发、已有预览或未确认时，按该状态回应；未确认时先核对消息，不要换格式补发。'
+          + '显式要求「发GIF/转GIF」时格式就是 GIF（qq_video_to_gif 支持 fps/startSec/seconds/width）；转换失败就照实说原因，不要拿 MP4 顶替。'
+          + 'X 图集默认 4 张，说明消息里会写还剩几张；「都发/剩下的」只补没试过或明确失败的图，回执未确认的单独提示先核对。';
       try {
         const introText = biliIntroListText(key);
         if (introText) {
@@ -21955,11 +23195,30 @@ function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {
       // 【2026-11-17 新增·P0】重启/冷启动后第一次有人说话，把落盘的待发视频补发掉。
       // 队列已经持久化，但「醒着窗口」是内存态，重启后不会自己开 —— 这里补一刀。
       try { tryFlushPendingOnInboundV2(key); } catch (error) { log('[video] 入站补发异常：' + (error?.message ?? error)); }
-      // 【2026-11-12 新增】B站分享自动回传：主人发链接或 QQ 小程序分享，桥接自己去下、把视频发回来。
-      // 放在去重之后（重复投递不会重复下载）、情绪记账之前（它是旁路，不该影响情绪判定）。
-      try { maybeHandleBiliShareV2(key, plainContent, event.message ?? [], event.user_id); } catch (error) { log('[bili] 触发异常：' + (error?.message ?? error)); }
-      // 同一条消息也可能是抖音/小红书等其它平台（B 站链接不会命中这套正则，互不抢）
-      try { maybeHandleDyxShareV2(key, plainContent, event.message ?? [], event.user_id); } catch (error) { log('[dyx] 触发异常：' + (error?.message ?? error)); }
+      // 【2026-12-07 新增】图集续发：群员引用桥接那条「已发 N 张」的说明说「都发」时，补剩下的图。
+      // 认领是同步的（只查账本，不碰网络），真正抓图/发图异步跑，绝不阻塞这条消息投递。
+      // 认领成功时跳过下面的自动回传：否则同一组图会被「续发」和「重新分享」各发一遍。
+      let albumContinue = null;
+      try {
+        // 一律用 commandText（只含本条消息的文字段）：@昵称和引用原文都不该参与指令判定 ——
+        // 「@她 都发」与「引用她的说明 + 都发」都要认；@ 了别人（mentionsOther）就不认。
+        // @ 了别的成员 = 这话不是说给她听的；@全体不算（不是「对某个人说话」）。
+        const albumAtOthers = Array.isArray(event.message) && event.message.some((seg) => {
+          if (seg?.type !== 'at') return false;
+          const qq = String(seg.data?.qq ?? seg.qq ?? '');
+          return qq && qq !== String(event.self_id) && qq !== 'all';
+        });
+        albumContinue = claimXAlbumContinueV2(key, commandText, event.message ?? [], event.user_id, quotedRef, { mentionsOther: albumAtOthers });
+      } catch (error) { log('[dyx] 图集续发认领异常：' + (error?.message ?? error)); }
+      if (albumContinue) {
+        void runXAlbumContinuationV2(key, albumContinue);
+      } else {
+        // 【2026-11-12 新增】B站分享自动回传：主人发链接或 QQ 小程序分享，桥接自己去下、把视频发回来。
+        // 放在去重之后（重复投递不会重复下载）、情绪记账之前（它是旁路，不该影响情绪判定）。
+        try { maybeHandleBiliShareV2(key, plainContent, event.message ?? [], event.user_id); } catch (error) { log('[bili] 触发异常：' + (error?.message ?? error)); }
+        // 同一条消息也可能是抖音/小红书等其它平台（B 站链接不会命中这套正则，互不抢）
+        try { maybeHandleDyxShareV2(key, plainContent, event.message ?? [], event.user_id); } catch (error) { log('[dyx] 触发异常：' + (error?.message ?? error)); }
+      }
       // 情绪：谁在骂她、谁在撩她、她说完没人接，都在这里记一笔（管理员豁免）。只影响提示词，不改消息流。
       // 记账文本只取这条消息自己的文字：@昵称与引用原文都不算 ——
       // 群里有人名字里带「丑八怪/垃圾/蠢」，@ 他一下不该让她白记一笔。
@@ -22379,6 +23638,8 @@ function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {
       }
     }, cfg.questionTimeoutMs);
     entry.timer = timer;
+    // 控制台要显示「等了多久」：创建时刻只在挂起时记一次；老条目缺失时补当前时间。
+    if (!Number.isFinite(Number(entry.createdAt))) entry.createdAt = Date.now();
     pending.set(key, entry);
   }
 
@@ -23183,7 +24444,10 @@ function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {
         selfDisplayName = String(login.nickname).trim();
         log(`机器人昵称: ${login.nickname}`);
       }
-      if (login?.user_id != null) selfUserId = String(login.user_id);
+      if (login?.user_id != null) {
+        selfUserId = String(login.user_id);
+        restoreVoiceOutboxWhenReady();
+      }
     }).catch(() => {});
     // 连接成功后顺手确认一下 token 是否已跟当前账号对齐；不一致就写回 config.json，
     // 让 MCP 工具（另一个进程）也能拿到正确的 token。

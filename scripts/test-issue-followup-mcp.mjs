@@ -12,6 +12,7 @@ import { PassThrough } from 'node:stream';
 import { McpServer as RealMcpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { compactModelMessage, serializeModelData } from '../src/qq-model-view.js';
+import { normalizeSocialToolFlags } from '../src/social-tool-flags.js';
 import { fixtureHttp } from './mcp-http-fixture.mjs';
 import { sessionBindingDenial, SESSION_UNAVAILABLE, QQ_PUBLIC_READ_TOOLS } from '../plugins/qq-agent-presets/qq-self-key.mjs';
 
@@ -40,7 +41,7 @@ function loadTools({ selfKey = 'group:123', respond = () => Response.json({ ok: 
     URL, URLSearchParams, AbortSignal, Buffer, setTimeout, clearTimeout,
     process: { env: { QQ_BRIDGE_SELF_KEY: selfKey }, argv: [], cwd: () => '/fixture' },
     console: { error() {} }, http: fixtureHttp(request), https: fixtureHttp(request),
-    SENSITIVE_RE: { test: () => false }, serializeModelData: JSON.stringify,
+    SENSITIVE_RE: { test: () => false }, serializeModelData: JSON.stringify, normalizeSocialToolFlags,
     fetch: request,
   });
   return {

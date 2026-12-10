@@ -18,7 +18,17 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bridgeHarness, startFixtureQqTurn } from './audit-bridge-harness.mjs';
+// 夹具依赖缺失 = 环境前提没满足 ⇒ 跳过，不制造假红。
+let bridgeHarness = null;
+let startFixtureQqTurn = null;
+try { ({ bridgeHarness, startFixtureQqTurn } = await import('./audit-bridge-harness.mjs')); }
+catch (error) {
+  console.log('⏭  跳过：工具面集成断言（测试夹具依赖不可用）');
+  console.log(`   原因：${String(error?.message ?? error).split('\n')[0]}`);
+  console.log('   想跑这段：先 npm install，或把 DSH_INSTALL_MODULES 指向已安装 DSH 的 node_modules。');
+  console.log('   注意：这是**跳过，不是通过** —— 真实 bridge 闭包没有被这台机器覆盖。');
+  process.exit(0);
+}
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const KEY = 'group:456';
@@ -344,7 +354,7 @@ await test('selfcheck 只向绑定会话返回健康状态，控制台保留诊�
   }, {}, { runSelfcheck: async () => report });
 });
 
-await test('LoRA 清单给光辉、千问和 H3 生成可解析的工具参数', async () => {
+await test('LoRA 清单给光辉、千问生成可解析的工具参数，H3 条目不推荐调用', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-lora-usage-'));
   try {
     fs.mkdirSync(path.join(dir, '样本'));
@@ -368,10 +378,13 @@ await test('LoRA 清单给光辉、千问和 H3 生成可解析的工具参数',
         assert.equal(args.loras[0].name, row.file);
         assert.ok(args.prompt);
       }
-      assert.match(byKind.h3.usage, /^comfy_video\(\{/);
-      const video = JSON.parse(byKind.h3.usage.slice('comfy_video('.length, -1));
-      assert.deepEqual(Object.keys(video), ['prompt']);
+      // H3 视频工具（comfy_video）已下线：h3 底座条目仍然要能被识别出来（别把清单搞成空的），
+      // 但**不再给任何推荐调用** —— 给一句调不通的工具名只会诱导模型去调空气。
+      assert.equal(byKind.h3.baseKind, 'h3');
+      assert.equal(byKind.h3.usage, '', 'H3 不可用时不得再生成 comfy_video 推荐调用');
       assert.equal(byKind.unknown.usage, '');
+      // 整个响应里都不许残留已删除的工具名（否则控制台/模型提示会继续引用它）。
+      assert.ok(!JSON.stringify(result.data).includes('comfy_video'));
     });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

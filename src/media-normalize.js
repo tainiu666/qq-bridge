@@ -34,6 +34,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { resolveFfmpeg } from './voice-core.js';
 
 /** 默认值集中一处，bridge.js 只做 config 覆盖（见 modelMediaLimits）。 */
@@ -281,15 +282,21 @@ export function planAnimation(info, limits = {}) {
  * 为什么不用管道：受限沙箱里 `spawn` + stdio:'pipe' 会直接 EPERM（voice-core.js 开头有同样记录）。
  * 代价是拿不到 ffmpeg 的 stderr —— 所以调用方只报「退出码 + 动作名」，不假装能诊断具体原因。
  */
-function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs } = {}) {
+function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs, errFile = null } = {}) {
   return new Promise((resolve) => {
     let child;
+    let errFd = null;
     try {
-      child = spawn(ffmpeg, args, { windowsHide: true, stdio: 'ignore' });
+      if (errFile) {
+        try { errFd = fs.openSync(errFile, 'w'); } catch { errFd = null; }
+      }
+      child = spawn(ffmpeg, args, { windowsHide: true, stdio: ['ignore', 'ignore', errFd === null ? 'ignore' : errFd] });
     } catch (error) {
+      if (errFd !== null) { try { fs.closeSync(errFd); } catch {} }
       resolve({ ok: false, error: `ffmpeg 启动失败：${error?.message ?? error}` });
       return;
     }
+    if (errFd !== null) { try { fs.closeSync(errFd); } catch {} }
     let settled = false;
     const settle = (outcome) => {
       if (settled) return;
@@ -307,12 +314,30 @@ function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs } = {}) 
         ? '找不到 ffmpeg（设置 FFMPEG_PATH 或 config.json 的 socialV2.voice.ffmpegPath）'
         : `ffmpeg 不可用：${error?.message ?? error}`
     }));
-    child.on('close', (code) => settle(code === 0 ? { ok: true } : { ok: false, error: `ffmpeg 退出码 ${code}` }));
+    child.on('close', (code) => {
+      if (code === 0) { settle({ ok: true }); return; }
+      let tail = '';
+      if (errFile) {
+        try {
+          const text = fs.readFileSync(errFile, 'utf8').replace(/\s+/g, ' ').trim();
+          if (text) tail = `：${text.slice(-240)}`;
+        } catch {}
+      }
+      settle({ ok: false, error: `ffmpeg 退出码 ${code}${tail}` });
+    });
   });
 }
 
+// 默认临时区：**不用系统 Temp**。实测这台机器上 ffmpeg 往 C:\...\Temp 写输出会被拒
+// （stderr: Could not open file ... Permission denied，退出码 4294967283 = -13），
+// 同一条命令写到本仓库 state/media-tmp 就正常。系统 Temp 被安全策略/ACL 卡住时，
+// 这块会让「抽帧拼图」整条退化成「只给首帧」，所以固定落到仓库盘。可用 QQB_MEDIA_TMP 覆盖。
+const MEDIA_TMP_DEFAULT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)), '..', 'state', 'media-tmp'
+);
+
 function makeTempWorkspace(tmpDir) {
-  const base = tmpDir ? path.resolve(tmpDir) : os.tmpdir();
+  const base = tmpDir ? path.resolve(tmpDir) : (process.env.QQB_MEDIA_TMP || MEDIA_TMP_DEFAULT);
   fs.mkdirSync(base, { recursive: true });
   return fs.mkdtempSync(path.join(base, 'qqb-media-'));
 }
@@ -374,14 +399,49 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
       const layout = planAnimation(info, opts);
       const tileWidth = clampInt(opts.gifTile, 64, 400, MEDIA_DEFAULTS.gifTile);
       const outFile = path.join(dir, 'strip.jpg');
+      const errFile = path.join(dir, 'ff.err');
       const vf = `fps=${layout.fps},scale=${tileWidth}:-1:flags=lanczos,` +
         `tile=${layout.cols}x${layout.rows}:padding=4:margin=4:color=white`;
       const run = await runFfmpeg(ffmpeg, [
         '-v', 'error', '-y', '-i', inFile,
         '-filter_complex', `[0:v]${vf}[out]`, '-map', '[out]',
         '-frames:v', '1', '-q:v', '4', outFile
-      ], { timeoutMs: opts.timeoutMs });
-      const out = run.ok ? readIfExists(outFile) : null;
+      ], { timeoutMs: opts.timeoutMs, errFile });
+      let out = run.ok ? readIfExists(outFile) : null;
+      let lastError = run.ok ? '输出仍超限' : run.error;
+      // 【2026-12-09 修】某些 webp/gif 动画在 -filter_complex 链上会让 ffmpeg 直接
+      // 以异常码退出（实测 4294967283），同样的滤镜用 -vf 单链却能跑通。
+      // 不动主路径，失败后只补一次 -vf 兜底，省得每次都退回「只给首帧」。
+      if (!out) {
+        try { fs.rmSync(outFile, { force: true }); } catch {}
+        const run2 = await runFfmpeg(ffmpeg, [
+          '-v', 'error', '-y', '-i', inFile,
+          '-vf', `fps=${layout.fps},scale=${tileWidth}:-1,tile=${layout.cols}x${layout.rows}:padding=4:margin=4:color=white`,
+          '-frames:v', '1', '-q:v', '4', outFile
+        ], { timeoutMs: opts.timeoutMs, errFile });
+        out = run2.ok ? readIfExists(outFile) : null;
+        lastError = run2.ok ? '输出仍超限' : `${run.error} / 兜底 ${run2.error}`;
+      }
+      // 【2026-12-09 修·第二次】两条都在仓库盘上失败时，换到 agents 工作区再试一次：
+      // 有些机器上 ffmpeg 对 state/media-tmp 的写会被 ACL/杀软按进程拦，换目录就通。
+      if (!out) {
+        const altDir = makeTempWorkspace(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'state', 'agents'));
+        try {
+          const altOut = path.join(altDir, 'strip.jpg');
+          const altErr = path.join(altDir, 'ff.err');
+          const run3 = await runFfmpeg(ffmpeg, [
+            '-v', 'error', '-y', '-i', inFile,
+            '-vf', `fps=${layout.fps},scale=${tileWidth}:-1,tile=${layout.cols}x${layout.rows}:padding=4:margin=4:color=white`,
+            '-frames:v', '1', '-q:v', '4', altOut
+          ], { timeoutMs: opts.timeoutMs, errFile: altErr });
+          out = run3.ok ? readIfExists(altOut) : null;
+          if (!out) lastError = `${lastError} / 换目录 ${run3.error}`;
+        } catch (error) {
+          lastError = `${lastError} / 换目录失败 ${error?.message ?? error}`;
+        } finally {
+          cleanupWorkspace(altDir);
+        }
+      }
       if (out && out.length <= maxBytes) {
         const seconds = (layout.durationMs / 1000).toFixed(1);
         return {
@@ -398,10 +458,10 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
           ok: true,
           buffer: buf,
           mimeType: mimeType || 'image/gif',
-          note: `动图 ${layout.totalFrames} 帧（抽帧拼图失败：${run.ok ? '输出仍超限' : run.error}，只提供首帧）`
+          note: `动图 ${layout.totalFrames} 帧（抽帧拼图失败：${lastError}，只提供首帧）`
         };
       }
-      return { ok: false, error: `动图 ${(bytes / 1024 / 1024).toFixed(2)}MB 无法压缩（${run.ok ? '输出仍超限' : run.error}）` };
+      return { ok: false, error: `动图 ${(bytes / 1024 / 1024).toFixed(2)}MB 无法压缩（${lastError}）` };
     }
 
     // action === 'shrink'：静态图降采样 + 重编码，最多试三轮（逐步缩小尺寸/降质量）。

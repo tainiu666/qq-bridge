@@ -49,9 +49,14 @@ BY_PREFIX = [
 def load_json(p, d):
     try:
         with open(p, encoding="utf-8-sig") as f:
-            return json.load(f)
-    except Exception:
+            value = json.load(f)
+    except FileNotFoundError:
         return d
+    except (OSError, json.JSONDecodeError) as e:
+        raise RuntimeError("拒绝整理：JSON 表不可读取 %s：%s" % (p, e)) from e
+    if not isinstance(value, type(d)):
+        raise RuntimeError("拒绝整理：JSON 表结构不正确 %s" % p)
+    return value
 
 
 def lora_dir():
@@ -122,8 +127,12 @@ def main():
         pass
     apply = "--apply" in sys.argv[1:]
     root = lora_dir()
-    cn = load_json(CN_FILE, {})
-    meta = load_json(META_FILE, {})
+    try:
+        cn = load_json(CN_FILE, {})
+        meta = load_json(os.path.join(ROOT, "state", "lora-meta.json"), {})
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        return 2
     items = scan(root)
     plan, conflicts = [], []
     for rel, fn in items:

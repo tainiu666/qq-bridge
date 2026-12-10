@@ -24,7 +24,13 @@ import { NodeApiClient, unwrap, discoverDshLaunchToken } from '../src/dsh-client
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
-const BASE = process.env.DSH_BASE_URL || 'http://127.0.0.1:3080';
+function baseFromConfig() {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
+    return String(cfg.dsh?.baseUrl || '').replace(/\/+$/, '');
+  } catch { return ''; }
+}
+const BASE = process.env.DSH_BASE_URL || baseFromConfig() || 'http://127.0.0.1:3080';
 
 let pass = 0, fail = 0;
 const results = [];

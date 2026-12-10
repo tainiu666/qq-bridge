@@ -202,9 +202,11 @@ export async function readPage(url, opts = {}) {
   if (browser) {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
 
-      const res = opts.cookiesFile
-        ? await renderWithCookies(browser, target, { profileDir, timeoutMs: opts.timeoutMs || 35000, cookiesFile: opts.cookiesFile })
-        : await runDump(browser, target, { profileDir, timeoutMs: opts.timeoutMs || 35000 });
+      const res = await renderWithCookies(browser, target, {
+        profileDir,
+        timeoutMs: opts.timeoutMs || 35000,
+        cookiesFile: opts.cookiesFile,
+      });
 
       if (!res.ok) { notes.push(`第${attempt}次渲染失败：${res.error}`); continue; }
       if (CHALLENGE_RE.test(res.html.slice(0, 4000))) {

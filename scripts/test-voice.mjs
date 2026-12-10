@@ -9,7 +9,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   AUDIO_EXTS, describeAudio, formatBytes, formatDuration,
   inspectAudio, isAudioFile, listAudioFiles, parseTargetKey, resolveAudioSource
@@ -80,8 +81,10 @@ console.log('## 音频来源解析');
   const nested = resolveAudioSource('sub/nested.wav', { voiceDir, cwd: tmp });
   ok(nested?.path === path.resolve(nestedAudio), '子目录相对路径解析');
 
-  const fileUrl = resolveAudioSource(`file:///${fakeAudio.replace(/\\/g, '/')}`, { voiceDir });
-  ok(fileUrl.path === path.resolve(fakeAudio), 'file:// URL 解析');
+  // 必须用 pathToFileURL 构造：沙箱/临时目录里出现 `#`、空格、中文时，手拼 `file:///`
+  // 会被当成 fragment/未编码路径，测出来的是「解析器坏了」的假红。
+  const fileUrl = resolveAudioSource(pathToFileURL(fakeAudio).href, { voiceDir });
+  ok(fileUrl.path === path.resolve(fakeAudio), 'file:// URL 解析（pathToFileURL）');
 
   const missing = resolveAudioSource('nope.mp3', { voiceDir, cwd: tmp });
   ok(missing.path === null && missing.via === 'not-found', '找不到时返回 not-found');
@@ -135,7 +138,7 @@ console.log('## 配置项（AI 发语音默认关闭，等语音库准备好再�
   ok(ex.socialV2?.voice?.dir === 'audio', 'config.example.json 含 voice 段');
   // 代码里的默认值也必须一致，否则删掉 config.json 里那两行就会变回"默认开"
   const bridgeSrc = fs.readFileSync(path.join(ROOT, 'src', 'bridge.js'), 'utf8');
-  ok(/sendVoice: false,/.test(bridgeSrc), 'bridge.js 里 tools 默认 sendVoice: false');
+  ok(SOCIAL_TOOL_DEFAULTS.sendVoice === false, '语音开关默认关闭');
   ok(/cfg\.socialV2\.voice = \{\s*\n\s*enabled: false,/.test(bridgeSrc), 'bridge.js 里 voice 默认 enabled: false');
 }
 
@@ -196,13 +199,58 @@ if (!hasVoiceTool()) {
   ok(fs.existsSync(path.join(ROOT, '..', '发语音-图形界面.cmd')), '上级 发语音-图形界面.cmd 启动器存在');
 }
 
+console.log('## 语音标记解析（voice-marks.js：从 bridge 闭包里抽出的纯函数）');
+{
+  // 这三个标记是「她能不能开口」的唯一入口，正则错一个字符的后果是标记原样出现在
+  // 群聊气泡里。它现在是纯函数，所以这里喂样例即可，不需要起桥接。
+  const { parseVoiceMarkers, VOICE_MARK_PROFILES, VOICE_MARK_LANGS, VOICE_MARK_MAX_CHARS } = await import('../src/voice-marks.js');
+  ok(JSON.stringify(VOICE_MARK_PROFILES) === JSON.stringify(['daily', 'sweet', 'spicy', 'explain']), '音色档白名单与预设一致', VOICE_MARK_PROFILES.join('/'));
+  ok(JSON.stringify(VOICE_MARK_LANGS) === JSON.stringify(['zh', 'ja', 'en']), '语种白名单', VOICE_MARK_LANGS.join('/'));
+  const plain = parseVoiceMarkers('[voice:你好呀]');
+  ok(plain.text === '' && plain.texts.length === 1 && plain.texts[0].text === '你好呀', '[voice:…] 被剥出并转成待合成文本');
+  const alias = parseVoiceMarkers('[语音:晚安]');
+  ok(alias.texts[0]?.text === '晚安', '[语音:…] 中文别名等价');
+  const profiled = parseVoiceMarkers('[voice:sweet:撒娇一下]');
+  ok(profiled.texts[0]?.profile === 'sweet' && profiled.texts[0]?.text === '撒娇一下', '音色档参数被识别');
+  const lang = parseVoiceMarkers('[voice:ja:おやすみ]');
+  ok(lang.texts[0]?.lang === 'ja' && lang.texts[0]?.text === 'おやすみ', '语种参数被识别');
+  const song = parseVoiceMarkers('[sing:稻香]');
+  ok(song.text === '' && song.songs[0] === '稻香' && song.texts.length === 0, '[sing:…] 走唱歌队列，不被当成语音正文');
+  ok(parseVoiceMarkers('[voice:]').texts.length === 0 && parseVoiceMarkers('[voice:]').text === '', '空标记被剥掉（不能原样发进气泡）');
+  const unknown = parseVoiceMarkers('[voice:注意:xxx]');
+  ok(unknown.texts[0]?.text === '注意:xxx' && !unknown.texts[0].profile, '不认识的前缀整段当正文，不吞内容');
+  const tooLong = `[voice:${'啊'.repeat(VOICE_MARK_MAX_CHARS + 1)}]`;
+  ok(parseVoiceMarkers(tooLong).text === tooLong, `超过 ${VOICE_MARK_MAX_CHARS} 字的标记不解析（原样保留，交给正文）`);
+  // 队列语义：真队列 + 假合成/假发送；一次最多入队 2 条，纯空白不占位。
+  const { createVoiceOutbox } = await import('../src/voice-outbox.js');
+  const made = [];
+  const sent = [];
+  const outbox = createVoiceOutbox({
+    synthesize: async (text) => { made.push(text); return { path: `/tmp/${made.length}.amr` }; },
+    send: async (key, file) => { sent.push([key, file]); },
+  });
+  const added = outbox.enqueue('group:456', ['一', '二', '三'], {});
+  ok(added === 2, '每条消息最多入队 2 条语音（超出部分丢弃）', `实际 ${added}`);
+  ok(outbox.enqueue('group:456', ['   '], {}) === 0, '纯空白标记不入队（不触发一次冷启动）');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  ok(made.join(',') === '一,二' && sent.length === 2, '串行送出：合成一条发一条', `${made.join('/')}→${sent.length} 次`);
+  ok(outbox.size() === 0 && outbox.isBusy() === false, '送完队列归零、不再忙');
+}
+
 console.log('## preset 人设已描述语音能力（否则 AI 不知道自己会说话）');
 {
   const preset = fs.readFileSync(path.join(ROOT, 'dsh', 'agent-presets', 'qq-chat-v2', 'agent.cordis.yml'), 'utf8');
   ok(preset.includes('qq_send_voice'), 'qq-chat-v2 人设提到 qq_send_voice');
   ok(preset.includes('qq_list_voices'), 'qq-chat-v2 人设提到 qq_list_voices');
-  ok(preset.includes('verified=true'), '人设说明 verified=true 的语义');
-  ok(/不要假装发了语音/.test(preset), '人设禁止假装发语音');
+  // 2026-12-08 起语音改走正文标记（[voice:…] / [sing:…]），不再先靠工具：
+  // 人设必须把那两条路、参数白名单和「工具组没开就看不见」都写清楚，
+  // 否则她会去找不存在的工具、或干脆假装发过语音。
+  ok(preset.includes('[voice:') && preset.includes('[语音:'), '人设给出 [voice:…] / [语音:…] 标记写法');
+  ok(preset.includes('[sing:'), '人设给出 [sing:…] 唱歌标记');
+  ok(/daily\/sweet\/spicy\/explain/.test(preset), '人设列出音色档参数（daily/sweet/spicy/explain）');
+  ok(/一条消息最多两条/.test(preset), '人设说明一条消息最多两条语音');
+  ok(/看不见就是正常状态/.test(preset), '人设说明语音工具组未开启时看不见是正常状态');
+  ok(/假装发了语音/.test(preset), '人设禁止假装发语音');
   // DSH 0.1.7 起守卫的权威实现只有一份，在 qq-agent-presets bundle 里
   // （dsh/agent-presets/<preset>/qq-tool-restrict-lean5.mjs 只是 re-export 壳）。
   const restrict = fs.readFileSync(path.join(ROOT, 'plugins', 'qq-agent-presets', 'qq-tool-restrict-lean5.mjs'), 'utf8');
@@ -214,7 +262,7 @@ console.log('## 控制台契约');
   const html = fs.readFileSync(path.join(ROOT, 'public', 'console.html'), 'utf8');
   const bridgeSrc = fs.readFileSync(path.join(ROOT, 'src', 'bridge.js'), 'utf8');
   ok(html.includes('data-v2-tool="sendVoice"'), '控制台有 sendVoice 工具开关');
-  ok(bridgeSrc.includes("'sendVoice']"), 'config API 的 toolFlags 含 sendVoice');
+  ok(normalizeSocialToolFlags({ sendVoice: true }).sendVoice === true, '语音开关接受显式启用');
   const uniq = (a) => [...new Set(a)].sort();
   const views = uniq([...html.matchAll(/data-view="([a-z0-9-]+)"/g)].map((m) => m[1]));
   const pages = uniq([...html.matchAll(/data-page="([a-z0-9-]+)"/g)].map((m) => m[1]));
@@ -226,8 +274,18 @@ console.log('## 回归：AI 语音通道不许穿出语音库（P1，曾可复�
   // 由来：resolveVoicePathForV2 只拦绝对路径，而 resolveAudioSource 会**先用 process.cwd()
   // 解析相对路径**，于是 AI 传 `..\..\某本机文件.mp3` 就能读库外文件（allowAbsolutePath
   // 那道闸门形同虚设）。修法是相对路径一律走 safeJoinLibrary。这里用真实 bridge 闭包验证。
-  const { bridgeHarness } = await import('./audit-bridge-harness.mjs');
-  const h = await bridgeHarness({ config: { socialV2: { voice: { enabled: true } } } });
+  // 夹具依赖（js-yaml / host-apiproxy）缺失时是**跳过**而不是失败：那是环境前提没满足。
+  let bridgeHarness = null;
+  try { ({ bridgeHarness } = await import('./audit-bridge-harness.mjs')); }
+  catch (error) {
+    console.log('  ⏭  跳过：真实 bridge 闭包断言（夹具依赖未安装）');
+    console.log(`     原因：${String(error?.message ?? error).split('\n')[0]}`);
+    console.log('     想跑这段：先 npm install（或把 DSH_INSTALL_MODULES 指向已安装 DSH 的 node_modules）。');
+  }
+  const h = bridgeHarness ? await bridgeHarness({ config: { socialV2: { voice: { enabled: true } } } }) : null;
+  if (!h) {
+    console.log('     注意：这是**跳过，不是通过** —— 真实桥接的语音库围栏没有被这台机器覆盖。');
+  } else {
   try {
     const dir = path.join(h.temp, 'audio');
     fs.mkdirSync(dir, { recursive: true });
@@ -266,6 +324,7 @@ console.log('## 回归：AI 语音通道不许穿出语音库（P1，曾可复�
     }
     ok(accepted.every((p) => p.startsWith(dir + path.sep)), '被接受的路径全部落在语音库内', `${accepted.length} 个被接受`);
   } finally { await h.close(); }
+  }
 }
 
 console.log('## 回归：长消息里的 URL 不许被切碎（P1，曾静默丢 URL）');

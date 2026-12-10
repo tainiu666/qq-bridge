@@ -1,9 +1,8 @@
-import { resolveInstalledPreset, synchronizePreset } from '../src/preset-sync.js';
-import { renderPatch } from './build-agent-preset-patches.mjs';
 // Execute the real bridge initialization/functions against temporary files and fake peers.
 // No production config, QQ connection, DSH process, or persistent home is accessed.
 import fs from 'node:fs';
 import os from 'node:os';
+import { registerHooks } from 'node:module';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -24,7 +23,9 @@ import * as sticker from '../src/sticker-lib.js';
 import * as modelPrices from '../src/model-prices.js';
 import * as tokenLedger from '../src/token-ledger.js';
 import * as voiceLib from '../src/send-voice-lib.js';
-import * as presetPrompt from '../src/preset-prompt.js';
+// preset-prompt / dsh-client / build-agent-preset-patches 静态 import 了 js-yaml（dsh-client 还
+// import 了 @deepseek-ai/dsh-host-apiproxy），所以它们必须在下面「离线依赖引导」之后动态加载 ——
+// 否则没装 node_modules 的机器上整份夹具在链接期就崩，四个集成测试全红。
 import * as roleCard from '../src/role-card.js';
 import * as stateAcl from '../src/state-acl.mjs';
 import { persistSnowLumaEndpoint, persistToken } from '../src/snowluma-conn.js';
@@ -49,11 +50,140 @@ import * as videoFrames from '../src/video-frames.js';
 // 于是 R1/R2/R15/#29 全部报 `parseStickerMarkers is not defined`
 // / `stickerPromptHint is not defined`（生产没问题，是测试桩陈旧）。
 import * as nekowhale from '../src/nekowhale-stickers.js';
-import { unwrap, createTurnCollector } from '../src/dsh-client.js';
+// dsh-client 见上：js-yaml + host-apiproxy，动态加载。
 import { createReplyOriginTracker } from '../src/reply-origin.js';
+import { dshModulesDir } from './dsh-modules.mjs';
+// 2026-12-08：语音链路拆成三个模块（voice-ensure / voice-marks / voice-outbox），bridge.js 直接
+// import 它们。VM 里 import 被剥掉、全靠 context 注入，夹具漏一个绑定就是整段 ReferenceError ——
+// 看着像「语音坏了」，其实只是桩陈旧。这里把真模块接进来，只把**会碰 GPU / 网络**的那几个函数
+// 换成惰性桩（见 bridgeHarness 里的 context），各测试仍可用 globals 覆盖。
+import * as voiceEnsure from '../src/voice-ensure.js';
+import * as voiceMarks from '../src/voice-marks.js';
+import { createVoiceOutbox as createVoiceOutboxImpl } from '../src/voice-outbox.js';
+import * as videoDelivery from '../src/video-delivery.js';
+import { normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
+
+// ── 离线依赖引导 ────────────────────────────────────────────────────────────
+// 夹具要加载**真实的** bridge 依赖（preset-prompt / dsh-client / build-agent-preset-patches），
+// 它们静态 import 了 js-yaml，dsh-client 还 import 了 @deepseek-ai/dsh-host-apiproxy。
+// 仓库装了 node_modules 时一切照旧；没跑过 `npm install` 的机器（本次派工的沙箱就是）上这两个
+// specifier 解析不到，整份夹具会在链接期崩掉，四个集成测试一起变红 —— 那是**前提没满足**，
+// 不是实现坏了。所以这里补一层显式回退，并把实际来源单独暴露给测试输出：
+//   · js-yaml：借用 DSH 安装目录里的副本（仓库已有 dshModulesDir() 这个既有口径）；
+//   · @deepseek-ai/dsh-host-apiproxy：只在确实解析不到时给一个最小基类 —— 夹具本来就把
+//     NodeApiClient 整个换成假 api 对象，这个基类在生产路径上不会被用到。
+// 回退只影响「能不能加载」，绝不会让断言在缺依赖时静默通过。
+const dependencySources = { jsYaml: 'local', hostApiProxy: 'local' };
+
+function resolvable(specifier) {
+  try { import.meta.resolve(specifier); return true; } catch { return false; }
+}
+
+const APIPROXY_STUB = [
+  'export class AbstractApiClient {',
+  '  constructor(timeoutMs = 0) { this.timeoutMs = timeoutMs; }',
+  '  resolveBase() { throw new Error("测试夹具：host-apiproxy 未安装"); }',
+  '  async callUnary() { throw new Error("测试夹具：host-apiproxy 未安装"); }',
+  '}',
+].join('\n');
+
+{
+  const mappings = [];
+  if (!resolvable('js-yaml')) {
+    let url = null;
+    try { url = pathToFileURL(path.join(dshModulesDir(), 'js-yaml/index.js')).href; } catch { url = null; }
+    if (url) { mappings.push({ specifier: 'js-yaml', url }); dependencySources.jsYaml = 'dsh-install'; }
+    else dependencySources.jsYaml = 'missing';
+  }
+  if (!resolvable('@deepseek-ai/dsh-host-apiproxy/client')) {
+    mappings.push({ specifier: '@deepseek-ai/dsh-host-apiproxy/client', url: `data:text/javascript,${encodeURIComponent(APIPROXY_STUB)}` });
+    dependencySources.hostApiProxy = 'stub';
+  }
+  if (mappings.length) {
+    if (typeof registerHooks === 'function') {
+      registerHooks({
+        resolve(specifier, context, nextResolve) {
+          const hit = mappings.find((m) => m.specifier === specifier);
+          return hit ? { url: hit.url, shortCircuit: true } : nextResolve(specifier, context);
+        },
+      });
+      dependencySources.hook = 'registerHooks';
+    } else {
+      // Node < 22.15 没有 registerHooks：这时只能指望仓库自己装好了依赖。
+      dependencySources.hook = 'unavailable';
+    }
+  }
+}
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+
+// bridge.js 里其余「纯本地、无外部依赖」的模块：VM 剥掉了 import，全靠 context 注入。
+// 漏一个绑定不会报「夹具缺东西」，而是在某条具体用例里变成 `xxx is not defined` ——
+// 看起来像实现坏了。这里按 bridge.js 的 import 清单补齐；某个模块加载失败只记进
+// missingFixtureModules，不抛 —— 测试据此断言「夹具注入面完整」，而不是等用例莫名其妙报 not defined。
+// 刻意排除两个由夹具显式桩住的名字：guard.mjs（guardAlreadyRunning）与 dsh-endpoint.js
+// （discoverDshBaseUrl）—— 真实实现会去扫本机端口，测试不该做那件事。
+const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本地模块
+  "../src/meme-wiki.js", "../src/draw-gate.js", "../src/lookup.js", "../src/image-lookup.js", "../src/search-deadline.js", "../src/x-image-source.js",
+  "../src/http-client.js", "../src/voice-clone.js", "../src/voice-plan.js", "../src/voice-review.js", "../src/voice-quality.js", "../src/singing.js",
+  "../src/selfcheck.js", "../src/bili-video.js", "../src/dyx-video.js", "../src/dyx-video-ego.js", "../src/x-video-fx.js", "../src/ytdlp-video.js",
+  "../src/ego-cookies.js", "../src/web-read.js", "../src/web-browse.js", "../src/chrome-attach.js", "../src/ego-browse.js", "../src/media-fetch.js",
+  "../src/video-gif.js", "../src/gallery-dl.js", "../src/x-tweet-ego.js", "../src/snowluma-hook-watchdog.js", "../src/config-docs.js", "../src/voice-listen.js",
+  "../src/asmr.js",
+];
+
+let optionalBridgeModulesPromise = null;
+function loadOptionalBridgeModules() {
+  optionalBridgeModulesPromise ??= (async () => {
+    const exports = {};
+    const failed = [];
+    for (const specifier of OPTIONAL_BRIDGE_MODULES) {
+      try { Object.assign(exports, await import(specifier)); } catch (error) { failed.push({ specifier, error }); }
+    }
+    return { exports, failed };
+  })();
+  return optionalBridgeModulesPromise;
+}
+
+// 注入面自检用：只保留「一共绑上多少个符号」这个读数，缺哪个由 failed 列表单独报。
+/** 夹具里 js-yaml / host-apiproxy 的真实来源（'local' = 仓库 node_modules）。 */
+export function harnessDependencyReport() {
+  return { ...dependencySources };
+}
+
+// 静态 import 了第三方的夹具依赖：只在依赖引导之后加载一次（ESM 缓存，重复调用无成本）。
+let fixtureModulesPromise = null;
+function loadFixtureModules() {
+  fixtureModulesPromise ??= (async () => {
+    const out = { failed: [] };
+    const load = async (key, specifier) => {
+      try { out[key] = await import(specifier); } catch (error) { out.failed.push({ key, specifier, error }); }
+    };
+    await Promise.all([
+      load('presetSync', '../src/preset-sync.js'),
+      load('dshClient', '../src/dsh-client.js'),
+      load('presetPrompt', '../src/preset-prompt.js'),
+      load('patchBuilder', '../scripts/build-agent-preset-patches.mjs'),
+    ]);
+    return out;
+  })();
+  return fixtureModulesPromise;
+}
+
 export async function bridgeHarness({ config = {}, savedState, files = {}, globals = {}, fixtures = {} } = {}) {
+  const [fixture, optionalModules] = await Promise.all([loadFixtureModules(), loadOptionalBridgeModules()]);
+  if (fixture.failed.length) {
+    const error = new Error('测试夹具依赖加载失败：'
+      + fixture.failed.map((f) => `${f.specifier}（${String(f.error?.message ?? f.error).split('\n')[0]}）`).join('；')
+      + '。先跑 npm install，或设置 DSH_INSTALL_MODULES 指向已安装的 DSH/node_modules。');
+    error.code = 'HARNESS_DEPENDENCIES_MISSING';
+    error.missing = fixture.failed.map((f) => f.specifier);
+    throw error;
+  }
+  const { resolveInstalledPreset, synchronizePreset } = fixture.presetSync;
+  const { unwrap, createTurnCollector } = fixture.dshClient;
+  const { renderPatch } = fixture.patchBuilder;
+  const presetPrompt = fixture.presetPrompt;
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-audit-bridge-'));
   fs.mkdirSync(path.join(temp, 'src'));
   fs.mkdirSync(path.join(temp, 'state'));
@@ -79,6 +209,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     fs.writeFileSync(target, typeof content === 'string' ? content : JSON.stringify(content));
   }
   const calls = { created: [], archived: [], sent: [], prompts: [], follows: [], forgotten: [], cancelled: [], images: [], faces: [], http: [], responded: [] };
+  // 语音出站队列的合成/发送记录（队列本身是真的，只有网络与 GPU 是假的）。
+  const voiceOutboxEvents = [];
   // 语音发送在桥接里是**直接 fetch 网关**（与文本/表情共用 sendChain，但要自己带 record 段），
   // 所以这里给 VM 注入一个记录型 fetch：既不让测试真的发 QQ 消息，又能断言发出的段内容。
   const fakeFetch = async (url, init = {}) => {
@@ -239,7 +371,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     flushQueue, retireSession, findChickenRunning, sendChainFor,
     startBiliVideoJob, startDyxVideoJob, noteBiliWakeV2, flushBiliPendingV2,
     voiceCfg, voiceLibrary, resolveVoicePathForV2, resolveVoicePathForOperator,
-    voiceBudgetCheck, sendVoiceV2, sendVoiceForV2, assertOutboundAuditOk,
+    voiceBudgetCheck, sendVoiceV2, sendVoiceForV2, assertOutboundAuditOk, sendVoiceDirectV2, sendVideoPreviewToQQ,
     // 情绪（emotion.js）的桥接胶水：这些名字都在 bridge.js 里有真实定义（不在 src/ 里另造一套），
     // 测试拿到的是线上同一个 emotionStore 和同一个 emotionCfgOf —— 不在测试里复刻
     // 「心情怎么算」，否则测的就不是真实链路。emotionStore 是 let，随进程一辈子只赋值一次，
@@ -283,6 +415,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // 少这一行不是某个用例失败，是整份 harness 在 bridge 顶层就挂，全部集成测试跟着红。
     ...douyin,
     ...nekowhale,
+    ...optionalModules.exports,
     // 桥接的出图出口会调归一化（体积/动图抽帧）：VM 里必须能拿到这几个函数。
     normalizeImageForModel: mediaNormalize.normalizeImageForModel,
     sniffImage: mediaNormalize.sniffImage,
@@ -311,6 +444,35 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // 桥接顶层的 videoLimits 会读 VIDEO_DEFAULTS（视频抽帧上限）。VM 里 import 被剥掉，
     // 这里不提供就会在 main() 里直接 ReferenceError，整套 regressions 全红。
     ...videoFrames,
+    // ── 语音链路（2026-12-08 拆出的三个模块）────────────────────────────────
+    // 标记解析是真的：它现在是纯函数，线上与测试必须跑同一份正则，否则
+    // 「[voice:…] 原样留在气泡里」这类回归永远测不出来。
+    ...voiceMarks,
+    // 现代视频回执：bridge.js 用 imageReceiptStatus / albumUrlHash 判回执状态，
+    // 只注入 tracker 的三个符号不够，缺那两个就是 ReferenceError。
+    ...videoDelivery, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS,
+    // GPU / 克隆服务生命周期在这里**必须是桩**：真跑 ensureCloneService 会拉起 voice-tool
+    // 的克隆服务、占显存，reconcileVoiceState 还会扫端口读生产 state。要验证唤醒/退租逻辑
+    // 的用例用 globals 覆盖这几个名字即可（globals 展开在最后）。
+    ...voiceEnsure,
+    ensureCloneService: async () => ({ ok: true, started: false, url: null }),
+    touchVoiceService: () => {},
+    setVoiceIdleMinutes: () => {},
+    armVoiceIdleStop: () => null,
+    reconcileVoiceState: async () => ({ ok: true, action: 'noop' }),
+    // 出站队列要的是「真队列 + 假合成/假发送」：串行、去空标记、每次上限都按线上实现跑，
+    // 但一次都不真的合成语音或发 QQ。测试想换掉整个队列用 globals.createVoiceOutbox。
+    createVoiceOutbox: (deps = {}) => createVoiceOutboxImpl({
+      ...deps,
+      synthesize: async (text, opts = {}) => {
+        voiceOutboxEvents.push({ ev: 'synthesize', text, opts });
+        return { path: path.join(os.tmpdir(), 'voice-fixture.amr'), cached: false };
+      },
+      send: async (key, file) => {
+        voiceOutboxEvents.push({ ev: 'send', key, file });
+        return { messageId: 9001 };
+      },
+    }),
     ...globals,
   });
   // Execute the pure model view in the bridge realm. Its plain-object checks
@@ -323,12 +485,20 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   // 测试全绿、生产必炸）。夹具必须与生产同模式。
   vm.runInContext('"use strict";\n' + source + '\nglobalThis.auditReady = main();', context);
   const bridge = await context.auditReady;
-  bridge.setPresets(['standard', 'qq-chat-v2']);
+  // 真实安装形态：setup-dsh.mjs 会装好二代公共预设与主人完全体预设（qq-chat 已删除）。
+  bridge.setPresets(['standard', 'qq-chat-v2', 'qq-chat-v2-owner']);
   bridge.setReady(true);
-  return { ...bridge, calls, temp, async close() {
-    for (const timer of timers) clearTimeout(timer);
-    fs.rmSync(temp, { recursive: true, force: true });
-  } };
+  return {
+    ...bridge, calls, voiceOutboxEvents, temp,
+    dependencies: harnessDependencyReport(),
+    // 夹具注入面自检：缺了哪个可选模块（正常应为空数组）。
+    missingFixtureModules: optionalModules.failed.map((f) => f.specifier),
+    fixtureBindingCount: Object.keys(optionalModules.exports).length,
+    async close() {
+      for (const timer of timers) clearTimeout(timer);
+      fs.rmSync(temp, { recursive: true, force: true });
+    },
+  };
 }
 
 export async function startFixtureQqTurn(h, key, { prompt, reason = '', turn = 1 } = {}) {

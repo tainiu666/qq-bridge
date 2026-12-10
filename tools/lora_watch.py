@@ -35,6 +35,7 @@ DEFAULT_DIRS = [
     "F:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/models/loras",
 ]
 PY = sys.executable
+LOCK_HANDLE = None
 
 
 def log(msg):
@@ -87,9 +88,12 @@ def comfy_idle():
     try:
         with urllib.request.urlopen(COMFY + "/queue", timeout=3) as r:
             q = json.load(r)
-        return not (q.get("queue_running") or q.get("queue_pending"))
-    except Exception:
-        return True  # ComfyUI 没开就不用等
+        if not isinstance(q, dict) or not isinstance(q.get("queue_running"), list) or not isinstance(q.get("queue_pending"), list):
+            raise ValueError("ComfyUI queue 响应结构异常")
+        return not (q["queue_running"] or q["queue_pending"])
+    except Exception as e:
+        log("ComfyUI 队列状态未知，推迟同步：%s" % e)
+        return None
 
 
 def run(args, timeout=900, full=False):
@@ -111,13 +115,17 @@ def sync_once():
     log("lora_sync %.1fs exit=%d" % (sec, code))
     for line in tail.splitlines():
         log("  | " + line)
+    if code != 0:
+        return False
     org_code, org_tail, org_sec = run([os.path.join(ROOT, "tools", "lora_organize.py"), "--apply"])
     log("lora_organize %.1fs exit=%d" % (org_sec, org_code))
     moved = [l for l in org_tail.splitlines() if "已移动" in l or "需移动" in l]
     for line in moved[:3]:
         log("  | " + line.strip())
+    if org_code != 0:
+        return False
     dump_triggers()
-    return code == 0
+    return True
 
 
 def dump_triggers():
@@ -155,16 +163,38 @@ def pid_alive(pid):
 
 
 def acquire_lock():
-    if os.path.exists(LOCK):
-        try:
-            pid = int(open(LOCK).read().strip())
-            if pid_alive(pid):
+    global LOCK_HANDLE
+    os.makedirs(STATE, exist_ok=True)
+    handle = open(LOCK, "a+", encoding="ascii")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            if os.path.getsize(LOCK) == 0:
+                handle.write(" ")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                handle.close()
                 return False
-        except Exception:
-            pass
-    with open(LOCK, "w") as f:
-        f.write(str(os.getpid()))
-    return True
+        else:
+            import fcntl
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                handle.close()
+                return False
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+        LOCK_HANDLE = handle
+        return True
+    except Exception:
+        handle.close()
+        raise
 
 
 FP_FILE = os.path.join(STATE, "lora-watch.fp")
@@ -189,7 +219,7 @@ def main():
     for i, a in enumerate(sys.argv):
         if a == "--interval" and i + 1 < len(sys.argv):
             interval = max(5, int(sys.argv[i + 1]))
-    if not once and not acquire_lock():
+    if not acquire_lock():
         log("已有实例在跑，退出")
         return 0
     root = lora_dir()
@@ -237,18 +267,24 @@ def main():
             log("检测到变化 +%d -%d" % (len(added), len(removed)))
             for a in added[:8]:
                 log("  + " + a)
-            while not comfy_idle():
-                log("ComfyUI 正在出图，推迟 30s")
+            while True:
+                idle = comfy_idle()
+                if idle is True:
+                    break
+                log("ComfyUI 正在出图或状态未知，推迟 30s")
                 time.sleep(30)
-            sync_once()
-            last = fingerprint(root)
+            if sync_once():
+                last = fingerprint(root)
         if os.path.exists(LOCK):
             try:
-                if int(open(LOCK).read().strip()) != os.getpid():
+                with open(LOCK, encoding="ascii") as f:
+                    lock_pid = int(f.read().strip())
+                if lock_pid != os.getpid():
                     log("锁被接管，退出")
                     return 0
-            except Exception:
-                pass
+            except Exception as e:
+                log("锁状态异常，停止本实例：%s" % e)
+                return 1
 
 
 if __name__ == "__main__":

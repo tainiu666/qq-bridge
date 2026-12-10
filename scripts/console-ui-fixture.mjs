@@ -285,9 +285,57 @@ function usageRecentFixture() {
   return rows;
 }
 
+// ── 运维：最近媒体投递（离线示例）────────────────────────────────────────
+// 与 src/video-delivery.js 的 snapshot() 同形：四类媒体、未确认/失败/去重各有事件，
+// 另有一条**旧事件**（没有 mediaType 字段），控制台按「视频」显示。
+// 筛选参数与真实接口一致：非法值忽略，counts 始终是整窗计数。
+const MEDIA_TYPES = new Set(['image', 'gallery', 'video', 'gif']);
+const MEDIA_EVENT_STATUSES = new Set(['queued', 'processing', 'sending', 'sent', 'fallback', 'unconfirmed', 'failed', 'deduped']);
+const MEDIA_SCOPE_RE = /^(?:group|private):\d{4,20}(?:\.guest)?$/;
+const MEDIA_EVENT_MS = 2 * 60 * 60 * 1000;
+
+function mediaDeliveryEventsFixture() {
+  const base = Date.parse(timestamp);
+  return [
+    { at: base, status: 'sent', scope: 'group:123456789', source: 'B站', note: '', mediaType: 'gif' },
+    { at: base - 1000, status: 'unconfirmed', scope: 'private:100001', source: 'X/Twitter', note: 'QQ 回执未确认', mediaType: 'image' },
+    { at: base - 2000, status: 'deduped', scope: 'group:123456789', source: '本地文件', note: '重复命中（发送前占用；原状态：未确认）', mediaType: 'gallery' },
+    { at: base - 3000, status: 'failed', scope: 'group:999888777', source: '网页视频', note: '视频与替代预览均未发出', mediaType: 'video' },
+    { at: base - 4000, status: 'sent', scope: 'group:100003', source: '网页图片', note: '', mediaType: 'image' },
+    { at: base - 5000, status: 'failed', scope: 'group:123456789', source: 'X/Twitter', note: '发送失败（未重发）', mediaType: 'gallery' },
+    // 升级前的旧事件没有 mediaType：取回后按 video 处理。
+    { at: base - 6000, status: 'queued', scope: 'group:123456789', source: 'B站', note: '' },
+  ];
+}
+
+function mediaDeliveriesFixture(searchParams) {
+  const all = mediaDeliveryEventsFixture();
+  const counts = {};
+  for (const row of all) counts[row.status] = (counts[row.status] || 0) + 1;
+  const mediaType = String(searchParams.get('mediaType') || '');
+  const status = String(searchParams.get('status') || '');
+  const scope = String(searchParams.get('scope') || '');
+  const events = all.filter((row) => {
+    const type = row.mediaType || 'video';
+    if (MEDIA_TYPES.has(mediaType) && type !== mediaType) return false;
+    if (MEDIA_EVENT_STATUSES.has(status) && row.status !== status) return false;
+    if (MEDIA_SCOPE_RE.test(scope) && row.scope !== scope) return false;
+    return true;
+  });
+  return { at: Date.parse(timestamp), retentionMs: MEDIA_EVENT_MS, maxEvents: 240, counts, events };
+}
+
 export function makeFixtureState() {
   return {
     mode: 'reserved2', role: '小鲸鱼', roleMode: 'active', closedAgentPreset: '', paused: false,
+    // 启动快照：/api/status 返回它，/api/restart 用 old 告诉控制台「重启前是哪个进程」。
+    boot: { pid: 4821, startedAt: Date.parse(timestamp) - 3_600_000 },
+    restartCount: 0,
+    // 全部设置的版本号：POST 带来的 revision 对不上就 409，且不落盘、不改这里。
+    rawConfigRevision: 'fixture-rev-1',
+    rawConfigRevisionSeq: 1,
+    // 待处理请求的固定创建时刻（离线示例不跟随真实时间）。
+    pendingCreatedAt: Date.parse(timestamp) - 90_000,
     roles: ['小鲸鱼', '温柔助手', '技术伙伴'],
     roleContents: {
       小鲸鱼: '# 小鲸鱼\n\n- 性格：好奇、爱接梗，遇到不懂的会直接问\n- 说话风格：简短，偶尔用 emoji',
@@ -307,10 +355,12 @@ export function makeFixtureState() {
       socialV2: { enabled: true },
     },
     whitelist: { allow: { groups: [123456789, 100003], private: [100001] }, deny: { groups: [], private: [] }, ownerQQ: '100001' },
+    // 新字段按 bridge.js 的口径：label 取不到给 ''；lastActivityAt 未知给 null；
+    // busy 判不出来给 null（这里刻意留一条，覆盖「未知」的显示）。
     sessions: [
-      { key: 'group:123456789', sessionId: 'demo-community-20260920', owner: false },
-      { key: 'group:100003', sessionId: 'demo-development-20260920', owner: false },
-      { key: 'private:100001', sessionId: 'demo-owner-20260920', owner: true },
+      { key: 'group:123456789', sessionId: 'demo-community-20260920', owner: false, label: '演示一群', lastActivityAt: Date.parse(timestamp) - 60_000, busy: true },
+      { key: 'group:100003', sessionId: 'demo-development-20260920', owner: false, label: '开发群', lastActivityAt: null, busy: false },
+      { key: 'private:100001', sessionId: 'demo-owner-20260920', owner: true, label: '', lastActivityAt: Date.parse(timestamp) - 300_000, busy: null },
     ],
     social: {
       triggerProbability: 0.2, activeCheckMinMs: 10000, activeCheckMaxMs: 30000,
@@ -401,7 +451,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
       if (Object.hasOwn(state.payloadOverrides || {}, path)) return json(state.payloadOverrides[path]);
       if (method === 'GET') {
         switch (path) {
-          case '/api/status': return json({ ok: true, dshReady: true, mode: state.mode, role: state.role, roleMode: state.roleMode, closedAgentPreset: state.closedAgentPreset, ownerQQ: state.whitelist.ownerQQ, allowGroups: state.whitelist.allow.groups, allowPrivate: state.whitelist.allow.private, activity: '[08:30:00] 演示桥接已连接\n[08:30:12] group:123456789 · 已处理一条消息\n[08:30:20] 二代社交助手正在运行\n以上均为离线模拟数据。' });
+          case '/api/status': return json({ ok: true, boot: { ...state.boot, serverTime: Date.parse(timestamp), uptimeMs: Math.max(0, Date.parse(timestamp) - state.boot.startedAt), dshReadyAt: Date.parse(timestamp), readyInMs: 0 }, dshReady: true, mode: state.mode, role: state.role, roleMode: state.roleMode, closedAgentPreset: state.closedAgentPreset, ownerQQ: state.whitelist.ownerQQ, allowGroups: state.whitelist.allow.groups, allowPrivate: state.whitelist.allow.private, activity: '[08:30:00] 演示桥接已连接\n[08:30:12] group:123456789 · 已处理一条消息\n[08:30:20] 二代社交助手正在运行\n以上均为离线模拟数据。' });
           case '/api/presets': return json({ presets: [{ id: 'qq-chat-v2', trust: 'user' }, { id: 'qq-chat', trust: 'user' }] });
           case '/api/loras/list': return json({ ok: true, count: state.loras.length, loras: state.loras });
           case '/api/socialV2/group-members': {
@@ -480,9 +530,9 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           });
           case '/api/whitelist': return json(state.whitelist);
           case '/api/config/docs': return json({ ok: true, docs: CONFIG_DOCS });
-          case '/api/config/raw': return json({ ok: true, file: 'config.json', config: state.rawConfig, needRestart: state.rawConfig.consolePort === 3100 ? [] : ['consolePort'] });
+          case '/api/config/raw': return json({ ok: true, file: 'config.json', config: state.rawConfig, needRestart: state.rawConfig.consolePort === 3100 ? [] : ['consolePort'], revision: state.rawConfigRevision });
           case '/api/sessions': return json({ sessions: state.sessions });
-          case '/api/pending': return json({ pending: [{ key: 'group:123456789', kind: 'approval', toolName: '演示工具', reason: '等待管理员确认（离线示例）' }] });
+          case '/api/pending': return json({ pending: [{ key: 'group:123456789', kind: 'approval', toolName: '演示工具', reason: '等待管理员确认（离线示例）', createdAt: state.pendingCreatedAt }] });
           case '/api/selfcheck': return json({
             healthy: false,
             at: Date.parse(timestamp),
@@ -508,6 +558,9 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
               { at: Date.parse(timestamp) - 4000, status: 'queued', scope: 'group:123456789', source: 'B站', note: '' },
             ],
           });
+          // 媒体投递（2026-12-08）：旧 video-deliveries 保留，新接口按媒体类型细分，
+          // 支持 mediaType/status/scope 三种筛选；事件行里的 mediaType 是加法字段。
+          case '/api/operations/media-deliveries': return json({ ok: true, ...mediaDeliveriesFixture(url.searchParams) });
           case '/api/social': return json({ config: state.social, states: state.socialStates, pendingSummaries: { 'group:123456789': 2 } });
           case '/api/socialV2/config': return json({ ok: true, config: state.v2 });
           case '/api/socialV2/activity': return json({ ok: true, paused: state.paused });
@@ -605,9 +658,17 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           case '/api/config/raw': {
             const next = body.config;
             if (!next || typeof next !== 'object' || Array.isArray(next)) return json({ ok: false, error: 'config 必须是 JSON 对象' }, 400);
+            // 乐观并发：带旧版本号一律 409，且不写 state.rawConfig、不换版本号。
+            // 不带 revision 的旧调用按老行为成功，并生成新版本号。
+            const sentRevision = typeof body.revision === 'string' ? body.revision.trim() : '';
+            if (sentRevision && sentRevision !== state.rawConfigRevision) {
+              return json({ ok: false, code: 'config_conflict', error: '配置已被其他改动更新，请重新读取后再保存', revision: state.rawConfigRevision }, 409);
+            }
             state.rawConfig = next;
+            state.rawConfigRevisionSeq += 1;
+            state.rawConfigRevision = 'fixture-rev-' + state.rawConfigRevisionSeq;
             const needRestart = next.consolePort === 3100 ? [] : ['consolePort'];
-            return json({ ok: true, needRestart, note: needRestart.length ? '已写入。重启桥接后生效的字段：consolePort' : '已写入并同步到运行时' });
+            return json({ ok: true, needRestart, revision: state.rawConfigRevision, note: needRestart.length ? '已写入。重启桥接后生效的字段：consolePort' : '已写入并同步到运行时' });
           }
           case '/api/mode': state.mode = body.mode; state.closedAgentPreset = body.closedAgentPreset; return json({ ok: true, dshSynced: true });
           case '/api/role': state.role = body.role; return json({ ok: true });
@@ -692,7 +753,13 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
             ? { ok: true, dryRun: true, target: body.target, file: body.file, detail: '2秒 · 20.0 KB · mp3 · 24.0kHz · 单声道', verified: false }
             : { ok: true, target: body.target, file: body.file, detail: '2秒 · 20.0 KB · mp3', messageId: 9001, verified: true, limits: { maxSeconds: 300, maxBytes: 20971520, maxPerMinute: 2, maxPerHour: 10 } });
           case '/api/console/notify-ai': return json({ ok: true, sessionId: 'mock-dsh-session' });
-          case '/api/restart': return json({ ok: true, message: '离线预览：已模拟重启，实际服务未改变。' });
+          case '/api/restart': {
+            // old = 重启前的进程快照；随后换一个新 pid/startedAt，控制台轮询 /api/status 才能看到「新进程」。
+            const old = { pid: state.boot.pid, startedAt: state.boot.startedAt };
+            state.restartCount += 1;
+            state.boot = { pid: old.pid + 1, startedAt: old.startedAt + state.restartCount * 60_000 };
+            return json({ ok: true, message: '离线预览：已模拟重启，实际服务未改变。', old });
+          }
           case '/api/services/restart-all': return json({ ok: true, message: '离线预览：已模拟安全重启全部服务（先停→等端口→按序启动→探活），实际进程未改动。' });
           case '/api/workspace/reset': state.sessions = []; return json({ ok: true, archivedCount: 3 });
           case '/api/session/reset': state.sessions = state.sessions.filter(x => x.key !== body.key); return json({ ok: true });

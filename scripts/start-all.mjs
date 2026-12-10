@@ -209,11 +209,12 @@ try {
 if (guardAlreadyRunning()) log('本项目守护已运行');
 else spawnHiddenConsole(NODE, [path.join(ROOT, 'guard.mjs')], ROOT, 'guard.mjs');
 
-// 3.5) GSV 空闲管家（2026-11-29）：没人用语音 20 分钟就把 api_v2 停掉，省 2GB 显存；
-//      下次要合成时 src/voice-ensure.js 自动拉起（实测冷启动 9~35 秒）。幂等，只起一个。
+// 3.5) GSV 空闲回收（2026-12-08 改）：不再由这里拉 gsv-idle.mjs 常驻。
+//      主人要求「TTS 不要常驻」——回收搬进桥接进程（src/voice-ensure.js 的 armVoiceIdleStop），
+//      每次合成后重排计时，默认 2 分钟没人用就优雅停 api_v2（配置 socialV2.voice.tts.idleStopMinutes）。
 const idleAlive = psCount(String.raw`(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -match 'gsv-idle\.mjs' } | Measure-Object).Count`);
 if (idleAlive > 0) log(`GSV 空闲管家已在跑（${idleAlive} 个）`);
-else spawnHiddenConsole(NODE, [path.join(ROOT, 'scripts', 'gsv-idle.mjs')], ROOT, 'gsv-idle.mjs');
+else log('未发现 gsv-idle，TTS 回收由桥接内置计时器负责（默认 2 分钟）');
 
 // 3.6) ComfyUI 软管家（2026-11-29）：出完图空闲 5 分钟就把模型卸掉，省显存和 RAM，
 //      用 /queue 判忙闲，正在出图不会被打断。comfy_ctl.py 不带单实例锁，所以先查进程再起。

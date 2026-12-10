@@ -16,7 +16,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
-import { imageSearch } from '../src/image-view.js';
+import dns from 'node:dns';
+import https from 'node:https';
+import http from 'node:http';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+let imageSearch;
+let httpPost;
 import {
   bingSearch,
   clearSearchCache,
@@ -38,23 +44,110 @@ async function test(name, run) {
 }
 
 await test('图片搜索按 limit 截取后端多给的结果', async () => {
-  const originalFetch = globalThis.fetch;
+  const originalLookup = dns.promises.lookup;
+  const originalRequest = https.request;
+  dns.promises.lookup = async (host) => {
+    assert.equal(host, 'image.so.com');
+    return [{ address: '93.184.216.34', family: 4 }];
+  };
   const list = Array.from({ length: 6 }, (_, i) => ({
     title: `图库结果 ${i}`, img: `https://example.test/${i}.png`
   }));
-  globalThis.fetch = async (url) => {
-    const request = new URL(url);
+  https.request = (options, callback) => {
+    const request = new URL('https://' + options.headers.host + options.path);
     assert.equal(request.hostname, 'image.so.com');
     assert.equal(request.searchParams.get('pn'), '3');
-    return { status: 200, text: async () => JSON.stringify({ list }) };
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    req.end = () => queueMicrotask(() => {
+      const response = new PassThrough();
+      response.statusCode = 200;
+      response.headers = { 'content-type': 'application/json' };
+      response.complete = true;
+      callback(response);
+      response.end(JSON.stringify({ list }));
+    });
+    return req;
   };
+  ({ imageSearch } = await import('../src/image-view.js?fixture=media-search-' + Date.now()));
   try {
     const result = await imageSearch('图库样本', { engine: '360', limit: 3 });
-    assert.equal(result.ok, true);
+    assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(result.count, 3);
     assert.deepEqual(result.results.map((row) => row.imageUrl), list.slice(0, 3).map((row) => row.img));
   } finally {
-    globalThis.fetch = originalFetch;
+    dns.promises.lookup = originalLookup;
+    https.request = originalRequest;
+  }
+});
+
+await test('图片反查 POST 连接固定到已验证 IP，且拒绝重定向', async () => {
+  const originalLookup = dns.promises.lookup;
+  const originalRequest = https.request;
+  const originalHttpRequest = http.request;
+  dns.promises.lookup = async (host) => {
+    if (host === 'saucenao.com') return [{ address: '93.184.216.34', family: 4 }];
+    throw new Error(`Unexpected fixture hostname ${host}`);
+  };
+  let captured = null;
+  https.request = http.request = (options, callback) => {
+    captured = options;
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    req.end = (body) => {
+      assert.ok(Buffer.isBuffer(body));
+      assert.equal(body.toString().includes('fixture-field'), true);
+      queueMicrotask(() => {
+        const response = new PassThrough();
+        response.statusCode = 302;
+        response.headers = { location: 'http://127.0.0.1/private' };
+        response.complete = true;
+        callback(response);
+        response.end();
+      });
+    };
+    return req;
+  };
+  ({ httpPost } = await import('../src/http-client.js?fixture=media-search-post-' + Date.now()));
+  try {
+    const result = await httpPost('https://saucenao.com/search.php', {
+      fields: { fixture: 'fixture-field' },
+      timeoutMs: 5000
+    });
+    assert.equal(captured.hostname, '93.184.216.34');
+    assert.equal(result.ok, false);
+    assert.match(result.error, /重定向/);
+  } finally {
+    dns.promises.lookup = originalLookup;
+    https.request = originalRequest;
+    http.request = originalHttpRequest;
+  }
+});
+
+await test('multipart POST 在复制正文前拒绝超大字段与文件', async () => {
+  const originalLookup = dns.promises.lookup;
+  const originalRequest = https.request;
+  const originalHttpRequest = http.request;
+  let requests = 0;
+  dns.promises.lookup = async () => { throw new Error('DNS 不应在正文超限后调用'); };
+  https.request = http.request = () => { requests += 1; throw new Error('不应发起网络请求'); };
+  try {
+    const oversizedText = await httpPost('https://saucenao.com/search.php', {
+      fields: { payload: 'x'.repeat(13 * 1024 * 1024) }, minGapMs: 1
+    });
+    assert.equal(oversizedText.ok, false);
+    assert.match(oversizedText.error, /超过大小限制/);
+
+    const oversizedFile = await httpPost('https://saucenao.com/search.php', {
+      file: { buffer: Buffer.alloc(13 * 1024 * 1024), filename: 'fixture.bin' }, minGapMs: 1
+    });
+    assert.equal(oversizedFile.ok, false);
+    assert.match(oversizedFile.error, /超过大小限制/);
+    assert.equal(requests, 0);
+  } finally {
+    dns.promises.lookup = originalLookup;
+    https.request = originalRequest;
+    http.request = originalHttpRequest;
   }
 });
 

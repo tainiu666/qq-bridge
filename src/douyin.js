@@ -17,10 +17,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import http from 'node:http';
-import https from 'node:https';
 import { browseWithCookies } from './web-browse.js';
 import { getVideoDirect } from './ego-browse.js';
+import { safeFetch, safeFetchRawBuffer } from './safe-fetch.js';
 
 export const DOUYIN_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36';
@@ -43,44 +42,18 @@ export function douyinAwemeId(raw) {
 export async function resolveDouyinUrl(raw, { timeoutMs = 15000, maxHops = 6 } = {}) {
   const first = String(raw || '').trim();
   if (!first) return '';
-  // 用 node:http 手搓 GET，收到响应头就 destroy socket：正文一个字节都不进内存。
-  // 一开始用 fetch + res.body.cancel()，实测会在 undici 原生层炸掉整个桥接
-  // （guard.log 里那串 code=4294967295、无 JS 堆栈），所以这条路彻底不用了。
-  return await new Promise((resolve) => {
-    let hops = 0;
-    let done = false;
-    const finish = (v) => { if (!done) { done = true; resolve(v); } };
-    const go = (u) => {
-      if (done) return;
-      if (hops++ > maxHops) return finish(u);
-      let parsed;
-      try { parsed = new URL(u); } catch { return finish(''); }
-      const mod = parsed.protocol === 'https:' ? https : http;
-      let req;
-      try {
-        req = mod.request(parsed, {
-          method: 'GET',
-          headers: { 'user-agent': DOUYIN_UA, accept: 'text/html,application/xhtml+xml,*/*', connection: 'close' },
-          timeout: timeoutMs
-        }, (res) => {
-          const loc = res.headers.location;
-          try { res.destroy(); } catch {}
-          if (loc && res.statusCode >= 300 && res.statusCode < 400) {
-            let next;
-            try { next = new URL(loc, parsed).toString(); } catch { return finish(u); }
-            return go(next);
-          }
-          return finish(u);
-        });
-      } catch {
-        return finish('');
-      }
-      req.on('timeout', () => { try { req.destroy(); } catch {} finish(''); });
-      req.on('error', () => finish(''));
-      req.end();
-    };
-    go(first);
-  });
+  try {
+    const result = await safeFetch(first, 1024, {
+      allowPorts: [80, 443],
+      maxRedirects: Math.max(0, Math.min(8, Number(maxHops) || 6)),
+      timeoutMs,
+      userAgent: DOUYIN_UA,
+      allowHost: (host) => /(^|\.)douyin\.com$/i.test(host) || /(^|\.)iesdouyin\.com$/i.test(host),
+    });
+    return result.url;
+  } catch {
+    return '';
+  }
 }
 
 /** 是不是抖音站内的链接（含分享短链 v.douyin.com）。 */
@@ -291,40 +264,14 @@ export function makePlayCache(file) {
 /** 直接用 https 拉一份抖音直链（带 Referer + 桌面 UA，否则 403/空流）。 */
 export async function fetchPlayUrl(url, { maxBytes = 40 * 1024 * 1024, timeoutMs = 60000 } = {}) {
   try {
-    const res = await fetch(url, {
-      headers: {
-        'user-agent': DOUYIN_UA,
-        referer: 'https://www.douyin.com/',
-        accept: '*/*',
-        'accept-language': 'zh-CN,zh;q=0.9'
-      },
-      signal: AbortSignal.timeout(timeoutMs)
+    const fetched = await safeFetchRawBuffer(url, maxBytes, {
+      allowPorts: [80, 443],
+      timeoutMs,
+      referer: 'https://www.douyin.com/',
+      userAgent: DOUYIN_UA,
+      allowHost: (host) => MEDIA_HOST_RE.test(host),
     });
-    if (!res.ok) return { ok: false, error: `直链返回 HTTP ${res.status}` };
-
-    // 不能先 arrayBuffer() 再判长度：缓存里可能躺着一条「完整版」地址，真身几百 MB，
-    // 一口气读进内存够把桥接撑爆。2026-10-31 实测就是这样抽到 40MB 被静默截断的坏 mp4。
-    // 先看 Content-Length，超了直接掐断；再看实际流，边读边数，超了中断并当失败。
-    const declared = Number(res.headers.get('content-length') || 0);
-    if (declared > maxBytes) {
-      try { await res.body?.cancel(); } catch {}
-      return { ok: false, error: `直链内容 ${(declared / 1048576).toFixed(1)}MB，超过 ${(maxBytes / 1048576).toFixed(0)}MB 上限（不是这条短视频）` };
-    }
-    const reader = res.body?.getReader();
-    if (!reader) return { ok: false, error: '直链没有响应体' };
-    const chunks = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.length;
-      if (total > maxBytes) {
-        try { await reader.cancel(); } catch {}
-        return { ok: false, error: `直链流超过 ${(maxBytes / 1048576).toFixed(0)}MB 上限，已中断` };
-      }
-      chunks.push(Buffer.from(value));
-    }
-    const buf = Buffer.concat(chunks, total);
+    const buf = fetched.buffer;
     if (!buf.length) return { ok: false, error: '直链返回空流' };
     const isMp4 = buf.subarray(4, 8).toString('latin1') === 'ftyp';
     // 不是 mp4 就当失败：抖音的 play_addr 偶尔会回一页 HTML（反爬/失效），

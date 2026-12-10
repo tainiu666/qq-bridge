@@ -20,7 +20,27 @@ const REFS = fileURLToPath(new URL('../refs/', import.meta.url));
 const INDEX_FILE = path.join(REFS, 'wardrobe_index.json');
 const ANIME_INDEX = path.join(REFS, 'anime', 'anime-zh.json');
 const FLOW = fileURLToPath(new URL('../tools/comfy_flow.py', import.meta.url));
-const PY = process.env.DSH_PYTHON || 'C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe';
+// 2026-12-09：原来只认一个硬编码路径（还是上一台机器 TaiNiu 的用户目录），DSH_PYTHON 没注入
+// 就整条 refs 链路 ENOENT（refs_search / refs_pick / compose 全挂）。改成候选表逐个试。
+const PY_CANDIDATES = [
+  process.env.QQB_REFS_PYTHON,
+  process.env.DSH_PYTHON,
+  'C:/Users/28612/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe',
+  'F:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/.venv/Scripts/python.exe',
+  'python',
+].filter(Boolean);
+async function runPy(args, opts = {}) {
+  let lastErr;
+  for (const py of PY_CANDIDATES) {
+    try {
+      return await run(py, args, { windowsHide: true, ...opts });
+    } catch (error) {
+      lastErr = error;
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+  throw lastErr || new Error('找不到可用的 python（refs 需要 numpy+PIL）');
+}
 const run = promisify(execFile);
 const MAX_LIMIT = 20;
 
@@ -358,7 +378,7 @@ server.tool(
           return fail('已有不同的暂存文件，请核对素材。');
         }
       }
-      const { stdout } = await run(PY, [FLOW, 'preview', dest], { timeout: 15000, windowsHide: true });
+      const { stdout } = await runPy([FLOW, 'preview', dest], { timeout: 15000 });
       return { content: [
         { type: 'text', text: `PATH=${dest}\n${ref.k} · ${describe(ref)}${ref.w && ref.h ? ` · ${ref.w}×${ref.h}` : ''}` },
         { type: 'image', data: stdout.trim(), mimeType: 'image/jpeg' },
