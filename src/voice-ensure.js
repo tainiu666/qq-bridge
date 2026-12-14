@@ -14,7 +14,8 @@ const PYTHON = process.env.VOICE_CLONE_PY || 'F:/tts/gsv/Scripts/python.exe';
 const REPO = process.env.VOICE_CLONE_REPO || 'F:/tts/GPT-SoVITS-main';
 const HOST = '127.0.0.1';
 const DEFAULT_PORT = 15080;
-const BOOT_WAIT_MS = Number(process.env.GSV_BOOT_WAIT_MS || 90000);
+const bootWait = Number(process.env.GSV_BOOT_WAIT_MS);
+const BOOT_WAIT_MS = Number.isFinite(bootWait) && bootWait > 0 ? bootWait : 90000;
 const LOG_FILE = path.join(ROOT, 'state', 'gsv-lazy.log');
 const HEARTBEAT = path.join(ROOT, 'state', 'gsv-lastuse.json');
 const LOCK_FILE = path.join(ROOT, 'state', 'gsv-lazy.lock');
@@ -265,7 +266,9 @@ export function writeGpuLease(holder, note = '') {
   try {
     if (!holder) return releaseGpuLease('', note);
     const result = withLeaseLock(() => {
-      if (holder !== 'sing' && isActiveSingLease(readGpuLease())) return false;
+      const current = readGpuLease();
+      if (holder !== 'sing' && isActiveSingLease(current)) return false;
+      if (holder === 'sing' && isStartingTtsLease(current)) return false;
       storeGpuLease(holder, note);
       return true;
     });
@@ -292,6 +295,22 @@ export function isActiveSingLease(lease, now = Date.now()) {
   return now - at < SING_LEASE_TTL_MS;
 }
 
+export function isStartingTtsLease(lease, now = Date.now()) {
+  if (lease?.holder !== 'tts' || lease.note !== 'starting') return false;
+  const at = Number(lease.at);
+  return at > 0 && now >= at && now - at < BOOT_WAIT_MS;
+}
+
+export async function claimSingingLease() {
+  const deadline = Date.now() + BOOT_WAIT_MS;
+  while (!writeGpuLease('sing', 'singSong')) {
+    const current = readGpuLease();
+    if (isActiveSingLease(current) || current?.holder !== 'tts' || Date.now() >= deadline) return false;
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  return true;
+}
+
 /**
  * 按 holder 交还租约：只清「本来就是我这条路径占的」那一份。
  *
@@ -315,6 +334,7 @@ export function releaseGpuLease(expectedHolder, note = '', deps = {}) {
     if (!lease || !lease.holder) return false;
     if (expected && lease.holder !== expected) return false;
     if (expected !== 'sing' && isActiveSingLease(lease)) return false;
+    if (isStartingTtsLease(lease)) return false;
     return true;
   };
   // 单测路径：注入读写，判定逻辑与生产完全一致，只是不碰盘。
@@ -348,15 +368,18 @@ export function releaseGpuLease(expectedHolder, note = '', deps = {}) {
 export function claimTtsLease(note = 'tts', deps = {}) {
   const read = typeof deps.readLease === 'function' ? deps.readLease : readGpuLease;
   const write = typeof deps.writeLease === 'function' ? deps.writeLease : null;
-  if (isActiveSingLease(safeReadLease(read))) return false;
+  const current = safeReadLease(read);
+  if (isActiveSingLease(current) || (current?.holder === 'tts' && current.note !== 'starting')) return false;
   if (write) {
-    if (isActiveSingLease(safeReadLease(read))) return false;
+    const latest = safeReadLease(read);
+    if (isActiveSingLease(latest) || (latest?.holder === 'tts' && latest.note !== 'starting')) return false;
     write('tts', note);
     return true;
   }
   try {
     const r = withLeaseLock(() => {
-      if (isActiveSingLease(readGpuLease())) return false;
+      const latest = readGpuLease();
+      if (isActiveSingLease(latest) || (latest?.holder === 'tts' && latest.note !== 'starting')) return false;
       storeGpuLease('tts', note);
       return true;
     });
@@ -377,30 +400,27 @@ export function clearReclaimableLease(reason, deps = {}) {
   const write = typeof deps.writeLease === 'function' ? deps.writeLease : null;
   const lease = safeReadLease(read);
   if (!lease || !lease.holder) return { cleared: false, holder: '', kept: false };
-  if (isActiveSingLease(lease)) {
-    log('唱歌租约仍活跃（' + Math.round((Date.now() - Number(lease.at || 0)) / 1000) + 's），保留不动（' + reason + '）');
+  if (isActiveSingLease(lease) || isStartingTtsLease(lease)) {
+    log((lease.holder === 'sing' ? '唱歌租约仍活跃' : '语音服务正在启动') + '，保留不动（' + reason + '）');
     return { cleared: false, holder: lease.holder, kept: true };
   }
-  // 单测路径：沿用注入的读写。
-  if (write) {
-    const cleared = releaseGpuLease(lease.holder, reason, deps);
-    return { cleared, holder: lease.holder, kept: false };
-  }
-  // 生产路径：锁内再判一次。陈旧 sing 若刚好被续租、或 holder 已经换了人，都不动。
-  let out = { cleared: false, kept: false };
+  const clear = () => {
+    const current = write ? safeReadLease(read) : readGpuLease();
+    if (!current?.holder) return { cleared: false, holder: '', kept: false };
+    if (current.holder !== lease.holder || current.at !== lease.at || current.note !== lease.note ||
+        isActiveSingLease(current) || isStartingTtsLease(current)) {
+      return { cleared: false, holder: current.holder, kept: true };
+    }
+    if (write) write('', reason);
+    else fs.rmSync(LEASE_FILE, { force: true });
+    return { cleared: true, holder: current.holder, kept: false };
+  };
+  if (write) return clear();
   try {
-    const r = withLeaseLock(() => {
-      const cur = readGpuLease();
-      if (!cur || !cur.holder) return { cleared: false, kept: false };
-      if (isActiveSingLease(cur)) return { cleared: false, kept: true };
-      if (cur.holder !== lease.holder) return { cleared: false, kept: false };
-      fs.rmSync(LEASE_FILE, { force: true });
-      return { cleared: true, kept: false };
-    });
-    if (r.ok && r.value) out = r.value;
-  } catch { out = { cleared: false, kept: false }; }
-  if (out.kept) log('唱歌租约刚被续租，保留不动（' + reason + '）');
-  return { cleared: out.cleared, holder: lease.holder, kept: out.kept };
+    const result = withLeaseLock(clear);
+    if (result.ok) return result.value;
+  } catch {}
+  return { cleared: false, holder: lease.holder, kept: false };
 }
 
 /** 停止路径用的端口：显式 opts.port > opts.tc.cloneUrl > config.json。 */
@@ -543,8 +563,8 @@ export function armVoiceIdleStop(minutes = idleMinutes, deps = {}) {
       try {
         // 唱歌正在占卡：哪怕 TTS 还活着、心跳也过期了，本轮都不许回收，等它唱完。
         const lease = leaseOf();
-        if (isActiveSingLease(lease)) {
-          log('唱歌租约还在（' + Math.round((Date.now() - Number(lease.at || 0)) / 60000) + ' 分钟），本轮不回收 TTS');
+        if (isActiveSingLease(lease) || isStartingTtsLease(lease)) {
+          log('唱转或语音启动中，本轮不回收 TTS');
           armVoiceIdleStop(useMin, deps);
           return;
         }
@@ -603,17 +623,10 @@ export async function reconcileVoiceState(deps = {}) {
     out.listening = !!(await probe(port, 600));
     const lease = readLease();
     if (!out.listening && lease && lease.holder) {
-      // 【2026-12-08 修】先看 holder：唱歌租约还活跃就一个字都不许动。
-      // 以前这里无条件 writeGpuLease('') —— 桥接重启时正好有人在唱歌，租约被抹掉，
-      // ensureCloneService 立刻拉起 TTS 抢显存，唱转直接 OOM。
-      if (isActiveSingLease(lease)) {
-        out.keptLease = true;
-        log('[tts] 启动自检：' + port + ' 没在听，但唱歌租约仍活跃（holder=sing），保留不动');
-      } else {
-        const cleared = clearReclaimableLease('reconcile-stale-lease', deps);
-        out.cleanedLease = cleared.cleared;
-        if (cleared.cleared) log('[tts] 启动自检：' + port + ' 没在听，清掉残留租约（holder=' + cleared.holder + '）');
-      }
+      const result = clearReclaimableLease('reconcile-stale-lease', deps);
+      out.keptLease = result.kept;
+      out.cleanedLease = result.cleared;
+      if (result.cleared) log('[tts] 启动自检：' + port + ' 没在听，清掉残留租约（holder=' + result.holder + '）');
     }
     if (out.listening) {
       armVoiceIdleStop(settings.idleMinutes, deps);
@@ -685,11 +698,16 @@ async function waitComfyIdle(maxMs) {
 function spawnService(port) {
   let fd = 'ignore';
   try { fd = fs.openSync(LOG_FILE, 'a'); } catch { fd = 'ignore'; }
+  const env = { ...process.env };
+  const localJapaneseDict = path.join(ROOT, 'state', 'voice-runtime', 'open_jtalk_dic_utf_8-1.11');
+  if (!String(env.OPEN_JTALK_DICT_DIR || '').trim() && fs.existsSync(path.join(localJapaneseDict, 'sys.dic'))) {
+    env.OPEN_JTALK_DICT_DIR = localJapaneseDict;
+  }
   // 2026-12-07：不能 detached。Windows 上 detached 走 DETACHED_PROCESS，会盖掉
   // windowsHide(CREATE_NO_WINDOW)，python.exe 自己再开一个新控制台——就是标题
   // "F:/tts/gsv/Scripts/python.exe" 那个黑框。去掉 detached 后子进程照样独立存活。
   const child = spawn(PYTHON, ['api_v2.py', '-a', HOST, '-p', String(port)], {
-    cwd: REPO, windowsHide: true, stdio: ['ignore', fd, fd]
+    cwd: REPO, env, windowsHide: true, stdio: ['ignore', fd, fd]
   });
   child.on('error', (e) => log('spawn 失败：' + e.message));
   try { child.unref(); } catch {}
@@ -702,6 +720,7 @@ let inflight = null;
 
 // 合成前调用：在听就直接过（顺手刷新心跳），不在听就拉起并等到端口就绪。
 export function ensureCloneService(tc, opts = {}) {
+  if (opts.onlyIfRunning) return doEnsure(tc, opts);
   if (!inflight) inflight = doEnsure(tc, opts).finally(() => { inflight = null; });
   return inflight;
 }
@@ -722,6 +741,7 @@ async function doEnsure(tc, opts) {
   // 最多等 90 秒。等满还在唱就明确抛错走已有的 edge 降级 —— 绝不硬起 TTS 跟唱转抢显存，
   // 也绝不用 tts 租约覆盖 sing 租约（那条 2~3GB 的边界一破就是 OOM）。
   if (isActiveSingLease(safeReadLease(readLease))) {
+    if (opts.onlyIfRunning) throw new Error('唱转正在使用显存，跳过补热');
     const singWaitMs = Number.isFinite(Number(opts.singWaitMs)) && Number(opts.singWaitMs) >= 0
       ? Number(opts.singWaitMs) : 90000;
     const pollMs = Number(opts.singPollMs) > 0 ? Number(opts.singPollMs) : 2000;
@@ -738,6 +758,7 @@ async function doEnsure(tc, opts) {
     }
   }
   if (await probe(port)) { reserveClone('already-up'); touchVoiceService('already-up'); return; }
+  if (opts.onlyIfRunning) throw new Error('语音服务未运行，跳过补热');
   const lock = readLock();
   const booting = lock && alive(lock.pid) && Date.now() - Number(lock.at || 0) < waitMs;
   if (booting) log('已有启动中的实例 pid=' + lock.pid + '，等它就绪');

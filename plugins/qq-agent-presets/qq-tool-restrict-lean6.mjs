@@ -62,9 +62,10 @@ const KEEP_LOCAL = new Set([
   'pwsh', 'bash',
   'read', 'write', 'edit', 'glob', 'grep', 'read_image',
   'job_list', 'job_output', 'job_kill',
-  // 【2026-12-07 摘除】dsh-image-gen 的四个工具不再放行：provider 没配密钥、预设也没挂它，
-  // 调了必然失败；群里出图一律走 mcp__comfy__ 的 comfy_draw（本机 ComfyUI，真能出）。
-  // 它们现在进 LOCAL_EXECUTION_TOOLS 被 restrict 隐藏，schema 里不再出现。
+  // 【2026-12-12 恢复放行·主人要求】dsh-image-gen 的三个出图工具（generate_image /
+  // generate_images / edit_image）重新进白名单：profile 的 image-gen 行已配好 openai-compat
+  // 云端通道（gpt-image-2.6），本地 ComfyUI 没开、超时或显存不够时靠它们兜底。
+  // 默认路线仍是 mcp__comfy__ 的 comfy_draw（本机、带质量闸）；云端只在本地画不出来时才用。
   // ── 2026-11-27 主人要求「别卡这么死」：放行派生 / 技能 / 交付类模型侧工具 ──────────
   // 放行标准：不装插件、不改宿主配置、不读别的会话、不无人值守自我调度、不碰终端与 cordis。
   // 仍**不放**：terminal_*（等价交互 shell，pwsh 已够）、plugin_manager / plugin_market（装插件
@@ -240,9 +241,8 @@ const LOCAL_EXECUTION_TOOLS = [
   'subagent', 'subagent_fork', 'list_subagent_models',
   'send_message', 'interrupt_agent', 'list_agents',
   'workflow', 'ralph',
-  // 出图插件（dsh-image-gen）：全局层挂着但 provider 没配，群里调了只会失败；
-  // 而且它会把出图甩出 comfy 链路（不走本地 ComfyUI 也不进质量闸）。2026-12-07 起隐藏。
-  'generate_image', 'generate_images', 'edit_image', 'find_inspiration',
+  // 出图插件（dsh-image-gen）的四个工具都不再进隐藏名单：三个生成工具和灵感库
+  // 2026-12-12 起都在 SAFE_EXACT 放行（见该名单上方注释）。这里不再列 image-gen 的名字。
   // 插件/cordis 运行期检查：能读宿主状态（0.1.7 起只有这两个名字）
   'cordis_inspect_list', 'cordis_inspect_query',
   // 本机文件 + 进程：plugin-guard 会改写配置并 spawn pnpm
@@ -334,9 +334,10 @@ const SAFE_PREFIXES = [
 // 无害模型侧工具：ask_user_question 用于把问题转给管理员/用户，
 // todo_write 仅维护任务列表。若后续 preset 不再挂载这些工具，保留无害。
 //
-// 【2026-12-07 起不再放行出图插件】generate_image / generate_images / edit_image / find_inspiration：
-// 那套 provider 没密钥、工作流为空，调了必挂；出图统一走 mcp__comfy__（本机 ComfyUI）。
-// 四个名字已挪进 LOCAL_EXECUTION_TOOLS（restrict 隐藏），白名单不留。
+// 【2026-12-12 恢复放行】generate_image / generate_images / edit_image：profile 的 image-gen
+// 行已配 openai-compat 云端通道（gpt-image-2.6），本地 ComfyUI 没开/超时/显存不够时用它们
+// 走云端兜底；默认路线仍是 mcp__comfy__ 的 comfy_draw（带本地质量闸）。
+// find_inspiration 一并放行：它是只读内置灵感库，实测已进 schema，不放行就是「看得见、一调就拒」。
 //
 // 上下文管理工具（billion-context 注册）：compress / decompress / search_context /
 // acp_status / acp_cache 只读写**本会话自己的**对话上下文与统计，不碰磁盘、不起进程、
@@ -355,6 +356,9 @@ const SAFE_EXACT = new Set([
   // 2026-10-26 19:20 实测 QQ 会话调它被拒（"acp_read_original_image" 不在白名单），
   // 于是模型看小图时无法放大确认细节，只能瞎猜。
   'acp_read_original_image',
+  // 云端生图兜底（2026-12-12，见上方说明）：只用在本机 ComfyUI 画不出来的时候。
+  // find_inspiration 一并放行：只读内置灵感库，已经进 schema，拒绝它就是「看得见、一调就拒」。
+  'generate_image', 'generate_images', 'edit_image', 'find_inspiration',
   // 【2026-12-07 清空】platform_search / advanced_search / multi_search / video_search /
   // domain_search / research 这一族是 DSH 内置搜索插件注册的；那个插件在 QQ 预设里
   // 2026-11-26 就删了（联网统一走 mcp__web-search-safe__*）。白名单留着不存在的名字

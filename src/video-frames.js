@@ -135,29 +135,37 @@ async function extractGridInWorkspace(dir, buffer, o, ffmpeg) {
   const outFile = path.join(dir, 'grid.jpg')
   fs.writeFileSync(inFile, buffer)
 
-  // 1) 探时长（拿不到就当 10 秒，抽帧仍能跑）
+  // 时长未知时仍可抽帧，但回执不把估算当作媒体时长。
   const probe = await runFfmpegCapture(ffmpeg, ['-hide_banner', '-i', inFile], Math.min(o.timeoutMs, 12000), dir)
-  let duration = parseDurationSeconds(probe.stderr)
-  if (!duration) duration = 10
-  const watched = Math.max(0.4, Math.min(duration, o.maxSeconds))
-
-  // 2) 抽帧拼图：fps 取「总帧数 / 观看时长」，保证刚好凑满一格网格
-  const frames = Math.max(4, Math.min(12, Math.round(Number(o.frames) || 9)))
-  const cols = Math.max(1, Math.round(Number(o.cols) || 3))
-  const rows = Math.max(1, Math.round(Number(o.rows) || Math.ceil(frames / cols)))
-  const total = cols * rows
-  const fps = Math.min(10, Math.max(0.05, total / watched))
+  const duration = parseDurationSeconds(probe.stderr)
+  const configuredSeconds = Number(o.maxSeconds)
+  const maxSeconds = Number.isFinite(configuredSeconds) && configuredSeconds > 0 ? configuredSeconds : VIDEO_DEFAULTS.maxSeconds
+  const watched = Math.min(duration ?? 10, maxSeconds)
+  const requested = Math.max(4, Math.min(12, Math.round(Number(o.frames) || VIDEO_DEFAULTS.frames)))
+  const sourceFps = Number(/Video:[^\r\n]*?\b(\d+(?:\.\d+)?) fps\b/.exec(probe.stderr)?.[1]) || 0
+  const frameCount = sourceFps ? Math.min(requested, Math.max(1, Math.floor(watched * sourceFps + 1e-6))) : requested
+  const colPreference = Math.max(1, Math.min(12, Math.round(Number(o.cols) || VIDEO_DEFAULTS.cols)))
+  const rowPreference = Math.max(1, Math.min(12, Math.round(Number(o.rows) || VIDEO_DEFAULTS.rows)))
+  let cols = colPreference * rowPreference === frameCount ? colPreference : Math.min(colPreference, Math.ceil(Math.sqrt(frameCount)))
+  let rows = Math.ceil(frameCount / cols)
   const scale = Math.max(96, Math.round(Number(o.tileWidth) || 320))
-  const filter = `fps=${fps.toFixed(4)},scale=${scale}:-2,tile=${cols}x${rows}:padding=4:margin=0`
-  let res = await runFfmpegCapture(ffmpeg, ['-y', '-i', inFile, '-vf', filter, '-frames:v', '1', '-q:v', '3', outFile], o.timeoutMs, dir)
+  const window = `setpts=PTS-STARTPTS,trim=duration=${watched}`
+  const fps = frameCount / watched
+  const filter = `${window},fps=${fps}:round=up,scale=${scale}:-2,showinfo,tile=${cols}x${rows}:nb_frames=${frameCount}:padding=4`
+  const render = (filters) => runFfmpegCapture(ffmpeg,
+    ['-hide_banner', '-nostats', '-y', '-i', inFile, '-vf', filters, '-frames:v', '1', '-q:v', '3', outFile], o.timeoutMs, dir)
+  let res = await render(filter)
+  let actualFrames = Math.min(frameCount, [...String(res.stderr || '').matchAll(/showinfo[^\]\n]*\]\s+n:\s*\d+/g)].length)
 
-  // 3) 兜底：极短视频可能凑不满 9 格 → 退成 2×2
+  // 极短或缺少可靠时长的输入，采样率可能取不到帧。回退首帧仍遵守同一个时间窗口。
   const usable = () => {
     try { const s = fs.statSync(outFile); return s.isFile() && s.size > 0 } catch { return false }
   }
-  if (!res.ok || !usable()) {
-    const fps2 = Math.min(10, Math.max(0.05, 4 / watched))
-    res = await runFfmpegCapture(ffmpeg, ['-y', '-i', inFile, '-vf', `fps=${fps2.toFixed(4)},scale=${scale}:-2,tile=2x2:padding=4`, '-frames:v', '1', '-q:v', '3', outFile], o.timeoutMs, dir)
+  if (!res.ok || !usable() || !actualFrames) {
+    try { fs.unlinkSync(outFile) } catch {}
+    res = await render(`${window},scale=${scale}:-2`)
+    actualFrames = 1
+    cols = rows = 1
   }
   if (!res.ok || !usable()) {
     return { ok: false, error: `抽帧失败：${String(res.error || res.stderr || '').split('\n').slice(-3).join(' ').slice(-200)}`, duration }
@@ -168,8 +176,8 @@ async function extractGridInWorkspace(dir, buffer, o, ffmpeg) {
     buffer: bytes,
     mimeType: 'image/jpeg',
     duration,
-    frames: total,
-    note: `视频 ${watched.toFixed(1)}s${duration > o.maxSeconds ? `（只抽前 ${o.maxSeconds}s）` : ''}，抽 ${total} 帧拼成 ${cols}×${rows} 网格，行优先 左上→右下`
+    frames: actualFrames,
+    note: `${duration === null ? '时长未知' : `视频 ${duration.toFixed(1)}s`}${duration === null || duration > maxSeconds ? `（只抽前 ${maxSeconds}s）` : ''}，抽 ${actualFrames} 帧${actualFrames > 1 ? `拼成 ${cols}×${rows} 网格，行优先 左上→右下` : ''}`
   }
 }
 

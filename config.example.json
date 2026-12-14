@@ -164,6 +164,7 @@
       "collectSticker": true,
       "getSelfImage": true,
       "generateImage": true,
+      "videoClip": true,
       "sendVoice": false
     },
     "wake": {

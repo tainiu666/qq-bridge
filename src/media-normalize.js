@@ -424,9 +424,10 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
       }
       // 【2026-12-09 修·第二次】两条都在仓库盘上失败时，换到 agents 工作区再试一次：
       // 有些机器上 ffmpeg 对 state/media-tmp 的写会被 ACL/杀软按进程拦，换目录就通。
+      let altDir = null;
       if (!out) {
-        const altDir = makeTempWorkspace(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'state', 'agents'));
         try {
+          altDir = makeTempWorkspace(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'state', 'agents'));
           const altOut = path.join(altDir, 'strip.jpg');
           const altErr = path.join(altDir, 'ff.err');
           const run3 = await runFfmpeg(ffmpeg, [
@@ -439,7 +440,7 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
         } catch (error) {
           lastError = `${lastError} / 换目录失败 ${error?.message ?? error}`;
         } finally {
-          cleanupWorkspace(altDir);
+          if (altDir) cleanupWorkspace(altDir);
         }
       }
       if (out && out.length <= maxBytes) {

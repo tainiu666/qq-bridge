@@ -15,6 +15,7 @@ import { isBridgeProcess, nodeScript, parseLockPid, windowsProcess } from './scr
 import {
   clearReclaimableLease,
   isActiveSingLease,
+  isStartingTtsLease,
   listenerPids,
   readGpuLease,
   releaseGpuLease,
@@ -461,6 +462,7 @@ export function ttsWatchdogDecision({
   graceMs = TTS_NO_HEART_MS,
   lease = null
 } = {}) {
+  if (isStartingTtsLease(lease, now)) return { action: 'tts-starting', noHeartSince: 0 }
   if (!listening) return { action: 'idle', noHeartSince: 0 }
   if (isActiveSingLease(lease, now)) return { action: 'sing-busy', noHeartSince }
   const at = Number(lastUseAt)
@@ -544,9 +546,11 @@ export function ttsWatchdogStep(deps = {}) {
       // 端口不在听：只清「已证明陈旧」的租约，活跃 sing 租约一律保留。
       const r = (typeof deps.releaseLease === 'function' ? deps.releaseLease : clearReclaimableLease)('tts-down')
       if (r && r.cleared) emit('[tts] ' + port + ' 没在听，清掉残留租约（holder=' + r.holder + '）')
-      else if (r && r.kept) note('[tts] ' + port + ' 没在听，但唱歌租约仍活跃，保留不动')
+      else if (r && r.kept) note('[tts] ' + port + ' 未监听，保留活跃或刚更新的租约（holder=' + r.holder + '）')
       break
     }
+    case 'tts-starting':
+      break
     case 'sing-busy':
       note('[tts] 有人在唱歌（sing 租约活跃），本轮跳过回收')
       break

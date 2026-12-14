@@ -8,6 +8,7 @@
 // Pixiv 注意：gallery-dl 1.32 起 pixiv 提取器强制 OAuth（refresh-token），
 // 旧的 PHPSESSID cookie 路线已废弃；这条只能 `gallery-dl oauth:pixiv` 人工授权。
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -117,7 +118,7 @@ export async function downloadGalleryUrls(urls, opts = {}) {
   const picked = [...new Set(list)].slice(0, limit);
   const dir = String(opts.dir || path.join(STATE_DIR, 'gallery-cache'));
   try { fs.mkdirSync(dir, { recursive: true }); } catch {}
-  const stamp = Date.now().toString(36);
+  const stamp = randomUUID();
   const items = [];
   const skipped = [];
   for (let i = 0; i < picked.length; i += 1) {
@@ -130,7 +131,7 @@ export async function downloadGalleryUrls(urls, opts = {}) {
       timeoutMs: Number(opts.downloadTimeoutMs) || GALLERY_DEFAULTS.downloadTimeoutMs
     });
     if (!r.ok) { skipped.push({ url: url.slice(0, 90), reason: r.error }); continue; }
-    items.push({ file, bytes: r.bytes, kind: isVideo ? 'video' : 'image', src: url.slice(0, 200) });
+    items.push({ file, bytes: r.bytes, kind: isVideo ? 'video' : 'image', src: url });
   }
   if (!items.length) return { ok: false, error: '全部下载失败：' + (skipped[0]?.reason || '未知'), total: picked.length, skipped: skipped.length };
   return { ok: true, items, total: picked.length, skipped: skipped.length, dir, skipDetail: skipped.slice(0, 3) };
@@ -147,7 +148,7 @@ export async function fetchGallery(target, opts = {}) {
   const picked = listed.urls.slice(0, limit);
   const dir = String(opts.dir || path.join(STATE_DIR, 'gallery-cache'));
   try { fs.mkdirSync(dir, { recursive: true }); } catch {}
-  const stamp = Date.now().toString(36);
+  const stamp = randomUUID();
   const items = [];
   const skipped = [];
   for (let i = 0; i < picked.length; i += 1) {
@@ -160,7 +161,7 @@ export async function fetchGallery(target, opts = {}) {
       timeoutMs: Number(opts.downloadTimeoutMs) || GALLERY_DEFAULTS.downloadTimeoutMs
     });
     if (!r.ok) { skipped.push({ url: url.slice(0, 90), reason: r.error }); continue; }
-    items.push({ file, bytes: r.bytes, kind: isVideo ? 'video' : 'image', src: url.slice(0, 200) });
+    items.push({ file, bytes: r.bytes, kind: isVideo ? 'video' : 'image', src: url });
   }
   if (!items.length) {
     return { ok: false, error: '全部下载失败：' + (skipped[0]?.reason || '未知'), total: listed.urls.length, skipped: skipped.length };

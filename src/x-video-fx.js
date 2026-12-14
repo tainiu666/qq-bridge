@@ -3,7 +3,7 @@
 // 2026-11-29：原来只读 media.videos，图集推文一律被判「没有视频」直接失败。改为统一探 media 按 kind 分流。
 // 2026-11-30：fx 偶发 fetch failed / 拖到 4s+，而 getxbot（www.getxbot.com/api/parse）实测 0.3~0.9s 更稳，
 //   但 getxbot 只认视频、图集返回空、也没有标题作者。所以：fx 负责判类型与图集/标题，
-//   一旦 fx 判成 none（网络失败或没有媒体），再用 getxbot 补视频直链。两边都是纯 JSON、不开浏览器。
+//   fx 未取得媒体时用 getxbot 补视频直链。来源不可用与已确认无公开媒体保留不同状态。
 const FX_BASE = 'https://api.fxtwitter.com/status/';
 const GX_BASE = 'https://www.getxbot.com/api/parse';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -16,6 +16,14 @@ export function xStatusId(input) {
   if (m2) return m2[1];
   const m3 = /^\s*(\d{8,25})\s*$/.exec(s);
   return m3 ? m3[1] : '';
+}
+
+export function xVideoNumber(input) {
+  return Number(/\/status\/\d+\/video\/(\d+)(?:[/?#]|$)/i.exec(String(input || ''))?.[1]) || 0;
+}
+
+export function xVideoType(type, url) {
+  return String(type || '').toLowerCase() === 'gif' || /\/tweet_video\/[^/?]+\.mp4(?:\?|$)/i.test(url) ? 'gif' : 'video';
 }
 
 /** pbs 小图升原图（name=orig）；非 twimg 原样返回。 */
@@ -61,7 +69,10 @@ export async function getXVideoViaGetxbot(id, opts = {}) {
     if (!j || Number(j.code) !== 0) return { ok: false, error: 'getxbot code ' + (j && j.code) };
     const data = (j && j.data) || {};
     const videos = [];
-    for (const key of Object.keys(data)) {
+    const slots = Object.keys(data).filter((key) => Array.isArray(data[key]));
+    const slotNumber = (key) => Number(/(?:视频|video)\s*#?\s*(\d+)/i.exec(key)?.[1]) || 0;
+    if (slots.some(slotNumber)) slots.sort((a, b) => (slotNumber(a) || Infinity) - (slotNumber(b) || Infinity));
+    for (const key of slots) {
       const arr = Array.isArray(data[key]) ? data[key] : [];
       const variants = [];
       const seen = new Set();
@@ -76,9 +87,8 @@ export async function getXVideoViaGetxbot(id, opts = {}) {
       if (!variants.length) continue;
       variants.sort((a, b) => Math.max(b.width, b.height) - Math.max(a.width, a.height));
       const top = variants[0];
-      videos.push({ url: top.url, width: top.width, height: top.height, duration: 0, type: 'video', variants });
+      videos.push({ url: top.url, width: top.width, height: top.height, duration: 0, type: xVideoType('', top.url), variants });
     }
-    videos.sort((a, b) => Math.max(b.width, b.height) - Math.max(a.width, a.height));
     return videos.length ? { ok: true, videos } : { ok: false, error: 'getxbot 没有返回视频' };
   } catch (e) {
     return { ok: false, error: 'getxbot ' + String((e && e.message) || e) };
@@ -89,11 +99,12 @@ export async function getXVideoViaGetxbot(id, opts = {}) {
 
 /**
  * 探一条推文的媒体构成（fx 判类型，必要时 getxbot 补视频）。
- * 返回 { ok, kind:'video'|'photos'|'mixed'|'none', id, videos[], photos[], title, author, source, error }
+ * kind 区分 video、photos、mixed、none（无公开媒体）和 unavailable（取流状态未知）。
  */
 export async function getXMediaViaFx(input, opts = {}) {
   const id = xStatusId(input);
   if (!id) return { ok: false, kind: 'none', id: '', videos: [], photos: [], title: '', author: '', error: '不是 X 推文链接' };
+  const requested = xVideoNumber(input);
   let base = null;
   const ctl = new AbortController();
   const tid = setTimeout(() => ctl.abort(), Math.max(5000, Number(opts.timeoutMs) || 15000));
@@ -103,10 +114,11 @@ export async function getXMediaViaFx(input, opts = {}) {
       headers: { 'user-agent': UA, accept: 'application/json' }
     });
     if (!r.ok) {
-      base = { ok: false, kind: 'none', id, videos: [], photos: [], title: '', author: '', error: 'fx HTTP ' + r.status };
+      base = { ok: false, kind: 'unavailable', id, videos: [], photos: [], title: '', author: '', error: 'fx HTTP ' + r.status };
     } else {
       const j = await r.json();
-      const tweet = (j && j.tweet) || {};
+      const tweet = j?.tweet;
+      if (!tweet || typeof tweet !== 'object') throw new Error('fx 未返回推文');
       const media = tweet.media || {};
       const all = Array.isArray(media.all) ? media.all : [];
       const rawVideos = (Array.isArray(media.videos) && media.videos.length)
@@ -115,7 +127,14 @@ export async function getXMediaViaFx(input, opts = {}) {
       const rawPhotos = (Array.isArray(media.photos) && media.photos.length)
         ? media.photos
         : all.filter((m) => /photo/i.test(String((m && m.type) || '')));
-      const videos = rawVideos
+      // X 的 /video/N 按原帖媒体位置编号，前面的照片同样占位。
+      const indexed = requested && all.length ? all[requested - 1] : null;
+      const noVideoAtSlot = requested && all.length && (!indexed || /photo/i.test(String(indexed.type || '')));
+      const selected = !requested ? rawVideos
+        : indexed && /video|gif/i.test(String(indexed.type || ''))
+          ? [rawVideos.find((v) => v === indexed || (indexed.url && v?.url === indexed.url)) || indexed]
+        : !all.length && !rawPhotos.length ? rawVideos.slice(requested - 1, requested) : [];
+      const videos = selected
         .map((v) => {
           const rawVariants = Array.isArray(v && v.variants) ? v.variants : [];
           const variants = [];
@@ -137,17 +156,17 @@ export async function getXMediaViaFx(input, opts = {}) {
           const top = variants[0] || { url: mainUrl, width: num(v && v.width), height: num(v && v.height) };
           // 【2026-12-04】X 的「GIF」在 fxtwitter 里 type='gif'，但下发的是 tweet_video/*.mp4（常只有几帧、0.x 秒）。
           // 把 type 透传出去，让桥接按动图处理，别当成正常视频发成 0 秒废片。
-          return { url: top.url, width: top.width || num(v && v.width), height: top.height || num(v && v.height), duration: num(v && v.duration), type: String((v && v.type) || 'video').toLowerCase(), variants };
+          return { url: top.url, width: top.width || num(v && v.width), height: top.height || num(v && v.height), duration: num(v && v.duration), type: xVideoType(v?.type, top.url), variants };
         })
-        .filter((v) => /^https?:\/\//i.test(v.url))
-        .sort((a, b) => Math.max(b.width, b.height) - Math.max(a.width, a.height));
-      const photos = rawPhotos
+        .filter((v) => /^https?:\/\//i.test(v.url));
+      const photos = (requested ? [] : rawPhotos)
         .map((p) => ({ url: toOrig(p && p.url), width: num(p && p.width), height: num(p && p.height) }))
         .filter((p) => /^https?:\/\//i.test(p.url));
       const text = String(tweet.text || '').replace(/\s+/g, ' ').slice(0, 200);
-      const kind = videos.length ? (photos.length ? 'mixed' : 'video') : (photos.length ? 'photos' : 'none');
+      const kind = videos.length ? (photos.length ? 'mixed' : 'video') : photos.length ? 'photos'
+        : noVideoAtSlot ? 'none' : requested || rawVideos.length ? 'unavailable' : 'none';
       base = {
-        ok: kind !== 'none',
+        ok: Boolean(videos.length || photos.length),
         kind,
         id,
         videos,
@@ -155,16 +174,18 @@ export async function getXMediaViaFx(input, opts = {}) {
         title: text,
         author: String((tweet.author && tweet.author.screen_name) || ''),
         source: 'fxtwitter',
-        error: kind === 'none' ? '这条推文没有媒体（纯文字/已删/受限）' : ''
+        error: kind === 'unavailable' ? 'fx 没有返回目标视频的直链'
+          : kind === 'none' ? (requested ? '链接指定的媒体位置没有视频' : '这条推文没有公开媒体') : ''
       };
     }
   } catch (e) {
-    base = { ok: false, kind: 'none', id, videos: [], photos: [], title: '', author: '', error: String((e && e.message) || e) };
+    base = { ok: false, kind: 'unavailable', id, videos: [], photos: [], title: '', author: '', error: String((e && e.message) || e) };
   } finally {
     clearTimeout(tid);
   }
-  // fx 判成 none（网络抖动 / 无媒体）→ getxbot 补视频；图集/已有视频不打扰它。
-  if (base.kind === 'none') {
+  // 图集或已有视频直接返回，其余交给 getxbot 补一次。
+  // getxbot 只列视频，无法证明某项是原帖第 N 个媒体。
+  if (!requested && (base.kind === 'none' || base.kind === 'unavailable')) {
     const gx = await getXVideoViaGetxbot(id, { timeoutMs: Number(opts.getxbotTimeoutMs) || 15000 });
     if (gx.ok && gx.videos && gx.videos.length) {
       return { ...base, ok: true, kind: 'video', videos: gx.videos, error: '', source: 'getxbot' };
@@ -178,7 +199,8 @@ export async function getXMediaViaFx(input, opts = {}) {
 export async function getXVideoViaFx(input, opts = {}) {
   const m = await getXMediaViaFx(input, opts);
   if (!m.videos.length) {
-    return { ok: false, error: m.kind === 'photos' ? '该推文没有视频（是图集/纯图）' : String(m.error || '该推文没有视频（图集/纯图/已删）') };
+    return { ok: false, kind: m.kind, error: m.kind === 'photos' ? '该推文没有视频（是图集/纯图）' : String(m.error || '没有取到 X 视频') };
   }
-  return { ok: true, url: m.videos[0].url, urls: m.videos.map((v) => v.url), id: m.id, title: m.title, author: m.author };
+  const video = m.videos[0];
+  return { ok: true, url: video.url, video, urls: m.videos.map((v) => v.url), id: m.id, title: m.title, author: m.author };
 }

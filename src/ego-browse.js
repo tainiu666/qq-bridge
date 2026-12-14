@@ -271,12 +271,18 @@ export async function getVideoDirect(url, opts) {
     '  let ge=""; try { await page.goto(' + JSON.stringify(target) + ', { timeout: ' + timeoutMs + ' }); } catch(e){ ge=e&&e.message?e.message:String(e); }',
     '  try { await page.waitForTimeout(2600); } catch(e){}',
     '  try { await validateBrowserNavigation(page.url()); } catch (e) { ge = "浏览导航被安全策略阻止"; }',
-    '  const info = await page.evaluate(() => {',
+    '  const info = await page.evaluate((targetId) => {',
     '    const vs = Array.from(document.querySelectorAll("video"));',
     '    let src = "";',
-    '    for (const v of vs) { const s = String(v.currentSrc || v.src || ""); if (s && s.indexOf("blob:") !== 0) { src = s; break; } }',
-    '    return { src, title: document.title, url: location.href };',
-    '  });',
+    '    let awemeId = "";',
+    '    for (const v of vs) {',
+    '      const id = v.closest("[data-aweme-id]")?.getAttribute("data-aweme-id") || /^\\/video\\/(\\d+)(?:[/?#]|$)/.exec(v.closest("a[href]")?.getAttribute("href") || "")?.[1] || "";',
+    '      if (targetId && id !== targetId) continue;',
+    '      const s = String(v.currentSrc || v.src || "");',
+    '      if (s && !s.startsWith("blob:")) { src = s; awemeId = id; break; }',
+    '    }',
+    '    return { src, awemeId, title: document.title, url: location.href };',
+    '  }, ' + JSON.stringify(String(opts.awemeId || '')) + ');',
     '  guardActive = false;',
     '  await guardLoop.catch(() => {});',
     '  console.log(' + JSON.stringify(marker) + ' + JSON.stringify({ ge, info, blockedNavigations, spaceId: task.spaceId }));',
@@ -291,5 +297,5 @@ export async function getVideoDirect(url, opts) {
   if (p.blockedNavigations > 0 || p.ge === '浏览导航被安全策略阻止') return { ok: false, error: 'ego 的导航或重定向目标被安全策略阻止' };
   const info = p.info || {};
   if (!info.src) return { ok: false, error: '页面没找到 <video> 直链' + (p.ge ? '（' + String(p.ge).slice(0, 100) + '）' : '') };
-  return { ok: true, src: info.src, title: String(info.title || ''), url: String(info.url || target) };
+  return { ok: true, src: info.src, awemeId: String(info.awemeId || ''), title: String(info.title || ''), url: String(info.url || target) };
 }

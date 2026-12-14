@@ -30,6 +30,8 @@ const NO_RESEND_STATUS = new Set(['sent', 'unconfirmed', 'failed', 'dropped', 's
 /** 终态记录只留这么多条用于去重，不能无限长。 */
 const TERMINAL_LIMIT = 200;
 
+const RESTORE_BATCH_SIZE = 50;
+
 /**
  * 恢复计划（纯函数，无 IO）：
  *   resume   —— 可以补发的任务（queued / synthesizing，且授权复核通过）
@@ -44,7 +46,7 @@ export function planVoiceRecovery(records, { canResume = null, account = null } 
   const dedupe = [];
   const dropped = [];
   for (const raw of Array.isArray(records) ? records : []) {
-    if (!raw || typeof raw !== 'object') continue;
+    if (!raw || typeof raw !== 'object') { dropped.push({ reason: '无效记录' }); continue; }
     const id = String(raw.id ?? '');
     const key = String(raw.key ?? '');
     const status = String(raw.status ?? 'queued');
@@ -54,9 +56,13 @@ export function planVoiceRecovery(records, { canResume = null, account = null } 
       dedupe.push({ ...raw, id, key, status });
       continue;
     }
+    if (!['queued', 'synthesizing'].includes(status)) {
+      dropped.push({ id, key, reason: '未知任务状态' });
+      continue;
+    }
     const text = String(raw.text ?? '').trim();
     if (!key || !text) { dropped.push({ id, key, reason: '记录不完整' }); continue; }
-    const job = { ...raw, text, key, status };
+    const job = { ...raw, id, text, key, status };
     // 账号绑定：任务入队时记的是当时的机器人账号；恢复时账号对不上就绝不发。
     if (job.account != null && account != null && String(job.account) !== String(account)) {
       dropped.push({ id, key, reason: '机器人账号已变化' });
@@ -80,6 +86,7 @@ export function createVoiceOutbox({
   onIdle = () => {},
   after = () => {},
   maxPerEnqueue = 2,
+  restoreBatch = RESTORE_BATCH_SIZE,
   store = null,
   canResume = null,
   beforeSend = null,
@@ -92,13 +99,14 @@ export function createVoiceOutbox({
   const queue = [];
   const stats = {
     queued: 0, done: 0, unconfirmed: 0, failed: 0, skipped: 0,
-    lastError: '', lastAt: 0, lastKey: '', recovered: 0, dropped: 0
+    lastError: '', lastAt: 0, lastKey: '', recovered: 0, dropped: 0, overflow: 0
   };
   // 持久化记录：id → 记录。queue 里放的就是同一批对象，状态改动直接落在这上面。
   const records = new Map();
   let activeJob = null;
   let seq = 0;
   let busy = false;
+  const restoreBacklog = [];
 
   const newId = () => {
     if (typeof makeId === 'function') {
@@ -173,9 +181,33 @@ export function createVoiceOutbox({
     persist();
   }
 
+  const batchLimit = (asked) => {
+    const wanted = Number(asked);
+    if (Number.isFinite(wanted) && wanted >= 1) return Math.floor(wanted);
+    const fallback = Number(restoreBatch);
+    return Number.isFinite(fallback) && fallback >= 1 ? Math.floor(fallback) : RESTORE_BATCH_SIZE;
+  };
+
+  function pullRestoreBatch(limit) {
+    let placed = 0;
+    while (restoreBacklog.length && placed < limit) {
+      const rec = restoreBacklog.shift();
+      placed += 1;
+      if (records.get(rec.id) !== rec) continue;
+      queue.push(rec);
+    }
+    return placed;
+  }
+
   function enqueue(key, items, meta = {}) {
-    const list = (Array.isArray(items) ? items : []).slice(0, maxPerEnqueue);
+    const incoming = Array.isArray(items) ? items : [];
+    const list = incoming.slice(0, maxPerEnqueue);
     if (!list.length) return 0;
+    const overCount = incoming.length - list.length;
+    if (overCount > 0) {
+      stats.overflow += overCount;
+      log('[voice] 本条消息有 ' + overCount + ' 条语音超出每条上限 ' + maxPerEnqueue + '，未入队（' + key + '）');
+    }
     let added = 0;
     for (const it of list) {
       // 必须 trim 后判空：只写空格的标记（"   "）合成时会抛「text 不能为空」，
@@ -198,7 +230,8 @@ export function createVoiceOutbox({
         sessionId: meta && meta.sessionId ? String(meta.sessionId) : null
       };
       records.set(rec.id, rec);
-      queue.push(rec);
+      if (restoreBacklog.length) restoreBacklog.push(rec);
+      else queue.push(rec);
       stats.queued += 1;
       added += 1;
     }
@@ -215,22 +248,16 @@ export function createVoiceOutbox({
    * 重启后恢复：把落盘记录按 planVoiceRecovery 的结论重排。
    * 只补发 queued/synthesizing；sending 归为 unconfirmed 终态（回执未知，不补发）。
    * 按 id 幂等：已经在本进程记录里的 id 直接跳过，重复调用不会重复入队。
-   * @returns {{resume:number,dedupe:number,dropped:number,skipped:number}}
+   * @returns {{resume:number,deferred:number,dedupe:number,dropped:number,skipped:number,total:number}}
    */
   function restore(persisted, opts = {}) {
     const plan = planVoiceRecovery(persisted, {
       canResume: opts.canResume || canResume,
       account: opts.account ?? null
     });
-    let resumed = 0;
     let skipped = 0;
-    for (const job of plan.resume.slice(0, 50)) {
-      if (records.has(job.id)) { skipped += 1; continue; }
-      const rec = { ...job, status: 'queued', at: Number(job.at) || now() };
-      records.set(rec.id, rec);
-      queue.push(rec);
-      resumed += 1;
-    }
+    let deduped = 0;
+    let droppedNow = 0;
     for (const job of plan.dedupe) {
       if (records.has(job.id)) { skipped += 1; continue; }
       // 「发送中」跨重启 = 我们不知道 OneBot 到底发没发出去：记成未确认终态去重。
@@ -241,24 +268,39 @@ export function createVoiceOutbox({
         binding: job.binding ?? null, sessionId: job.sessionId ?? null,
         updatedAt: now()
       });
+      deduped += 1;
     }
     for (const job of plan.dropped) {
-      if (job.id && !records.has(job.id)) {
-        records.set(job.id, { id: job.id, key: job.key, status: 'failed', at: Number(job.at) || now(), updatedAt: now(), reason: job.reason });
-      }
+      if (!job.id) { droppedNow += 1; continue; }
+      if (records.has(job.id)) { skipped += 1; continue; }
+      records.set(job.id, { id: job.id, key: job.key, status: 'failed', at: Number(job.at) || now(), updatedAt: now(), reason: job.reason });
+      droppedNow += 1;
     }
-    stats.recovered += resumed;
-    stats.dropped += plan.dropped.length;
+    let accepted = 0;
+    for (const job of plan.resume) {
+      if (records.has(job.id)) { skipped += 1; continue; }
+      const rec = { ...job, status: 'queued', at: Number(job.at) || now() };
+      records.set(rec.id, rec);
+      restoreBacklog.push(rec);
+      accepted += 1;
+    }
+    const resumed = accepted && !busy ? pullRestoreBatch(batchLimit(opts.batchSize)) : 0;
+    const deferred = accepted - resumed;
+    stats.recovered += accepted;
+    stats.dropped += droppedNow;
     stats.skipped += skipped;
     pruneTerminal();
     persist();
-    if (resumed) {
-      log('[voice] 恢复 ' + resumed + ' 条未发出的语音（去重 ' + plan.dedupe.length + '，丢弃 ' + plan.dropped.length + '，跳过重复 ' + skipped + '）');
+    if (accepted) {
+      log('[voice] 恢复 ' + accepted + ' 条未发出的语音（本批 ' + resumed + '，待续 ' + deferred + '，去重 ' + deduped + '，丢弃 ' + droppedNow + '，跳过重复 ' + skipped + '）');
       void drain();
-    } else if (plan.dedupe.length || plan.dropped.length) {
-      log('[voice] 恢复检查：没有可补发的语音（去重 ' + plan.dedupe.length + '，丢弃 ' + plan.dropped.length + '）');
+    } else if (deduped || droppedNow) {
+      log('[voice] 恢复检查：没有可补发的语音（去重 ' + deduped + '，丢弃 ' + droppedNow + '）');
     }
-    return { resume: resumed, dedupe: plan.dedupe.length, dropped: plan.dropped.length, skipped };
+    return {
+      resume: resumed, deferred, dedupe: deduped, dropped: droppedNow, skipped,
+      total: plan.resume.length + plan.dedupe.length + plan.dropped.length
+    };
   }
 
   /**
@@ -267,8 +309,9 @@ export function createVoiceOutbox({
    * 于是丢掉它、不发送 —— 这就是「合成期间 clear」的正确结局。
    */
   function clear(reason = '工作区已清空') {
-    const dropped = queue.length;
+    const dropped = queue.length + restoreBacklog.length;
     queue.length = 0;
+    restoreBacklog.length = 0;
     records.clear();
     persist();
     if (dropped || activeJob) log('[voice] 丢弃 ' + dropped + ' 条待发语音、' + (activeJob ? 1 : 0) + ' 条合成中的语音（' + reason + '）');
@@ -279,7 +322,11 @@ export function createVoiceOutbox({
     if (busy) return; // 同一时刻只有一次 drain 在跑，重复调用直接返回
     busy = true;
     try {
-      while (queue.length) {
+      while (queue.length || restoreBacklog.length) {
+        if (!queue.length) {
+          pullRestoreBatch(batchLimit());
+          if (!queue.length) break;
+        }
         const job = queue.shift();
         activeJob = job;
         const t0 = Date.now();
@@ -382,7 +429,8 @@ export function createVoiceOutbox({
     clear,
     stats,
     persistence: !!store,
-    size: () => queue.length,
+    size: () => queue.length + restoreBacklog.length,
+    backlog: () => restoreBacklog.length,
     isBusy: () => busy,
     records: () => [...records.values()]
   };

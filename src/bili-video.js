@@ -9,10 +9,14 @@
 //
 // 主人 2026-11-12 定的规矩：私聊群聊都自动、群里不用问直接发、≤10 分钟 且 ≤100MB。
 import fs from 'node:fs';
+import { resolveBiliPartUrl } from './bili-links.js';
+import { BILI_RE, videoLinkPart, videoSegmentTexts } from './share-card.js';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { downloadViaDyx, siteDownloadUrl } from './dyx-video.js';
-import { finalizeDownload, hasAudioStream, resolveFfmpegDir } from './ytdlp-merge.js';
+import { buildYtDlpDownloadArgs, finalizeDownload, hasAudioStream, resolveFfmpegDir, YTDLP_FORMAT_1080P } from './ytdlp-merge.js';
+import { buildYtDlpSectionArgs, resolveVideoClipRange } from './video-clip.js';
+import { biliPartNumber } from './video-delivery.js';
 
 export const BILI_LIMITS = Object.freeze({
   maxDurationSec: 600,          // 10 分钟
@@ -21,15 +25,11 @@ export const BILI_LIMITS = Object.freeze({
   keepDays: 1                   // 落盘文件保留 1 天（2026-11-12 主人要求：缓存一律只留一天）
 });
 
-// b23.tv 短链 / BV 号 / av 号 / 带参数的播放页
-const BILI_RE = /(?:https?:\/\/)?(?:b23\.tv\/[0-9A-Za-z]+|(?:www\.|m\.)?bilibili\.com\/video\/(?:BV[0-9A-Za-z]{8,12}|av\d+)[^\s"'<>]*)/gi;
-
-/** B 站自己那条链路只认这两个域。 */
-const BILI_HOSTS = Object.freeze(['bilibili.com', 'b23.tv']);
+const BILI_HOSTS = Object.freeze(['bilibili.com', 'b23.tv', 'bili2233.cn']);
 
 /** 多平台链路认的域（和 bridge.js 里的 DYX_PLATFORM_RE 保持一致）。 */
 export const VIDEO_HOST_SUFFIXES = Object.freeze([
-  'bilibili.com', 'b23.tv', 'douyin.com', 'iesdouyin.com', 'xiaohongshu.com', 'xhslink.com',
+  ...BILI_HOSTS, 'douyin.com', 'iesdouyin.com', 'xiaohongshu.com', 'xhslink.com',
   'kuaishou.com', 'weibo.com', 'weibo.cn', 't.cn', 'tiktok.com', 'instagram.com',
   'x.com', 'twitter.com', 'reddit.com'
 ]);
@@ -48,12 +48,11 @@ const URL_TAIL_RE = /[.,;:!?'"”’]+$/;
 //   ① 只切**明确指令**的粘连后缀（发GIF / 转成GIF / 发视频 / 图集 / 都发 …）；
 //   ② 剩下的未编码中文按百分号编码保留在 URL 里，链接依然合法。
 // 已编码的 %E5%8F%91 一律原样保留。
-const GLUED_CMD_TAIL_RE = /(?:(?:帮我|帮忙|麻烦)?(?:发|转|弄|做|要|来|整|压)(?:成|个|一个|一张|一下|下来|出来)?(?:gif|动图|视频|图集|预览|图片)|(?:图集|都发|全发|剩下的|补齐))(?:吧|呗|啊|呀|嘛|哦)?$/i;
 const RAW_CJK_RE = /[\u0080-\uffff]/;
 
 /** 把 URL 里的未编码非 ASCII 字面量百分号编码；已编码的 %XX 原样保留。 */
 export function encodeRawCjk(url) {
-  return String(url ?? '').replace(/%[0-9A-Fa-f]{2}|[\u0080-\uffff]/g, (m) => (m.charCodeAt(0) === 0x25 ? m : encodeURIComponent(m)));
+  return String(url ?? '').toWellFormed().replace(/[^\x00-\x7f]+/gu, encodeURIComponent);
 }
 
 /**
@@ -66,16 +65,12 @@ export function sanitizeVideoUrl(raw, opts = {}) {
   if (!s) return '';
   if (s.startsWith('//')) s = 'https:' + s;
   else if (!/^https?:/i.test(s)) s = 'https://' + s;
-  // ① 只切明确指令的粘连后缀（`&s=20发GIF` → `&s=20`），别的中文一律不动。
-  for (let i = 0; i < 3; i += 1) {
-    const before = s;
-    s = s.replace(GLUED_CMD_TAIL_RE, '');
-    if (s === before) break;
-  }
   // ② 再按空白/引号/中文标点截断（这几种确实不能出现在 URL 里）。
-  const cut = s.search(URL_CUT_RE);
-  if (cut >= 0) s = s.slice(0, cut);
-  s = s.replace(URL_TAIL_RE, '');
+  // TikTok 的 /@用户名/ 是作品地址的一部分，后面粘上的 QQ 提及仍需截掉。
+  const prefix = /^https?:\/\/(?:[\w-]+\.)*tiktok\.com\/@[\w.-]+\/(?:video|photo)\/\d+/i.exec(s)?.[0].length || 0;
+  const cut = s.slice(prefix).search(URL_CUT_RE);
+  if (cut >= 0) s = s.slice(0, prefix + cut);
+  s = videoLinkPart(s.replace(URL_TAIL_RE, ''));
   if (!s) return '';
   // ③ 剩余未编码中文（合法查询值/路径）百分号编码，别让它们污染解析或整段丢失。
   if (RAW_CJK_RE.test(s)) s = encodeRawCjk(s);
@@ -106,34 +101,21 @@ export function extractBiliUrls(text) {
     if (u !== raw) console.warn('[video] URL 已净化 raw=' + String(raw).slice(0, 90) + ' clean=' + u.slice(0, 90));
     if (!out.includes(u)) out.push(u);
   }
-  return out.slice(0, 3);
+  return out.slice(0, 8);
 }
 
 /**
- * 从 QQ 消息段里提取 B 站链接。
- * QQ 小程序/结构化分享是 { type:'json', data:{ data:'<json字符串>' } }，
- * ark 卡片在 { type:'ark' }；两种都可能带 jumpUrl / url / qqdocurl / meta.detail_1。
- * 这里不深挖业务字段，直接把整段序列化后跑同一套正则 —— 省得跟着卡片结构改。
+ * 从已解码的 QQ 分享地址中提取链接，保留分 P 和短链参数。
  */
 export function extractBiliUrlsFromSegments(segments) {
-  if (!Array.isArray(segments)) return [];
-  const bag = [];
-  for (const seg of segments) {
-    if (!seg) continue;
-    const t = String(seg.type || '');
-    if (!/json|ark|xml|text/i.test(t)) continue;
-    try { bag.push(JSON.stringify(seg.data ?? seg)); } catch { bag.push(String(seg.data ?? '')); }
-  }
-  const urls = [];
-  for (const b of bag) for (const u of extractBiliUrls(b)) if (!urls.includes(u)) urls.push(u);
-  return urls.slice(0, 3);
+  return extractBiliUrls(videoSegmentTexts(segments).join('\n'));
 }
 
 /** 从链接里取 BV/av 号（缓存键）。取不到就用链接本身哈希。 */
 export function biliVideoId(url) {
   const m = /\/(BV[0-9A-Za-z]{8,12}|av\d+)/i.exec(String(url ?? ''));
   if (m) return m[1];
-  const b23 = /b23\.tv\/([0-9A-Za-z]+)/i.exec(String(url ?? ''));
+  const b23 = /(?:b23\.tv|bili2233\.cn)\/([0-9A-Za-z_-]+)/i.exec(String(url ?? ''));
   if (b23) return 'b23_' + b23[1];
   return '';
 }
@@ -198,7 +180,22 @@ function run(cmd, args, { timeoutMs = BILI_LIMITS.timeoutMs } = {}) {
  * 返回 { ok, file, title, durationSec, bytes, error }。
  * 先「只探元数据」再决定要不要真下：超 10 分钟的连字节都不浪费。
  */
-export async function downloadBiliVideo(url, { dir, python, referer = 'https://www.bilibili.com/', ffmpegPath = '', log } = {}) {
+export async function downloadBiliVideo(url, {
+  dir,
+  python,
+  referer = 'https://www.bilibili.com/',
+  ffmpegPath = '',
+  requireAudio = true,
+  log,
+  runYtDlp = run,
+  runSync = spawnSync,
+  probeAudio = hasAudioStream,
+  finalize = finalizeDownload,
+  downloadFallback = downloadViaDyx,
+  section: requestedSection = null,
+  maxBytes = BILI_LIMITS.maxBytes,
+  cookieFile = '',
+} = {}) {
   const say = typeof log === 'function' ? log : (m) => console.warn(m);
   const outDir = String(dir || '').trim();
   const py = String(python || '').trim();
@@ -208,6 +205,8 @@ export async function downloadBiliVideo(url, { dir, python, referer = 'https://w
   // 【2026-11-12】不能用 tools/yt-dlp.exe —— 那个 PyInstaller 单文件版在本机起不来
   // （"Could not create temporary directory!"，解包失败），自检里报「yt-dlp 版本 2026.10.21」
   // 走的其实是 `python -m yt_dlp`（和唱歌链路同一个 GSV venv）。这里保持一致。
+  try { url = await resolveBiliPartUrl(url); }
+  catch { return { ok: false, stage: 'probe', error: '无法核对短链指定的 B 站分 P，请提供带 p 参数的 BV 播放页链接' }; }
   const bin = py;
   const prefix = ['-m', 'yt_dlp'];
   // 【2026-12-10 修·无声视频】ffmpeg 只装在 tools/ffmpeg/，不在 PATH 上。不传
@@ -216,11 +215,23 @@ export async function downloadBiliVideo(url, { dir, python, referer = 'https://w
   const ffmpegDir = resolveFfmpegDir(ffmpegPath);
   if (!ffmpegDir) say('[bili] 找不到 ffmpeg，dash 音视频无法合并（下载将失败并尝试站点回退）');
   fs.mkdirSync(outDir, { recursive: true });
+  const byteLimit = Math.max(1, Math.min(200 * 1024 * 1024, Number(maxBytes) || BILI_LIMITS.maxBytes));
+  let cookieTemp = '';
+  const sourceCookie = String(cookieFile || '').trim();
+  if (sourceCookie && fs.existsSync(sourceCookie)) {
+    try {
+      cookieTemp = path.join(outDir, '.bili-cookie-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) + '.txt');
+      fs.copyFileSync(sourceCookie, cookieTemp);
+    } catch { cookieTemp = ''; }
+  }
+  const cookieArgs = cookieTemp ? ['--cookies', cookieTemp] : [];
+  try {
 
   // ① 探元数据（--dump-single-json 不下载正文）
-  const probe = await run(bin, [...prefix,
+  const probe = await runYtDlp(bin, [...prefix,
     '--no-playlist', '--no-warnings', '--skip-download',
     '--dump-single-json',
+    ...cookieArgs,
     '--referer', referer,
     '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
     url
@@ -235,18 +246,67 @@ export async function downloadBiliVideo(url, { dir, python, referer = 'https://w
   } catch { meta = null; }
   if (!meta) return { ok: false, stage: 'probe', error: '拿不到视频元数据（可能是番剧/付费/地区限制）' };
 
+  const requestedPart = biliPartNumber(url);
+  const extractedPart = Number(/_p(\d+)$/.exec(String(meta.id || ''))?.[1]) || null;
+  if (requestedPart && extractedPart !== requestedPart) {
+    return { ok: false, stage: 'probe', error: '下载器未能确认链接指定的 B 站分 P' };
+  }
+  let sourceUrl = String(meta.webpage_url || meta.original_url || url);
+  const part = requestedPart ?? extractedPart ?? biliPartNumber(sourceUrl);
+  if (part !== null && (part > 1 || biliPartNumber(sourceUrl) !== null)) {
+    try {
+      const canonical = new URL(sourceUrl);
+      canonical.searchParams.set('p', String(part));
+      sourceUrl = canonical.href;
+    } catch { sourceUrl = url; }
+  }
+  const exactPart = part > 1;
+
   const durationValue = Number(meta.duration) || 0;
   const durationSec = Math.round(durationValue);
   const title = String(meta.title || '').slice(0, 120);
   // UP 主：给她做补充说明用（主人 2026-11-12 要求「说明标题、up主、时长」）
   const uploader = String(meta.uploader || meta.channel || meta.creator || '').trim().slice(0, 40);
-  if (durationValue > BILI_LIMITS.maxDurationSec) {
+  const section = requestedSection
+    ? resolveVideoClipRange({ ...requestedSection, durationSec: durationValue })
+    : null;
+  if (section && !section.ok) return { ok: false, stage: 'clip', title, durationSec, error: section.error };
+  if (!section && durationValue > BILI_LIMITS.maxDurationSec) {
     return { ok: false, stage: 'limit', title, durationSec, error: '视频 ' + Math.floor(durationSec / 60) + ' 分 ' + (durationSec % 60) + ' 秒，超过 ' + (BILI_LIMITS.maxDurationSec / 60) + ' 分钟上限' };
   }
   const approxBytes = Number(meta.filesize || meta.filesize_approx || 0);
-  if (approxBytes > BILI_LIMITS.maxBytes) {
-    return { ok: false, stage: 'limit', title, durationSec, bytes: approxBytes, error: '预估 ' + (approxBytes / 1048576).toFixed(0) + 'MB，超过 ' + (BILI_LIMITS.maxBytes / 1048576).toFixed(0) + 'MB 上限' };
+  const estimatedBytes = section && durationValue > 0 ? approxBytes * section.seconds / durationValue : approxBytes;
+  if (estimatedBytes > byteLimit) {
+    return { ok: false, stage: 'limit', title, durationSec, bytes: estimatedBytes, error: '预估片段 ' + (estimatedBytes / 1048576).toFixed(0) + 'MB，超过 ' + (byteLimit / 1048576).toFixed(0) + 'MB 上限' };
   }
+
+  const downloadFallbackWithAudio = async (srcUrl) => {
+    // A section request must never fall back to the whole source video.
+    if (requestedSection) return { ok: false, error: 'yt-dlp 截取下载失败，未回退为整条视频' };
+    if (exactPart) return { ok: false, error: '备用下载不能核对指定的 B 站分 P' };
+    const fb = await downloadFallback(siteDownloadUrl(srcUrl, 'video'), {
+      dir: outDir,
+      maxBytes: byteLimit,
+      downloadMs: BILI_LIMITS.timeoutMs
+    });
+    if (!fb?.ok || !fb.file || !fs.existsSync(fb.file)) return { ok: false, error: fb?.error || '未知' };
+    const audio = probeAudio(fb.file, { ffmpegDir, platform: process.platform, run: runSync });
+    if (requireAudio && audio !== true) {
+      say(audio === false
+        ? '[bili] 站点下载代理返回无声视频，已丢弃'
+        : '[bili] 站点下载代理音轨无法确认，已丢弃');
+      try { fs.unlinkSync(fb.file); } catch {}
+      return { ok: false, error: audio === false ? '站点回退视频没有音轨' : '站点回退视频音轨无法确认' };
+    }
+    let bytes = 0;
+    try { bytes = fs.statSync(fb.file).size; } catch {}
+    if (!bytes || bytes > byteLimit) {
+      say('[bili] 站点下载代理视频体积无效或超过上限，已丢弃');
+      try { fs.unlinkSync(fb.file); } catch {}
+      return { ok: false, error: '站点回退视频超过大小上限' };
+    }
+    return { ok: true, file: fb.file, bytes };
+  };
 
   // ② 真下载：mp4 合并，1080p 封顶（再高对 QQ 没意义，还慢）
   const id = biliVideoId(url) || 'v' + Date.now();
@@ -256,6 +316,14 @@ export async function downloadBiliVideo(url, { dir, python, referer = 'https://w
   // 加一个短随机后缀，每次下载各自独立，谁也不踩谁。
   const uniq = Math.random().toString(36).slice(2, 8);
   const tpl = path.join(outDir, id.replace(/[^0-9A-Za-z_]/g, '_') + '.' + uniq + '.%(ext)s');
+  const cleanupDownloadParts = (keep = '') => {
+    const base = path.basename(tpl).replace('.%(ext)s', '');
+    for (const name of fs.readdirSync(outDir)) {
+      if (name.startsWith(base + '.') && path.join(outDir, name) !== keep) {
+        try { fs.unlinkSync(path.join(outDir, name)); } catch {}
+      }
+    }
+  };
 
   // 【2026-11-24 修·PCDN 直链】B 站把直链下发到 *.edge.mountaintoys.cn:4483 时，
   // 本机（FlClash TUN + fake-ip）与任何代理出口都握不上手，yt-dlp 只会白跑 10 次重试。
@@ -263,42 +331,42 @@ export async function downloadBiliVideo(url, { dir, python, referer = 'https://w
   const pcdn = deadPcdnHost(meta);
   let dl = { ok: false, out: '', err: '' };
   let ytErr = '';
-  if (pcdn) {
+  if (pcdn && !exactPart) {
     ytErr = '直链落在 PCDN 边缘域 ' + pcdn + '（本机不可达）';
     say('[bili] ' + ytErr + '，跳过 yt-dlp 改用站点下载代理');
   } else {
-    dl = await run(bin, [...prefix,
-      '--no-playlist', '--no-warnings', '--no-progress',
-      '-f', 'bv*[height<=1080]+ba/b[height<=1080]/b',
-      '--merge-output-format', 'mp4',
-      ...(ffmpegDir ? ['--ffmpeg-location', ffmpegDir] : []),
-      '--referer', referer,
-      '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-      '-o', tpl,
-      url
-    ], { timeoutMs: BILI_LIMITS.timeoutMs });
+    dl = await runYtDlp(bin, buildYtDlpDownloadArgs({
+      prefix,
+      commonArgs: [
+        '--no-playlist', '--no-warnings', '--no-progress',
+        ...cookieArgs,
+        '--referer', referer,
+        '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      ],
+      format: YTDLP_FORMAT_1080P,
+      extraArgs: section ? buildYtDlpSectionArgs(section) : [],
+      ffmpegDir,
+      output: tpl,
+      url,
+    }), { timeoutMs: BILI_LIMITS.timeoutMs });
     if (!dl.ok) {
       ytErr = pickBiliError(dl.err, '下载失败');
-      say('[bili] yt-dlp 下载失败（' + ytErr + '），改用站点下载代理');
+      say(requestedSection
+        ? '[bili] yt-dlp 片段下载失败（' + ytErr + '），不会回退成整条视频'
+        : '[bili] yt-dlp 下载失败（' + ytErr + '），改用站点下载代理');
     }
   }
 
   if (!dl.ok) {
-    const srcUrl = String(meta.webpage_url || meta.original_url || url);
-    const fb = await downloadViaDyx(siteDownloadUrl(srcUrl, 'video'), {
-      dir: outDir,
-      maxBytes: BILI_LIMITS.maxBytes,
-      downloadMs: BILI_LIMITS.timeoutMs
-    });
-    if (fb.ok && fb.file && fs.existsSync(fb.file)) {
-      const fbAudio = hasAudioStream(fb.file, { ffmpegDir });
-      if (fbAudio === false) {
-        say('[bili] 站点下载代理也返回无声视频，已丢弃');
-        try { fs.unlinkSync(fb.file); } catch {}
-      } else {
-      say('[bili] 站点下载代理成功 ' + ((fb.bytes || 0) / 1048576).toFixed(2) + 'MB（via=dyx）');
+    cleanupDownloadParts();
+    if (requestedSection) {
+      return { ok: false, stage: 'clip', title, durationSec, error: ytErr || 'yt-dlp 片段下载失败，未回退为整条视频' };
+    }
+    const srcUrl = sourceUrl;
+    const fb = await downloadFallbackWithAudio(srcUrl);
+    if (fb.ok) {
+      say('[bili] 站点下载代理成功 ' + (fb.bytes / 1048576).toFixed(2) + 'MB（via=dyx）');
       return { ok: true, file: fb.file, title, uploader, durationSec, bytes: fb.bytes, via: 'dyx', sourceUrl: srcUrl };
-      }
     }
     const fbErr = String(fb.error || '未知').slice(0, 120);
     say('[bili] 站点下载代理也失败：' + fbErr);
@@ -309,60 +377,52 @@ export async function downloadBiliVideo(url, { dir, python, referer = 'https://w
   // 真正的声音在旁边的 .f30280.m4a 里。统一交给 finalizeDownload：优先用合并好的成品，
   // 没有就自己 -c copy 合并，最后再用 ffprobe 验一次音轨。
   const base = path.basename(tpl).replace('.%(ext)s', '');
-  const fin = finalizeDownload(outDir, base, { ffmpegDir, log: say });
+  const fin = finalize(outDir, base, { ffmpegDir, requireAudio, log: say, platform: process.platform, run: runSync });
   if (!fin.file) {
-    const srcUrl = String(meta.webpage_url || meta.original_url || url);
-    const fb = await downloadViaDyx(siteDownloadUrl(srcUrl, 'video'), {
-      dir: outDir,
-      maxBytes: BILI_LIMITS.maxBytes,
-      downloadMs: BILI_LIMITS.timeoutMs
-    });
-    if (fb.ok && fb.file && fs.existsSync(fb.file)) {
-      const fbAudio = hasAudioStream(fb.file, { ffmpegDir });
-      if (fbAudio === false) {
-        say('[bili] 站点下载代理也返回无声视频，已丢弃');
-        try { fs.unlinkSync(fb.file); } catch {}
-      } else {
-      say('[bili] yt-dlp 成品无法合并，站点下载代理成功 ' + ((fb.bytes || 0) / 1048576).toFixed(2) + 'MB（via=dyx）');
+    cleanupDownloadParts();
+    if (requestedSection) {
+      return { ok: false, stage: 'clip', title, durationSec, error: 'yt-dlp 片段下载未生成可用成品，未回退为整条视频' };
+    }
+    const srcUrl = sourceUrl;
+    const fb = await downloadFallbackWithAudio(srcUrl);
+    if (fb.ok) {
+      say('[bili] yt-dlp 成品无法合并，站点下载代理成功 ' + (fb.bytes / 1048576).toFixed(2) + 'MB（via=dyx）');
       return { ok: true, file: fb.file, title, uploader, durationSec, bytes: fb.bytes, via: 'dyx', sourceUrl: srcUrl };
-      }
     }
     return { ok: false, stage: 'audio', title, durationSec, error: '下载命令成功但音视频无法合并｜站点回退失败：' + String(fb.error || '未知').slice(0, 120) };
   }
-  if (fin.audio === false) {
+  if (requireAudio && fin.audio !== true) {
     const audioError = fin.expectedAudio
-      ? '音视频合并失败或成品无音轨'
-      : '下载成品没有音轨';
+      ? '音视频合并失败或无法确认成品音轨'
+      : (fin.audio === false ? '下载成品没有音轨' : '无法确认下载成品音轨');
     say('[bili] ' + audioError + '，丢弃无声 yt-dlp 成品并尝试站点下载代理');
-    const srcUrl = String(meta.webpage_url || meta.original_url || url);
-    const fb = await downloadViaDyx(siteDownloadUrl(srcUrl, 'video'), {
-      dir: outDir,
-      maxBytes: BILI_LIMITS.maxBytes,
-      downloadMs: BILI_LIMITS.timeoutMs
-    });
-    if (fb.ok && fb.file && fs.existsSync(fb.file)) {
-      const fbAudio = hasAudioStream(fb.file, { ffmpegDir });
-      if (fbAudio === false) {
-        say('[bili] 站点下载代理也返回无声视频，已丢弃');
-        try { fs.unlinkSync(fb.file); } catch {}
-      } else {
-      say('[bili] 站点下载代理成功 ' + ((fb.bytes || 0) / 1048576).toFixed(2) + 'MB（via=dyx，替代无声视频）');
-      try { fs.unlinkSync(fin.file); } catch {}
+    if (requestedSection) {
+      cleanupDownloadParts();
+      return { ok: false, stage: 'audio', title, uploader, durationSec, error: audioError + '，未回退为整条视频' };
+    }
+    const srcUrl = sourceUrl;
+    const fb = await downloadFallbackWithAudio(srcUrl);
+    if (fb.ok) {
+      say('[bili] 站点下载代理成功 ' + (fb.bytes / 1048576).toFixed(2) + 'MB（via=dyx，替代无声视频）');
+      cleanupDownloadParts(fin.file);
       return { ok: true, file: fb.file, title, uploader, durationSec, bytes: fb.bytes, via: 'dyx', sourceUrl: srcUrl };
-      }
     }
     const fbErr = String(fb.error || '未知').slice(0, 120);
-    try { fs.unlinkSync(fin.file); } catch {}
     return { ok: false, stage: 'audio', title, uploader, durationSec, error: audioError + '｜站点回退失败：' + fbErr };
   }
   const file = fin.file;
   const bytes = fin.bytes;
-  if (fin.audio === false) say('[bili] ⚠ 这条下载下来没有音轨：' + path.basename(file));
-  if (bytes > BILI_LIMITS.maxBytes) {
+  if (bytes > byteLimit) {
     try { fs.unlinkSync(file); } catch {}
-    return { ok: false, stage: 'limit', title, durationSec, bytes, error: '实际 ' + (bytes / 1048576).toFixed(0) + 'MB，超过上限，已删' };
+    cleanupDownloadParts();
+    return { ok: false, stage: 'limit', title, durationSec, bytes, error: '实际 ' + (bytes / 1048576).toFixed(0) + 'MB，超过 ' + (byteLimit / 1048576).toFixed(0) + 'MB 上限，已删' };
   }
-  return { ok: true, file, title, uploader, durationSec, bytes, sourceUrl: meta.webpage_url || meta.original_url || url };
+  cleanupDownloadParts(file);
+  return { ok: true, file, title, uploader, durationSec: section ? Math.round(section.seconds) : durationSec,
+        sourceDurationSec: durationValue, clipStartSec: section?.startSec, clipSeconds: section?.seconds, bytes, sourceUrl };
+  } finally {
+    if (cookieTemp) { try { fs.unlinkSync(cookieTemp); } catch {} }
+  }
 }
 
 /** 清理 N 天前的落盘视频（每会话定期调，不阻塞）。 */

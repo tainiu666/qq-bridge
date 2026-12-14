@@ -32,6 +32,7 @@ export const SOCIAL_TOOL_DEFAULTS = Object.freeze({
   collectSticker: true,
   getSelfImage: true,
   generateImage: true,
+  videoClip: true,
   sendVoice: false
 });
 

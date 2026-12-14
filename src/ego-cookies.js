@@ -56,11 +56,18 @@ export async function dumpEgoCookiesNetscape(domains, outFile, opts = {}) {
   if (!exe) return { ok: false, error: '找不到 ego-browser.exe' };
   const timeoutMs = Math.max(20000, Math.min(120000, Number(opts.timeoutMs) || 60000));
   const marker = '__EGOCK__';
+  // 【2026-12-11 修】原来一律 goto about:blank。ego 的 task space 有自己的档案上下文，
+  // 不落到目标站首页就经常拿不到该域 cookie（实测 x.com 一直空，而用户 Profile 1 里明明登录着）。
+  // 先访问目标站再取，行为与 getXCookiesEgo（x-api-ego.js 里 goto x.com/home）对齐。
+  const isX = list.some((d) => /(?:^|\.)x\.com$|(?:^|\.)twitter\.com$/.test(d));
+  const isBili = list.some((d) => String(d).includes('bilibili'));
+  const visitUrl = isX ? 'https://x.com/home' : (isBili ? 'https://www.bilibili.com/' : 'about:blank');
   const script = [
     'try {',
     '  const task = await taskSpace("egock-" + Date.now());',
     '  const page = task.page("p1");',
-    '  try { await page.goto("about:blank", { timeout: 15000 }); } catch (e) {}',
+    '  try { await page.goto(' + JSON.stringify(visitUrl) + ', { timeout: 25000 }); } catch (e) {}',
+    '  try { await page.waitForTimeout(1200); } catch (e) {}',
     '  let cookies = [];',
     '  try {',
     '    const c = await page.cdp("Network.getAllCookies", {});',

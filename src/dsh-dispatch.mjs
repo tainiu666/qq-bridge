@@ -132,6 +132,10 @@ export function projectDispatch(events, state, job) {
   let status;
   if (pending) status = phaseText[pending] ? pending : 'other';
   else if (job.paused) status = state?.running ? 'stopping' : 'paused';
+  // Before a DSH session is created, unaccepted messages exist only in the local
+  // dispatch record. Do not project them as queued in Harness, which implies the
+  // request reached its session queue.
+  else if (!job.sessionReady) status = 'ready';
   else if (state?.running) status = activeTool?.kind ?? 'running';
   else if (state?.queue?.length || job.messages.some((message) => !message.accepted)) status = 'queued';
   else if (terminal?.reason === 'completed') status = 'completed';

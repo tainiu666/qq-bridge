@@ -21,9 +21,13 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const VIDEO_RE = /\.(mp4|mkv|webm|flv|m4v)$/i;
-const AUDIO_EXT_RE = /\.(m4a|aac|opus|ogg|mp3)$/i;
+const AUDIO_ONLY_EXT_RE = /\.(m4a|aac|opus|ogg|mp3|weba)$/i;
+const AMBIGUOUS_STREAM_EXT_RE = /\.(webm|mka)$/i;
+export const YTDLP_FORMAT_1080P = 'bv[height<=1080]+ba/b[height<=1080]';
 // yt-dlp 多流下载的分片名：base.f<format_id>.<ext>（f100026 / f30280 / f140-drc 之类）
-const PART_RE = /\.f[0-9][0-9A-Za-z_-]*\.[0-9A-Za-z]+$/;
+// format_id 是数字，可带 -drc 等标记。随机输出后缀也可能以 f 开头，
+// 但后面的随机字符不符合这个结构，不能误认成分片。
+const PART_RE = /\.f\d+(?:-[0-9A-Za-z]+)*\.[0-9A-Za-z]+$/i;
 
 /** ffmpeg 可执行文件名（按平台）。 */
 export function ffmpegName(platform = process.platform) {
@@ -35,14 +39,40 @@ export function ffprobeName(platform = process.platform) {
   return platform === 'win32' ? 'ffprobe.exe' : 'ffprobe';
 }
 
+/** Build the shared yt-dlp download command tail used by the Bilibili and generic video paths. */
+export function buildYtDlpDownloadArgs({
+  prefix = ['-m', 'yt_dlp'],
+  commonArgs = [],
+  extraArgs = [],
+  format = YTDLP_FORMAT_1080P,
+  ffmpegDir = '',
+  output,
+  url,
+}) {
+  return [
+    ...prefix,
+    ...commonArgs,
+    ...extraArgs,
+    '-f', format,
+    '--merge-output-format', 'mp4',
+    ...(ffmpegDir ? ['--ffmpeg-location', ffmpegDir] : []),
+    '-o', output,
+    url,
+  ];
+}
+
 /**
  * 找到装着 ffmpeg 的目录（yt-dlp 的 --ffmpeg-location 接受目录，也接受可执行文件路径；
  * 这里统一回目录，因为它要顺带找同目录的 ffprobe）。
  * 顺序：显式传入 → FFMPEG_PATH → 仓库 tools/ffmpeg/ → PATH。
  * 都找不到返回空串，让调用方保持原行为（不传 --ffmpeg-location）。
  */
-export function resolveFfmpegDir(explicit = '', { platform = process.platform, exists = fs.existsSync } = {}) {
-  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export function resolveFfmpegDir(explicit = '', {
+  platform = process.platform,
+  exists = fs.existsSync,
+  repoRoot: root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
+} = {}) {
+  const repoRoot = path.resolve(root);
   const toDir = (value) => {
     const s = String(value || '').trim();
     if (!s) return '';
@@ -52,7 +82,7 @@ export function resolveFfmpegDir(explicit = '', { platform = process.platform, e
       : (new RegExp('ffmpeg(\\.exe)?$', 'i').test(s) ? s : path.join(s, ffmpegName(platform)));
     try { return exists(exe) ? path.dirname(exe) : ''; } catch { return ''; }
   };
-  for (const candidate of [explicit, process.env.FFMPEG_PATH, path.join(repoRoot, 'tools', 'ffmpeg', 'ffmpeg.exe')]) {
+  for (const candidate of [explicit, process.env.FFMPEG_PATH, path.join(repoRoot, 'tools', 'ffmpeg', ffmpegName(platform))]) {
     const dir = toDir(candidate);
     if (dir) return dir;
   }
@@ -70,7 +100,11 @@ export function resolveFfmpegDir(explicit = '', { platform = process.platform, e
  * videoPart ：纯视频分片；
  * audioPart ：纯音频分片（.m4a/.aac/...）。
  */
-export function pickDownloadedParts(outDir, base, { readdir = fs.readdirSync, size = (p) => fs.statSync(p).size } = {}) {
+export function pickDownloadedParts(outDir, base, {
+  readdir = fs.readdirSync,
+  size = (p) => fs.statSync(p).size,
+  streamTypes = () => null,
+} = {}) {
   const empty = { all: [], final: '', finals: [], videoPart: '', audioPart: '' };
   const prefix = String(base || '') + '.';
   if (!base) return empty;
@@ -79,10 +113,23 @@ export function pickDownloadedParts(outDir, base, { readdir = fs.readdirSync, si
   const abs = (name) => path.join(outDir, name);
   const bytes = (name) => { try { return Number(size(abs(name))) || 0; } catch { return 0; } };
   const bySizeDesc = (list) => list.sort((a, b) => bytes(b) - bytes(a));
-  const parts = names.filter((name) => PART_RE.test(name) && !/\.part$/i.test(name));
-  const finals = bySizeDesc(names.filter((name) => !PART_RE.test(name) && VIDEO_RE.test(name) && !/\.part$/i.test(name)));
-  const videoPart = bySizeDesc(parts.filter((name) => !AUDIO_EXT_RE.test(name)))[0] || '';
-  const audioPart = bySizeDesc(parts.filter((name) => AUDIO_EXT_RE.test(name)))[0] || '';
+  const isExactOutput = (name) => VIDEO_RE.test(name) && name === String(base) + path.extname(name);
+  const isPart = (name) => PART_RE.test(name) && !isExactOutput(name) && !/\.part$/i.test(name);
+  const parts = names.filter(isPart);
+  const finals = bySizeDesc(names.filter((name) => !isPart(name)
+    && !/\.audiofix-/i.test(name)
+    && VIDEO_RE.test(name)
+    && !/\.part$/i.test(name)));
+  const typeOf = (name) => {
+    if (AUDIO_ONLY_EXT_RE.test(name)) return 'audio';
+    if (!AMBIGUOUS_STREAM_EXT_RE.test(name)) return 'video';
+    const streams = streamTypes(abs(name));
+    if (Array.isArray(streams) && streams.includes('video')) return 'video';
+    if (Array.isArray(streams) && streams.includes('audio')) return 'audio';
+    return 'unknown';
+  };
+  const videoPart = bySizeDesc(parts.filter((name) => typeOf(name) === 'video'))[0] || '';
+  const audioPart = bySizeDesc(parts.filter((name) => typeOf(name) === 'audio'))[0] || '';
   return { all: names, final: finals[0] || '', finals, videoPart, audioPart };
 }
 
@@ -100,6 +147,20 @@ export function hasAudioStream(file, { ffmpegDir = '', platform = process.platfo
   } catch { return null; }
 }
 
+/** Read stream codec types for ambiguous WebM/Matroska fragments. */
+export function probeStreamTypes(file, { ffmpegDir = '', platform = process.platform, run = spawnSync } = {}) {
+  if (!ffmpegDir) return null;
+  const probe = path.join(ffmpegDir, ffprobeName(platform));
+  try { if (!fs.existsSync(probe)) return null; } catch { return null; }
+  try {
+    const result = run(probe, ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', String(file)],
+      { encoding: 'utf8', timeout: 30000, windowsHide: true });
+    if (!result || result.status !== 0) return null;
+    return [...new Set(String(result.stdout || '').split(/\r?\n/).map((value) => value.trim().toLowerCase())
+      .filter((value) => value === 'audio' || value === 'video'))];
+  } catch { return null; }
+}
+
 /**
  * 用 -c copy 把纯视频分片 + 纯音频分片拼成成品（不重编码，几秒完成）。
  * copy 失败（例如 opus 塞进 mp4）再退一次「视频直拷 + 音频转 AAC」。
@@ -114,7 +175,8 @@ export function mergeParts(videoPart, audioPart, out, { ffmpegDir = '', platform
     : [['-map', '0:v:0', '-c', 'copy', '-movflags', '+faststart', String(out)]];
   for (const tail of plans) {
     try { fs.unlinkSync(out); } catch {}
-    const r = run(ff, [...base, ...tail], { encoding: 'utf8', timeout: 300000, windowsHide: true });
+    let r = null;
+    try { r = run(ff, [...base, ...tail], { encoding: 'utf8', timeout: 300000, windowsHide: true }); } catch {}
     let bytes = 0;
     try { bytes = fs.statSync(out).size; } catch { bytes = 0; }
     if (r && r.status === 0 && bytes > 8192) return { ok: true, file: out, bytes };
@@ -130,8 +192,10 @@ export function mergeParts(videoPart, audioPart, out, { ffmpegDir = '', platform
  */
 export function finalizeDownload(outDir, base, {
   ffmpegDir = '', platform = process.platform, run = spawnSync, log = () => {},
+  requireAudio = false,
 } = {}) {
-  const parts = pickDownloadedParts(outDir, base);
+  const streamTypes = (file) => probeStreamTypes(file, { ffmpegDir, platform, run });
+  const parts = pickDownloadedParts(outDir, base, { streamTypes });
   const abs = (name) => path.join(outDir, name);
   const merged = abs(String(base) + '.audiofix-' + process.pid + '-' + Date.now() + '.mp4');
   // 【2026-12-10 修】parts 里存的是文件名，返回给调用方的必须是绝对路径：
@@ -140,35 +204,47 @@ export function finalizeDownload(outDir, base, {
   let didMerge = false;
   let audio = file ? hasAudioStream(file, { ffmpegDir, platform, run }) : null;
 
-  if (parts.audioPart && file && audio === false) {
+  if (parts.audioPart && file && audio !== true) {
     const videoInput = parts.videoPart ? abs(parts.videoPart) : file;
     const r = mergeParts(videoInput, abs(parts.audioPart), merged, { ffmpegDir, platform, run });
-    if (r.ok) {
+    const mergedAudio = r.ok ? hasAudioStream(r.file, { ffmpegDir, platform, run }) : false;
+    if (r.ok && mergedAudio === true) {
       const old = file;
       file = merged;
       didMerge = true;
-      audio = true;
+      audio = mergedAudio;
       log('[video] 无声最终文件补合并完成（' + (r.bytes / 1048576).toFixed(2) + 'MB）：' + path.basename(videoInput) + ' + ' + parts.audioPart);
       try { fs.unlinkSync(old); } catch {}
       if (parts.videoPart && old !== abs(parts.videoPart)) try { fs.unlinkSync(abs(parts.videoPart)); } catch {}
       try { fs.unlinkSync(abs(parts.audioPart)); } catch {}
     } else {
-      log('[video] 无声最终文件补合并失败：' + path.basename(file));
+      try { fs.unlinkSync(merged); } catch {}
+      log('[video] 无声最终文件补合并失败或无法确认音轨：' + path.basename(file));
     }
   }
 
   if (!file && parts.videoPart) {
     if (parts.audioPart) {
       const r = mergeParts(abs(parts.videoPart), abs(parts.audioPart), merged, { ffmpegDir, platform, run });
-      if (r.ok) {
+      const mergedAudio = r.ok ? hasAudioStream(r.file, { ffmpegDir, platform, run }) : false;
+      if (r.ok && (!requireAudio || mergedAudio === true)) {
         file = merged;
         didMerge = true;
+        audio = mergedAudio;
         log('[video] 分片合并完成（' + (r.bytes / 1048576).toFixed(2) + 'MB）:' + parts.videoPart + ' + ' + parts.audioPart);
-        for (const stale of [parts.videoPart, parts.audioPart]) {
-          try { fs.unlinkSync(abs(stale)); } catch {}
+        if (mergedAudio === true) {
+          for (const stale of [parts.videoPart, parts.audioPart]) {
+            try { fs.unlinkSync(abs(stale)); } catch {}
+          }
         }
       } else {
-        log('[video] 分片合并失败：' + parts.videoPart);
+        try { fs.unlinkSync(merged); } catch {}
+        log('[video] 分片合并失败或无法确认音轨：' + parts.videoPart);
+        if (!requireAudio) {
+          file = abs(parts.videoPart);
+          audio = hasAudioStream(file, { ffmpegDir, platform, run });
+          return { file, bytes: fs.statSync(file).size, merged: false, audio, expectedAudio: Boolean(parts.audioPart), mergeFailed: true };
+        }
         return { file: '', bytes: 0, merged: false, audio: null, expectedAudio: true, mergeFailed: true };
       }
     } else {
@@ -177,6 +253,9 @@ export function finalizeDownload(outDir, base, {
     }
   }
 
+  if (requireAudio && audio !== true) {
+    return { file: '', bytes: 0, merged: false, audio, expectedAudio: Boolean(parts.audioPart), mergeFailed: true };
+  }
   if (!file) return { file: '', bytes: 0, merged: false, audio: null };
   let bytes = 0;
   try { bytes = fs.statSync(file).size; } catch { bytes = 0; }
@@ -187,5 +266,5 @@ export function finalizeDownload(outDir, base, {
       if (stale && abs(stale) !== file) try { fs.unlinkSync(abs(stale)); } catch {}
     }
   }
-  return { file, bytes, merged: didMerge, audio, expectedAudio: Boolean(parts.audioPart) };
+  return { file, bytes, merged: didMerge, audio, expectedAudio: Boolean(parts.audioPart), mergeFailed: Boolean(requireAudio && parts.audioPart && audio !== true) };
 }

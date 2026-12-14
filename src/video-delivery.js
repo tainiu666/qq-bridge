@@ -15,14 +15,21 @@ const EVENT_STATUS = new Set(['queued', 'processing', 'sending', 'sent', 'fallba
 // 旧事件（没有这个字段，含从磁盘读出的旧文件）一律按 'video' 处理，保证加法兼容。
 const MEDIA_TYPES = new Set(['image', 'gallery', 'video', 'gif']);
 const DEFAULT_MEDIA_TYPE = 'video';
-// X 图集续发账本（2026-12-07 新增）：24 小时、24 组图、每组 48 张、160 条说明消息。
+// X 图集续发账本：保留 24 小时、每组 200 张，活跃账本不按组数提前淘汰。
 const ALBUM_MS = 24 * 60 * 60 * 1000;
-const MAX_ALBUMS = 24;
-const MAX_ALBUM_ITEMS = 48;
-const MAX_ALBUM_NOTES = 160;
+const MAX_ALBUM_ITEMS = 200;
 // tried 只表示「尝试过、结果未知（进程中断）」：不再重发，避免同一张图发两遍。
 const ALBUM_ITEM_STATUS = new Set(['tried', 'sent', 'unconfirmed', 'failed']);
 const ALBUM_SCOPE_RE = /^(?:group|private):\d{1,20}(?:\.guest)?$/;
+
+export function biliPartNumber(value) {
+  try {
+    const url = new URL(value);
+    if (!/(^|\.)(?:bilibili\.com|b23\.tv|bili2233\.cn)$/i.test(url.hostname)) return null;
+    const part = Number(url.searchParams.getAll('p').at(-1));
+    return Number.isSafeInteger(part) && part > 0 ? part : null;
+  } catch { return null; }
+}
 
 export function videoSourceId(value) {
   let url;
@@ -31,10 +38,10 @@ export function videoSourceId(value) {
   const host = url.hostname.toLowerCase().replace(/^www\./, '');
   const page = url.pathname.replace(/\/+$/, '');
   const bili = /^(?:\/video)?\/(BV[0-9A-Za-z]{8,12}|av\d+)$/i.exec(page);
-  if (bili && /(^|\.)bilibili\.com$/.test(host)) return `bili:${bili[1]}:${url.searchParams.get('p') || '1'}`;
+  if (bili && /(^|\.)bilibili\.com$/.test(host)) return `bili:${bili[1]}:${biliPartNumber(url) ?? 1}`;
   if (/(^|\.)(?:x|twitter)\.com$/.test(host)) {
     const post = /\/status\/(\d+)(?:\/video\/(\d+))?(?:\/|$)/i.exec(page);
-    if (post) return `x:${post[1]}:${post[2] || '1'}`;
+    if (post) return `x:${post[1]}:${post[2] ? Number(post[2]) : 'post'}`;
   }
   if (host === 'video.twimg.com') {
     const media = /^\/(ext_tw_video|amplify_video)\/(\d+)\//.exec(page);
@@ -42,9 +49,12 @@ export function videoSourceId(value) {
     if (media) return `x-media:${media[1]}:${media[2]}`;
     if (gif) return 'x-gif:' + gif[1];
   }
-  if (/(^|\.)douyin\.com$/.test(host)) {
+  if (/(^|\.)(?:ies)?douyin\.com$/.test(host)) {
     const post = /\/(?:video|share\/video)\/(\d+)$/.exec(page);
     if (post) return 'douyin:' + post[1];
+    const sharedId = [...url.searchParams].find(([name, id]) =>
+      ['aweme_id', 'modal_id', 'vid'].includes(name) && /^\d{15,25}$/.test(id));
+    if (sharedId) return 'douyin:' + sharedId[1];
   }
   // 只去掉分享跟踪字段，保留分集、媒体位次和其它会改变资源的参数。
   for (const name of [...url.searchParams.keys()]) {
@@ -92,18 +102,30 @@ export function imageReceiptStatus(receipt) {
  */
 const TWIMG_HOST_RE = /(?:^|\.)twimg\.com$/i;
 
-export function albumUrlHash(url) {
+const X_PHOTO_KEY = /^pbs\.twimg\.com\/media\/[A-Za-z0-9_-]+$/;
+
+function albumUrlKey(url) {
   const raw = String(url ?? '').trim();
   if (!raw) return '';
-  let key = raw;
   try {
     const u = new URL(raw);
     const host = u.hostname.toLowerCase();
-    key = TWIMG_HOST_RE.test(host) ? host + u.pathname : u.toString();
+    if (!TWIMG_HOST_RE.test(host)) return u.toString();
+    const key = host + u.pathname;
+    // X 的 /media/ID.jpg 和 /media/ID?format=jpg 表示同一张图。
+    const bare = key.replace(/\.(?:jpe?g|png|webp|gif)$/i, '');
+    return X_PHOTO_KEY.test(bare) ? bare : key;
   } catch {
-    key = raw;
+    return raw;
   }
-  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
+}
+
+function albumKeyHash(key) {
+  return key ? crypto.createHash('sha256').update(key).digest('hex').slice(0, 16) : '';
+}
+
+export function albumUrlHash(url) {
+  return albumKeyHash(albumUrlKey(url));
 }
 
 export async function videoFileId(file) {
@@ -124,6 +146,7 @@ function cleanScope(value) {
 function sourceKind(ids) {
   const list = Array.isArray(ids) ? ids : [];
   const has = (prefixes) => list.some((id) => typeof id === 'string' && prefixes.some((p) => id.startsWith(p)));
+  if (has(['clip:'])) return '视频片段';
   if (has(['bili:'])) return 'B站';
   if (has(['x:', 'x-media:', 'x-gif:'])) return 'X/Twitter';
   if (has(['douyin:'])) return '抖音';
@@ -188,9 +211,10 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     records = records.filter((row) => at - row.at < (FINAL.has(row.status) ? RECENT_MS : ACTIVE_MS));
     sources = sources.filter((row) => at - row.at < FILE_MS).slice(-MAX_HISTORY);
     events = events.filter((row) => at - row.at < EVENT_MS).slice(-MAX_EVENTS);
-    albums = albums.filter((row) => row && typeof row.k === 'string' && at - Number(row.at || 0) < ALBUM_MS).slice(-MAX_ALBUMS);
-    albumNotes = albumNotes.filter((row) => row && row.id && typeof row.k === 'string' && at - Number(row.at || 0) < ALBUM_MS)
-      .slice(-MAX_ALBUM_NOTES);
+    albums = albums.filter((row) => row && typeof row.k === 'string' && at - Number(row.at || 0) < ALBUM_MS);
+    const liveAlbumKeys = new Set(albums.map(row => row.k));
+    albumNotes = albumNotes.filter((row) => row && row.id && liveAlbumKeys.has(row.k)
+      && typeof row.k === 'string' && at - Number(row.at || 0) < ALBUM_MS);
   }
   function pushEvent(status, scope, ids, note = '', mediaType = DEFAULT_MEDIA_TYPE) {
     if (!EVENT_STATUS.has(status)) return;
@@ -211,7 +235,9 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     try {
       const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
       records = (Array.isArray(saved.records) ? saved.records : []).filter((row) => row && Array.isArray(row.ids))
-        .map((row) => row.status === 'sending' ? { ...row, status: 'unconfirmed' } : row);
+        .map((row) => row.status === 'sending'
+          ? { ...row, ids: keys([...row.ids, ...(row.lockIds || [])]), lockIds: [], status: 'unconfirmed' }
+          : row);
       sources = (Array.isArray(saved.sources) ? saved.sources : []).filter((row) => row && Array.isArray(row.ids));
       // 旧文件没有 events 字段；有的话也只接受白名单字段，防止历史数据里混进指纹。
       events = (Array.isArray(saved.events) ? saved.events : [])
@@ -249,17 +275,91 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
   function save() {
     if (!file || !write) return;
     prune();
-    try { write(file, { records: records.filter((row) => FINAL.has(row.status) || row.status === 'sending').slice(-MAX_HISTORY), sources, events, albums, albumNotes }); }
+    try { write(file, { records: records.filter((row) => FINAL.has(row.status) || row.status === 'sending'
+      || row.variantId === 'clip-intent'
+      || (Array.isArray(row.ids) && row.ids.some((id) => String(id).startsWith('clip-intent:')))).slice(-MAX_HISTORY), sources, events, albums, albumNotes }); }
     catch (error) { log('[video] 保存发送记录失败：' + (error.code || error.message)); }
   }
-  function lookup(key, ids, own) {
+  function lookup(key, ids, own, { format, gifVariant, acceptLegacyGif = false } = {}) {
     load();
     prune();
-    return records.find((row) => row !== own && row.key === key && ids.some((id) => id && row.ids.includes(id)));
+    return records.find((row) => row !== own && row.key === key
+      && (!format || row.status === 'unconfirmed' || !FINAL.has(row.status)
+        || (row.format === format && (!gifVariant || row.gifVariant === gifVariant || (acceptLegacyGif && !row.gifVariant))))
+      && ids.some((id) => id && (row.ids.includes(id) || (!FINAL.has(row.status) && row.lockIds?.includes(id)))));
   }
-  function claim(key, ids, status, own, mediaType = DEFAULT_MEDIA_TYPE) {
-    const identities = keys([...(own?.ids || []), ...ids]);
-    const existing = lookup(key, identities, own);
+  function pendingFor(key, ids = [], own = null) {
+    load();
+    prune();
+    const pending = new Set(['queued', 'processing', 'sending', 'unconfirmed']);
+    const identities = new Set(keys(ids));
+    return records.filter((row) => row !== own && row.key === key && pending.has(row.status)
+      && (!identities.size || [...row.ids, ...(row.lockIds || [])].some((id) => identities.has(id))))
+      .sort((a, b) => Number(b.at || 0) - Number(a.at || 0))[0] || null;
+  }
+  function claimClipIntent(key, sourceId) {
+    load();
+    prune();
+    const source = String(sourceId || '');
+    if (!source) return null;
+    const sourceRows = records.filter((row) => row.key === key
+      && ([...(row.ids || []), ...(row.lockIds || [])].includes(source)));
+    const existingIntent = sourceRows.find((row) => row.variantId === 'clip-intent'
+      && ['queued', 'processing', 'sending', 'unconfirmed'].includes(row.status));
+    if (existingIntent) return { existing: existingIntent };
+    const staleIntents = sourceRows.filter((row) => row.variantId === 'clip-intent');
+    if (staleIntents.length) records = records.filter((row) => !staleIntents.includes(row));
+
+    // A whole-video upload already sent or awaiting a QQ receipt owns the source.
+    // Do not let a later clip intent bypass that completed delivery in claimVariant.
+    const deliveredWholeVideo = sourceRows.find((row) => !row.variantId
+      && ['sending', 'unconfirmed'].includes(row.status));
+    if (deliveredWholeVideo) return { existing: deliveredWholeVideo };
+
+    // A clip already being sent (or with an unknown receipt) must be checked before
+    // another range is attempted. A different, confirmed clip range remains allowed.
+    const activeClip = sourceRows.find((row) => String(row.variantId || '').startsWith('clip:')
+      && ['queued', 'processing', 'sending', 'unconfirmed'].includes(row.status));
+    if (activeClip) return { existing: activeClip };
+
+    // An explicit clip request supersedes whole-video work that has not reached the
+    // QQ send point. Any still-running downloader will encounter the intent claim
+    // when it tries to advance its own record and will stop before sending.
+    const superseded = sourceRows.filter((row) => !row.variantId
+      && (row.status === 'queued' || row.status === 'processing'));
+    if (superseded.length) records = records.filter((row) => !superseded.includes(row));
+    const record = {
+      key,
+      ids: ['clip-intent:' + source],
+      lockIds: [source],
+      variantId: 'clip-intent',
+      status: 'processing',
+      at: now(),
+    };
+    records.push(record);
+    pushEvent('processing', key, record.ids, '', 'video');
+    save();
+    return { record, superseded: superseded.length };
+  }
+  function claim(key, ids, status, own, mediaType = DEFAULT_MEDIA_TYPE, policy = {}) {
+    const variantLocks = own?.variantId ? keys(own.lockIds || []) : [];
+    const ownIdentities = (own?.ids || []).filter((id) => !variantLocks.includes(id));
+    const identities = keys([...ownIdentities, ...ids]);
+    let existing = lookup(key, identities, own, mediaType === 'gif' ? { format: 'gif', ...policy } : undefined);
+    if (!existing) {
+      const identitySet = new Set(identities);
+      existing = records.find((row) => row !== own && row.key === key && !FINAL.has(row.status)
+        && (row.lockIds || []).some((id) => identitySet.has(id)));
+    }
+    if (!existing && variantLocks.length) {
+      const lockSet = new Set(variantLocks);
+      // Keep different ranges distinct while still serializing active work for the same
+      // source and respecting a whole-video send already completed in this session.
+      existing = records.find((row) => row !== own && row.key === key && !FINAL.has(row.status)
+        && [...row.ids, ...(row.lockIds || [])].some((id) => lockSet.has(id)))
+        || records.find((row) => row !== own && row.key === key && FINAL.has(row.status)
+          && !row.variantId && row.ids.some((id) => lockSet.has(id)));
+    }
     if (existing) {
       // claim 冲突本身就是去重决策。纯查询请走 lookup，那条路径保持零副作用。
       pushEvent('deduped', key, identities, dedupeNote('claim', existing.status), mediaType);
@@ -268,12 +368,89 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     }
     const record = own || { key };
     Object.assign(record, { ids: identities, status, at: now() });
+    if (policy.gifVariant) record.gifVariant = policy.gifVariant;
     if (!records.includes(record)) records.push(record);
     pushEvent(status, key, identities, '', mediaType);
     // 记录本身仍按原规则只在 sending 时落盘（去重语义不变）；事件单独落盘，
     // 这样重启后仍能看到「刚排过队/刚处理过」，而不是只剩最终那一两条。
     save();
     return { record };
+  }
+  /** Claim a distinct media variant while serializing all sends for its source URL. */
+  function claimVariant(key, identityIds, lockIds, status, mediaType = DEFAULT_MEDIA_TYPE, own = null) {
+    load();
+    prune();
+    const identities = keys(identityIds);
+    const locks = keys(lockIds);
+    if (!own) {
+      own = records.find((row) => row.key === key && row.variantId === 'clip-intent'
+        && (row.lockIds || []).some((id) => locks.includes(id))) || null;
+    }
+    const mergedIdentities = keys([
+      ...(own?.ids || []).filter((id) => !String(id).startsWith('clip-intent:')),
+      ...identities,
+    ]);
+    const mergedLocks = keys([...(own?.lockIds || []), ...locks]);
+    const existing = lookup(key, mergedIdentities, own);
+    const lockHolder = records.find((row) => row !== own && row.key === key && !FINAL.has(row.status)
+      && [...row.ids, ...(row.lockIds || [])].some((id) => locks.includes(id)));
+    // A completed ordinary video owns its source URL for the dedupe window. Completed clips
+    // retain their own variant identity, so distinct ranges from one source can still be sent.
+    const completedSource = own?.variantId === 'clip-intent' ? null
+      : records.find((row) => row !== own && row.key === key && FINAL.has(row.status)
+        && !row.variantId && row.ids.some((id) => locks.includes(id)));
+    const completedClip = identities.find((id) => id.startsWith('clip:'))
+      ? records.find((row) => row !== own && row.key === key && FINAL.has(row.status)
+        && row.variantId && identities.includes(row.variantId))
+      : null;
+    // A clip with an unknown QQ receipt still owns its source after restart. Do not let
+    // another range through until the operator checks whether the first clip arrived.
+    const unconfirmedClipSource = records.find((row) => row !== own && row.key === key
+      && row.status === 'unconfirmed' && row.variantId
+      && row.ids.some((id) => locks.includes(id)));
+    const conflict = existing || lockHolder || completedSource || completedClip || unconfirmedClipSource;
+    if (conflict) {
+      if (own?.variantId === 'clip-intent') records = records.filter((row) => row !== own);
+      pushEvent('deduped', key, keys([...mergedIdentities, ...mergedLocks]), dedupeNote('claim', conflict.status), mediaType);
+      save();
+      return { existing: conflict };
+    }
+    const record = own || { key };
+    Object.assign(record, {
+      ids: mergedIdentities,
+      lockIds: mergedLocks,
+      variantId: [...identities].reverse().find((id) => id.startsWith('clip:')) || record.variantId || '',
+      status,
+      at: now(),
+    });
+    if (!records.includes(record)) records.push(record);
+    pushEvent(status, key, record.ids, '', mediaType);
+    save();
+    return { record };
+  }
+  function update(record, status, mediaType = DEFAULT_MEDIA_TYPE) {
+    if (!record || !EVENT_STATUS.has(status) || FINAL.has(status)) return false;
+    load();
+    if (!records.includes(record)) return false;
+    record.status = status;
+    record.at = now();
+    pushEvent(status, record.key, record.ids, '', mediaType);
+    save();
+    return true;
+  }
+  function setMetadata(record, metadata) {
+    if (!record || !metadata || typeof metadata !== 'object') return false;
+    load();
+    if (!records.includes(record)) return false;
+    if (metadata.clipRange && Number.isFinite(Number(metadata.clipRange.startSec))
+        && Number.isFinite(Number(metadata.clipRange.seconds))) {
+      record.clipRange = {
+        startSec: Number(metadata.clipRange.startSec),
+        seconds: Number(metadata.clipRange.seconds),
+      };
+    }
+    save();
+    return true;
   }
   function finish(record, result, mediaType = DEFAULT_MEDIA_TYPE) {
     const note = result.status === 'unconfirmed' ? 'QQ 回执未确认'
@@ -282,7 +459,11 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
           : '';
     const scope = record?.key;
     const identities = record?.ids;
-    if (FINAL.has(result.status)) Object.assign(record, result, { at: now() });
+    if (FINAL.has(result.status)) {
+      record.ids = keys([...record.ids, ...(record.lockIds || [])]);
+      record.lockIds = [];
+      Object.assign(record, result, { at: now() });
+    }
     else records = records.filter((row) => row !== record);
     pushEvent(result.status, scope, identities, note, mediaType);
     save();
@@ -310,7 +491,8 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
    * 可选筛选 mediaType / status / scope：三者都走白名单校验，非法值当没传；
    * counts 始终是全窗口计数（徽标不随筛选跳动）。events 追加 mediaType，旧事件按 video 出。
    */
-  function snapshot({ limit = 60, mediaType, mediaTypes, status, scope, countsFiltered = false, includeMediaType = false } = {}) {
+  function snapshot({ limit = 60, mediaType, mediaTypes, status, scope, scopeQuery = '', inProgress = false,
+    countsFiltered = false, includeMediaType = false } = {}) {
     load();
     prune();
     const size = Math.max(1, Math.min(MAX_EVENTS, Number(limit) || 60));
@@ -326,7 +508,10 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     let rows = events;
     if (typeSet.size) rows = rows.filter((row) => typeSet.has(mediaTypeOf(row.mediaType)));
     if (statusFilter) rows = rows.filter((row) => row.status === statusFilter);
+    if (inProgress) rows = rows.filter((row) => ['queued', 'processing', 'sending'].includes(row.status));
     if (scopeFilter) rows = rows.filter((row) => cleanScope(row.scope) === scopeFilter);
+    const partialScope = String(scopeQuery).trim().toLowerCase().slice(0, 32);
+    if (partialScope) rows = rows.filter((row) => cleanScope(row.scope).toLowerCase().includes(partialScope));
     const counts = {};
     for (const row of (countsFiltered ? rows : events)) counts[row.status] = (counts[row.status] || 0) + 1;
     return {
@@ -334,6 +519,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
       retentionMs: EVENT_MS,
       maxEvents: MAX_EVENTS,
       counts,
+      ...(includeMediaType ? { windowTotal: events.length } : {}),
       // 旧字段集合必须默认保持不变（历史回归严格断言每个事件只有 at/note/scope/source/status）。
       // mediaType 仍保存在账本里、筛选也照旧可用，只有显式 includeMediaType:true 时才带出。
       events: rows.slice(-size).reverse().map((row) => {
@@ -404,6 +590,28 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     if (!ALBUM_SCOPE_RE.test(s) || !id) return null;
     return albums.find((x) => x.k === s + '|' + id) || null;
   }
+  // 旧账本只保存指纹。再次看到媒体 ID 时，合并同会话、同图集下的旧扩展名记录。
+  function albumImageHash(scope, albumId, url) {
+    const key = albumUrlKey(url);
+    const hash = albumKeyHash(key);
+    if (!X_PHOTO_KEY.test(key)) return hash;
+    const row = albumFind(scope, albumId);
+    if (!row?.items.length) return hash;
+    const aliases = new Set([hash]);
+    for (const extension of ['jpg', 'jpeg', 'png', 'webp', 'gif']) {
+      aliases.add(albumKeyHash(key + '.' + extension));
+      aliases.add(albumKeyHash(key + '.' + extension.toUpperCase()));
+    }
+    const matches = row.items.filter(item => aliases.has(item.h));
+    if (!matches.length || (matches.length === 1 && matches[0].h === hash)) return hash;
+    const priority = { sent: 3, unconfirmed: 2, tried: 1, failed: 0 };
+    const best = matches.reduce((a, b) => priority[a.status] >= priority[b.status] ? a : b);
+    row.items = row.items.filter(item => !aliases.has(item.h) || item === best);
+    best.h = hash;
+    save();
+    return hash;
+  }
+
   function albumMark(scope, albumId, hash, status) {
     const h = String(hash ?? '');
     if (!h || !ALBUM_ITEM_STATUS.has(status)) return false;
@@ -464,7 +672,6 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     const scopePrefix = String(scope) + '|';
     albumNotes = albumNotes.filter((x) => !(x.id === id && x.k.startsWith(scopePrefix)));
     albumNotes.push({ id, k: row.k, at: now() });
-    if (albumNotes.length > MAX_ALBUM_NOTES) albumNotes = albumNotes.slice(-MAX_ALBUM_NOTES);
     save();
     return true;
   }
@@ -479,7 +686,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     return hit ? hit.k.slice(s.length + 1) : '';
   }
   return {
-    lookup, claim, finish, release, remember, sourceIds, recordDedupe, recordMedia, snapshot,
-    albumBegin, albumMark, albumStatus, albumWanted, albumSummary, albumNote, albumByNote,
+    lookup, pendingFor, claimClipIntent, claim, claimVariant, update, setMetadata, finish, release, remember, sourceIds, recordDedupe, recordMedia, snapshot,
+    albumBegin, albumImageHash, albumMark, albumStatus, albumWanted, albumSummary, albumNote, albumByNote,
   };
 }

@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { stopAsrServer } from './voice-clone.js';
-import { releaseGpuLease, stopCloneService, stopCloneServiceGraceful, writeGpuLease, SING_LEASE_TTL_MS } from './voice-ensure.js';
-import { resolveYtDlp, ytdlpArgv } from './voice-core.js';
+import { claimSingingLease, releaseGpuLease, stopCloneServiceGraceful, writeGpuLease, SING_LEASE_TTL_MS } from './voice-ensure.js';
+import { isPythonYtDlp, probeAudio, resolveYtDlp } from './voice-core.js';
+import { ffmpegName, resolveFfmpegDir } from './ytdlp-merge.js';
 import { resolveSongSource, downloadDirectAudio } from './song-source.js';
 import { reviewSinging } from './sing-review.js';
 
@@ -60,38 +60,52 @@ export function assertSvcReady(p, root = '') {
   }
   return { script, ckpt, cfgFile };
 }
-const FFMPEG = process.env.FFMPEG_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe');
-const YTDLP = resolveYtDlp(process.env.YTDLP_PATH);
-// 2026-11-12：yt-dlp.exe 坏了改走 python -m yt_dlp，参数要加模块前缀
+const FFMPEG_DIR = resolveFfmpegDir();
+const FFMPEG = FFMPEG_DIR ? path.join(FFMPEG_DIR, ffmpegName()) : process.env.FFMPEG_PATH || 'ffmpeg';
+const SONG_RATE = 44100;
 
-function run(cmd, args, { cwd, onLog, timeoutMs = 2400000, tailLines = 40, env } = {}) {
+export function run(cmd, args, { cwd, onLog, timeoutMs = 2400000, tailLines = 40, env, forwardOutput = false, onClose } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { cwd, env: env || process.env, windowsHide: true });
     const tail = [];
     let stderrTail = '';
-    let done = false;
+    let settled = false;
+    let timeoutError = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
     const push = (buf) => {
       const text = String(buf);
-      for (const line of text.split(/\r?\n/)) {
+      for (const line of text.split(/\r\n|\n|\r/)) {
         const t = line.replace(/\r/g, '').trim();
         if (!t) continue;
         tail.push(t);
         if (tail.length > tailLines) tail.shift();
+        if (forwardOutput && typeof onLog === 'function') onLog(t);
       }
     };
     const timer = setTimeout(() => {
-      if (done) return;
+      if (settled || timeoutError) return;
+      const detail = tail.slice(-6).join(' | ') || stderrTail.slice(-400);
+      timeoutError = new Error('超时：' + path.basename(cmd) + ' 跑了超过 ' + Math.round(timeoutMs / 1000) + 's' + (detail ? '：' + detail : ''));
+      timeoutError.timedOut = true;
+      timeoutError.timeoutMs = timeoutMs;
       try { child.kill('SIGKILL'); } catch {}
-      reject(new Error('超时：' + path.basename(cmd) + ' 跑了超过 ' + Math.round(timeoutMs / 1000) + 's'));
     }, timeoutMs);
     child.stdout.on('data', push);
     child.stderr.on('data', (b) => { stderrTail = (stderrTail + String(b)).slice(-2000); push(b); });
-    child.on('error', (e) => { clearTimeout(timer); done = true; reject(e); });
+    child.on('error', (e) => {
+      if (timeoutError) return;
+      finish(reject, e);
+    });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      done = true;
-      if (code === 0) resolve({ code, tail });
-      else reject(new Error(path.basename(cmd) + ' 退出码 ' + code + '：' + (tail.slice(-6).join(' | ') || stderrTail.slice(-400))));
+      try { if (typeof onClose === 'function') onClose(code); } catch {}
+      if (timeoutError) { finish(reject, timeoutError); return; }
+      if (code === 0) finish(resolve, { code, tail });
+      else finish(reject, new Error(path.basename(cmd) + ' 退出码 ' + code + '：' + (tail.slice(-6).join(' | ') || stderrTail.slice(-400))));
     });
   });
 }
@@ -279,17 +293,37 @@ function meanVolumeDb(file) {
 }
 
 /** 读音频的中位基频（只算发声帧）；失败返回 0。用于把原唱音域对齐到她的嗓子。 */
-async function medianF0(file, root) {
+export async function medianF0(file, root, python, execute = run) {
   try {
     const script = path.join(root, 'scripts', 'f0-median.py');
     // run() 返回 { code, tail: string[] }，不是 out 字符串
-    const res = await run(SVC_PY, [script, file], { timeoutMs: 120000, tailLines: 20 });
+    const res = await execute(python, [script, file], { timeoutMs: 120000, tailLines: 20 });
     const line = (res.tail || []).slice().reverse().find((x) => String(x).startsWith('{'));
     const got = line ? JSON.parse(line) : null;
     return got && got.ok ? Number(got.medianHz) || 0 : 0;
   } catch {
     return 0;
   }
+}
+
+export async function downloadSongAudio(sourceUrl, work, { onLog = () => {}, execute = run, python = GSV_PY, fallback, ffmpegDir = FFMPEG_DIR } = {}) {
+  const temp = path.join(work, 'tmp');
+  fs.mkdirSync(temp, { recursive: true });
+  const options = { timeoutMs: 900000, env: { ...process.env, TMP: temp, TEMP: temp, TMPDIR: temp } };
+  const args = ['--no-playlist', '-f', 'bestaudio/best', '--extract-audio', '--audio-format', 'wav', '--audio-quality', '0',
+    ...(ffmpegDir ? ['--ffmpeg-location', ffmpegDir] : []), '-o', path.join(work, 'src.%(ext)s'), sourceUrl];
+  try {
+    await execute(python, ['-m', 'yt_dlp', ...args], options);
+  } catch (error) {
+    const alternate = fallback ?? resolveYtDlp(process.env.YTDLP_PATH);
+    const normalize = file => process.platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file);
+    if (normalize(alternate) === normalize(python)) throw error;
+    onLog('[sing] python -m yt_dlp 失败，改用 ' + path.basename(alternate) + '：' + String(error?.message ?? error).slice(-160));
+    await execute(alternate, isPythonYtDlp(alternate) ? ['-m', 'yt_dlp', ...args] : args, options);
+  }
+  const file = newestFile(work, '.wav');
+  if (!file) throw new Error('下载失败：没拿到音频文件');
+  return file;
 }
 
 function newestFile(dir, ext) {
@@ -310,21 +344,38 @@ async function findVoiceWindow(file) {
     const text = tail.join('\n');
     const starts = [...text.matchAll(/silence_start:\s*(-?[\d.]+)/g)].map((m) => Number(m[1]));
     const ends = [...text.matchAll(/silence_end:\s*(-?[\d.]+)/g)].map((m) => Number(m[1]));
-    let start = 0;
-    let end = dur;
-    // 开头就是静音 → 第一段静音结束的位置就是人声起点
-    if (starts.length && starts[0] <= 0.4 && ends.length) start = Math.max(0, ends[0] - 0.15);
-    // 结尾那段静音（在时长后 60% 之后）→ 人声结束点
-    const lastStart = starts.length ? starts[starts.length - 1] : -1;
-    if (lastStart > dur * 0.6) end = Math.min(dur, lastStart + 0.15);
-    if (!(end > start)) { start = 0; end = dur; }
-    return { start, end };
+    return songVoiceWindow(dur, starts, ends);
   } catch {
-    return { start: 0, end: dur };
+    return { start: 0, end: dur, duration: dur };
   }
 }
 
-async function findCutPoints(file, total, segSec) {
+export function planSongTrim(window, maxSeconds) {
+  const { start, end, duration } = window ?? {};
+  const valid = start >= 0 && end > start + 1 && end <= duration;
+  const offset = valid && start > 0.25 ? start : 0;
+  const length = valid ? end - offset : duration;
+  const take = length > 0 ? Math.min(maxSeconds, length) : maxSeconds;
+  return { offset, take, trim: offset > 0 || !duration || duration > take };
+}
+
+export function songVoiceWindow(duration, starts, ends) {
+  const dur = Number(duration) || 0;
+  if (!(dur > 0)) return { start: 0, end: dur, duration: dur };
+  const silenceStarts = Array.isArray(starts) ? starts : [];
+  const silenceEnds = Array.isArray(ends) ? ends : [];
+  let start = 0;
+  let end = dur;
+  if (silenceStarts.length && silenceStarts[0] <= 0.4 && silenceEnds.length) start = Math.max(0, silenceEnds[0] - 0.15);
+  const trailingStart = silenceStarts.at(-1) ?? -1;
+  const lastSilenceEnd = silenceEnds.at(-1) ?? -1;
+  if (silenceStarts.length > silenceEnds.length && trailingStart > lastSilenceEnd && trailingStart > dur * 0.6) end = Math.min(dur, trailingStart + 0.15);
+  if (!(end > start)) { start = 0; end = dur; }
+  return { start, end, duration: dur };
+}
+
+async function findCutPoints(file, totalSamples, segmentSeconds) {
+  const total = totalSamples / SONG_RATE;
   const marks = [];
   try {
     // 阈值放宽到 -34dB / 0.18s：原来 -38dB 太苛刻，很多歌一个切点都找不到，
@@ -339,34 +390,25 @@ async function findCutPoints(file, total, segSec) {
       if (e > s) marks.push([s, e]);
     }
   } catch {}
+  return songCutSamples(totalSamples, segmentSeconds, marks);
+}
+
+export function songCutSamples(totalSamples, segmentSeconds, silences = []) {
+  const limit = Math.floor(segmentSeconds * SONG_RATE);
+  if (!Number.isSafeInteger(totalSamples) || totalSamples <= 0 || !Number.isSafeInteger(limit) || limit <= 0) throw new Error('唱转分段时长无效');
   const cuts = [];
+  const midpoints = silences.map(([start, end]) => Math.round((start + end) * SONG_RATE / 2));
   let cursor = 0;
-  let guard = 0;
-  while (total - cursor > segSec - 0.5 && guard++ < 40) {
-    // 硬约束：这一段必须 ≤ segSec，所以在 [cursor+segSec-8, cursor+segSec] 的静音里挑最靠后的
-    const lo = cursor + 5;
-    const hi = cursor + segSec - 0.3;
-    let best = null;
-    for (const [s, e] of marks) {
-      const mid = (s + e) / 2;
-      if (mid <= lo || mid > hi) continue;
-      if (best == null || mid > best) best = mid;
+  while (totalSamples - cursor > limit) {
+    const remaining = totalSamples - cursor;
+    const latest = Math.min(cursor + limit, totalSamples - 5 * SONG_RATE);
+    let cut = 0;
+    for (const point of midpoints) {
+      if (point > cursor + 5 * SONG_RATE && point <= latest && point > cut) cut = point;
     }
-    const cut = best == null ? cursor + segSec - 0.3 : best;
-    cuts.push(Math.round(cut * 100) / 100);
+    if (!cut) cut = cursor + Math.ceil(remaining / Math.ceil(remaining / limit));
+    cuts.push(cut);
     cursor = cut;
-  }
-  // 尾巴太短（<12s）就别单独占一条：把最后两段对半分
-  if (cuts.length) {
-    const tail = total - cuts[cuts.length - 1];
-    if (tail < 12) {
-      if (cuts.length >= 2) {
-        const prev = cuts[cuts.length - 2];
-        cuts[cuts.length - 1] = Math.round((prev + (total - prev) / 2) * 100) / 100;
-      } else {
-        cuts[0] = Math.round((total / 2) * 100) / 100;
-      }
-    }
   }
   return cuts;
 }
@@ -391,6 +433,8 @@ const SING_LEASE_RENEW_MS = Math.max(60000, Math.round(SING_LEASE_TTL_MS / 3));
  * @returns {Promise<object>} 与 singSongCore 相同。
  */
 export async function singSong(root, opts = {}) {
+  const started = performance.now();
+  let workDir = '';
   const previous = singActive;
   let release = () => {};
   singActive = new Promise((resolve) => { release = resolve; });
@@ -399,7 +443,7 @@ export async function singSong(root, opts = {}) {
   try {
     await previous.catch(() => {});
     // 先登记租约再停 TTS，关闭期间新的合成不会抢显存。
-    leased = writeGpuLease('sing', 'singSong');
+    leased = await claimSingingLease();
     if (!leased) throw new Error('唱歌未拿到显存租约，请稍后再试');
     // 【2026-12-08 补】长歌（>15 分钟）期间必须续租。不续的话 SING_LEASE_TTL_MS 一到，
     // ensureCloneService 会把 sing 租约判成「过期」，半路拉起 TTS 抢显存，唱转直接 OOM。
@@ -407,18 +451,22 @@ export async function singSong(root, opts = {}) {
       try { writeGpuLease('sing', 'sing-renew'); } catch { /* 续租失败不影响当前这一首 */ }
     }, SING_LEASE_RENEW_MS);
     if (renew.unref) renew.unref();
-    return await singSongCore(root, opts);
+    return await singSongCore(root, opts, started, (dir) => { workDir = dir; });
   } finally {
     // 顺序不能反：先停续租再交还。反了会在释放之后又被续租写回来，租约永远清不掉。
     if (renew) { clearInterval(renew); renew = null; }
-    release();
-    // 唱歌结束（成功或失败）都要交回显存租约，否则 TTS 会一直等它。
-    // 按 holder 释放：只交还自己那份 sing 租约，别把期间别人登记的 tts 租约一起抹掉。
-    if (leased) releaseGpuLease('sing', 'sing-done');
+    try {
+      if (workDir) { try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {} }
+      // 唱歌结束（成功或失败）都要交回显存租约，否则 TTS 会一直等它。
+      // 按 holder 释放：只交还自己那份 sing 租约，别把期间别人登记的 tts 租约一起抹掉。
+      if (leased) releaseGpuLease('sing', 'sing-done');
+    } finally {
+      release();
+    }
   }
 }
 
-async function singSongCore(root, opts = {}) {
+async function singSongCore(root, opts, started, onWorkDir) {
   const onLog = typeof opts.onLog === 'function' ? opts.onLog : () => {};
   // 常驻转写服务占 1.5G 左右显存，唱转（SVC）峰值很高，开唱前先把它关掉
   // 唱歌是显存大户（demucs + SVC 同时要 2~3GB）。说话服务常驻那 2GB 会让唱转撞 OOM，
@@ -440,6 +488,7 @@ async function singSongCore(root, opts = {}) {
   const workRoot = path.join(root, 'state', 'sing-work');
   const work = path.join(workRoot, Date.now().toString(36));
   fs.mkdirSync(work, { recursive: true });
+  if (typeof onWorkDir === 'function') onWorkDir(work);
   // 2026-11-05 审计修复：sing-work 以前只在成功路径末尾删当前目录，中途失败/被杀
   // 就永久留在盘上（实测残留 1.35GB / 8 个目录，无任何清理逻辑）。
   // 每次开唱顺手扫掉 12 小时前的旧目录：唱歌最长 10 分钟，12 小时足够安全。
@@ -497,21 +546,7 @@ async function singSongCore(root, opts = {}) {
   }
   if (!input && sourceUrl) {
     onLog('[sing] 下载音源 ' + sourceUrl.slice(0, 100));
-    const outTpl = path.join(work, 'src.%(ext)s');
-    // yt-dlp 是 PyInstaller 单文件包，启动时必须能建临时目录；桥接进程的 TEMP 偶尔不可用（PYI: Could not create temporary directory）
-    const tmpDir = path.join(work, 'tmp');
-    fs.mkdirSync(tmpDir, { recursive: true });
-    const dlEnv = { ...process.env, TMP: tmpDir, TEMP: tmpDir, TMPDIR: tmpDir };
-    const dlArgs = ['--no-playlist', '-f', 'bestaudio/best', '--extract-audio', '--audio-format', 'wav', '--audio-quality', '0', '-o', outTpl, sourceUrl];
-    try {
-      // 优先用 venv 里的 python 模块（桥接进程里 PyInstaller 单文件版偶发 "Could not create temporary directory"）
-      await run(GSV_PY, ['-m', 'yt_dlp', ...dlArgs], { onLog, timeoutMs: 900000, env: dlEnv });
-    } catch (error) {
-      onLog('[sing] python -m yt_dlp 失败，改用 exe：' + String(error?.message ?? error).slice(0, 120));
-      await run(YTDLP, ytdlpArgv(dlArgs), { onLog, timeoutMs: 900000, env: dlEnv });
-    }
-    input = newestFile(work, '.wav');
-    if (!input) throw new Error('下载失败：没拿到音频文件');
+    input = await downloadSongAudio(sourceUrl, work, { onLog });
   }
   const srcSeconds = await probeSeconds(input);
   onLog('[sing] 素材 ' + path.basename(input) + '，' + srcSeconds + 's');
@@ -561,25 +596,22 @@ async function singSongCore(root, opts = {}) {
   }
 
   // 3.5) 跳过前奏/开嗓空白：从第一声人声开始，别让她前面干等一片静音
-  const win = await findVoiceWindow(vocal);
-  if (win && win.end > win.start + 1) {
-    const take = Math.min(maxSeconds, win.end - win.start);
-    if (win.start > 0.25 || take < maxSeconds - 0.5) {
-      const trimmed = path.join(work, 'trim.wav');
-      await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', win.start.toFixed(2), '-i', vocal, '-t', take.toFixed(2), '-ar', '44100', '-ac', '2', trimmed]);
-      vocal = trimmed;
-      if (inst) {
-        const instTrim = path.join(work, 'inst-trim.wav');
-        try {
-          await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', win.start.toFixed(2), '-i', inst, '-t', take.toFixed(2), '-ar', '44100', '-ac', '2', instTrim]);
-          inst = instTrim;
-        } catch (error) {
-          onLog('[sing] 伴奏对齐失败（改用人声原轨）：' + String(error?.message ?? error).slice(0, 100));
-          inst = null;
-        }
+  const { offset, take, trim } = planSongTrim(await findVoiceWindow(vocal), maxSeconds);
+  if (trim) {
+    const trimTrack = async (file, name) => {
+      const trimmed = path.join(work, name);
+      await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', offset.toFixed(6), '-i', file, '-t', take.toFixed(6), '-ar', '44100', '-ac', '2', trimmed]);
+      return trimmed;
+    };
+    vocal = await trimTrack(vocal, 'trim.wav');
+    if (inst) {
+      try { inst = await trimTrack(inst, 'inst-trim.wav'); }
+      catch (error) {
+        onLog('[sing] 伴奏对齐失败（改用人声原轨）：' + String(error?.message ?? error).slice(0, 100));
+        inst = null;
       }
-      onLog('[sing] 跳过前奏 ' + win.start.toFixed(1) + 's，取 ' + take.toFixed(1) + 's 人声');
     }
+    onLog('[sing] 跳过前奏 ' + offset.toFixed(1) + 's，取 ' + take.toFixed(1) + 's 人声');
   }
 
   // 4) 换成她的嗓子，唱完先自审；不满意就克隆原唱音色重唱一遍
@@ -610,30 +642,34 @@ async function singSongCore(root, opts = {}) {
   };
   const vocalHash = fileHash(vocal);
 
+  let inferenceMs = 0;
   const svcOnce = async (refPath, tag, semi = 0) => {
     const dir = path.join(work, 'out-' + tag);
     fs.mkdirSync(dir, { recursive: true });
-    const started = Date.now();
     const cacheKey = 'vc-' + [vocalHash, fileHash(refPath), svcSteps, svcCfgRate, semi].join('-') + '.wav';
     const cachedFile = path.join(svcCacheDir, cacheKey);
     if (fs.existsSync(cachedFile) && fs.statSync(cachedFile).size > 20000) {
       const copy = path.join(dir, 'cached.wav');
       fs.copyFileSync(cachedFile, copy);
       onLog('[sing] 唱转命中缓存（' + tag + '），跳过 GPU');
-      return { file: copy, cost: 0, cached: true };
+      return copy;
     }
     const svcArgs = [svcReady.script, vocal, refPath, dir, '--checkpoint', svcReady.ckpt, '--config', svcReady.cfgFile,
       '--diffusion-steps', String(svcSteps), '--inference-cfg-rate', String(svcCfgRate)];
     if (semi) svcArgs.push('--semi-tone-shift', String(semi));
+    const inferenceStart = performance.now();
     const res = await run(svc.python, svcArgs, {
       cwd: svc.dir,
       timeoutMs: 2400000,
-      env: { ...process.env, CUDA_VISIBLE_DEVICES: '0', PYTORCH_CUDA_ALLOC_CONF: 'max_split_size_mb:512' }
+      env: { ...process.env, CUDA_VISIBLE_DEVICES: '0', PYTORCH_CUDA_ALLOC_CONF: 'max_split_size_mb:512', PYTHONUNBUFFERED: '1' },
+      onLog,
+      forwardOutput: true
     });
+    inferenceMs += performance.now() - inferenceStart;
     const file = newestFile(dir, '.wav');
     if (!file) throw new Error('唱转没产出文件（' + tag + '）：' + res.tail.slice(-4).join(' | '));
     try { fs.copyFileSync(file, cachedFile); } catch { /* 缓存写不进去不影响交付 */ }
-    return { file, cost: Math.round((Date.now() - started) / 1000), cached: false };
+    return file;
   };
 
   // 音域匹配：seed-vc 直接照原唱音高换音色，她的嗓子够不到就会发虚/破音。
@@ -641,7 +677,7 @@ async function singSongCore(root, opts = {}) {
   let pitchShift = 0;
   if (autoPitch) {
     try {
-      const [vf, hf] = await Promise.all([medianF0(vocal, root), medianF0(ref, root)]);
+      const [vf, hf] = await Promise.all([medianF0(vocal, root, svc.python), medianF0(ref, root, svc.python)]);
       if (vf > 50 && hf > 50) {
         // 她的 ref 是「说话」中位 f0，比唱歌时高一点，乘 0.9 估成唱歌音域；
         // 而且移调超过 ±2 半音整首歌的调就变了（+5 等于升纯四度），宁可不动。
@@ -651,7 +687,7 @@ async function singSongCore(root, opts = {}) {
         pitchShift = Math.max(-maxSemi, Math.min(maxSemi, want));
         if (pitchShift) onLog('[sing] 音域匹配：原唱 ' + Math.round(vf) + 'Hz → 她约 ' + Math.round(target) + 'Hz，移调 ' + pitchShift + ' 半音（上限 ±' + maxSemi + '）');
         else onLog('[sing] 音域匹配：音域接近，不移调（原唱 ' + Math.round(vf) + 'Hz / 她约 ' + Math.round(target) + 'Hz）');
-      }
+      } else onLog('[sing] 未取得有效的原唱或参考音高，跳过自动移调');
     } catch (error) {
       onLog('[sing] 音域匹配跳过：' + String(error?.message ?? error).slice(0, 100));
     }
@@ -677,9 +713,7 @@ async function singSongCore(root, opts = {}) {
   }
 
   onLog('[sing] 唱转 → ' + herVoiceName + '（' + path.basename(ref) + '，' + svcSteps + ' 步 / cfg ' + svcCfgRate + '）');
-  const first = await svcOnce(ref, 'her', pitchShift);
-  let produced = first.file;
-  let cost = first.cost;
+  let produced = await svcOnce(ref, 'her', pitchShift);
   let voiceUsed = herVoiceName;
   let attempts = 1;
   let review = null;
@@ -708,10 +742,9 @@ async function singSongCore(root, opts = {}) {
     if (cloneRef) {
       attempts = 2;
       const second = await svcOnce(cloneRef, 'orig', pitchShift);
-      const review2 = await reviewSinging({ root, reference: vocal, generated: second.file, inst, minScore, segments: singCfg.reviewSegments, onLog });
+      const review2 = await reviewSinging({ root, reference: vocal, generated: second, inst, minScore, segments: singCfg.reviewSegments, onLog });
       if (review2.ok && Number(review2.score) > Number(review.score || 0)) {
-        produced = second.file;
-        cost += second.cost;
+        produced = second;
         review = review2;
         voiceUsed = '原唱克隆';
         onLog('[sing] 原唱音色版更好（' + review2.score + ' 分），用这一版');
@@ -768,34 +801,7 @@ async function singSongCore(root, opts = {}) {
   const libDir = path.resolve(root, 'audio');
   fs.mkdirSync(libDir, { recursive: true });
   const base = sanitizeName(opts.name || ('sing-' + new Date().toISOString().slice(5, 19).replace(/[:T]/g, '')));
-  const target = path.join(libDir, base + '.wav');
-  await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-i', produced, '-ar', '44100', '-ac', '2', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11', target]);
-  const outSeconds = await probeSeconds(target);
-  const totalBytes = fs.statSync(target).size;
-
-  // 6) 整首歌切成 ≤segmentSeconds 一段，每段一条语音条
-  const segments = [];
-  if (wantSplit && outSeconds > segmentSeconds + 5) {
-    const cuts = await findCutPoints(target, outSeconds, segmentSeconds);
-    const marks = [0, ...cuts, outSeconds];
-    for (let i = 0; i < marks.length - 1; i++) {
-      const s = marks[i];
-      const e = marks[i + 1];
-      if (e - s < 1.5) continue;
-      const segName = base + '-' + (segments.length + 1) + '.wav';
-      const segPath = path.join(libDir, segName);
-      await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', s.toFixed(2), '-to', e.toFixed(2), '-i', target, '-ar', '44100', '-ac', '2', segPath]);
-      const segSeconds = await probeSeconds(segPath);
-      segments.push({ name: segName, seconds: segSeconds, bytes: fs.statSync(segPath).size, start: Math.round(s * 10) / 10 });
-    }
-    if (segments.length > 1) {
-      try { fs.rmSync(target, { force: true }); } catch {}
-      onLog('[sing] 切成 ' + segments.length + ' 段语音条（每段 ≤' + segmentSeconds + 's）');
-    } else {
-      for (const s of segments) { try { fs.rmSync(path.join(libDir, s.name), { force: true }); } catch {} }
-      segments.length = 0;
-    }
-  }
+  const output = await exportSongAudio(produced, libDir, base, { maxSeconds, segmentSeconds, split: wantSplit });
   // 原唱音色只是 work/ 里的临时参考，不注册进音色库；这里再把 work 整个删掉，
   // 顺手扫掉任何以 sing-/orig- 开头、又带 .sing-temp 标记的残留嗓目录（安全网，正常为 0）。
   try { fs.rmSync(work, { recursive: true, force: true }); } catch {}
@@ -823,13 +829,40 @@ async function singSongCore(root, opts = {}) {
     ? { provider: sourceMeta.provider, title: sourceMeta.title, artist: sourceMeta.artist, fallback: !!sourceMeta.fallback, bitrate: sourceMeta.bitrate }
     : null;
 
-  if (segments.length) {
-    const bytes = segments.reduce((a, s) => a + s.bytes, 0);
-    onLog('[sing] 完成 ' + segments.length + ' 段（合计 ' + outSeconds + 's，' + Math.round(bytes / 1024) + 'KB，耗时 ' + cost + 's）');
-    return { ok: true, name: segments[0].name, seconds: outSeconds, bytes, segments, costSeconds: cost, voice: voiceUsed, attempts, review: brief, source: sourceInfo, pitchShift, tempVoiceRemoved };
+  const costSeconds = Math.round(performance.now() - started) / 1000;
+  const inferenceSeconds = Math.round(inferenceMs) / 1000;
+  const label = output.segments.length ? output.segments.length + ' 段' : output.name;
+  onLog(`[sing] 完成 ${label}（${output.seconds}s，${Math.round(output.bytes / 1024)}KB，总耗时 ${costSeconds}s，推理 ${inferenceSeconds}s）`);
+  return { ok: true, ...output, costSeconds, inferenceSeconds, voice: voiceUsed, attempts, review: brief, source: sourceInfo, pitchShift, tempVoiceRemoved };
+}
+
+export async function exportSongAudio(input, libDir, base, { maxSeconds, segmentSeconds, split }) {
+  const name = base + '.wav';
+  const target = path.join(libDir, name);
+  const cap = Math.floor(maxSeconds * SONG_RATE);
+  const filters = `loudnorm=I=-16:TP=-1.5:LRA=11,aresample=${SONG_RATE},atrim=end_sample=${cap}`;
+  await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-i', input, '-ac', '2', '-af', filters, target]);
+  const info = await probeAudio(target, { ffmpegPath: FFMPEG, ffprobeOnly: true, tmpDir: libDir });
+  const samples = Math.round(info.duration * SONG_RATE);
+  if (!info.ok || !samples || info.sampleRate !== SONG_RATE || samples > cap) {
+    throw new Error('唱转成品时长校验失败：' + (info.reason || info.duration + 's'));
   }
-  onLog('[sing] 完成 ' + base + '.wav（' + outSeconds + 's，' + Math.round(totalBytes / 1024) + 'KB，耗时 ' + cost + 's）');
-  return { ok: true, name: base + '.wav', seconds: outSeconds, bytes: totalBytes, segments: [], costSeconds: cost, voice: voiceUsed, attempts, review: brief, source: sourceInfo, pitchShift, tempVoiceRemoved };
+  const seconds = samples / SONG_RATE;
+  const segments = [];
+  if (!split || seconds <= segmentSeconds) return { name, seconds, bytes: fs.statSync(target).size, segments };
+  const cuts = await findCutPoints(target, samples, segmentSeconds);
+  let start = 0;
+  for (const end of [...cuts, samples]) {
+    const partName = `${base}-${segments.length + 1}.wav`;
+    const file = path.join(libDir, partName);
+    await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', (start / SONG_RATE).toFixed(6), '-i', target,
+      '-af', `atrim=end_sample=${end - start}`, file]);
+    segments.push({ name: partName, seconds: (end - start) / SONG_RATE, bytes: fs.statSync(file).size, start: start / SONG_RATE });
+    start = end;
+  }
+  fs.unlinkSync(target);
+  const bytes = segments.reduce((sum, part) => sum + part.bytes, 0);
+  return { name: segments[0].name, seconds, bytes, segments };
 }
 
 /**

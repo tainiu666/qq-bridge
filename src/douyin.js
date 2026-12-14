@@ -171,7 +171,9 @@ export function awemePlayUrls(body, wantId) {
         node.play_addr?.url_list
       ];
       for (const list of lists) {
-        if (Array.isArray(list)) for (const u of list) if (typeof u === 'string') push(u);
+        if (Array.isArray(list)) {
+          for (const u of list) if (typeof u === 'string') push(u);
+        }
         else if (typeof list === 'string') push(list);
       }
     }
@@ -179,6 +181,31 @@ export function awemePlayUrls(body, wantId) {
   };
   walk(json, 0);
   return out;
+}
+
+/** 从与目标 aweme_id 对应的作品详情响应里提取站点拒绝原因。 */
+export function awemeUnavailableReason(apis, wantId) {
+  const want = String(wantId || '').trim();
+  if (!/^\d{15,25}$/.test(want)) return '';
+  for (const api of apis || []) {
+    const body = String(api?.body || '');
+    let targetRequest = false;
+    try {
+      const url = new URL(String(api?.url || ''));
+      targetRequest = /\/aweme\/v\d+\/web\/aweme\/detail\/?$/i.test(url.pathname)
+        && url.searchParams.get('aweme_id') === want;
+    } catch {}
+    if (!targetRequest) continue;
+    let payload;
+    try { payload = JSON.parse(body); } catch { continue; }
+    const detail = payload?.filter_detail ?? payload?.aweme_detail?.filter_detail;
+    if (!detail?.filtered && !detail?.detail_msg && !detail?.filter_reason) continue;
+    const reason = String(detail.filter_reason || '').trim();
+    if (reason === 'status_self_see') return '该作品因权限限制或已被删除，抖音不提供播放地址';
+    const message = String(detail.detail_msg || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+    return message ? `抖音返回作品不可见：${message.slice(0, 120)}` : '抖音返回该作品当前不可见';
+  }
+  return '';
 }
 
 /** 把一批直链按顺序挂到 aweme 上（接口里详情对象通常按出现顺序排列，够粗略地配对）。 */
@@ -324,11 +351,11 @@ export async function downloadDouyinVideo(rawUrl, opts = {}) {
   }
 
   // 1.5) ego 后端：直接从页面 video.currentSrc 拿直链（免开原生 Chrome，2026-11-19）
-  if (opts.ego) {
+  if (opts.ego && id) {
     try {
-      const eg = await getVideoDirect(resolvedUrl || rawUrl, { timeoutMs: Number(opts.browseTimeoutMs) || 60000 });
+      const eg = await getVideoDirect(resolvedUrl || rawUrl, { timeoutMs: Number(opts.browseTimeoutMs) || 60000, awemeId: id });
       step('ego 取直链 ' + (eg.ok && eg.src ? 'ok' : '未成：' + String(eg.error || '').slice(0, 60)));
-      if (eg.ok && eg.src) {
+      if (eg.ok && eg.src && id && eg.awemeId === id) {
         const got = await fetchPlayUrl(eg.src, { maxBytes, timeoutMs: opts.fetchTimeoutMs || 45000 });
         if (got.ok) return { ...got, via: 'ego', sourceUrl: sourceUrl() };
         step('ego 直链取流失败：' + String(got.error || '').slice(0, 100) + '，回落原生');
@@ -371,30 +398,21 @@ export async function downloadDouyinVideo(rawUrl, opts = {}) {
   }
   exact = [...new Set(exact)];
 
-  let uniq = exact;
-  let unverified = false;
-  if (!uniq.length) {
-    // 详情接口没回主视频（视频被删/页面被推荐流接管）时，退一步用页面里任意一条，
-    // 但必须让调用方知道这条画面「可能不是你要的那条」，不能假装准确。
-    uniq = [...new Set(extractPlayUrls(r.apis || []))];
-    unverified = uniq.length > 0;
+  if (!exact.length) {
+    const reason = awemeUnavailableReason(r.apis || [], id);
+    return { ok: false, error: `抖音详情页没有目标作品的播放地址（抓到 ${(r.apis || []).length} 个接口）${reason ? '：' + reason : ''}` };
   }
-  if (!uniq.length) {
-    return { ok: false, error: `抖音详情页没吐出 play_addr（抓到 ${(r.apis || []).length} 个接口，可能是验证码/登录墙）` };
-  }
-  if (cache && !unverified) cache.put(id, uniq);
+  if (cache) cache.put(id, exact);
 
   let last = null;
-  for (const u of uniq.slice(0, 4)) {
+  for (const u of exact.slice(0, 4)) {
     const got = await fetchPlayUrl(u, { maxBytes, timeoutMs: opts.fetchTimeoutMs || 45000 });
     if (got.ok) {
-      return unverified
-        ? { ...got, via: 'browse-unverified', note: '这条视频自己的直链没解出来（可能已删除/页面跳推荐流），画面大概率不是你要的那条' }
-        : { ...got, via: 'browse', sourceUrl: sourceUrl() };
+      return { ...got, via: 'browse', sourceUrl: sourceUrl() };
     }
     last = got.error;
   }
-  return { ok: false, error: `挖到 ${uniq.length} 条直链但都取不到流：${last || '未知原因'}` };
+  return { ok: false, error: `挖到 ${exact.length} 条直链但都取不到流：${last || '未知原因'}` };
 }
 /** 判断抖音落地页是视频还是图文/图集（/note/、/slides/）。 */
 export function douyinPostKind(raw) {

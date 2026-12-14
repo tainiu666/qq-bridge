@@ -14,10 +14,12 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { resolveBiliPartUrl } from './bili-links.js';
 import os from 'node:os';
 import path from 'node:path';
 import { validateFetchUrl, safeFetch, safeFetchRawBuffer } from './safe-fetch.js';
 import { resolveFfmpeg } from './voice-core.js';
+import { biliPartNumber } from './video-delivery.js';
 
 export const DOWNLOAD_DEFAULTS = {
   maxBytes: 40 * 1024 * 1024,
@@ -170,7 +172,7 @@ function runYtDlpBuffer(exe, args, { timeoutMs, maxBytes }) {
  * 而 playurl 接口匿名就给 mp4 直链（qn=32 即 480P），带 Referer 就能直接下。
  * @returns {Promise<{ok:boolean, buffer?:Buffer, mimeType?:string, bytes?:number, title?:string, error?:string, note?:string}>}
  */
-async function bilibiliDirect(id, { maxBytes, maxHeight }) {
+async function bilibiliDirect(id, { maxBytes, maxHeight, page }) {
   const asText = (raw) => (typeof raw === 'string' ? raw : String(raw?.body ?? raw?.text ?? ''));
   try {
     const isBv = /^BV/i.test(id);
@@ -181,7 +183,9 @@ async function bilibiliDirect(id, { maxBytes, maxHeight }) {
     if (view?.code !== 0) return { ok: false, error: `B站接口返回 ${view?.code}：${view?.message || '未知'}` };
     const data = view.data || {};
     const bvid = data.bvid;
-    const cid = data.cid || data.pages?.[0]?.cid;
+    const cid = page === 1
+      ? data.cid || data.pages?.[0]?.cid
+      : data.pages?.find((entry) => Number(entry.page) === page)?.cid;
     if (!bvid || !cid) return { ok: false, error: 'B站接口没有给出 bvid/cid' };
     const qn = Number(maxHeight) >= 720 ? 64 : 32;
     const playUrl = `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&qn=${qn}&fnval=1&platform=html5&high_quality=1`;
@@ -231,14 +235,17 @@ export async function downloadVideo(url, opts = {}) {
   } catch (error) {
     return { ok: false, error: `URL 被拒绝：${error?.message ?? error}` };
   }
-  const target = typeof checked === 'string' ? checked : String(checked?.url ?? '');
+  let target = typeof checked === 'string' ? checked : String(checked?.url ?? '');
   if (!target) return { ok: false, error: 'URL 不合法或指向内网/本机地址（已拒绝）' };
 
   // B站优先走官方接口直连（不依赖外部 exe，也就绕开了本机对 yt-dlp 的写入拦截）。
+  try { target = await resolveBiliPartUrl(target); }
+  catch { return { ok: false, stage: 'probe', error: '无法核对短链指定的 B 站分 P，请提供带 p 参数的 BV 播放页链接' }; }
   let biliError = null;
   const bili = bilibiliId(target);
   if (bili) {
-    const direct = await bilibiliDirect(bili, { maxBytes, maxHeight: height });
+    const page = biliPartNumber(target) ?? 1;
+    const direct = await bilibiliDirect(bili, { maxBytes, maxHeight: height, page });
     if (direct.ok) return direct;
     biliError = direct.error;
   }

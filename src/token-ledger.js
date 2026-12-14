@@ -42,6 +42,10 @@ function sampleKeyOf(sessionId, turn, step, retry) {
   return `${sessionId}|${turn}|${step}|${retry}`;
 }
 
+function sameBuckets(previous, next) {
+  return Object.keys(ZERO_BUCKETS).every(name => previous[name] === next[name]);
+}
+
 /**
  * 走势图的桶宽阶梯（毫秒）与选择规则。
  *
@@ -142,6 +146,11 @@ export function createTokenLedger({
     return sessionKeys.get(sessionId);
   }
 
+  function bucketKeyOf(sid) {
+    const key = keyOf(sid) ?? baselines.get(sid)?.key;
+    return key ?? `未归属:${sid}`;
+  }
+
   // ── 载入 ────────────────────────────────────────────────────────────────
   function applyRecord(record, { fromDisk }) {
     if (!record || typeof record !== 'object') return false;
@@ -167,7 +176,23 @@ export function createTokenLedger({
         },
         estimated: record.estimated === true,
         dropped: Number(record.dropped) || 0,
-        maxSeq: Number.isFinite(Number(record.maxSeq)) ? Number(record.maxSeq) : -1
+        maxSeq: Number.isFinite(Number(record.maxSeq)) ? Number(record.maxSeq) : -1,
+        seqGroups: Array.isArray(record.seqGroups) ? record.seqGroups
+          .filter(group => Number.isFinite(Number(group?.seq)) && group?.buckets)
+          .map(group => ({
+            seq: Number(group.seq),
+            buckets: normalizeUsage(group.buckets),
+            cost: Number(group.cost) || 0,
+            byTier: { peak: Number(group.peak) || 0, off: Number(group.off) || 0 },
+            estimated: group.estimated === true,
+            dropped: Math.max(0, Number(group.dropped) || 0),
+          })) : (Number.isFinite(Number(record.maxSeq)) && Number(record.maxSeq) >= 0 ? [{
+            seq: Number(record.maxSeq), buckets,
+            cost: Number(record.cost) || 0,
+            byTier: { peak: Number(record.peak) || 0, off: Number(record.off) || 0 },
+            estimated: record.estimated === true,
+            dropped: Math.max(0, Number(record.dropped) || 0),
+          }] : [])
       });
       if (t > (sessionSeen.get(sid) ?? 0)) sessionSeen.set(sid, t);
       return true;
@@ -289,7 +314,12 @@ export function createTokenLedger({
       out.push({
         k: 'evict', t: sessionSeen.get(e.sessionId) ?? 0, sid: e.sessionId, key: e.key,
         b: e.buckets, cost: e.cost, peak: e.byTier.peak, off: e.byTier.off,
-        estimated: e.estimated, dropped: e.dropped, maxSeq: Number(e.maxSeq) >= 0 ? Number(e.maxSeq) : -1
+        estimated: e.estimated, dropped: e.dropped, maxSeq: Number(e.maxSeq) >= 0 ? Number(e.maxSeq) : -1,
+        seqGroups: Array.isArray(e.seqGroups) ? e.seqGroups.map(group => ({
+          seq: group.seq, buckets: group.buckets, cost: group.cost,
+          peak: group.byTier.peak, off: group.byTier.off,
+          estimated: group.estimated, dropped: group.dropped,
+        })) : []
       });
     }
     try {
@@ -335,14 +365,30 @@ export function createTokenLedger({
         dropped: 0,
         // 被淘汰采样里最大的 seq：一旦更新的投影基线覆盖到它，这些桶就已经包含在
         // 基线里了，再相加就是重复计费（见 evictionCovered()）。
-        maxSeq: -1
+        maxSeq: -1,
+        seqGroups: []
       };
       acc.buckets = addBuckets(acc.buckets, sample.buckets);
       const sampleSeq = Number(sample.seq);
+      const p = priceUsage(sample.buckets, { model: sample.model, at: sample.t || now(), table: priceTable });
       if (Number.isFinite(sampleSeq) && sampleSeq >= 0) {
         acc.maxSeq = Math.max(Number(acc.maxSeq) >= 0 ? Number(acc.maxSeq) : -1, sampleSeq);
+        let group = acc.seqGroups.find(item => item.seq === sampleSeq);
+        if (!group) {
+          group = { seq: sampleSeq, buckets: { ...ZERO_BUCKETS }, cost: 0,
+            byTier: { peak: 0, off: 0 }, estimated: false, dropped: 0 };
+          acc.seqGroups.push(group);
+        }
+        group.buckets = addBuckets(group.buckets, sample.buckets);
+        group.cost += p.cost.total;
+        group.byTier[p.rates.tier] += p.cost.total;
+        group.estimated ||= p.rates.estimated;
+        group.dropped += 1;
+      } else {
+        acc.seqGroups.push({ seq: -1, buckets: { ...sample.buckets }, cost: p.cost.total,
+          byTier: { [p.rates.tier]: p.cost.total, peak: 0, off: 0 },
+          estimated: p.rates.estimated, dropped: 1 });
       }
-      const p = priceUsage(sample.buckets, { model: sample.model, at: sample.t || now(), table: priceTable });
       acc.cost += p.cost.total;
       acc.byTier[p.rates.tier] += p.cost.total;
       acc.estimated ||= p.rates.estimated;
@@ -367,7 +413,30 @@ export function createTokenLedger({
     const base = baselines.get(entry.sessionId);
     const maxSeq = Number(entry.maxSeq);
     if (!base || !Number.isFinite(maxSeq) || maxSeq < 0) return false;
-    return Number(base.seq) >= maxSeq;
+    if (!Array.isArray(entry.seqGroups) || entry.seqGroups.length === 0) return Number(base.seq) >= maxSeq;
+    return entry.seqGroups.every(group => Number(group.seq) >= 0 && Number(group.seq) <= Number(base.seq));
+  }
+
+  function uncoveredEviction(entry) {
+    if (!entry) return null;
+    const base = baselines.get(entry.sessionId);
+    if (!Array.isArray(entry.seqGroups) || entry.seqGroups.length === 0) {
+      return evictionCovered(entry) ? null : entry;
+    }
+    const remaining = entry.seqGroups.filter(group => Number(group.seq) < 0 || !base || group.seq > Number(base.seq));
+    if (!remaining.length) return null;
+    if (remaining.length === entry.seqGroups.length) return entry;
+    return remaining.reduce((result, group) => {
+      result.buckets = addBuckets(result.buckets, group.buckets);
+      result.cost += group.cost;
+      result.byTier.peak += group.byTier.peak;
+      result.byTier.off += group.byTier.off;
+      result.estimated ||= group.estimated;
+      result.dropped += group.dropped;
+      result.maxSeq = Math.max(result.maxSeq, group.seq);
+      return result;
+    }, { ...entry, buckets: { ...ZERO_BUCKETS }, cost: 0,
+      byTier: { peak: 0, off: 0 }, estimated: false, dropped: 0, maxSeq: -1 });
   }
 
   function maybeCompact() {
@@ -390,7 +459,7 @@ export function createTokenLedger({
    * @param {string} [args.provider]
    * @returns {boolean} 是否产生了新的账本记录
    */
-  function ingestEvent({ sessionId, event, origin = 'live', at, model, provider } = {}) {
+  function ingestEvent({ sessionId, event, origin = 'live', at, model, provider, retryOverride } = {}) {
     if (typeof sessionId !== 'string' || !sessionId || !event || typeof event !== 'object') return false;
     // 时间优先取事件自带的 `time`（Unix 毫秒，由 DSH 写入），它决定峰谷档位；
     // 取不到才回落到「收到时间」，避免机器时钟/重放顺序影响计价。
@@ -418,7 +487,8 @@ export function createTokenLedger({
     const step = Number(event.data?.step);
     if (!Number.isFinite(turn) || !Number.isFinite(step)) return false;
     const axis = retryAxis.get(sessionId);
-    const retry = axis && axis.turn === turn && axis.step === step ? axis.retry : 0;
+    const retry = Number.isFinite(Number(retryOverride)) ? Number(retryOverride)
+      : axis && axis.turn === turn && axis.step === step ? axis.retry : 0;
     const buckets = normalizeUsage(raw);
     if (totalTokensOf(buckets) === 0) return false;
 
@@ -462,16 +532,23 @@ export function createTokenLedger({
     const prev = baselines.get(sessionId);
     if (prev && prev.seq > seq) return false;
     const key = keyOf(sessionId);
-    const same = prev && prev.seq === seq
-      && prev.buckets.cacheMiss === buckets.cacheMiss
-      && prev.buckets.cacheHit === buckets.cacheHit
-      && prev.buckets.cacheWrite === buckets.cacheWrite
-      && prev.buckets.output === buckets.output;
-    baselines.set(sessionId, { sessionId, key, seq, t, model, provider, buckets });
-    if (t > (sessionSeen.get(sessionId) ?? 0)) sessionSeen.set(sessionId, t);
     // 内容与 seq 都没变的重复基线（重连重发）不再落盘：否则每重连一次就多一行，
     // 而 follow 集合只会增长，日志会被无意义地推大。
-    if (same) return false;
+    const repeated = Boolean(prev) && prev.seq === seq && sameBuckets(prev.buckets, buckets);
+    if (repeated && (prev.key ?? null) === (key ?? null)) return false;
+    if (repeated) {
+      const patched = { ...prev, key: key ?? prev.key ?? null };
+      baselines.set(sessionId, patched);
+      lastIngestAt = now();
+      appendLine({
+        k: 'base', t: patched.t, sid: sessionId, key: patched.key, seq,
+        model: patched.model, provider: patched.provider, b: buckets
+      });
+      maybeCompact();
+      return true;
+    }
+    baselines.set(sessionId, { sessionId, key, seq, t, model, provider, buckets });
+    if (t > (sessionSeen.get(sessionId) ?? 0)) sessionSeen.set(sessionId, t);
     lastIngestAt = now();
     appendLine({
       k: 'base', t, sid: sessionId, key, seq,
@@ -485,13 +562,43 @@ export function createTokenLedger({
 
   /** 摄入 snapshot 的全部历史记录（逐轮明细回填）。 */
   function ingestSnapshotRecords({ sessionId, records, at } = {}) {
-    if (!Array.isArray(records)) return 0;
-    let n = 0;
-    for (const entry of records) {
-      const event = entry?.type === 'event' ? entry.event : entry;
-      if (!event || typeof event !== 'object') continue;
-      if (ingestEvent({ sessionId, event, origin: 'snapshot', at })) n += 1;
+    if (typeof sessionId !== 'string' || !sessionId || !Array.isArray(records)) return 0;
+    const ordered = records.map(entry => entry?.type === 'event' ? entry.event : entry)
+      .filter(event => event && typeof event === 'object')
+      .sort((left, right) => (Number(left.seq) || 0) - (Number(right.seq) || 0));
+    const batchAxis = new Map();
+    const replayedSeqs = new Set();
+    const persistedEvictions = new Map();
+    for (const entry of evicted.values()) {
+      persistedEvictions.set(entry.sessionId, new Set((entry.seqGroups || []).map(group => group.seq)));
     }
+    for (const sample of samples.values()) replayedSeqs.add(sample.seq);
+    const initialAxis = retryAxis.get(sessionId);
+    let latestAxis = initialAxis;
+    let n = 0;
+    for (const event of ordered) {
+      const seq = Number.isFinite(Number(event.seq)) ? Number(event.seq) : -1;
+      if (event.type === 'llm/retry-started') {
+        const turn = Number(event.data?.turn);
+        const step = Number(event.data?.step);
+        if (!Number.isFinite(turn) || !Number.isFinite(step)) continue;
+        const axis = { turn, step, retry: Number.isFinite(Number(event.data?.retry)) ? Number(event.data.retry) : 1, seq };
+        batchAxis.set(`${turn}|${step}`, axis);
+        if (!latestAxis || seq > latestAxis.seq) latestAxis = axis;
+        continue;
+      }
+      if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') continue;
+      const turn = Number(event.data?.turn);
+      const step = Number(event.data?.step);
+      const key = `${turn}|${step}`;
+      if (seq >= 0 && replayedSeqs.has(seq)) continue;
+      if (seq >= 0 && persistedEvictions.get(sessionId)?.has(seq)) continue;
+      const batchRetry = batchAxis.get(key);
+      const fallback = initialAxis && initialAxis.turn === turn && initialAxis.step === step && initialAxis.seq < seq
+        ? initialAxis.retry : 0;
+      if (ingestEvent({ sessionId, event, origin: 'snapshot', at, retryOverride: batchRetry ? batchRetry.retry : fallback })) n += 1;
+    }
+    if (latestAxis && (!initialAxis || latestAxis.seq > initialAxis.seq)) retryAxis.set(sessionId, latestAxis);
     return n;
   }
 
@@ -591,7 +698,7 @@ export function createTokenLedger({
       const base = baselines.get(sid);
       const entry = index.get(sid) ?? null;
       const rawGone = evicted.get(sid) ?? null;
-      const gone = evictionCovered(rawGone) ? null : rawGone;
+      const gone = uncoveredEviction(rawGone);
       const liveBuckets = entry?.liveBuckets ?? { ...ZERO_BUCKETS };
       const cumulative = addBuckets(base?.buckets ?? ZERO_BUCKETS, gone?.buckets ?? ZERO_BUCKETS);
       const total = addBuckets(cumulative, liveBuckets);
@@ -637,7 +744,7 @@ export function createTokenLedger({
       const entry = index.get(sid);
       if (entry) rows.push(...entry.turns.values());
     }
-    rows.sort((a, b) => b.turn - a.turn || b.endedAt - a.endedAt);
+    rows.sort((a, b) => b.endedAt - a.endedAt || b.turn - a.turn || b.startedAt - a.startedAt);
     return rows;
   }
 
@@ -648,13 +755,18 @@ export function createTokenLedger({
     return ids;
   }
 
+  function tierProbeModel() {
+    const models = priceTable?.models ?? {};
+    if (models[priceTable?.fallbackModel]) return priceTable.fallbackModel;
+    return Object.keys(models)[0];
+  }
+
   /** 汇总：全局 + 每个会话。 */
   function summary({ limit = 200 } = {}) {
     const index = buildIndex();
     const byKey = new Map();
     for (const sid of allSessionIds()) {
-      const key = keyOf(sid) ?? (baselines.get(sid)?.key) ?? null;
-      const bucketKey = key ?? `未归属:${sid.slice(0, 8)}`;
+      const bucketKey = bucketKeyOf(sid);
       if (!byKey.has(bucketKey)) byKey.set(bucketKey, []);
       byKey.get(bucketKey).push(sid);
     }
@@ -692,7 +804,7 @@ export function createTokenLedger({
       priceVersion: priceTable.version,
       currency: priceTable.currency,
       symbol: priceTable.symbol,
-      nowTier: ratesAt(undefined, now(), priceTable),
+      nowTier: ratesAt(tierProbeModel(), now(), priceTable),
       priceTable: {
         version: priceTable.version,
         currency: priceTable.currency,
@@ -721,7 +833,7 @@ export function createTokenLedger({
     if (typeof key !== 'string' || !key) return null;
     const sids = [];
     for (const sid of allSessionIds()) {
-      if (keyOf(sid) === key) sids.push(sid);
+      if (bucketKeyOf(sid) === key) sids.push(sid);
     }
     if (!sids.length) return null;
     const index = buildIndex();
@@ -792,8 +904,9 @@ export function createTokenLedger({
     // 非 live 采样绝不能计入：基线已经包含了它的历史，再算一次就是重复计费，offChartCost 会凭空变大。
     let ledgerCost = 0;
     let ledgerBuckets = { ...ZERO_BUCKETS };
-    for (const e of evicted.values()) {
-      if (evictionCovered(e)) continue; // 已被投影基线覆盖：再加一次就是重复计费
+    for (const entry of evicted.values()) {
+      const e = uncoveredEviction(entry);
+      if (!e) continue;
       ledgerCost += Number(e.cost) || 0;
       ledgerBuckets = addBuckets(ledgerBuckets, e.buckets);
     }
@@ -822,7 +935,7 @@ export function createTokenLedger({
       row.output += s.buckets.output;
       row.steps += 1;
       row.tier = row.tier === null || row.tier === p.rates.tier ? p.rates.tier : 'mixed';
-      row.keys.add(keyOf(s.sessionId) ?? s.key ?? null);
+      row.keys.add(bucketKeyOf(s.sessionId));
       const turnId = `${s.sessionId}|${s.turn}`;
       if (!rowTurnSeen[idx].has(turnId)) {
         rowTurnSeen[idx].add(turnId);
@@ -872,6 +985,7 @@ export function createTokenLedger({
       countedSamples,
       // 时间轴之外的部分：图上画不出来，控制台会单独说明，避免"图上加起来 ≠ 总花费"引起误会。
       offChartCost: Math.max(0, ledgerCost - totals.cost),
+      ledgerCost,
       offChartTokens: Math.max(0, ledgerTokens - totals.tokens)
     };
   }
@@ -885,7 +999,7 @@ export function createTokenLedger({
       const p = priceUsage(s.buckets, { model: s.model, at: s.t || now(), table: priceTable });
       out.push({
         time: s.t,
-        key: keyOf(s.sessionId) ?? s.key ?? null,
+        key: bucketKeyOf(s.sessionId),
         sessionId: s.sessionId,
         turn: s.turn,
         step: s.step,

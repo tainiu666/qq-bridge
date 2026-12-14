@@ -27,6 +27,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveFfmpeg } from './voice-core.js';
+import { videoCommandText } from './share-card.js';
 
 const STATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'state');
 
@@ -54,6 +55,7 @@ const GIF_SIGNATURES = ['GIF87a', 'GIF89a'];
 export const GIF_STAGE_REASON = Object.freeze({
   ffmpeg: '本机没有可用的 ffmpeg（转码组件不可用）',
   input: '这个视频解不开（可能损坏或格式不支持）',
+  range: '起始时间已到视频结尾，请选更早的位置',
   'bad-output': '转出来的文件不是有效 GIF',
   'too-large': '压到最小档还是太大',
   timeout: '转码超时'
@@ -72,22 +74,30 @@ export function gifFailureText(stage) {
  *
  * 【2026-12-07 修·P1】群员把 X 状态链接和「发GIF」紧贴在一起（查询串末尾成了 s=20发GIF）。
  * 链接净化只会切掉中文，真正决定格式的是**这句话**：明确要求 GIF 就整条链路按 GIF 走，
- * 包括自动下载、并发排队、唤醒后补发，不能悄悄按 MP4 发出去。
+ * 包括自动下载、并发排队、重启恢复，不能悄悄按 MP4 发出去。
  *
  * 只认显式动词，避免「这视频有 gif 吗」「GIF 是什么」这类提问误触发：
  *   发GIF / 转GIF / 转成GIF / 发个动图 / 做成 GIF / GIF 发一下
  * 否定说法（别发GIF / 不要转GIF / 不用GIF）一律不算。
  */
-const GIF_NEGATED_RE = /(?:别|不要|不用|甭|勿|不许|不必|没必要)[^，。；、!?！？\n]{0,8}(?:gif|动图)/gi;
+const GIF_NEGATED_RE = /(?:别|不要|不用|甭|勿|不许|不必|没必要)\s*(?:(?:发|转|做|弄|来)\s*)?(?:gif|动图)/gi;
 const GIF_INTENT_RES = [
-  /(?:发|转|弄|做|要|来|整|压)(?:个|成|一个|一张|一下|下|出来)?\s*(?:gif|动图)/i,
+  /(?:发|转|弄|做|要|来|整|压)\s*(?:给我|我)?\s*(?:个|一个|一张|一份|一段|一条|张|份|段|条|成|为|一下|下|出来)?\s*(?:gif|动图)/i,
+  /(?:请|帮我|给我|我要|我想要)\s*(?:发|转|弄|做|来|整|压)\s*(?:给我|我)?\s*(?:个|一个|一张|一份|一段|一条|张|份|段|条|成|为|一下|下|出来)?\s*(?:gif|动图)/i,
   /(?:gif|动图)\s*(?:发|转|来|走)(?:一下|下|一个|个|出来)?/i
 ];
+
+// 询问能力、时长或做法时不要把问题当成执行指令。明确动作仍由上面的
+// 规则识别，例如「发我个 GIF」和「这条转 GIF 发」。
+const GIF_QUESTION_RE = /(?:转\s*)?(?:gif|动图)\s*(?:是什么|怎么|如何|多久)|转\s*gif\s*要多久/i;
+const GIF_MODAL_QUESTION_RE = /^(?:能不能|能否|可以|可不可以|能|是否)\s*(?:转|发|弄|做)\s*(?:成|为)?\s*(?:gif|动图)\s*(?:吗|么|呢|？|\?)?$/i;
 
 export function detectGifIntent(text) {
   const raw = String(text ?? '');
   if (!raw || !/gif|动图/i.test(raw)) return false;
-  const cleaned = raw.replace(GIF_NEGATED_RE, ' ');
+  const cleaned = videoCommandText(raw).replace(GIF_NEGATED_RE, ' ');
+  if (GIF_QUESTION_RE.test(cleaned.trim())) return false;
+  if (GIF_MODAL_QUESTION_RE.test(cleaned.trim())) return false;
   return GIF_INTENT_RES.some((re) => re.test(cleaned));
 }
 
@@ -131,7 +141,10 @@ function descending(top, ladder) {
     if (Number.isFinite(head) && head > 0 && n >= head) continue;
     if (!out.includes(n)) out.push(n);
   }
-  return out.sort((a, b) => b - a);
+  const sorted = out.sort((a, b) => b - a);
+  // 请求值可能高于默认阶梯。保留请求首档和全局最小档，最多再留两个
+  // 中间档，保证秒数、帧率、宽度三条降档链合计不超过 12 档。
+  return sorted.length <= 4 ? sorted : [sorted[0], ...sorted.slice(-3)];
 }
 
 /**
@@ -194,13 +207,15 @@ function probeDuration(ffmpeg, inFile) {
     try { child = spawn(ffmpeg, ['-hide_banner', '-i', inFile], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); }
     catch { resolve(0); return; }
     let buf = '';
+    const timeout = setTimeout(() => { try { child.kill(); } catch {} resolve(0); }, 5000);
     child.stderr.on('data', (c) => { buf += c; if (buf.length > 100000) buf = buf.slice(-100000); });
     child.on('close', () => {
+      clearTimeout(timeout);
       const m = /Duration:\s*(\d+):(\d{2}):(\d{2})(?:\.(\d+))?/.exec(buf);
       if (!m) { resolve(0); return; }
       resolve(Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number('0.' + (m[4] || '0')));
     });
-    child.on('error', () => resolve(0));
+    child.on('error', () => { clearTimeout(timeout); resolve(0); });
   });
 }
 
@@ -260,6 +275,9 @@ export async function videoToGif(inputFile, opts = {}) {
   const outDir = String(opts.dir || path.join(STATE_DIR, 'gif-cache'));
   try { fs.mkdirSync(outDir, { recursive: true }); } catch {}
   const duration = await probe(ffmpeg, inFile);
+  if (duration > 0 && plan.startSec >= duration) {
+    return { ok: false, stage: 'range', error: gifFailureText('range'), attempts: 0, duration };
+  }
   const base = path.basename(inFile).replace(/\.[^.]+$/, '').replace(/[^0-9A-Za-z_-]+/g, '_').slice(0, 40) || 'video';
   // 同一 basename、同一毫秒的并发转换（两个会话同时要同一条视频）也必须各写各的：
   // 时间戳 + 随机后缀，绝不共用输出路径。
@@ -271,6 +289,8 @@ export async function videoToGif(inputFile, opts = {}) {
   let lastErr = '';
   let sawTooBig = false;
   let sawBadOutput = false;
+  let sawTimeout = false;
+  let lastFailureStage = '';
   let lastStep = steps[0];
   for (const step of steps) {
     if (Date.now() > deadline) {
@@ -288,7 +308,9 @@ export async function videoToGif(inputFile, opts = {}) {
       + '[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle';
     const args = ['-hide_banner', '-y', '-ss', String(plan.startSec), '-i', inFile, '-t', String(step.seconds),
       '-filter_complex', filter, '-loop', '0', outFile];
-    const r = await run(ffmpeg, args, plan.timeoutMs);
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const attemptTimeoutMs = Math.min(plan.timeoutMs, remainingMs);
+    const r = await run(ffmpeg, args, attemptTimeoutMs);
     if (!r.ok) {
       const stage = classifyGifFailure(r);
       // 启动失败 / 输入坏：降档没有任何意义，立刻收工并保留真实原因（只进内部日志）。
@@ -303,6 +325,10 @@ export async function videoToGif(inputFile, opts = {}) {
           attempts
         };
       }
+      if (/超时/i.test(String(r.error || '')) || /timeout/i.test(String(r.stderr || ''))) {
+        sawTimeout = true;
+        lastFailureStage = 'timeout';
+      }
       lastErr = r.error || 'ffmpeg 失败';
       try { fs.unlinkSync(outFile); } catch {}
       continue;
@@ -312,16 +338,27 @@ export async function videoToGif(inputFile, opts = {}) {
     // 体积小不代表无效：44 字节的合法 GIF 也算成功，只按 GIF 签名 + 非空判断。
     if (!bytes || !isGifFile(outFile)) {
       sawBadOutput = true;
+      lastFailureStage = 'bad-output';
       lastErr = '产物不是有效 GIF';
       try { fs.unlinkSync(outFile); } catch {}
       continue;
     }
     if (bytes <= plan.maxBytes) {
-      return { ok: true, stage: 'ok', file: outFile, bytes, width: step.width, fps: step.fps, seconds: step.seconds, attempts, duration };
+      const actualSeconds = await probeDuration(ffmpeg, outFile);
+      const estimate = duration > plan.startSec ? Math.min(step.seconds, duration - plan.startSec) : step.seconds;
+      return { ok: true, stage: 'ok', file: outFile, bytes, width: step.width, fps: step.fps,
+        seconds: actualSeconds || estimate, attempts, duration };
     }
     sawTooBig = true;
+    lastFailureStage = 'too-large';
     lastErr = '档位 ' + step.width + 'px/' + step.fps + 'fps/' + step.seconds + 's 仍有 ' + (bytes / 1048576).toFixed(1) + 'MB';
     try { fs.unlinkSync(outFile); } catch {}
+  }
+  if (lastFailureStage === 'timeout' || sawTimeout) {
+    return { ok: false, stage: 'timeout', error: 'GIF 转换超过总时长预算或档位超时', attempts };
+  }
+  if (lastFailureStage === 'bad-output' || (sawBadOutput && !sawTooBig)) {
+    return { ok: false, stage: 'bad-output', error: 'GIF 转码产物无效：' + lastErr, attempts };
   }
   if (sawTooBig) {
     // 只有真的跑完了计划里的最后一档（最小档）才会走到这里。
@@ -332,9 +369,6 @@ export async function videoToGif(inputFile, opts = {}) {
         + (plan.maxBytes / 1048576).toFixed(0) + 'MB（' + lastErr + '）',
       attempts
     };
-  }
-  if (sawBadOutput) {
-    return { ok: false, stage: 'bad-output', error: 'GIF 转码产物无效：' + lastErr, attempts };
   }
   return { ok: false, stage: 'input', error: 'GIF 转码没有产出可用文件：' + (lastErr || '未知原因'), attempts };
 }

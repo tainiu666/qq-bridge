@@ -16,40 +16,49 @@
 export const VOICE_MARK_PROFILES = ['daily', 'sweet', 'spicy', 'explain'];
 export const VOICE_MARK_LANGS = ['zh', 'ja', 'en'];
 export const VOICE_MARK_MAX_CHARS = 200;
+export const VOICE_MARK_MAX_TEXTS = 2;
 
 /**
  * 解析一条出站正文里的全部语音/唱歌标记。
  * @param {string} text 原始正文
- * @returns {{text:string, texts:Array<{text:string,profile?:string,lang?:string}>, songs:string[]}}
+ * @returns {{text:string, texts:Array<{text:string,profile?:string,lang?:string}>, songs:string[], degraded:number}}
  */
-export function parseVoiceMarkers(text) {
+export function parseVoiceMarkers(text, options = {}) {
   const src = String(text ?? '');
   const texts = [];
   const songs = [];
+  let degraded = 0;
+  const askedTexts = Number(options?.maxTexts);
+  const maxTexts = Number.isFinite(askedTexts) && askedTexts >= 0 ? Math.floor(askedTexts) : VOICE_MARK_MAX_TEXTS;
+  const keepAsText = (body) => { degraded += 1; return body; };
   // 唱歌先剥：否则 [sing:...] 会被 voice 的通用正则误当正文。
-  // {0,200} 而不是 {1,200}：[voice:] 这种空标记也必须被剥掉，
+  // 长度不再写进正则：空标记必须被剥掉，太长 / 超额的标记改成原位退成普通文本，
   // 否则它会原样当成正文发到群里（旧实现就有这个漏网）。
-  let out = src.replace(/\[(?:sing|唱歌)\s*[:：]\s*([^\]]{0,200})\]/gi, (m0, t) => {
-    const v = String(t ?? '').trim();
-    if (v) songs.push(v);
+  let out = src.replace(/\[(?:sing|唱歌)\s*[:：]\s*([^\]]*)\]/gi, (m0, body) => {
+    const song = String(body ?? '').trim();
+    if (!song) return '';
+    if (song.length > VOICE_MARK_MAX_CHARS) return keepAsText(song);
+    songs.push(song);
     return '';
   });
-  out = out.replace(/\[(?:voice|语音)\s*[:：]\s*([^\]]{0,200})\]/gi, (m0, t) => {
-    const raw = String(t ?? '').trim();
+  out = out.replace(/\[(?:voice|语音)\s*[:：]\s*([^\]]*)\]/gi, (m0, body) => {
+    const raw = String(body ?? '').trim();
     if (!raw) return '';
     const parts = raw.split(/[:：]/);
     const opts = {};
     // 只认白名单参数；第一个不认识的前缀就停下，整段当文本（避免把「注意:xxx」吞掉）。
-    while (parts.length > 1) {
+    while (parts.length) {
       const head = String(parts[0] || '').trim().toLowerCase();
       if (VOICE_MARK_PROFILES.includes(head)) { opts.profile = head; parts.shift(); continue; }
       if (VOICE_MARK_LANGS.includes(head)) { opts.lang = head; parts.shift(); continue; }
       break;
     }
-    const v = parts.join(':').trim();
-    if (v) texts.push({ text: v, ...opts });
+    const spoken = parts.join(':').trim();
+    if (!spoken) return '';
+    if (spoken.length > VOICE_MARK_MAX_CHARS || texts.length >= maxTexts) return keepAsText(spoken);
+    texts.push({ text: spoken, ...opts });
     return '';
   });
   out = out.replace(/[ \t]{2,}/g, ' ').trim();
-  return { text: out, texts, songs };
+  return { text: out, texts, songs, degraded };
 }

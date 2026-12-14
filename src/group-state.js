@@ -1,0 +1,354 @@
+import crypto from 'node:crypto';
+import { sanitizeForwardId } from './forward.js';
+import { unreadMessagesV2 } from './group-history.js';
+import { emptyMemoryBucket, normalizeMemoryState as normalizeMemoryStateV2, memoryBucketSnapshot } from './group-memory.js';
+import * as groupWakePolicy from './group-wake.js';
+
+const { normalizeSpeakerIds: normalizeSpeakerIdsV2, pickWakeTriggers: pickWakeTriggersV2 } = groupWakePolicy;
+
+export function createGroupState({
+  cfg, fs, SOCIAL_V2_FILE, atomicWriteTextSynced, rememberAgentToken, log,
+  canonicalV2Key, baseKeyOfConv, configWakeConfigForV2, scheduleProactiveCheckV2, setupSleepTimerV2, clearTimeout
+}) {
+  const socialV2 = {
+    conversations: new Map(), // key -> state
+    paused: cfg.socialV2?.paused === true,
+    activityPersisted: true,
+  };
+  const seenForwardIds = new Map(); // key -> Set<string>
+  function defaultWakeConfigV2() {
+    return groupWakePolicy.createDefaultWakeConfig(cfg.socialV2?.wake ?? {});
+  }
+
+  // 把“仍使用默认唤醒配置”的会话刷新为当前推荐/默认参数。
+  // 只有 confirmedBy === 'default' 的会话才会被刷新；AI 或管理员显式设置过的（set_wake_config / mark_read）不会被覆盖。
+  function refreshDefaultWakeConfigV2(st, resetDeadline = false) {
+    return groupWakePolicy.refreshDefaultWakeConfig(st, { makeDefault: defaultWakeConfigV2, resetDeadline });
+  }
+
+  // 保存推荐/默认参数后，把所有仍使用默认配置的会话同步到新默认值。
+  function refreshAllDefaultWakeConfigsV2(resetDeadline) {
+    let changed = false;
+    for (const [key, state] of socialV2.conversations) {
+      const previous = state.wakeConfig;
+      if (!refreshDefaultWakeConfigV2(state, resetDeadline)) continue;
+      changed = true;
+      if (previous.infinite !== state.wakeConfig.infinite || previous.sleepUntil !== state.wakeConfig.sleepUntil) {
+        setupSleepTimerV2(key);
+      }
+    }
+    if (changed) saveSocialV2State();
+    return changed;
+  }
+
+
+  // 防“永眠”：检查当前 WakeConfig 是否至少有一个可触发唤醒的途径；没有则重置为默认配置。
+  // 判据本身是纯函数（group-wake.js 的 isWakeable），这里只负责重置与落盘。
+  // opts.skipSave=true 用于加载状态阶段，避免中途落盘覆盖尚未加载的会话。
+  function ensureWakeableV2(st, opts = {}) {
+    if (!st || !st.wakeConfig) return;
+    const key = opts.key || st.key;
+    const wc = st.wakeConfig;
+    if (!wc.triggers || typeof wc.triggers !== 'object') wc.triggers = {};
+    // 掉垃圾数据只留有效 QQ 号，避免“null”/对象等脏值被当成可唤醒条件绕过防永眠。
+    wc.triggers.speakerIds = normalizeSpeakerIdsV2(wc.triggers.speakerIds);
+    if (!groupWakePolicy.isWakeable(wc)) {
+      if (st.sleepTimer) {
+        clearTimeout(st.sleepTimer);
+        st.sleepTimer = null;
+      }
+      st.wakeConfig = defaultWakeConfigV2();
+      if (!opts.skipSave) saveSocialV2State();
+      if (key) setupSleepTimerV2(key);
+      log(`[reserved2] 唤醒配置无任何触发条件，已重置为默认配置，避免永眠`);
+    }
+  }
+
+  /**
+   * 只读地取会话状态：**不存在就返回 null，绝不创建**。
+   *
+   * 2026-11-09 修复：getSocialV2State 名义上是「读」，实际在缺失时会建状态、起主动机会与睡眠
+   * 两个定时器、并落盘。而 /api/socialV2/active-members、/api/socialV2/memory 这类只读端点
+   * 会拿**调用方传进来的任意 key** 去调它 —— 循环请求 ?key=group:123456 就能凭空建出无数
+   * 会话状态和定时器（内存 + 定时器 + 磁盘写入三重放大）。只读路径一律走这个。
+   */
+  function peekSocialV2State(key) {
+    const canonical = canonicalV2Key(baseKeyOfConv(key));
+    if (!canonical) return null;
+    return socialV2.conversations.get(canonical) ?? null;
+  }
+
+  function getSocialV2State(key) {
+    // 槽位后缀（#guest）只用于 DSH 会话隔离，社交状态必须永远挂在基础 key 上；
+    // 否则事件流拿到 session 的槽 key 来查状态时会抛「无效的会话 key」，整条事件流被打断。
+    key = baseKeyOfConv(key);
+    // 只允许内部约定的会话 key 格式，并统一成无前导零的正整数形式，防止同一会话分裂成多个状态。
+    const canonical = canonicalV2Key(key);
+    if (!canonical) {
+      const err = new Error(`无效的会话 key：${String(key ?? '')}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    key = canonical;
+    let st = socialV2.conversations.get(key);
+    if (!st) {
+      st = {
+        wakeConfig: defaultWakeConfigV2(),
+        recentMessages: [],
+        unread: [],
+        lastWakeReason: '',
+        lastAiReplyAt: 0,
+        lastActionAt: 0,
+        agentToken: crypto.randomBytes(16).toString('hex'),
+        bootstrapSent: false,
+        wakeTimes: [],
+        sendTimes: [],
+        stickerCollectTimes: [],
+        pendingWakeTimer: null,
+        sleepTimer: null,
+        replyCheckTimer: null,
+        proactiveTimer: null,
+        rateLimitRetries: new Map(),
+        lastIncomingAt: 0,
+        preSleepWaitSatisfiedAt: 0,
+        preSleepWaitObservedAt: 0,
+        preSleepWaitAccumMs: 0,
+        lastUnreadSeq: 0,
+        lastReadThroughSeq: 0,
+        modelSeenSeqs: new Set(),
+        // 轻量记忆分槽：owner=群里管理员那一路，guest=群友那一路（私聊两槽等价，只写 owner）。
+        memory: { owner: emptyMemoryBucket(), guest: emptyMemoryBucket() }
+      };
+      rememberAgentToken(key, st.agentToken);
+      socialV2.conversations.set(key, st);
+      scheduleProactiveCheckV2(key);
+      setupSleepTimerV2(key);
+    }
+    return st;
+  }
+
+  let socialV2Writable = true;
+  function loadSocialV2State() {
+    try {
+      // 记下读取时刻的文件指纹。加载末尾会统一落盘一次（为了让 ensureWakeableV2
+      // 中途的改动不丢），但如果这期间**别的进程**已经写过这个文件，我们手上的
+      // 内存态就是旧的 —— 再写回去等于把它那份更新的状态覆盖掉。
+      // 这不是假想：日志里出现过两个桥接实例同时启动，第二个实例在加载后立刻回写，
+      // 把第一个实例刚更新的读水位/唤醒时间/转发 id 全部退回旧值。
+      const fileStamp = (() => {
+        try {
+          const s = fs.statSync(SOCIAL_V2_FILE);
+          return `${s.size}:${s.mtimeMs}`;
+        } catch {
+          return null;
+        }
+      })();
+      let raw;
+      try {
+        raw = JSON.parse(fs.readFileSync(SOCIAL_V2_FILE, 'utf8').replace(/^\uFEFF/, ''));
+      } catch (error) {
+        if (error?.code === 'ENOENT') return;
+        throw error;
+      }
+      if (!raw || !raw.conversations || typeof raw.conversations !== 'object' || Array.isArray(raw.conversations)) {
+        throw new Error('缺少有效的 conversations 对象');
+      }
+      for (const val of Object.values(raw.conversations)) {
+        if (!val || typeof val !== 'object' || Array.isArray(val)
+            || ['recentMessages', 'unread', 'pendingCatchup'].some((k) => val[k] != null && !Array.isArray(val[k]))) {
+          throw new Error('存在无法恢复的二代会话记录');
+        }
+      }
+      // 【2026-11-12】暂停开关以 config.json 为准；config 没写才回落到状态文件。
+      socialV2.paused = typeof cfg.socialV2?.paused === 'boolean' ? cfg.socialV2.paused : raw?.paused === true;
+      if (raw && typeof raw.conversations === 'object') {
+        const seenTokens = new Set();
+        for (const [key, val] of Object.entries(raw.conversations)) {
+          if (!val || typeof val !== 'object') continue;
+          if (!/^(group|private):\d+$/.test(key)) continue;
+          const defaultWc = defaultWakeConfigV2();
+          let agentToken = String(val.agentToken || crypto.randomBytes(16).toString('hex'));
+          if (!agentToken || seenTokens.has(agentToken)) {
+            agentToken = crypto.randomBytes(16).toString('hex');
+          }
+          seenTokens.add(agentToken);
+          const restoreMessages = (items) => (Array.isArray(items) ? items : []).map((message) => message?.isSelf === true
+            ? { ...message, isOwner: false, ownerLabel: '' } : message);
+          // 【2026-11-13 修】原先 triggers 写在三个 spread 之后，直接用 state 那份盖掉了
+          // config.json 里的设置 —— 这就是「重启后概率/盯人/有限潜水被吃回去」的根因。
+          // 现在 config.json 的 triggers 最后合并、优先级最高；state 只在 config 没写时生效。
+          const cfgWakeForLoad = configWakeConfigForV2(cfg, key) ?? null;
+          const stateWake = val.wakeConfig ?? {};
+          const mergedTriggers = pickWakeTriggersV2(
+            { ...(stateWake.triggers ?? {}), ...((cfgWakeForLoad && cfgWakeForLoad.triggers) ?? {}) },
+            defaultWc.triggers
+          );
+          if (cfgWakeForLoad) {
+            log(`[加载] ${key} 采用 config.json 的唤醒配置（infinite=${cfgWakeForLoad.infinite} sleepUntil=${cfgWakeForLoad.sleepUntil ?? '-'} 概率=${mergedTriggers.probability} 盯人=${mergedTriggers.speakerIds.length}）`);
+          }
+          const st = {
+            wakeConfig: {
+              ...defaultWc,
+              ...stateWake,
+              ...(cfgWakeForLoad ?? {}),
+              // 【2026-11-13】用户在 config.json 里显式写过这条会话，就不许它再被
+              // refreshDefaultWakeConfigV2（只刷新 confirmedBy==='default' 的会话）整份换回默认值。
+              confirmedBy: (cfgWakeForLoad && stateWake.confirmedBy === 'default') ? 'config' : stateWake.confirmedBy,
+              // 加载时也按已知字段过滤：旧状态文件里可能残留任意键（见 WAKE_TRIGGER_KEYS）。
+              triggers: mergedTriggers
+            },
+            recentMessages: restoreMessages(val.recentMessages),
+            unread: restoreMessages(val.unread),
+            pendingCatchup: restoreMessages(val.pendingCatchup)
+              .filter((m) => Number.isSafeInteger(m?.seq) && m.seq > 0).slice(-200),
+            catchupNeeded: val.catchupNeeded === true,
+            lastWakeReason: String(val.lastWakeReason ?? ''),
+            lastAiReplyAt: Number(val.lastAiReplyAt) || 0,
+            lastActionAt: Number(val.lastActionAt) || 0,
+            agentToken,
+            bootstrapSent: !!val.bootstrapSent,
+            needsSessionBootstrap: val.needsSessionBootstrap === true,
+            wakeTimes: Array.isArray(val.wakeTimes) ? val.wakeTimes : [],
+            sendTimes: Array.isArray(val.sendTimes) ? val.sendTimes : [],
+            stickerCollectTimes: Array.isArray(val.stickerCollectTimes) ? val.stickerCollectTimes : [],
+            pendingWakeTimer: null,
+            sleepTimer: null,
+            replyCheckTimer: null,
+            proactiveTimer: null,
+            lastIncomingAt: Number(val.lastIncomingAt) || 0,
+            preSleepWaitSatisfiedAt: Number(val.preSleepWaitSatisfiedAt) || 0,
+            preSleepWaitObservedAt: Number(val.preSleepWaitObservedAt) || 0,
+            preSleepWaitAccumMs: Number(val.preSleepWaitAccumMs) || 0,
+            lastUnreadSeq: Number(val.lastUnreadSeq) || 0,
+            lastReadThroughSeq: Number.isSafeInteger(val.lastReadThroughSeq) && val.lastReadThroughSeq >= 0
+              ? Math.min(val.lastReadThroughSeq, Number(val.lastUnreadSeq) || 0) : 0,
+            // 与 saveSocialV2State 对应：把落盘的「已展示」序号还原成 Set，
+            // 否则重启后每轮补看都会从头再补一遍同一批消息。
+            modelSeenSeqs: new Set((Array.isArray(val.modelSeenSeqs) ? val.modelSeenSeqs : [])
+              .filter((n) => Number.isSafeInteger(n) && n > 0)),
+            catchupLastAckSeq: Number(val.catchupLastAckSeq) || 0,
+            catchupStallCount: Math.min(4, Math.max(0, Number(val.catchupStallCount) || 0)),
+            memory: normalizeMemoryStateV2(val)
+          };
+          // 旧状态/异常状态里的指定成员名单也统一归一化，防止“null”/非法值污染。
+          if (st.wakeConfig?.triggers && typeof st.wakeConfig.triggers === 'object') {
+            st.wakeConfig.triggers.speakerIds = normalizeSpeakerIdsV2(st.wakeConfig.triggers.speakerIds);
+            if (key.startsWith('private:')) st.wakeConfig.triggers.speakerIds = [];
+          }
+          // 仍使用默认唤醒配置的会话，在重启加载时同步到当前推荐/默认参数。
+          refreshDefaultWakeConfigV2(st);
+          rememberAgentToken(key, st.agentToken);
+          socialV2.conversations.set(key, st);
+          // 重启后从已持久化的消息与 seenForwardIds 字段重建“本会话见过的 forward id”
+          {
+            const rebuilt = new Set();
+            if (Array.isArray(val.seenForwardIds)) {
+              for (const fid of val.seenForwardIds) {
+                const safe = sanitizeForwardId(fid);
+                if (safe) rebuilt.add(safe);
+              }
+            }
+            for (const m of [...st.recentMessages, ...unreadMessagesV2(st)]) {
+              if (Array.isArray(m?.forwardIds)) {
+                for (const fid of m.forwardIds) {
+                  const safe = sanitizeForwardId(fid);
+                  if (safe) rebuilt.add(safe);
+                }
+              }
+            }
+            if (rebuilt.size) seenForwardIds.set(key, rebuilt);
+          }
+          ensureWakeableV2(st, { skipSave: true, key });
+          scheduleProactiveCheckV2(key);
+        }
+        // 加载阶段统一落盘一次，避免 ensureWakeableV2 中途写盘覆盖未加载会话。
+        // 但只有在文件仍是「我们读到的那一份」时才写：否则说明有另一个进程写过它，
+        // 我们手里的内存态已经过时，回写会静默吞掉对方的新数据。
+        const nowStamp = (() => {
+          try {
+            const s = fs.statSync(SOCIAL_V2_FILE);
+            return `${s.size}:${s.mtimeMs}`;
+          } catch {
+            return null;
+          }
+        })();
+        if (fileStamp !== null && nowStamp !== null && fileStamp !== nowStamp) {
+          throw new Error('加载时被其它进程改写');
+        } else {
+          saveSocialV2State();
+        }
+      }
+    } catch (error) {
+      socialV2Writable = false;
+      log('⚠️ state/social-v2.json 无法可靠读取，已停止写回；请备份并修复后重启:', error?.message ?? error);
+    }
+  }
+
+  let lastSocialV2Snapshot = null;
+
+  function saveSocialV2State() {
+    if (!socialV2Writable) return;
+    try {
+      const obj = { paused: socialV2.paused, conversations: Object.create(null) };
+      for (const [key, st] of socialV2.conversations) {
+        obj.conversations[key] = {
+          wakeConfig: st.wakeConfig,
+          recentMessages: st.recentMessages.slice(-200),
+          unread: st.unread,
+          pendingCatchup: st.pendingCatchup || [],
+          catchupNeeded: st.catchupNeeded === true,
+          lastWakeReason: st.lastWakeReason,
+          lastAiReplyAt: st.lastAiReplyAt,
+          lastActionAt: st.lastActionAt,
+          agentToken: st.agentToken,
+          bootstrapSent: st.bootstrapSent,
+          ...(st.needsSessionBootstrap ? { needsSessionBootstrap: true } : {}),
+          wakeTimes: st.wakeTimes.slice(-200),
+          sendTimes: st.sendTimes.slice(-500),
+          stickerCollectTimes: Array.isArray(st.stickerCollectTimes) ? st.stickerCollectTimes.slice(-500) : [],
+          lastIncomingAt: st.lastIncomingAt || 0,
+          preSleepWaitSatisfiedAt: st.preSleepWaitSatisfiedAt || 0,
+          preSleepWaitObservedAt: st.preSleepWaitObservedAt || 0,
+          preSleepWaitAccumMs: st.preSleepWaitAccumMs || 0,
+          lastUnreadSeq: st.lastUnreadSeq || 0,
+          lastReadThroughSeq: st.lastReadThroughSeq || 0,
+          // 【2026-11-13 修·补看死循环】modelSeenSeqs 之前**完全没进这个落盘对象**，
+          // 读回时又被硬编码成空 Set ⇒ 「哪些消息已经展示给她」永远为空：
+          // 每轮补看都判定「这 100 条全都没看过」，于是每 10 秒重排一次 catchup，
+          // 她每轮只活 10 秒、来不及调 wait/mark_read，水位永远不推进（实测 20:42 起）。
+          modelSeenSeqs: Array.from(st.modelSeenSeqs || [])
+            .filter((n) => Number.isSafeInteger(n) && n > 0).slice(-500),
+          // 【2026-11-14 修·退避不落盘】这两个字段原来完全不在白名单里，
+          // 11-13 加的「连续未推进就指数退避」只活在内存在，重启即归零。
+          catchupLastAckSeq: st.catchupLastAckSeq || 0,
+          catchupStallCount: st.catchupStallCount || 0,
+          // 【2026-11-14】自动收尾排队态必须落盘：guard 经常重拉进程，排队态只活内存的话，
+          // 她一表态就丢，闸门又得让她重新表态——等于白排一次。
+          autoClosePending: null, // 兜底已拆除，恒为 null
+          // 记忆按槽存（owner=管理员那一路 / guest=群友那一路），不再是一份共用。
+          memory: {
+            owner: memoryBucketSnapshot(st, 'owner'),
+            guest: memoryBucketSnapshot(st, 'guest')
+          },
+          seenForwardIds: Array.from(seenForwardIds.get(key) || []).slice(-1000)
+        };
+      }
+      // 只序列化一次：这份文本既用来判「内容有没有变」，也直接落盘（compact 形态）
+      const snapshot = JSON.stringify(obj);
+      if (snapshot === lastSocialV2Snapshot) return;
+      atomicWriteTextSynced(SOCIAL_V2_FILE, snapshot);
+      // 2026-11-05 审计修复：先记快照再写盘，一旦写盘抛错，下次同样的内容会被
+      // `snapshot === lastSocialV2Snapshot` 直接 return 跳过 ⇒ readThroughSeq / sleepUntil /
+      // wakeConfig 只活在内存里，重启后重复唤醒、睡眠截止倒退。写成功后才认这个快照。
+      lastSocialV2Snapshot = snapshot;
+    } catch (error) {
+      log('保存 socialV2 状态失败:', error?.message ?? error);
+    }
+  }
+
+  return {
+    socialV2, seenForwardIds, getSocialV2State, peekSocialV2State, loadSocialV2State, saveSocialV2State,
+    defaultWakeConfigV2, refreshAllDefaultWakeConfigsV2, ensureWakeableV2,
+    get writable() { return socialV2Writable; }
+  };
+}

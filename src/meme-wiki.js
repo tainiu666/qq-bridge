@@ -97,11 +97,11 @@ export function searchMemeWiki(query, limit = 5) {
   if (!db) return []
   const n = Math.min(Math.max(Number(limit) || 5, 1), 10)
   try {
-    const like = '%' + q + '%'
+    const like = '%' + q.replace(/[\\%_]/g, '\\$&') + '%'
     return db.prepare(
       'SELECT title, slug, tags, usage, origin, other, summary, aliases FROM memes '
-      + 'WHERE title = ? OR title LIKE ? OR tags LIKE ? OR summary LIKE ? OR aliases LIKE ? '
-      + 'ORDER BY CASE WHEN title = ? THEN 0 WHEN title LIKE ? THEN 1 ELSE 2 END, length(title) ASC LIMIT ?',
+      + "WHERE title = ? OR title LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR aliases LIKE ? ESCAPE '\\' "
+      + "ORDER BY CASE WHEN title = ? THEN 0 WHEN title LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, length(title) ASC LIMIT ?",
     ).all(q, like, like, like, like, q, like, n)
   } catch {
     return []
@@ -135,6 +135,26 @@ function openDb() {
  * 只处理短句/问梗句——长段闲聊一律返回空，避免每轮都塞词条占上下文。
  */
 const MEME_Q_RE = /(什么梗|啥梗|梗是|什么意思|啥意思|是啥意思|什么鬼|怎么来的|哪来的|出处|什么来头|谁啊|是谁)/
+// 主动查词可模糊搜索，自动提示只信完整标题或唯一的完整别名。摘要中提到某词不代表词义相同。
+function exactPrefetchMatch(term) {
+  ensureMemeWikiDb()
+  const db = openDb()
+  if (!db) return null
+  try {
+    const needle = term.toLocaleLowerCase()
+    const titleMatch = db.prepare('SELECT title, summary, usage, origin FROM memes WHERE title = ? COLLATE NOCASE LIMIT 1').get(term)
+    if (titleMatch) return titleMatch
+    const aliasMatches = db.prepare(`
+      SELECT title, summary, usage, origin
+      FROM memes
+      WHERE instr(',' || lower(replace(replace(replace(replace(aliases, '、', ','), '，', ','), ' ,', ','), ', ', ',')) || ',', ',' || lower(?) || ',') > 0
+      LIMIT 2`).all(term)
+    return aliasMatches.length === 1 ? aliasMatches[0] : null
+  } finally {
+    db.close()
+  }
+}
+
 export function memePrefetchText(raw) {
   const text = String(raw || '').replace(/\[CQ:[^\]]+\]/g, ' ').replace(/\s+/g, ' ').trim()
   if (!text) return ''
@@ -145,25 +165,32 @@ export function memePrefetchText(raw) {
     .replace(/[?？!！。，,、~～]+$/g, '')
     .replace(/^(请问一下|请问|问一下|问下|这个梗|那个梗|这个|那个)/, '')
     .trim()
-  if (stripped && stripped.length <= 12) cands.add(stripped)
-  for (const m of text.matchAll(/[「『"“]([^」』"”]{1,12})[」』"”]/g)) cands.add(m[1].trim())
-  for (const m of text.matchAll(/([\u4e00-\u9fa5A-Za-z0-9]{2,8})(?:是什么梗|啥梗|什么意思|是啥|怎么来的|什么来头)/g)) cands.add(m[1].trim())
+  if (isQuestion) {
+    for (const match of text.matchAll(/[「『"“]([^」』"”]{1,12})[」』"”]/g)) cands.add(match[1].trim())
+  }
+  if (!isQuestion) {
+    const term = text.replace(/[?？!！。，,、~～]+$/g, '').trim()
+    if (term) cands.add(term)
+  } else if (stripped && stripped.length <= 12) cands.add(stripped)
+  if (isQuestion) {
+    for (const m of text.matchAll(/([\u4e00-\u9fa5A-Za-z0-9]{2,16}?)(?:是?什么梗|是?啥梗|是?什么意思|是啥|怎么来的|什么来头)/g)) cands.add(m[1].trim())
+  }
   const cut = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n)
   // 候选清洗：去掉「这个/那个/请问」开头和「是什么梗/啥意思」结尾，
   // 否则「这个哈基米是什么梗」会整串拿去查，永远查不到。
   const normCand = (s) => String(s || '')
     .replace(/^(请问一下|请问|问一下|问下|这个梗|那个梗|这个|那个)/, '')
-    .replace(/(是什么梗|啥梗|什么意思|是啥意思|是啥|啥意思|怎么来的|哪来的|什么来头|出处|啊|呀|呢|吗)+$/g, '')
+    .replace(/(是?什么梗|是?啥梗|是?什么意思|是啥意思|是啥|啥意思|怎么来的|哪来的|什么来头|出处|啊|呀|呢|吗)+$/g, '')
     .trim()
   for (const raw of cands) {
-    const c = normCand(raw)
+    const quoted = isQuestion && /[「『"“]/u.test(text) && raw === [...text.matchAll(/[「『"“]([^」』"”]{1,12})[」』"”]/g)].map(match => match[1].trim())[0]
+    const c = isQuestion && !quoted ? normCand(raw) : raw
     if (!c || c.length < 2) continue
-    const rows = searchMemeWiki(c, 1)
-    if (!rows.length) continue
-    const r = rows[0]
+    const r = exactPrefetchMatch(c)
+    if (!r) continue
     return '【梗词预查·' + c + '】词库已有「' + r.title + '」：' + cut(r.summary || r.usage || r.origin, 140)
       + (r.summary && r.origin ? '（出处：' + cut(r.origin, 80) + '）' : '')
-      + '\n直接按这个意思接，别再问「什么意思」。'
+      + '\n只作候选释义，先核对当前话题。语境不符就忽略。'
   }
   return ''
 }
@@ -216,8 +243,8 @@ export function listMemeWiki({ q = '', limit = 50, offset = 0 } = {}) {
   if (!db) return { total: 0, items: [] }
   try {
     const kw = String(q || '').trim()
-    const like = '%' + kw + '%'
-    const where = kw ? 'WHERE title LIKE ? OR tags LIKE ? OR aliases LIKE ? OR summary LIKE ?' : ''
+    const like = '%' + kw.replace(/[\\%_]/g, '\\$&') + '%'
+    const where = kw ? "WHERE title LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR aliases LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\'" : ''
     const args = kw ? [like, like, like, like] : []
     const total = Number(db.prepare('SELECT COUNT(*) AS n FROM memes ' + where).get(...args).n) || 0
     const lim = Math.min(Math.max(Number(limit) || 50, 1), 200)
@@ -287,6 +314,7 @@ export function addMemeWiki(input = {}) {
   if (!db) return { ok: false, error: '词库不可写（没有 node:sqlite 或建库失败）' }
   try {
     const old = db.prepare('SELECT * FROM memes WHERE title = ?').get(title)
+    if (!old && input.updateOnly) return { ok: false, error: '词条已不存在，请刷新列表' }
     if (old && input.overwrite !== true) {
       return { ok: true, existed: true, title, item: old }
     }
