@@ -8,6 +8,7 @@ config.json
 *.log
 *.bak
 *.bak-*
+.tmp/
 
 # SnowLuma MCP 的 catalog.js 投影（再分发其内容，见 NOTICE.md §2.2），不得提交
 _snowluma-catalog.json

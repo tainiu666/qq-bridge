@@ -1,5 +1,15 @@
 # E:\qq-bridge 工作区约定（大肥鱼 QQ 侧 + 画图链路）
 
+## 代码索引（codeidx，可选辅助）
+
+索引活在 `codeidx-mcp.exe` **进程内存**里，DSH 完全退出就丢；嵌入模型在 `C:\Users\28612\.cache\codeidx-mcp`（92MB，别删）。2026-12-14 实测口径：
+
+- **挂载**：`mount_project({path:"E:/qq-bridge"})` 秒级、只有 keyword；要中文语义检索必须再挂 `mount_project({path:"E:/qq-bridge/src", enable_vector:true})`，约 4~10 分钟。挂载期报 `SdkError: Request timed out` 属正常，用 `list_mounted_projects` 看进度；卡在 `phase=finishing` 就**同路径再调一次 `mount_project`** 接续，不会重建。
+- **用法**：中文/概念查询 → `search_code` `mode:"vector"`（约 94ms，分数 0.5~0.6 才是真相似度）；已知英文标识符 → `mode:"keyword"`（约 2ms）；知道符号名要完整实现 → `read_symbol`，同名多义会列出全部候选并要你补 `file_path`。
+- **`src/bridge.js` 永远进不来**：1.45MB 超过 512KiB 单文件硬上限（实测 524,288 字节可索引、524,289 就被 skip），且 `mount_project` 无任何 size 参数。它的 114 个函数用 `ops_grep` 的 `outputMode:"definitions"`，2 秒出全表。
+- **别调**：`get_repo_map`（7740 符号里展示的全是 `const scope`/`const tries` 这种局部变量）、`trace_calls`（把 `String`/`Number`/`basename` 当符号节点）、`lsp_*`（本机 PATH 没有 language server，恒报 not found）。
+- **全局共享**：整个 DSH 只有一个引擎进程（父进程是 DeepSeek Harness.exe），挂载状态跨会话共享——一个会话 `unmount_project` 会让所有会话的向量检索失效；代码改过跑一次 `sync_project` 即可，不用每个会话各跑。
+
 ## DSH 派工
 
 - 使用 `scripts/dsh-dispatch.mjs` 在专用工作区开 **OPS (PTC)**（`ops-ptc`）会话。补充要求用 `followup` 排队，在本轮结束后执行。派工、监看和离线验收都在专用会话完成。需要线上重载时先确认相关任务已完成，留给 Codex 核验和部署。
@@ -59,8 +69,16 @@ QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_
 > `uploadVideoToQQ` 发之前再查一次，没有音轨就明确打 `[视频] ⚠ 这条本身没有音轨`，不再静默。
 > 对照：走第三方站（`dyx-*.mp4`）和 fx 直链（`xg-*.mp4`）下来的文件**一直是有音轨的**（aac），
 > 所以症状是"有时有声音"，B 站直连那条 100% 无声。
+>
+> **B 站「攒视频」主路（2026-12-11 修）**：`/api/media/save` 的 B 站分支原来直接甩给 yt-dlp，失败才回落 dyx（第三方站），
+> 而 dyx 是抽奖——实测一次 22.5s 成功、一次 100s 超时且无产物、无日志。现在顺序改成 **官方直连 `downloadBiliVideo` → yt-dlp → dyx**，
+> 成功时 `via=bili-direct`，失败打 `[攒视频] B站直连未成（原因），回落 yt-dlp`。同一个 b23 链接实测 100s+ → **6.6s / 2.1MB**。
+> 同时 `scripts/test-video-clip.mjs` 的临时目录改成仓库 `.tmp`：原来写 `%TEMP%`，受限沙箱里 ffmpeg 直接 `Permission denied`，
+> 两条真实 ffmpeg 用例假红（不是代码问题）。`.tmp/` 已加进 `.gitignore`。
 
 视频、转 GIF 和图集的视频按会话共用处理状态和 10 分钟发送记录。QQ 回执未确认时先核对消息，确认发送失败后才考虑换预览形式。
+
+图集 `send=false` 只下载并返回路径。已确认送达的 MP4 可以按新指令另转 GIF，GIF 按来源与转换参数去重。只保存视频会返回文件与已有投递状态。补发队列逐条处理后移除磁盘记录，重启后按该次任务的投递记录判断是否应补发。B 站分 P、X 媒体位次（照片也占位）和抖音作品 ID 必须跟随原链接，X 原生动图换下载来源后仍按 GIF 处理。
 姿势检索仍走 `tools/refs.py list|stage`，拿到线稿后喂 `comfy_flow.py draw --image`（img2img）或 `--controlnet canny`；`draw_hq2.py` 不接源图。
 
 - **显式「发GIF/转GIF」= 格式指令（2026-12-07）**：链接后面紧贴「发GIF」「转GIF」「发个动图」时，整条链路（自动下载 → 并发排队 → 唤醒后补发 → MCP）都按 GIF 走，默认分享仍发视频，X 原生 GIF 仍转真 GIF。转换失败（ffmpeg 起不来 / 输入坏 / 真超限）要照实说原因，**不许拿 MP4 顶替**；回执未确认时**不许换格式补发**。`qq_video_to_gif` 暴露 `fps` / `startSec` / `seconds` / `width` / `maxMB`，越界值直接报错不静默改写。
@@ -120,6 +138,10 @@ QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_
 
 **没有角色 LoRA 的角色用哪条线（2026-12-02 实测）**：千问。同 prompt 同 seed 画芙宁娜，千问自己就补出了她的**礼帽、蓝宝石项圈、蓝白荷叶边裙**，解剖也更自然；光辉那张服饰跑成女仆装、右手五指粘连。代价是千问出的是**半写实厚涂**，要纯日系赛璐璐线条还是光辉。所以：**角色认得准 → 千问；要二次元画风 → 光辉 + 写全特征 + 多跑几张挑**。
 
+## 群聊上下文
+
+群聊先分清发送人和收件人。问句和概率只触发看群，定向给别人的消息保留在上下文中；同一人的紧邻短补句可继承「对别人说」的上下文，但不能当成点名大肥鱼。明确拒绝回复（例如「我没问你」「别回了」）不唤醒。补看快照区分全队列最新时间和当前批次时间范围。群聊文字发送若返回 `qq_context_changed`，整批尚未发送，按回执补读再决定是否重写。回归用 `node scripts/test-group-context.mjs` 与 `node scripts/test-catchup-wake.mjs`。
+
 ## 梗百科与工具名对账（2026-12-07 主人定：补一个梗百科，其余清掉）
 
 **梗百科不再靠第三方插件。** 原来提示词教她调 `search_meme_wiki` / `advanced_search`，两个都是幽灵：
@@ -137,15 +159,15 @@ QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_
   再补 32 条常用缩写（`scripts/meme-seed-common.mjs --apply`）、回填 822 条别名（`scripts/meme-alias-backfill.mjs --apply`），
   现库 **6824 条 / 877 条带别名**（17MB）。旧库的 `~/.dsh/plugins/dsh-memewiki/data/memes.db` 建库时仍会整份复制过来（如果哪天有了）。
 - **控制台「梗词库」页**（2026-12-07 加）：`GET/POST /api/memewiki`、`GET /api/memewiki/miss`，支持搜索分页、写入、删除、看缺口；数据仍只有 `state/memewiki/memes.db` 一个文件。
-- **梗词预查**（2026-12-07 加，替代插件的 pre-fetch）：`src/meme-wiki.js` 的 `memePrefetchText()` 在投递唤醒前看最新一条未读——像在问梗/短词命中词库，就把该词条塞进提示词（长段闲聊跳过）。调试开 `QQB_MEME_PREFETCH_DEBUG=1` 看日志。
+- **梗词预查**（2026-12-07 加，替代插件的 pre-fetch）：`src/meme-wiki.js` 的 `memePrefetchText()` 在投递唤醒前看最新一条未读——仅把完整标题或唯一别名匹配作为候选释义。模糊搜索留给主动查词。调试开 `QQB_MEME_PREFETCH_DEBUG=1` 看日志。
 - **上游同步**：`node scripts/meme-sync-upstream.mjs [--apply]` 拉 `thawline/dsh-memewiki` 的 `data/memes.db` 增量并库（按 title 去重，只增不改），记录写 `state/memewiki/upstream.json`。
 - 工具 = `qq_meme_search` / `qq_meme_add`（`src/mcp-snowluma-safe.js` 注册，走 `mcp__snowluma__` 前缀，
   白名单天然放行）。它们只碰本地 SQLite：不联网、不起进程、不跨会话。
 - 提示词三处已改真名：`bridge.js` 的 ① qq_meme_search → ② qq_slang_query → ③ mcp__web-search-safe__web_search
   阶梯（条数由 `countMemeWiki()` 动态渲染，库空就说"本地词库"，不再硬吹 6668 条）、`qq-chat-v2` 预设第 78 行、
   `scripts/check-meme-order.mjs` 的守卫断言。
-- 白名单清空：`lean6`（群聊）与 `fullpower`（主人私聊）两份的 **SAFE_EXACT** 都摘掉了上面那批死名；
-  `win_bash` 只从 `lean6` 的 **KEEP_LOCAL** 摘除（宿主只有 pwsh/bash），两份守卫的**危险名单**里仍保留它
+- 白名单清空：`lean7`（群聊，2026-12-12 由 lean6 换名而来）与 `fullpower`（主人私聊）两份的 **SAFE_EXACT** 都摘掉了上面那批死名；
+  `win_bash` 只从 `lean7` 的 **KEEP_LOCAL** 摘除（宿主只有 pwsh/bash），两份守卫的**危险名单**里仍保留它
   （那属于"该隐藏的"，不是白名单）；`test-preset-local-tools.mjs` 的 `KEPT_BY_LEAN` 同步去掉。
   `lean5` 是历史副本、运行时没人引用，未动。
 - 测例同步：`SIMULATION_PRESETS` / `test-audit-setup-guards` 里的一代 `qq-chat` 已删，名单收成 `qq-chat-v2`
@@ -174,9 +196,11 @@ QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_
   探活已由 `qq_status` / `qq_selfcheck` 覆盖。两份预设的行已删，`build-agent-preset-patches.mjs` 的
   必选行清单同步去掉（否则构建直接报「行列表缺少 mcp-snowluma-host」）；`src/mcp-host-server.js` 文件保留，
   冒烟/脚本仍可单独起它。`src/mcp-snowluma-host` 的 guard 前缀留着（无害）。
-- **隐藏 image-gen 四件套**：`generate_image` / `generate_images` / `edit_image` / `find_inspiration`
-  从 `lean6` 的 KEEP_LOCAL 与 SAFE_EXACT 摘除、挪进 `LOCAL_EXECUTION_TOOLS`（restrict 隐藏 schema）。
-  理由：provider 没密钥、工作流为空，调了必挂；且它会绕开 comfy 链路和质量闸。
+- **出图工具 2026-12-12 恢复（主人要求「群聊加上云端生图」）**：`generate_image` / `generate_images` / `edit_image`
+  已回到 `lean7` 的 SAFE_EXACT（`isKept` 连带保留，注册期不会被 deny 补集摘掉）；`find_inspiration` 也一并放行（只读内置灵感库；实测它已进 schema，不放行就是「看得见、一调就拒」的坑）。
+  通道由 profile 的 `image-gen` 行决定（当前 `openai-compat`，`https://api.thatgfsj.xyz/v1`，`gpt-image-2.6`），
+  **只在本地 ComfyUI 画不出来时兜底**；默认路线仍是 `mcp__comfy__` 的 `comfy_draw`（带本地质量闸）。
+  **换名真因（2026-12-12 实测）**：只改 `lean6` 文件不生效——DSH 进程按 URL 缓存 ESM 模块，`agentPresets/read` 也返回启动时读到的旧 preset 行（仍指向 lean6），新会话实际仍跑旧守卫、实调直接报「不在名单内」。所以按仓库规矩换名为 `lean7`，**并且 preset registry 是 DSH 启动时载入的，要重启 DSH 才认新行**；桥接重启只换运行期提示词，换不了守卫代码。
 - **当前口径**：源码里 81 个工具、schema 46,497 字；语音 11 个默认不注册，**实际到手 ≈ 39.6K 字 ≈ 1.8 万 token/请求**
   （第一刀之前是 87 个 / 50,285 字 / 实到约 43.4K）。
 - **没动但知道死着的**：`compress` / `decompress` / `search_context` / `acp_*`（billion-context 注册，
@@ -242,11 +266,70 @@ QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_
   **量宽度别被截图骗**：ego-browser 的 `fullPage` 截图会把图幅拉到比视口宽（这次 2048 视口出 3095px 的图），看着像"右侧一大片空白"，实测 `innerWidth=2048 / bodyW=2038 / gridW=1978` 其实是铺满的。**判断布局是否铺满只能看 `getBoundingClientRect`，不能看截图空白。**
 - **沙箱注意**：`node scripts/restart-all.mjs` 在受限沙箱里会 `spawn EPERM`（写 `state/restart-all.json.tmp` 被拒），改用 `Stop-Process -Id <bridgePid> -Force` 让 guard 5 秒后自动重拉即可。
 
+### 控制台 7799 UI 升级（2026-12-14，苹果 HIG 口径）
+
+- **只动皮，不动骨**：`scripts/console-ui.mjs` 里内联的模板全换了（style 块 + 顶栏 + 工具栏 + 折叠脚本 + 几处配色内联）。路由、`/api/state`、动作、轮询、重启进度那套逻辑一行没改。
+- **视觉方向**：原来那套「粉橙毛玻璃 + 深色底被覆盖」换成语义色板（label/label-2/separator/accent/ok/warn/bad），**浅色 + 深色两套外观**（`@media (prefers-color-scheme: dark)` 自动跟随系统，没有应用内主题开关）。
+- **毛玻璃回到该在的层**：只有吸顶工具栏（`.bar`，`sticky top:0` + `backdrop-filter`）用玻璃；卡片、表格、日志面板一律实心。按 HIG，Liquid Glass 属于「功能层」，内容层用标准材质——之前 12 张内容卡全叠 blur，层次糊成一片。另有 `prefers-reduced-transparency` / 不支持 backdrop-filter 的兜底。
+- **对比度**（WCAG，逐值实测）：旧版 `--dim2 #8a7480` 4.29:1、内联蓝 `#4aa8ff` **2.52:1**、白字压粉 `#ec4899` 3.53:1、白字压绿 `#0f9d75` 3.44:1，四项都不到 4.5；新版次级文字 `#6a6a70` 5.37:1（表头底 `#f2f2f7` 上 4.82）、ok 4.52 起、accent 文字 4.70、主按钮白字 4.70。深色下 `#0a84ff` 配白字只有 3.65，所以主按钮单独用 `--accent-fill #0a6fd8`（4.91）。
+- **键盘与读屏**：`:focus-visible` 补 2px 蓝环（旧版 `outline:none`，键盘根本找不到焦点）；折叠标题加 `role="button"` + `tabindex="0"` + Enter/空格 + `aria-expanded`，`renderRestart` 改完状态后调 `syncFoldAria()` 同步。
+- **折叠键换库 `qqb-console-folds-v2`**：旧键是 `h2.textContent`，而健康检查标题后面跟着会变的结论（「· 关键项全部正常」），一变就等于换键，存的展开状态永远对不上。现在键取「标题纯文字」，并换新库——旧库里实测躺着 `{"健康检查":true}`，打开就是收起的，看不出哪一项不对。
+- **密度与信号**：内容宽 1600 居中（原 2038 满屏拉伸，卡片 446px 宽一半是空的）；卡片 min-height 104、四列等高 121；整页 2262 → 2169。组标题「全部正常」chip 删掉（三组都挂等于没挂），只在有异常/注意时出现；自检表 10 行里 8 行是「非关键」→ 改成只标「关键」；工具栏右侧常显「更新于 hh:mm:ss」。
+- **同日二次修订（v2，主人问「你确定苹果风格是这样吗」后）**：第一版拍得太「现代仪表盘」，三处不是苹果，已改——
+  ① **emoji 当图标**：🐋 换成内联矢量 mark（`.mark` 22px，`fill:var(--accent)`，带一只 `fill:var(--bg)` 的眼睛）。HIG 的图标是 SF Symbols 那一路的矢量，emoji 是明显的"不像苹果"。
+  ② **一屏十几圈描边**：页头/卡片/表格/离线横幅的 `border` 全删，改成「白卡落 `#f5f5f7` 灰底 + 负空间」，靠分组和留白分隔（`layout.md › Visual hierarchy`：group related items 用 negative space / container shapes / separator lines，不是给每块加框）。表格内部仍是发丝分隔线。
+  ③ **字号没对齐系统文字样式**：原来 12/12.5/13/20 混排。现在直接用 `typography.md › Specifications › macOS built-in text styles` 的表：Caption 11 / Callout 12 / Body 13 / Title 3 15 / Title 2 17 / Title 1 22 / Large Title 26。整页结论（全部正常）从 13px 药丸升成 **Title 1 22px**（`layout.md`：按重要性排序，结论是主角），卡片数值 20→**26px/Large Title** + 负字距 -0.022em，正文 13。
+  补三处收尾：分组标题去掉蓝色装饰竖条（强调只留卡片左侧 3px 状态轨这一处）；工具栏下边框换成 **scroll edge fade**（`layout.md › Visual hierarchy` 的 scroll edge effect，内容在工具栏下方淡出，不用硬线切）；`.tag.key` 去掉描边只留底色，静态卡片去掉 hover 高亮（不可点就不该有 hover）。
+  **诚实边界**：HIG 是原生平台指南，这是网页，属于「原则翻译」；浏览器也给不出真正的 Liquid Glass（折射/透镜），`backdrop-filter` 只能近似。
+
+- **色彩定稿（v3，主人「再优化一下色彩」后）**：从「苹果中性灰 + 单蓝」换成**暖中性 + 玫红强调 + 青绿 ok**，结构一行没动，只换 token——
+  `--bg #f8f1f3`（暖白，白卡才浮得起来；先试过 `#fbf7f8`，卡和底只差 3 个色阶，糊成一片）、`--surface #fff`、`--surface-3 #f4edef`、`--sep rgba(72,42,55,.13)`（分隔线也带暖色）、`--label #1f1a1d` / `--label-2 #6b5f66`、
+  强调 `--accent/fill #c2185b`（玫红，白字 **5.87:1**）、`--accent-press #a1134d`；状态 `--ok #127a63`（青绿 5.26，比草绿更贴玫红）、`--warn #9a5b00`（5.43）、`--bad #b3261e`（6.54，和玫红差 30° 色相 + 位置不同，不会混）。
+  深色跟着换成暖黑：`--bg #0d0a0b`、`--surface #1c1819`、`--surface-3 #2a2426`，强调 `--accent #ff6b9d`、ok `#3ddc97`、bad `#ff6f61`，填充按钮两套都用 `#c2185b`（白字 5.87，深色底上也不发灰）。
+  实测（WCAG）：次级文字 `#6b5f66` 对白 **6.08**、对页面底 5.2、对表头底 5.1；深色次级 `#a89aa1` 对 `#1c1819` **6.61**；深色 accent 6.9、ok 8.4、bad 5.6。
+  **为什么不是纯灰**：旧版粉橙毛玻璃的暖意其实值得留，只是不该靠十层渐变去给——现在暖意来自底色 + 一种强调色，白卡落在暖白上会自己「亮」，既保住了她的辨识度，又没牺牲可读性。
+
+- **动效（第三轮，主人「没有什么动效了吗」）**：原则是「只动有信息量的地方」，不做装饰性入场。
+  ① **折叠真动画**：每个 `section.fold` 的非标题子节点在初始化时被 `wrapFolds` 包进 `.fbody > .finner`，靠 `grid-template-rows 1fr ↔ 0fr` 过渡 0.3s（原来 `collapsed > :not(h2){display:none}` 是瞬切，没有可插值的量）。实测收起中途 `gridTemplateRows 30.7px`、落定 `0px`、高度 0。**注意**：包裹必须在「恢复折叠状态」那段之前跑；`@media (max-width:900px)` 里 `.fold > .card` 已改成 `.fold .card`，否则包一层就失效。
+  ② **首屏卡片错峰浮现** 0.44s `cubic-bezier(.32,.72,0,1)`，40ms 一档，用 `body:not(.booted)` 门控；数据落地 0.7 秒后挂 `.booted` 永久关掉——**不加这个门控，每 5 秒重建 DOM 会把入场动画一直重播**。实测：加载瞬间 `animationName=cardIn`、`.booted` 之后变 `none`。
+  ③ **数值变了闪一下** 0.95s：`setHtml` 重建前先记 `.name → .val` 映射，重建后只给真变了的卡片加 `.flash`（卡片每 5 秒原地重建，不加这个根本看不出哪个数字动过）。
+  ④ **整页结论变化轻弹** 0.46s，统一走 `setOverall()`，文字没变不播（原来三处直接写 `textContent`）。
+  ⑤ 按钮 `:active` `scale(.97)` 120ms（base 的 transition 已补 transform）；「立即刷新」图标转一圈 0.62s；状态点换色 0.3s。
+  ⑥ 全部动效被既有的 `@media (prefers-reduced-motion:reduce)` 里那条 `*{animation-duration:.001ms!important}` 清零，不用单独再写一遍。
+
+- **真·液态玻璃（2026-12-14 第四轮，主人「我需要用真正的液态玻璃效果」）**：不是 `backdrop-filter: blur()`，是**几何折射**。
+  ① 生成 64×64 位移贴图 PNG（Node 手写编码：IHDR + zlib deflate + CRC32，8.3KB，内联 data URI）：每像素 R 存 X 位移、G 存 Y 位移，128 是「不动」，位移量按 `d³` 从中心到边缘递增（中心静止、边缘最强）。
+  ② SVG 滤镜 `#lgDist`：`feImage(位移图)` → `feGaussianBlur 7` → `feColorMatrix saturate 1.55` → `feDisplacementMap scale 26`（R→X、G→Y）。
+  ③ 挂载写法**两条声明并排**：先 `backdrop-filter: saturate(180%) blur(20px)` 兜底，再 `backdrop-filter: url(#lgDist)`；不支持的浏览器把第二条整条丢弃，自动退回普通毛玻璃。**不要用 @supports 判断**——它只验证语法，Firefox 会「语法通过但渲染不出来」，兜底就失效了。
+  ④ 用在两处功能层：吸顶工具栏 `.bar`（`--glass` .52）和 toast（`--glass-strong` .68，字要读得清所以更实）。镜面高光靠 `inset box-shadow` 上下亮线 + `.bar:before` 渐变。
+  ⑤ 实测：计算值 `backdrop-filter: url("#lgDist")` 生效，工具栏 50px、toast 124×44 都能看到背景被折射。**边界**：只有 Chromium 系真折射（Chrome/Edge/ego-browser），Firefox 退回模糊；边缘轻微拉伸是位移贴图采样到元素外的物理结果，不是 bug（嫌夸张把 scale 26 调小）；`prefers-reduced-transparency` 仍会关掉玻璃。
+- **ego-browser 空间收尾规矩（2026-12-14 定，主人当场发现）**：每轮浏览器活儿结束**必须** `await task.finish({ keep: [] })`，默认关干净；只有主人明确说「留着给我看」才 `keep`。**本轮踩的坑**：前面几轮截图一直写 `keep: ["p1"]`，等于每轮给主人留一个空间，攒了 11 个窗口。清理办法：`listTaskSpaces()` → 过滤 `createdBy === 'agent'` → `claimTaskSpace(id)` → `finish({ keep: [] })`；**user-owned 且带用户标签页的空间（id 0，7 个标签）关不掉也不该关**，那是主人自己的。注意：脚本不先 `taskSpace()` 就调 API 会报「task space is no longer assigned to the agent」硬停。
+
+- **骨架重排（2026-12-14 第六轮，主人「不需要稳了」后）**：这轮终于不是换皮。
+  - **12 张等权卡片 → 三行状态带**：每行一个组标签 + 若干「点 + 名称 + 数值」胶囊（实测 11 枚，3 行 112px）。完整卡片整体挪进「服务明细」折叠区（点开 12 张、512px），信息一条没删。
+    **实现取巧但可靠**：`buildStrip()` 从已渲染的 `#cardsFull` DOM 反读卡片名/数值/状态生成胶囊，不另写一份数据，永远不会两套口径。
+  - **默认折叠**：健康检查、服务明细、接口指向、启动日志、启动入口、桥接日志、语音唤醒记录、TTS 空闲回收全部 `class="fold collapsed"`；安全重启进度仍由 renderRestart 管。
+  - **首屏放大**：h1 22→**32px**（clamp 26~32）、整页结论 22→**26px**、图标 22→30px、hero padding 22/26。
+  - **整页高度 2192 → 1018px**（一屏装完，视口 1018）；展开服务明细后 1472px。
+  - **坑（务必记住）**：卡片布局规则全挂在 id 上（`#cards .card`、`#cards .cgroup > .grid`、`#cards > .cgroup`、入场动画 `#cards .card:nth-child`），容器改名为 `#cardsFull` 后这些**一条都不再生效**——症状是卡片文字顶到左边（padding 没了）、网格塌掉。必须把 15 条规则一起改名；`setHtml` 里的 `id === '#cardsFull'` 判定（数值闪烁）同理。
+  - **FOLD_KEY 换新库**（旧偏好会把新默认顶掉）：折叠默认值改了就得换 key，否则浏览器里存的 true/false 一直生效。
+  - 状态带与资源条去重：显存在资源条已是一条带趋势线的进度条，胶囊里过滤掉，不重复。
+
+- **⚠ 2026-12-14 纠正（主人「没感觉出液态玻璃」后实测）**：上面那条「真·液态玻璃／SVG 位移贴图」**不成立**，别照抄。
+  - **实测方法**：把 `#lgDist` 里 `feDisplacementMap` 的 `scale` 从 **0 拉到 400**，同一位置截图**像素零变化** → Chromium 的 `backdrop-filter` **不执行 SVG 位移滤镜**（只有 blur/saturate 这类滤镜函数生效）。那 11KB 内联位移贴图从头到尾没起作用。
+  - **所以旧说法里的"折射/透镜"是错的**：浏览器纯 CSS 做不出液态玻璃的几何折射。能做的只有毛玻璃 + 色偏 + 镜面边。
+  - **为什么主人感觉不到（三个叠加原因）**：①实际只剩 `blur 7px`，比旧版 `blur 20px` 更轻；②玻璃面积从「12 张卡满屏」缩成「一个 52px 胶囊」，缩小约 10 倍；③拆骨架后整页一屏装完，吸顶条背后几乎没有内容经过。
+  - **改法**：删掉 `backdrop-filter:url(#lgDist)`（无效声明），改 `saturate(200%) blur(16px)`；玻璃用**带色偏的渐变** + **conic-gradient + mask 抠出 1px 镜面边**（静止画面也能看出是玻璃）；工具条从吸顶改为 **fixed 底部悬浮胶囊**（永远压在内容上）；页面铺**三团极淡色雾**（radial-gradient，玻璃才有东西可透，页面也不再是纯白纸）；底部铺斜细纹当纹理。A/B 实测：关掉 backdrop-filter 能清楚读出背后的「启动日志 10:40:38」，开着就糊成一片。
+  - **要真折射只有两条路**（都超出改 CSS 的量级）：①离屏把背景复制进玻璃再 `filter:url()`（JS，元素一多就卡）；②WebGL shader 采样背景（真做法，约 200 行 + 一层 canvas）。
+
+- **操作**：改完必须重启 7799（模板是模块加载时定的）：`taskkill /PID <pid> /F` → `schtasks /run /tn QQBridge-Console`。拿 pid：`curl -s http://127.0.0.1:7799/api/state` 的 `console.pid`。
+- **备份**：`scripts/console-ui.mjs.bak-20261214-1225`（整体重排样式前留的唯一一份）。截图对照在 `.dispatch-tmp/apple-ui/`（before.png / final-top.png / final-dark.png / final-scrolled.png）。
+
 ## 硬约束
 
 - `refs/wardrobe/` 是软链（实际指向 `F:\ai\originals`，**在工作区外**），**不能直接当 `--image` / `--cn-image` 的路径**，否则报 `resolves outside the session workspace`。任何服装/姿势参考图都必须先 `tools/refs.py stage <ID>` 复制进 `refs/pick/`（工作区内）再喂。
 - 命令行出图**一次只吃一张源图**。换装、换姿势一律先 `refs.py compose` 拼成一张左右并排图，prompt 里写明「左半边是角色、右半边是服装/线稿，只输出一个角色，不要分屏」。
-- 默认通道是**本地 ComfyUI**。只有本地没通（ComfyUI 没开 / 显存不够 / 超时）才退 `generate_image(provider="dashscope")` 走云端，并在回复里说明换了通道。
+- 默认通道是**本地 ComfyUI**。只有本地没通（ComfyUI 没开 / 显存不够 / 超时）才退 `generate_image` 走云端（改图用 `edit_image`；provider 已由 profile 的 image-gen 行配好，别自己传），并在回复里说明换了通道。群聊会话 2026-12-12 起也能用这三个工具，但**只当兜底**：本地能出就不要走云端。
 - 拼版 jpg 只用来挑选，别当出图参考（格子里多套衣服会串味）。
 - **画大肥鱼本人时**，身份特征是加分项、不是硬门槛（蓝渐变卷发、蓝眼睛、女仆围裙鲸鱼刺绣、鲸尾、鲸鳍耳）；**写实档不许强求鲸鳍耳**——鳍耳压人类头骨会同时长出两对耳朵，默认按人类耳画，蓝发＋蓝眼到位就算她。画别的角色按那个角色自己的设定走，不许把她的特征当成统一要求塞进去。
 - **备份纪律（2026-11-28 主人改规矩「别再弄一堆备份」）**：只在确实可能回滚的危险改动前留一份，命名 `<原名>.bak-YYYYMMDD-HHMM`（例：`config.json.bak-20261128-1747`）；同类只留最新一份，多余旧备份直接删。日常小改（注释、日志、参数、普通文档）改完验证通过即可，不备份。

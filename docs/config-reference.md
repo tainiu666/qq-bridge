@@ -7,12 +7,6 @@
 
 -  — 收到消息时先回的一句「已收到」，空=不回　当前值：""
 
-## activeWindow
-
--  — 作息窗口总开关；关掉则任何时间都正常说话　当前值：false
--  — 作息时间段数组，每项含 id / days / start / end　当前值：[{"id":"lunch","days":["mon","tue","wed","thu","fri"],"start
--  — 作息判断使用的时区　当前值："Asia/Shanghai"
-
 ## agentPreset
 
 -  — 一代仿真使用的 DSH 预设名　当前值："qq-chat-v2"（一代预设 2026-12-06 已删，此项保留兼容）

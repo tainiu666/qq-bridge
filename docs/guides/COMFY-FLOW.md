@@ -11,7 +11,7 @@
 | 群聊 / 私聊里画图 | MCP `comfy_draw` | 默认用光辉和 `engine=hq2`，img2img、ControlNet 或显式选千问时切 `flow` |
 | 插画文生图定稿 | `tools/draw_hq2.py` | 两段 hires、FaceDetailer 和 4x_fatal_Anime |
 | 要 img2img / ControlNet / 换底座 | `tools/comfy_flow.py` | 积木引擎，参数即积木 |
-| 桌面会话、或 ComfyUI 没开 | `generate_image` / `edit_image`（dsh-image-gen） | 保底，行为未改 |
+| 桌面会话、群聊兜底、或 ComfyUI 没开 | `generate_image` / `edit_image`（dsh-image-gen；通道见 profile 的 image-gen 行，当前 openai-compat / gpt-image-2.6） | 保底；本地能出就别走云端 |
 
 ### 两个引擎的选择（2026-11-18 定稿）
 
