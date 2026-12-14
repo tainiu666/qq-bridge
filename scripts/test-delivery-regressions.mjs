@@ -45,8 +45,8 @@ const reply = (turn, text) => entry('assistant/message', {
 });
 const end = (turn, kind = 'completed') => entry('turn/end', { turn, reason: { kind } });
 const sendToolCall = (callId) => entry('tool/call', { callId, name: 'mcp__snowluma__qq_send_group_message', arguments: '{}' });
-const sendToolResult = (callId) => entry('tool/result', {
-  message: { source: { callId }, content: [{ isError: false }] }
+const sendToolResult = (callId, message = { source: { callId }, content: [{ isError: false }] }) => entry('tool/result', {
+  message: { ...message, source: { callId } }
 });
 const turn = (id, text, { kind = 'completed', sendTool = false, rpcId = `rpc-${id}` } = {}) => [
   start(id),
@@ -286,6 +286,70 @@ await test('已交付锚点掉出窗口时，仍能用 inflight 锚点补发', a
   } finally { await h.close(); }
 });
 
+for (const source of ['实时', '快照']) {
+  await test(`${source}回执未知：并发快照和重启后都不会对同一回合再发`, async () => {
+    const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
+    const anchor = turnWithSeq('T1', '历史', 1, 4);
+    const next = turnWithSeq('T2', '回执丢失', 5, 8);
+    const records = [...anchor, ...next];
+    let attempts = 0;
+    let files;
+    try {
+      attachSession(h);
+      await h.handleSessionSnapshot(SID, { records: anchor });
+      h.bot.sendGroupMessage = async () => {
+        attempts++;
+        if (source === '实时') throw Object.assign(new Error('socket closed'), { code: 'ECONNRESET' });
+        return { status: 'async', retcode: 1 };
+      };
+      if (source === '实时') await dispatch(h, SID, next);
+      await Promise.all([h.handleSessionSnapshot(SID, { records }), h.handleSessionSnapshot(SID, { records })]);
+      assert.equal(attempts, 1);
+      assert.equal(h.recentOutboundMessageIds(KEY).length, 0);
+      files = { 'state/delivery-cursors.json': fs.readFileSync(path.join(h.temp, 'state/delivery-cursors.json'), 'utf8') };
+    } finally { await h.close(); }
+    const restarted = await bridgeHarness({ files });
+    try {
+      attachSession(restarted);
+      await restarted.handleSessionSnapshot(SID, { records: [...records, ...turnWithSeq('T3', '后续消息', 9, 12)] });
+      assert.deepEqual(restarted.calls.sent.map(m => m.text), ['后续消息']);
+    } finally { await restarted.close(); }
+  });
+}
+
+await test('普通聊天重复入站只提交一次，跨群相同 ID 相互独立', async () => {
+  const h = await bridgeHarness({ config: { allow: { groups: ['456', '789'] } } });
+  try {
+    attachSession(h);
+    const send = id => h.handleIncoming('group', id, {
+      post_type: 'message', message_type: 'group', self_id: 10002, group_id: id, user_id: 999, message_id: 0,
+      sender: { nickname: '小明' }, message: [{ type: 'text', data: { text: '问候' } }]
+    }, h.cfg);
+    await Promise.all([send('456'), send('456')]);
+    await send('456');
+    await send('789');
+    assert.equal(h.calls.prompts.length, 2);
+  } finally { await h.close(); }
+});
+
+await test('同一会话排队期间换绑，旧回复不能投递到新会话', async () => {
+  const h = await bridgeHarness();
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  try {
+    attachSession(h);
+    h.bot.sendGroupMessage = async () => { started.resolve(); await gate.promise; return { message_id: -10 }; };
+    const active = h.sendToQQ(KEY, '第一条');
+    await started.promise;
+    const queued = h.sendMessagesV2(KEY, ['旧回复'], []);
+    h.state.sessions[KEY] = 'new-session';
+    gate.resolve();
+    await active;
+    await assert.rejects(queued, /会话、模式或白名单已变化/);
+    assert.equal(h.calls.http.filter(call => call.url.endsWith('/send_group_msg')).length, 0);
+  } finally { gate.resolve(); await h.close(); }
+});
+
 await test('发送失败不推进游标，下一次快照重试', async () => {
   const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
   try {
@@ -397,6 +461,22 @@ await test('网关卡住一个群的发送时，另一个群仍能处理回合�
   }
 });
 
+await test('reserved2 未展示的更正同样阻止定向兜底和重连补发', async () => {
+  const h = await bridgeHarness({ config: { sendDelayMs: 0 }, globals: { memePrefetchText: () => '' } });
+  try {
+    h.setMode('reserved2');
+    h.appendSocialV2Message(KEY, '群友', '一个点', '一个点', false, false, '8301', [], '999');
+    await h.sendWakePromptV2(KEY, 'atMention@seq1');
+    const { sessionId, requestId } = h.calls.prompts.at(-1);
+    h.appendSocialV2Message(KEY, '群友', '更正，三个点', '更正，三个点', false, false, '8302', [], '999');
+    const records = turn('T1', '才一个点', { rpcId: requestId });
+    await dispatch(h, sessionId, records);
+    await h.handleSessionSnapshot(sessionId, { records });
+    assert.equal(h.calls.sent.length, 0);
+    assert.equal(h.getSocialV2State(KEY).modelSeenSeqs.has(2), false);
+  } finally { await h.close(); }
+});
+
 await test('reserved2 定向兜底发送失败不记成已读或已发，重连确认后才记发言', async () => {
   const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
   try {
@@ -462,6 +542,19 @@ await test('截断快照恢复当前 QQ 回合，数字和字符串轮号可混�
   } finally { await h.close(); }
 });
 
+const incompleteMcpDelivery = (status) => ({
+  isError: true,
+  content: [{ type: 'text', text: JSON.stringify({
+    ok: false,
+    code: 'qq_delivery_incomplete',
+    sent: status === 'sent' ? 1 : 0,
+    queued: status === 'queued' ? 1 : 0,
+    unconfirmed: status === 'unconfirmed' ? 1 : 0,
+    failed: 0,
+    results: [{ index: 1, status }],
+  }) }],
+});
+
 for (const resultInSnapshot of [true, false]) {
   await test('重连保留当前回合的发送调用，结果在' + (resultInSnapshot ? '快照' : '实时帧'), async () => {
     const h = await bridgeHarness();
@@ -474,6 +567,73 @@ for (const resultInSnapshot of [true, false]) {
       await dispatch(h, SID, [reply('T1', '工具已发'), end('T1')]);
       assert.deepEqual(h.calls.sent, []);
       assert.equal(h.deliveryCursors.get(SID).deliveredTurn, 'T1');
+    } finally { await h.close(); }
+  });
+}
+
+for (const status of ['sent', 'queued', 'unconfirmed']) {
+  await test(`MCP ${status} 结果：实时回合与重连快照都禁止自动重发整段回复`, async () => {
+    const live = await bridgeHarness({ config: { sendDelayMs: 0 } });
+    try {
+      attachSession(live);
+      await dispatch(live, SID, [
+        start('T1'),
+        input('rpc-T1'),
+        reply('T1', `工具发送后的整段回复 ${status}`),
+        sendToolCall('partial-live'),
+        sendToolResult('partial-live', incompleteMcpDelivery(status)),
+        end('T1'),
+      ]);
+      assert.deepEqual(live.calls.sent, [], `${status} 的实时结果不得触发整段兜底`);
+      assert.equal(live.deliveryCursors.get(SID).deliveredTurn, 'T1');
+    } finally { await live.close(); }
+
+    const snapshot = await bridgeHarness({ config: { sendDelayMs: 0 } });
+    try {
+      attachSession(snapshot);
+      await snapshot.handleSessionSnapshot(SID, { records: turn('T1', '历史回复') });
+      const records = [
+        ...turn('T1', '历史回复'),
+        start('T2'),
+        input('rpc-T2'),
+        reply('T2', `工具发送后的整段回复 ${status}`),
+        sendToolCall('partial-snapshot'),
+        sendToolResult('partial-snapshot', incompleteMcpDelivery(status)),
+        end('T2'),
+      ];
+      await snapshot.handleSessionSnapshot(SID, { records });
+      assert.deepEqual(snapshot.calls.sent, [], `${status} 的重连快照不得触发整段兜底`);
+      assert.equal(snapshot.deliveryCursors.get(SID).deliveredTurn, 'T2');
+    } finally { await snapshot.close(); }
+  });
+}
+
+for (const [source, messageId] of [
+  ['实时', 0],
+  ['重连快照', 0],
+  ['实时', '9007199254740993'],
+  ['重连快照', '9007199254740993'],
+]) {
+  await test(`reserved2 ${source}兜底保留合法 message_id ${messageId}`, async () => {
+    const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
+    try {
+      h.setMode('reserved2');
+      const target = h.appendSocialV2Message(KEY, '群友', '你在吗？', '你在吗？', false, false, '8401', [], '999');
+      const wakeReason = `atMention@seq${target.seq}`;
+      await h.sendWakePromptV2(KEY, wakeReason);
+      const { sessionId, requestId } = h.calls.prompts.at(-1);
+      h.bot.sendGroupMessage = async () => ({ message_id: messageId });
+      const messageText = `收到啦 ${source}`;
+      const records = turn('T1', messageText, { rpcId: requestId });
+      if (source === '实时') await dispatch(h, sessionId, records);
+      else {
+        h.deliveryCursors.set(sessionId, { deliveredTurn: 'T0', deliveredSeq: -1, inflightTurn: '', inflightSeq: -1, retryTurns: new Set() });
+        await h.handleSessionSnapshot(sessionId, { records: [...turn('T0', '历史回复'), ...records] });
+      }
+      const recorded = h.getSocialV2State(KEY).recentMessages.find((message) =>
+        message.isSelf && message.text === messageText);
+      assert.ok(recorded, '兜底文本应写入会话消息记录');
+      assert.equal(recorded.messageId, String(messageId));
     } finally { await h.close(); }
   });
 }

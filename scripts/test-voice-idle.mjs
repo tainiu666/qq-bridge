@@ -24,8 +24,10 @@ import {
   isTtsCommandLine,
   ttsListenerPids,
   releaseGpuLease,
+  writeGpuLease,
   clearReclaimableLease,
   isActiveSingLease,
+  isStartingTtsLease,
   stopCloneService,
   stopCloneServiceGraceful,
   ensureCloneService,
@@ -185,9 +187,10 @@ test('执行：心跳缺失（0）不杀', async () => {
 
 test('启动自检：端口不在听却挂着租约 → 清掉（唱歌不再白等 90 秒）', async () => {
   let cleared = null;
+  const at = Date.now();
   const r = await reconcileVoiceState({
     isOpen: async () => false,
-    readLease: () => ({ holder: 'tts', note: 'woke', at: Date.now() }),
+    readLease: () => ({ holder: 'tts', note: 'woke', at }),
     writeLease: (holder, note) => { cleared = { holder, note }; }
   });
   assert.equal(r.listening, false);
@@ -382,6 +385,23 @@ test('租约：活跃 sing 占卡时 TTS 不能覆盖成 tts', () => {
   assert.equal(wrote, 1);
 });
 
+test('回归：两个并发 TTS 启动者不能覆盖并互相清除租约', () => {
+  let lease = null;
+  const deps = {
+    readLease: () => lease,
+    writeLease: (holder, note) => {
+      lease = holder ? { holder, note, at: Date.now() } : null;
+      return true;
+    },
+  };
+  assert.equal(claimTtsLease('bridge', deps), true);
+  const bridgeLease = { ...lease };
+  assert.equal(claimTtsLease('guard', deps), false, '第二个启动者不应覆盖仍有效的 TTS 租约');
+  assert.deepEqual(lease, bridgeLease);
+  assert.equal(releaseGpuLease('tts', 'bridge completed', deps), true);
+  assert.equal(lease, null);
+});
+
 test('合成：等满唱转让位仍占卡 → 不启动 TTS、不探测端口，直接走降级', async () => {
   let spawned = 0;
   let probed = 0;
@@ -437,6 +457,73 @@ test('合成：等待 ComfyUI 时开始唱歌 → 拒绝拉起 TTS', async () =>
   }), /显存租约/);
   assert.equal(spawned, 0);
   assert.equal(lease.holder, 'sing');
+});
+
+test('冷启动：端口尚未监听和刚开始监听时都不能用旧心跳回收', async () => {
+  const guard = await loadGuard();
+  const now = Date.now();
+  const lease = { holder: 'tts', note: 'starting', at: now - 12000 };
+  assert.equal(isStartingTtsLease(lease, now), true);
+  for (const listening of [false, true]) {
+    const result = guard.ttsWatchdogStep({ now, config: { socialV2: { voice: { tts: { idleStopMinutes: 2 } } } },
+      listenerPids: () => ({ verified: true, pids: listening ? [100] : [] }),
+      readLease: () => lease, lastUse: () => 1, releaseLease: () => assert.fail('不应清租约'),
+      kill: () => assert.fail('不应停止服务'), log() {} });
+    assert.equal(result.action, 'tts-starting');
+  }
+  const deps = { readLease: () => lease, writeLease: () => assert.fail('不应清租约'), isOpen: async () => false };
+  const state = await reconcileVoiceState(deps);
+  assert.equal(state.keptLease, true);
+  assert.equal(state.cleanedLease, false);
+  assert.equal(releaseGpuLease('tts', 'missing-listener', deps), false);
+  for (const at of [undefined, NaN, 0, now + 60000, now - 180000]) {
+    assert.equal(isStartingTtsLease({ ...lease, at }, now), false);
+  }
+  const old = { ...lease, at: now - 180000 };
+  assert.equal(clearReclaimableLease('expired', { readLease: () => old, writeLease() {} }).cleared, true);
+  let reads = 0;
+  const result = clearReclaimableLease('raced', { ...deps, readLease: () => ++reads === 1 ? old : lease });
+  assert.equal(result.kept, true);
+});
+
+test('短句补热：没有运行中的语音服务就停止，不申请租约，不启动进程', async () => {
+  await assert.rejects(ensureCloneService({ cloneUrl: 'http://127.0.0.1:15999/tts' }, {
+    onlyIfRunning: true, isOpen: async () => false, readLease: () => null,
+    writeLease: () => assert.fail('不应申请租约'), spawn: () => assert.fail('不应启动'),
+  }), /跳过补热/);
+});
+
+test('磁盘租约：启动中不允许唱转覆盖，服务就绪后正常交接', async (context) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-voice-boot-'));
+  context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'src'));
+  const target = path.join(dir, 'src', 'voice-ensure.mjs');
+  fs.copyFileSync(path.join(ROOT, 'src', 'voice-ensure.js'), target);
+  const voice = await import(pathToFileURL(target).href);
+  assert.equal(voice.claimTtsLease('starting'), true);
+  assert.equal(voice.writeGpuLease('sing', 'singSong'), false);
+  const pending = voice.claimSingingLease();
+  assert.equal(voice.clearReclaimableLease('watchdog').kept, true);
+  assert.equal(voice.readGpuLease().note, 'starting');
+  assert.equal(voice.claimTtsLease('woke'), true);
+  assert.equal(await pending, true);
+  assert.equal(voice.readGpuLease().holder, 'sing');
+  assert.equal(voice.releaseGpuLease('sing'), true);
+});
+
+test('回归：启动中的 TTS 租约不能被唱歌覆盖或清理', () => {
+  const at = Date.now();
+  const starting = { holder: 'tts', note: 'starting', at };
+  assert.equal(isStartingTtsLease(starting, at + 1000), true);
+  assert.equal(isActiveSingLease(starting, at + 1000), false);
+  assert.equal(releaseGpuLease('tts', 'test', {
+    readLease: () => starting,
+    writeLease: () => true,
+  }), false);
+  assert.equal(clearReclaimableLease('test', {
+    readLease: () => starting,
+    writeLease: () => true,
+  }).kept, true);
 });
 
 test('磁盘租约：并发的守卫和克隆启动不能删掉或覆盖活跃唱歌租约', async (t) => {

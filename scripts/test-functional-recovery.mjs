@@ -10,6 +10,7 @@
  *
  * 跑法：node scripts/test-functional-recovery.mjs
  */
+import { createVoiceOutboxStore, voiceJobAuthorized } from '../src/voice-persistence.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -416,7 +417,6 @@ console.log('## D 语音自动补发');
   }
   {
     // 授权判定是顶层纯函数：账号 / 持久化代际 / 会话绑定 / 当前模式四项
-    const voiceJobAuthorized = loadFrom(bridgeSource, 'voiceJobAuthorized');
     const job = { key: 'group:1', account: '10001', workspaceEpoch: 3, binding: 's1|p1' };
     const ctx = { account: '10001', workspaceEpoch: 3, binding: 's1|p1' };
     ok(voiceJobAuthorized(job, ctx).ok === true, '三项一致 → 允许');
@@ -440,8 +440,6 @@ console.log('## D 语音自动补发');
   }
   {
     // 桥接侧落盘实现：原子替换 + 有界读 + 坏文件不抛
-    const readJsonBoundedFile = loadFrom(bridgeSource, 'readJsonBoundedFile');
-    const createVoiceOutboxStore = new Function('readJsonBoundedFile', 'return (' + extractFunction(bridgeSource, 'createVoiceOutboxStore') + ')')(readJsonBoundedFile);
     const file = path.join(TMP_ROOT, 'voice-outbox.json');
     const store = createVoiceOutboxStore({ file, fs, maxBytes: 64 * 1024 });
     eq(store.read(), [], '文件不存在 → 空数组');
@@ -454,7 +452,8 @@ console.log('## D 语音自动补发');
   {
     // 桥接接线：发送点复核接到 send 的第三参上，恢复也只认持久化绑定
     ok(/send: \(key, filePath, job\) => sendVoiceDirectV2/.test(bridgeSource)
-      && /beforePosting\?\.\(\);\s*let sent;\s*try \{ sent = await onebotPostMessage/.test(bridgeSource), '发送前在实际 OneBot 调用点复核');
+      && /onebotPostMessage\(kind, id, message, 60000, \(\) => \{\s*assertAllowed\(\);\s*beforePosting\?\.\(\);/.test(bridgeSource)
+      && /messageTransport\.postOneBot\(kind, id, segments, \{ timeoutMs, info, beforeSubmit \}\)/.test(bridgeSource), '发送前在实际 OneBot 调用点复核');
     ok(bridgeSource.includes('beforeSend: (job) => voiceJobStillAllowed(job)'), '队列发送前复核已接线');
     ok(bridgeSource.includes('binding: sessionBindingOf(key)'), '入队写入持久化会话绑定');
     ok(/state\.workspaceEpoch = workspaceEpochValue\(\) \+ 1/.test(bridgeSource), '清空工作区推进持久化代际');

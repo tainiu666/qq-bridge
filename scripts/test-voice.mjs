@@ -220,7 +220,7 @@ console.log('## 语音标记解析（voice-marks.js：从 bridge 闭包里抽出
   const unknown = parseVoiceMarkers('[voice:注意:xxx]');
   ok(unknown.texts[0]?.text === '注意:xxx' && !unknown.texts[0].profile, '不认识的前缀整段当正文，不吞内容');
   const tooLong = `[voice:${'啊'.repeat(VOICE_MARK_MAX_CHARS + 1)}]`;
-  ok(parseVoiceMarkers(tooLong).text === tooLong, `超过 ${VOICE_MARK_MAX_CHARS} 字的标记不解析（原样保留，交给正文）`);
+  ok(parseVoiceMarkers(tooLong).text === '啊'.repeat(VOICE_MARK_MAX_CHARS + 1), `超过 ${VOICE_MARK_MAX_CHARS} 字时保留正文并去掉语音标记`);
   // 队列语义：真队列 + 假合成/假发送；一次最多入队 2 条，纯空白不占位。
   const { createVoiceOutbox } = await import('../src/voice-outbox.js');
   const made = [];

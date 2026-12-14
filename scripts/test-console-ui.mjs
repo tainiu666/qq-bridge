@@ -14,7 +14,7 @@ const args = process.argv.slice(2);
 const original = args.includes('--original');
 const record = args.includes('--record-baseline');
 const artifacts = args.find(x => x.startsWith('--artifacts='))?.slice('--artifacts='.length);
-const views = ['overview', 'sessions', 'persona', 'social-v2', 'social-v1', 'slang', 'member-aliases', 'lora-roles', 'usage', 'access', 'operations', 'reference', 'raw-config'];
+const views = ['overview', 'sessions', 'persona', 'social-v2', 'social-v1', 'slang', 'memewiki', 'member-aliases', 'lora-roles', 'usage', 'access', 'operations', 'reference', 'raw-config'];
 const legacyIds = JSON.parse((await readFile(join(here, 'console-ui-legacy-ids.json'), 'utf8')).replace(/^\uFEFF/, ''));
 const baselinePath = join(here, 'console-ui-contracts.json');
 if (record && !original) throw new Error('--record-baseline requires --original; only the pre-redesign console can define the baseline.');
@@ -172,7 +172,7 @@ try {
     assert.deepEqual(await clickWrite('#secSave', '/api/security'), { interceptNotify: false });
   });
 
-  await test('Second-generation complete save payload, units, zero values and tool switches', async () => {
+  await test('Second-generation changed fields, units, zero values and tool switches', async () => {
     await fill('v2AgentPreset', 'contract-v2');
     await fill('v2RecSleepMin', 7);
     await fill('v2SleepMinMs', 42);
@@ -197,9 +197,9 @@ try {
     assert.equal(body.send.maxSendPerMinute, 0);
     assert.equal(body.provideRecommendations, false);
     assert.equal(body.tools[await firstTool.getAttribute('data-v2-tool')], false);
-    // The lower save button must submit the same complete configuration.
     await page.waitForFunction(() => document.getElementById('v2AgentPreset').value === 'contract-v2');
-    assert.deepEqual(await clickWrite('#v2ConfigSave', '/api/socialV2/config'), body);
+    if (!original) await fill('v2MaxMsgChars', 359);
+    assert.deepEqual(await clickWrite('#v2ConfigSave', '/api/socialV2/config'), original ? body : { send: { maxMessageChars: 359 } });
     assert.deepEqual(await clickWrite('#v2PauseBtn', '/api/socialV2/activity'), { paused: true });
     assert.deepEqual(await clickWrite('#v2ResumeBtn', '/api/socialV2/activity'), { paused: false });
   });
@@ -253,14 +253,15 @@ try {
     assert(results.every(x => x.ok), 'Cannot record a baseline from a failed suite');
     await writeFile(baselinePath, JSON.stringify(fixture.requests, null, 2) + '\n');
     console.log(`Recorded original API contracts: ${baselinePath}`);
-  } else await test('All submitted payloads exactly match the pre-redesign console baseline', async () => {
+  } else await test('API contracts match the baseline with field-level V2 updates', async () => {
     const expected = JSON.parse(await readFile(baselinePath, 'utf8'));
     if (!original) {
-      // Current forms add these four settings to the original v2 payload.
-      for (const req of expected.filter(req => req.path === '/api/socialV2/config')) {
-        req.body.slangLevel = 80;
-        Object.assign(req.body.tools, { getGroupMembers: true, recallMessage: true, sendVoice: true });
-      }
+      const [top, bottom] = expected.filter(req => req.path === '/api/socialV2/config');
+      top.body = { agentPreset: 'contract-v2', provideRecommendations: false, autoReplyCheckMs: 17000,
+        tools: { getPrompt: false }, wake: { recommendedSleepMinMs: 420000, sleepMinMs: 42000, preSleepWaitMs: 0,
+          recommendedProbability: 0, recommendedKeywords: ['鲸鱼', 'DeepSeek', '测试'] },
+        wait: { defaultQuietMs: 0 }, send: { maxSendPerMinute: 0 } };
+      bottom.body = { send: { maxMessageChars: 359 } };
     }
     assert.deepEqual(fixture.requests, expected);
   });
@@ -271,8 +272,90 @@ try {
     await page.waitForFunction(() => document.getElementById('v2PreSleepWaitMin').value === '1.5');
     await fill('v2RecProb', '0.2');
     const config = await clickWrite('#v2ConfigSaveTop', '/api/socialV2/config');
-    assert.equal(config.wake.preSleepWaitMs, 90000);
+    assert.equal(Object.hasOwn(config.wake, 'preSleepWaitMs'), false);
+    assert.equal(fixture.state.v2.wake.preSleepWaitMs, 90000);
     assert.equal(config.wake.recommendedProbability, 0.2);
+  });
+
+  if (!original) await test('01 / 08 首次读取失败禁用保存，重试保留草稿与零值', async () => {
+    const route = '/api/socialV2/config';
+    const writes = () => fixture.requests.filter(request => request.path === route).length;
+    const before = writes();
+    fixture.state.v2.wake.sleepMinMs = 0;
+    fixture.state.v2.tools.sendVoice = false;
+    fixture.state.v2.tools.generateImage = false;
+    fixture.state.failures[route] = 503;
+    try {
+      await page.reload();
+      await navigate('social-v2');
+      await page.locator('#v2ConfigRetry').waitFor({ state: 'visible' });
+      assert.match(await page.textContent('#v2ConfigTopMsg'), /读取二代配置失败/);
+      for (const selector of ['#v2ConfigSave', '#v2ConfigSaveTop']) assert.equal(await page.locator(selector).isDisabled(), true);
+      await page.evaluate(() => window.saveV2Config());
+      assert.equal(writes(), before);
+      delete fixture.state.failures[route];
+      await page.locator('#v2ConfigRetry').click();
+      await page.waitForFunction(() => !document.getElementById('v2ConfigSave').disabled);
+      assert.equal(await page.inputValue('#v2SleepMinMs'), '0');
+      for (const name of ['v2BurstMin', 'v2GapBaseMs', 'v2GapPerCharMs']) await fill(name, 0);
+      fixture.state.failures[route] = 503;
+      await page.evaluate(() => window.loadV2Config());
+      assert.equal(await page.inputValue('#v2GapBaseMs'), '0');
+      delete fixture.state.failures[route];
+      await page.locator('#v2ConfigRetry').click();
+      const body = await clickWrite('#v2ConfigSaveTop', route);
+      assert.deepEqual(body, { send: { burstIntervalMinMs: 0, gapBaseMs: 0, gapPerCharMs: 0 } });
+      assert.equal(fixture.state.v2.tools.sendVoice, false);
+      assert.equal(fixture.state.v2.tools.generateImage, false);
+      assert.equal(fixture.state.v2.wake.sleepMinMs, 0);
+    } finally { delete fixture.state.failures[route]; }
+  });
+
+  if (!original) await test('02 / 09 状态未知、临时暂停重试、重置失败保留列表', async () => {
+    const activity = '/api/socialV2/activity';
+    const reset = '/api/socialV2/reset';
+    try {
+      fixture.state.failures[activity] = 503;
+      await page.evaluate(() => window.refreshV2Activity());
+      assert.match(await page.textContent('#v2ActivityStatus'), /状态未知/);
+      delete fixture.state.failures[activity];
+      fixture.state.payloadOverrides[activity] = { ok: false, persisted: false, paused: true };
+      await (await reveal('#v2PauseBtn')).click();
+      await page.locator('#v2ActivityRetry').waitFor({ state: 'visible' });
+      assert.match(await page.textContent('#v2ActivityStatus'), /已暂停.*未持久化/);
+      delete fixture.state.payloadOverrides[activity];
+      assert.deepEqual(await clickWrite('#v2ActivityRetry', activity), { paused: true });
+      await page.locator('#v2ActivityRetry').waitFor({ state: 'hidden' });
+      assert.equal(await page.textContent('#v2ActivityStatus'), '已暂停');
+      await clickWrite('#v2ResumeBtn', activity);
+      fixture.state.failures[reset] = 503;
+      await page.evaluate(() => { document.getElementById('v2AllStatesOutput').textContent = '3 个会话'; });
+      await (await reveal('#v2ResetBtn')).click();
+      await page.waitForFunction(() => document.getElementById('v2ConfigTopMsg').textContent.includes('503'));
+      assert.equal(await page.textContent('#v2AllStatesOutput'), '3 个会话');
+    } finally {
+      delete fixture.state.failures[activity];
+      delete fixture.state.failures[reset];
+      delete fixture.state.payloadOverrides[activity];
+    }
+  });
+
+  if (!original) await test('20 / 21 编辑梗别名只覆盖一项，删除第 51 条自动返回第一页', async () => {
+    fixture.state.memes = Array.from({ length: 51 }, (_, index) => ({ title: `梗${index}`, aliases: '旧别名', summary: '完整摘要', tags: '标签' }));
+    await navigate('memewiki');
+    await page.locator('[data-mw-edit]').first().click();
+    assert.equal(await page.inputValue('#mwSummary'), '完整摘要');
+    await fill('mwAliases', '新别名');
+    const edit = await clickWrite('#mwAdd', '/api/memewiki');
+    assert.deepEqual(edit, { title: '梗0', aliases: '新别名', overwrite: true, action: 'update' });
+    await page.waitForFunction(() => document.getElementById('mwRows').textContent.includes('新别名'));
+    await page.locator('#mwNext').click();
+    await page.locator('[data-mw-del="梗50"]').click();
+    await page.waitForFunction(() => document.getElementById('mwPage').textContent === '第 1 / 1 页');
+    assert.equal(await page.locator('[data-mw-edit]').count(), 50);
+    assert.equal(await page.locator('#mwNext').isDisabled(), true);
+    assert.equal(await page.locator('#mwPrev').isDisabled(), true);
+    assert.match(await page.textContent('#mwRows'), /新别名/);
   });
 
   if (!original) await test('Renaming a locked nickname submits one rename and keeps its lock', async () => {
@@ -664,6 +747,8 @@ try {
     assert.match(await page.textContent('#usageChartTotal'), /^¥\d/, '应显示窗口内合计花费');
     assert.match(await page.textContent('#usageChartHint'), /每格 \d+ 分钟/, '应说明每格代表多长时间');
     assert.match(await page.textContent('#usageChartNote'), /不在上图里/, '应说明时间轴之外还有多少花费（避免图合计 ≠ 总花费引起误解）');
+    assert.match(await page.textContent('#usageChartNote'), /跨峰谷/);
+    assert.doesNotMatch(await page.textContent('#usagePrices'), /价目表里没有/);
 
     // 切范围：重新请求并按生产同一套桶宽阶梯换粒度
     // （24h→30min / 3d→2h / 7d→6h / 30d→24h，桶数始终 ≤ 48）
@@ -806,13 +891,19 @@ try {
       page.locator('#roleCreate').click(),
     ]);
     assert.equal(updateRes.status(), 200);
-    // 重命名（编辑模式改名后再保存 = 先 rename 再 update），等列表真正刷新
     await page.locator('#newRoleName').fill(renamed);
+    await page.locator('#newRoleContent').fill('');
+    const beforeRename = fixture.requests.length;
+    await page.locator('#roleCreate').click();
+    assert.equal(fixture.requests.length, beforeRename);
+    assert.match(await page.locator('#roleCreateMsg').textContent(), /不能为空/);
+    await page.locator('#newRoleContent').fill('新正文');
     await page.locator('#roleCreate').click();
     await page.waitForFunction((n) => [...document.querySelectorAll('#roleList .persona-item strong')].some((el) => el.textContent === n), renamed);
     assert.match(await page.locator('#roleCreateMsg').textContent(), new RegExp(`已保存「${renamed}」`));
     assert.ok((await namesInList()).includes(renamed), '重命名后列表应出现新名字');
     assert.ok(!(await namesInList()).includes(created), '重命名后旧名字应消失');
+    assert.equal(fixture.state.roleContents[renamed], '新正文');
     // 删除（会弹确认框，测试环境自动接受）
     const [deleteRes] = await Promise.all([
       page.waitForResponse(r => new URL(r.url()).pathname === '/api/roles/delete' && r.request().method() === 'POST'),
@@ -844,19 +935,11 @@ try {
     assert.equal(await page.locator('#simPromptText').getAttribute('readonly'), '', '保存后应回到只读');
   });
 
-  if (!original) await test('仿真提示词可切换到一代/二代，两代内容相互独立', async () => {
+  if (!original) await test('仿真提示词仅列出仍可编辑的二代公共预设', async () => {
     await navigate('persona');
     await page.waitForFunction(() => document.getElementById('simPromptText').value.length > 0);
-    const v2 = await page.locator('#simPromptText').inputValue();
     assert.match(await page.locator('#simPromptStatus').textContent(), /二代仿真|qq-chat-v2/);
-    await page.locator('#simPromptPreset').selectOption('qq-chat');
-    await page.waitForFunction((prev) => document.getElementById('simPromptText').value !== prev, v2);
-    const v1 = await page.locator('#simPromptText').inputValue();
-    assert.notEqual(v1, v2, '两代预设的提示词应各自独立');
-    assert.match(await page.locator('#simPromptStatus').textContent(), /一代仿真|qq-chat/);
-    // 切回二代，避免影响后续断言
-    await page.locator('#simPromptPreset').selectOption('qq-chat-v2');
-    await page.waitForFunction((prev) => document.getElementById('simPromptText').value === prev, v2);
+    assert.deepEqual(await page.locator('#simPromptPreset option').evaluateAll(options => options.map(option => option.value)), ['qq-chat-v2']);
   });
 
   if (!original) await test('人格注入上限可调，且随模式筛选后统计', async () => {
@@ -1142,7 +1225,8 @@ try {
       if (fixture.state.rawConfig.consolePort !== 3100) assert.match(readStatus, /仍待重启/, '有待重启字段时要说明');
       await page.waitForFunction(() => document.getElementById('rawConfigDocsStatus').textContent.includes('说明加载失败'), null, { timeout: 8000 });
       const draftBefore = await page.locator('#rawConfigText').inputValue();
-      const rawGetsBefore = fixture.requests.filter((r) => r.path === '/api/config/raw' && r.method === 'GET').length;
+      const rawGetsBefore = fixture.state.readCounts['/api/config/raw'];
+      const docsGetsBefore = fixture.state.readCounts['/api/config/docs'];
       assert.ok((await page.locator('#rawConfigDocs').textContent()).includes('说明加载失败'), '说明区要写明失败原因');
       assert.equal(await page.locator('#rawConfigDocsRetry').isVisible(), true, '失败后要能从说明区重试');
       delete fixture.state.failures['/api/config/docs'];
@@ -1151,8 +1235,8 @@ try {
       assert.equal(await page.locator('#rawConfigDocsRetry').isVisible(), false, '重试成功后重试入口应收起');
       assert.ok((await page.locator('#rawConfigDocsStatus').textContent()).includes('匹配'), '重试成功后应显示匹配数');
       assert.equal(await page.locator('#rawConfigText').inputValue(), draftBefore, '重试不得覆盖草稿');
-      assert.equal(fixture.requests.filter((r) => r.path === '/api/config/raw' && r.method === 'GET').length, rawGetsBefore, '重试不得重新读取配置');
-      assert.ok(fixture.requests.filter((r) => r.path === '/api/config/docs').length >= 2, '重试应重新请求说明接口');
+      assert.equal(fixture.state.readCounts['/api/config/raw'], rawGetsBefore, '重试不得重新读取配置');
+      assert.equal(fixture.state.readCounts['/api/config/docs'], docsGetsBefore + 1, '重试应重新请求说明接口');
     } finally {
       delete fixture.state.failures['/api/config/docs'];
     }

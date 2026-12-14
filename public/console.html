@@ -2132,7 +2132,7 @@ button:active:not(:disabled) {
           <option value="qq-chat-v2">二代仿真（reserved2 · qq-chat-v2）</option>
           
         </select>
-        <span class="meta">两代机制不同（一代空格分条 / 二代一切皆工具），提示词各自独立。</span>
+        <span class="meta">此处编辑二代公共预设的提示词。</span>
       </div>
       <div class="meta" id="simPromptWarnings"></div>
       <textarea id="simPromptText" class="code-area" spellcheck="false" readonly></textarea>
@@ -2289,9 +2289,11 @@ button:active:not(:disabled) {
         <button id="v2PauseBtn" class="danger">暂停二代 AI</button>
         <button id="v2ResumeBtn">恢复二代 AI</button>
         <button id="v2ResetBtn" class="danger">重置二代状态</button>
-        <button id="v2ConfigSaveTop" style="font-weight:bold;padding:6px 14px">保存当前参数</button>
+        <button id="v2ConfigSaveTop" disabled style="font-weight:bold;padding:6px 14px">保存当前参数</button>
+        <button id="v2ConfigRetry" hidden>重试读取</button>
         <span class="meta" id="v2ConfigTopMsg" role="status"></span>
         <span class="meta" id="v2ActivityStatus">读取中…</span>
+        <button id="v2ActivityRetry" hidden>重试写入</button>
       </div>
 
       <details class="settings-group"><summary>工具开关（保存后更新调用权限）</summary><div class="settings-content">
@@ -2322,6 +2324,7 @@ button:active:not(:disabled) {
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="slangSubmit"> <span><b>qq_slang_submit</b><span class="meta">AI 提交陌生词/黑话给管理员筛选</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="aliasRemember"> <span><b>qq_alias_remember</b><span class="meta">记录已经明确确认的群友外号</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="generateImage"> <span><b>qq_send_local_image</b><span class="meta">允许智能体发送本地媒体和图片直链</span></span></label>
+        <label class="v2-tool-item"><input type="checkbox" data-v2-tool="videoClip"> <span><b>qq_video_clip</b><span class="meta">裁剪公开视频的指定时间片段并以带音轨 MP4 发送</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="listStickers"> <span><b>qq_list_stickers</b><span class="meta">查看/搜索 QQ 收藏表情（含备注和本地笔记）</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="getStickerImage"> <span><b>qq_get_sticker_image</b><span class="meta">看图理解没有备注的收藏表情</span></span></label>
         <label class="v2-tool-item"><input type="checkbox" data-v2-tool="sendSticker"> <span><b>qq_send_sticker</b><span class="meta">发送收藏表情（一条消息只能一张，不能带文字）</span></span></label>
@@ -2606,7 +2609,7 @@ button:active:not(:disabled) {
       <pre id="emotionReplayComparison" aria-live="polite" hidden></pre>
     </div></details>
 <div class="save-bar">      <div class="row" style="margin-top:10px">
-        <button id="v2ConfigSave" style="font-weight:bold;padding:8px 16px">保存当前参数（写入 config.json）</button>
+        <button id="v2ConfigSave" disabled style="font-weight:bold;padding:8px 16px">保存当前参数（写入 config.json）</button>
         <span class="meta" id="v2ConfigMsg"></span>
       </div>
       <div class="meta" style="margin-top:4px">修改上面任意推荐/默认参数后，必须点这个按钮才会持久化；保存后会自动应用到仍使用默认唤醒配置的会话，重启后仍然保留。</div>
@@ -2877,6 +2880,7 @@ button:active:not(:disabled) {
         <input type="text" id="mwTags" placeholder="标签，顿号分隔" style="width:200px">
         <input type="text" id="mwSummary" placeholder="一句话说清它什么意思" style="flex:1;min-width:240px">
         <button id="mwAdd" class="small">写入词库</button>
+        <button id="mwCancelEdit" class="small" hidden>取消编辑</button>
       </div>
       <div class="row" style="gap:8px;margin-top:8px">
         <button id="mwPrev" class="small">上一页</button>
@@ -4072,15 +4076,13 @@ document.getElementById('roleCreate').addEventListener('click', async () => {
   const name = document.getElementById('newRoleName').value.trim();
   const content = document.getElementById('newRoleContent').value.trim();
   if (!name) { setRoleMsg('请先填人格名', false); return; }
+  if (!content) { setRoleMsg('人格内容不能为空', false); return; }
   const editing = roleEditorState.mode === 'edit';
   const exists = roleCache.some((role) => role.name === name);
-  // 编辑模式下改了名字 → 先重命名文件，再保存内容
-  if (editing && roleEditorState.name !== name) {
-    const renamed = await api('/api/roles/rename', 'POST', { from: roleEditorState.name, to: name });
-    if (!renamed.ok) { setRoleMsg('❌ ' + (renamed.error || '重命名失败'), false); return; }
-  }
-  const endpoint = editing || exists ? '/api/roles/update' : '/api/roles/create';
-  const r = await api(endpoint, 'POST', { name, content });
+  const renaming = editing && roleEditorState.name !== name;
+  const endpoint = renaming ? '/api/roles/rename' : editing || exists ? '/api/roles/update' : '/api/roles/create';
+  const payload = renaming ? { from: roleEditorState.name, to: name, content } : { name, content };
+  const r = await api(endpoint, 'POST', payload).catch(error => ({ ok: false, error: error.message }));
   setRoleMsg(r.ok ? `✅ 已保存「${name}」` : ('❌ ' + (r.error || '失败')), r.ok);
   if (r.ok) {
     roleEditorState = { mode: 'edit', name };
@@ -4605,10 +4607,47 @@ function v2SlangLevelLabel() {
   out.textContent = v + ' / 100 · ' + tier;
 }
 
+let v2FormBaseline = null;
+let v2ConfigBusy = false;
+function setV2ConfigBusy(busy) {
+  v2ConfigBusy = busy;
+  for (const name of ['v2ConfigSaveTop', 'v2ConfigSave']) document.getElementById(name).disabled = busy || !v2FormBaseline;
+  document.getElementById('v2ConfigRetry').disabled = busy;
+}
+
+function showV2ConfigResult(text, success) {
+  for (const name of ['v2ConfigMsg', 'v2ConfigTopMsg']) {
+    const message = document.getElementById(name);
+    message.textContent = text;
+    message.className = success ? 'meta ok' : 'meta err';
+  }
+}
+
 async function loadV2Config() {
+  if (v2ConfigBusy) return;
+  setV2ConfigBusy(true);
+  const retry = document.getElementById('v2ConfigRetry');
   try {
     const r = await api('/api/socialV2/config');
-    const c = r.config || {};
+    if (!r.ok || !r.config || typeof r.config !== 'object' || Array.isArray(r.config)) throw new Error(r.error || '未返回有效配置');
+    if (v2FormBaseline && Object.keys(v2ConfigChanges(readV2Form(), v2FormBaseline)).length) {
+      retry.hidden = true;
+      showV2ConfigResult('已恢复连接，保留未保存的修改。保存时只写入修改项。', true);
+      return;
+    }
+    fillV2Config(r.config);
+    retry.hidden = true;
+    showV2ConfigResult('', true);
+  } catch (error) {
+    retry.hidden = false;
+    showV2ConfigResult('读取二代配置失败，请重试。' + error.message, false);
+  } finally {
+    setV2ConfigBusy(false);
+  }
+}
+
+function fillV2Config(config) {
+    const c = config;
     document.getElementById('v2Enabled').checked = c.enabled !== false;
     document.getElementById('v2AgentPreset').value = c.agentPreset || '';
     document.getElementById('v2ProvideRecommendations').checked = c.provideRecommendations !== false;
@@ -4632,7 +4671,7 @@ async function loadV2Config() {
     document.getElementById('v2RecQuestion').checked = w.recommendedQuestion !== false;
     document.getElementById('v2RecPoke').checked = w.recommendedPoke !== false;
     document.getElementById('v2WakeHint').value = w.recommendedHint || '';
-    document.getElementById('v2SleepMinMs').value = Math.round((w.sleepMinMs || 60000) / 1000);
+    document.getElementById('v2SleepMinMs').value = (w.sleepMinMs ?? 60000) / 1000;
     document.getElementById('v2SleepMaxMs').value = Math.round((w.sleepMaxMs || 0) / 1000);
     document.getElementById('v2MaxWakeMin').value = w.maxWakePerMinute ?? 1;
     document.getElementById('v2MaxWakeHour').value = w.maxWakePerHour ?? 12;
@@ -4688,11 +4727,14 @@ async function loadV2Config() {
     const fb = c.feedback || {};
     document.getElementById('v2FeedbackMaxLength').value = fb.maxLength ?? 500;
     document.getElementById('v2FeedbackNotifyOwner').checked = fb.notifyOwnerOnError === true;
-  } catch {}
+    v2FormBaseline = readV2Form();
 }
 
-async function saveV2Config() {
-  const toolsChanged = [...document.querySelectorAll('[data-v2-tool]')].some(el => el.checked !== el.defaultChecked);
+function readV2Form() {
+  function milliseconds(name, fallback) {
+    const value = document.getElementById(name).valueAsNumber;
+    return Number.isFinite(value) ? Math.max(0, Math.round(value)) : fallback;
+  }
   const tools = {};
   document.querySelectorAll('[data-v2-tool]').forEach(el => { tools[el.dataset.v2Tool] = el.checked; });
   const preSleepWaitMin = document.getElementById('v2PreSleepWaitMin').valueAsNumber;
@@ -4717,7 +4759,7 @@ async function saveV2Config() {
       recommendedQuestion: document.getElementById('v2RecQuestion').checked,
       recommendedPoke: document.getElementById('v2RecPoke').checked,
       recommendedHint: document.getElementById('v2WakeHint').value,
-      sleepMinMs: (Math.round(Number(document.getElementById('v2SleepMinMs').value) || 0)) * 1000,
+      sleepMinMs: milliseconds('v2SleepMinMs', 60) * 1000,
       sleepMaxMs: (Math.round(Number(document.getElementById('v2SleepMaxMs').value) || 0)) * 1000,
       maxWakePerMinute: Math.round(Number(document.getElementById('v2MaxWakeMin').value) || 0),
       maxWakePerHour: Math.round(Number(document.getElementById('v2MaxWakeHour').value) || 0),
@@ -4728,17 +4770,17 @@ async function saveV2Config() {
     send: {
       burstEnabled: document.getElementById('v2BurstEnabled').checked,
       burstMaxMessages: Math.round(Number(document.getElementById('v2BurstMax').value) || 8),
-      burstIntervalMinMs: Math.round(Number(document.getElementById('v2BurstMin').value) || 1000),
-      burstIntervalMaxMs: Math.round(Number(document.getElementById('v2BurstMaxMs').value) || 3000),
+      burstIntervalMinMs: milliseconds('v2BurstMin', 1000),
+      burstIntervalMaxMs: milliseconds('v2BurstMaxMs', 3000),
       longGapProbability: Number(document.getElementById('v2LongGapProb').value) || 0,
-      longGapMinMs: Math.round(Number(document.getElementById('v2LongGapMin').value) || 5000),
-      longGapMaxMs: Math.round(Number(document.getElementById('v2LongGapMax').value) || 10000),
+      longGapMinMs: milliseconds('v2LongGapMin', 5000),
+      longGapMaxMs: milliseconds('v2LongGapMax', 10000),
       maxSendPerMinute: Math.round(Number(document.getElementById('v2MaxSendMin').value) || 0),
       maxSendPerHour: Math.round(Number(document.getElementById('v2MaxSendHour').value) || 0),
       maxMessageChars: Math.round(Number(document.getElementById('v2MaxMsgChars').value) || 500),
       maxGapMs: Math.round(Number(document.getElementById('v2MaxGapMs').value) || 10000),
-      gapBaseMs: Math.round(Number(document.getElementById('v2GapBaseMs').value) || 800),
-      gapPerCharMs: Math.round(Number(document.getElementById('v2GapPerCharMs').value) || 20),
+      gapBaseMs: milliseconds('v2GapBaseMs', 800),
+      gapPerCharMs: milliseconds('v2GapPerCharMs', 20),
       recommendedHint: document.getElementById('v2SendHint').value
     },
     wait: {
@@ -4778,12 +4820,39 @@ async function saveV2Config() {
       notifyOwnerOnError: document.getElementById('v2FeedbackNotifyOwner').checked
     }
   };
-  const r = await api('/api/socialV2/config', 'POST', body);
-  const msg = document.getElementById('v2ConfigMsg');
-  msg.textContent = r.ok ? (toolsChanged ? '工具开关已保存，需刷新的工具清单将在 DSH 重启后更新。当前 DSH 会话会在重启时中断。' : '✅ 已保存') : ('❌ ' + (r.error || '失败'));
-  msg.className = r.ok ? 'meta ok' : 'meta err';
-  document.getElementById('v2ConfigTopMsg').textContent = msg.textContent;
-  if (r.ok) loadV2Config();
+  return body;
+}
+
+function v2ConfigChanges(form, baseline) {
+  const changes = {};
+  for (const [name, value] of Object.entries(form)) {
+    if (JSON.stringify(value) === JSON.stringify(baseline[name])) continue;
+    changes[name] = value && typeof value === 'object' && !Array.isArray(value)
+      ? v2ConfigChanges(value, baseline[name] ?? {}) : value;
+  }
+  return changes;
+}
+
+async function saveV2Config() {
+  if (!v2FormBaseline || v2ConfigBusy) return;
+  const submitted = readV2Form();
+  const changes = v2ConfigChanges(submitted, v2FormBaseline);
+  if (!Object.keys(changes).length) return showV2ConfigResult('没有待保存的修改', true);
+  setV2ConfigBusy(true);
+  try {
+    const result = await api('/api/socialV2/config', 'POST', changes);
+    if (!result.ok) throw new Error(result.error || '保存失败');
+    v2FormBaseline = submitted;
+    const pending = Object.keys(v2ConfigChanges(readV2Form(), submitted)).length > 0;
+    if (result.config && !pending) fillV2Config(result.config);
+    document.getElementById('v2ConfigRetry').hidden = true;
+    const message = changes.tools ? '工具开关已保存，需刷新的工具清单将在 DSH 重启后更新。当前 DSH 会话会在重启时中断。' : '✅ 已保存';
+    showV2ConfigResult(message + (pending ? ' 仍有新修改未保存。' : ''), true);
+  } catch (error) {
+    showV2ConfigResult('❌ ' + error.message, false);
+  } finally {
+    setV2ConfigBusy(false);
+  }
 }
 
 async function viewV2State() {
@@ -5264,30 +5333,41 @@ document.getElementById('v2SessionSelect').addEventListener('change', (ev) => {
 
 document.getElementById('v2ConfigSave').addEventListener('click', saveV2Config);
 document.getElementById('v2ConfigSaveTop').addEventListener('click', saveV2Config);
+document.getElementById('v2ConfigRetry').addEventListener('click', loadV2Config);
 document.getElementById('voiceRefreshBtn').addEventListener('click', () => loadVoiceLibrary(true));
 document.getElementById('voiceSendBtn').addEventListener('click', sendVoiceFromConsole);
-async function refreshV2Activity() {
+let v2ActivitySequence = 0;
+async function refreshV2Activity(paused) {
+  const sequence = ++v2ActivitySequence;
+  const status = document.getElementById('v2ActivityStatus');
+  const retry = document.getElementById('v2ActivityRetry');
+  const writing = typeof paused === 'boolean';
+  const buttons = ['v2PauseBtn', 'v2ResumeBtn', 'v2ActivityRetry'].map(name => document.getElementById(name));
+  if (writing) buttons.forEach(button => { button.disabled = true; });
   try {
-    const r = await api('/api/socialV2/activity');
-    const el = document.getElementById('v2ActivityStatus');
-    el.textContent = r.paused ? '已暂停' : '运行中';
-    el.className = r.paused ? 'meta err' : 'meta ok';
-  } catch {}
+    const result = await api('/api/socialV2/activity', writing ? 'POST' : 'GET', writing ? { paused } : undefined);
+    if (sequence !== v2ActivitySequence) return;
+    if ((!result.ok && result.persisted !== false) || typeof result.paused !== 'boolean') throw new Error(result.error || '无法读取');
+    retry.hidden = result.persisted !== false;
+    retry.onclick = () => refreshV2Activity(result.paused);
+    status.textContent = (result.paused ? '已暂停' : '运行中') + (retry.hidden ? '' : '，仅本次生效，未持久化');
+    status.className = result.paused || !retry.hidden ? 'meta err' : 'meta ok';
+  } catch (error) {
+    if (sequence !== v2ActivitySequence) return;
+    retry.hidden = true;
+    status.textContent = '状态未知，请刷新。' + error.message;
+    status.className = 'meta err';
+  } finally {
+    if (writing) buttons.forEach(button => { button.disabled = false; });
+  }
 }
-document.getElementById('v2PauseBtn').addEventListener('click', async () => {
-  await api('/api/socialV2/activity', 'POST', { paused: true });
-  refreshV2Activity();
-});
-document.getElementById('v2ResumeBtn').addEventListener('click', async () => {
-  await api('/api/socialV2/activity', 'POST', { paused: false });
-  refreshV2Activity();
-});
+document.getElementById('v2PauseBtn').addEventListener('click', () => refreshV2Activity(true));
+document.getElementById('v2ResumeBtn').addEventListener('click', () => refreshV2Activity(false));
 document.getElementById('v2ResetBtn').addEventListener('click', async () => {
   if (!confirm('确定重置二代 AI 状态？\n将清空所有二代会话、唤醒配置、未读消息和定时器；工具调用日志会保留。')) return;
-  const r = await api('/api/socialV2/reset', 'POST', {});
-  const msg = document.getElementById('v2ConfigMsg');
-  msg.textContent = r.ok ? '✅ 已重置二代状态' : ('❌ ' + (r.error || '失败'));
-  msg.className = r.ok ? 'meta ok' : 'meta err';
+  const r = await api('/api/socialV2/reset', 'POST', {}).catch(error => ({ ok: false, error: error.message }));
+  showV2ConfigResult(r.ok ? '✅ 已重置二代状态' : ('❌ ' + (r.error || '失败')), r.ok);
+  if (!r.ok) return;
   refreshV2Activity();
   document.getElementById('v2AllStatesOutput').textContent = '（全部会话状态：空）';
   document.getElementById('v2StateOutput').textContent = '（空）';
@@ -5912,7 +5992,17 @@ async function refreshSlang() {
 }
 
 // ── 梗词库（2026-12-07 加）：只读本地 state/memewiki/memes.db ─────────────
-const mwState = { q: '', limit: 50, offset: 0, total: 0 };
+const mwState = { q: '', limit: 50, offset: 0, total: 0, sequence: 0, editing: null };
+const mwFields = { title: 'mwTitle', aliases: 'mwAliases', tags: 'mwTags', summary: 'mwSummary' };
+function editMemeWiki(item) {
+  mwState.editing = item;
+  for (const [field, id] of Object.entries(mwFields)) document.getElementById(id).value = item?.[field] ?? '';
+  document.getElementById('mwTitle').readOnly = !!item;
+  document.getElementById('mwAdd').textContent = item ? '保存修改' : '写入词库';
+  document.getElementById('mwCancelEdit').hidden = !item;
+  if (item) document.getElementById('mwAliases').focus();
+  mwSetMsg(item ? '正在编辑「' + item.title + '」' : '', true);
+}
 function mwEsc(s) {
   return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
     return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
@@ -5925,13 +6015,22 @@ function mwSetMsg(text, ok) {
   el.style.color = ok === false ? '#c0392b' : '';
 }
 async function refreshMemeWiki() {
+  const sequence = ++mwState.sequence;
   const rows = document.getElementById('mwRows');
   if (rows) rows.innerHTML = '<tr><td colspan="5" class="meta">加载中…</td></tr>';
   try {
     const qs = new URLSearchParams({ q: mwState.q, limit: String(mwState.limit), offset: String(mwState.offset) });
     const r = await api('/api/memewiki?' + qs.toString());
+    if (sequence !== mwState.sequence) return;
     if (!r || r.ok === false) throw new Error((r && r.error) || '加载失败');
     mwState.total = Number(r.total) || 0;
+    const lastOffset = Math.max(0, Math.ceil(mwState.total / mwState.limit) - 1) * mwState.limit;
+    if (mwState.offset > lastOffset) {
+      mwState.offset = lastOffset;
+      return refreshMemeWiki();
+    }
+    document.getElementById('mwPrev').disabled = mwState.offset === 0;
+    document.getElementById('mwNext').disabled = mwState.offset >= lastOffset;
     const items = r.items || [];
     if (rows) {
       if (!items.length) {
@@ -5942,13 +6041,17 @@ async function refreshMemeWiki() {
             + '<td class="meta">' + mwEsc(String(it.summary || '').replace(/\s+/g, ' ').slice(0, 120)) + '</td>'
             + '<td class="meta">' + mwEsc(it.aliases || '') + '</td>'
             + '<td class="meta">' + mwEsc(it.tags || '') + '</td>'
-            + '<td><button class="small" data-mw-del="' + mwEsc(it.title) + '">删</button></td></tr>';
+            + '<td><button class="small" data-mw-edit>编辑</button> <button class="small" data-mw-del="' + mwEsc(it.title) + '">删</button></td></tr>';
         }).join('');
+        rows.querySelectorAll('[data-mw-edit]').forEach((button, index) => {
+          button.addEventListener('click', () => editMemeWiki(items[index]));
+        });
         rows.querySelectorAll('[data-mw-del]').forEach(function (btn) {
           btn.addEventListener('click', async function () {
             const title = btn.dataset.mwDel;
             if (!confirm('确定从词库删除「' + title + '」？')) return;
-            const r2 = await api('/api/memewiki', 'POST', { action: 'delete', title: title });
+            const r2 = await api('/api/memewiki', 'POST', { action: 'delete', title: title }).catch(error => ({ ok: false, error: error.message }));
+            if (r2.ok && mwState.editing?.title === title) editMemeWiki(null);
             mwSetMsg(r2 && r2.ok ? '✅ 已删除' : ('❌ ' + ((r2 && r2.error) || '删除失败')), r2 && r2.ok);
             if (r2 && r2.ok) refreshMemeWiki();
           });
@@ -5963,6 +6066,7 @@ async function refreshMemeWiki() {
       pageEl.textContent = '第 ' + (Math.floor(mwState.offset / mwState.limit) + 1) + ' / ' + pages + ' 页';
     }
   } catch (e) {
+    if (sequence !== mwState.sequence) return;
     if (rows) rows.innerHTML = '<tr><td colspan="5" class="meta">加载失败：' + mwEsc(e && e.message) + '</td></tr>';
   }
 }
@@ -5980,6 +6084,7 @@ async function loadMemeMiss() {
     box.querySelectorAll('[data-mw-miss]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         const input = document.getElementById('mwTitle');
+        if (mwState.editing) return mwSetMsg('请先保存或取消当前编辑', false);
         if (input) input.value = btn.dataset.mwMiss;
         mwSetMsg('已填入标题，补上摘要和别名再写入', true);
       });
@@ -6016,16 +6121,30 @@ window.loadMemeWiki = function () { void refreshMemeWiki(); void loadMemeMiss();
     refreshMemeWiki();
   });
   const btnAdd = document.getElementById('mwAdd');
+  document.getElementById('mwCancelEdit').addEventListener('click', () => editMemeWiki(null));
   if (btnAdd) btnAdd.addEventListener('click', async function () {
     const get = function (id) { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
     const title = get('mwTitle');
     if (!title) { mwSetMsg('标题必填', false); return; }
-    const r = await api('/api/memewiki', 'POST', {
-      title: title, summary: get('mwSummary'), tags: get('mwTags'), aliases: get('mwAliases'),
-    });
-    if (r && r.ok && r.existed) mwSetMsg('⚠️ 已存在同名条目（未覆盖，改字段请用 overwrite）', false);
-    else mwSetMsg(r && r.ok ? '✅ 已写入' : ('❌ ' + ((r && r.error) || '写入失败')), r && r.ok);
-    if (r && r.ok && !r.existed) refreshMemeWiki();
+    const editing = mwState.editing;
+    const payload = { title };
+    for (const [field, id] of Object.entries(mwFields)) {
+      if (!editing || get(id) !== String(editing[field] ?? '').trim()) payload[field] = get(id);
+    }
+    if (editing) {
+      if (Object.keys(payload).length === 1) return mwSetMsg('没有待保存的修改', true);
+      if (!confirm('确定覆盖「' + title + '」中改动的字段？')) return;
+      payload.overwrite = true;
+      payload.action = 'update';
+    }
+    btnAdd.disabled = true;
+    const result = await api('/api/memewiki', 'POST', payload).catch(error => ({ ok: false, error: error.message }));
+    btnAdd.disabled = false;
+    if (!result.ok) return mwSetMsg('❌ ' + (result.error || '写入失败'), false);
+    if (!editing && result.existed) return mwSetMsg('已存在同名条目，请在列表中点「编辑」', false);
+    if (editing === mwState.editing) editMemeWiki(null);
+    mwSetMsg(editing ? '✅ 已保存修改' : '✅ 已写入', true);
+    refreshMemeWiki();
   });
   const btnQuery = document.getElementById('mwQuery');
   if (btnQuery) btnQuery.addEventListener('keydown', function (e) {
@@ -6773,7 +6892,11 @@ function renderUsageChart(series) {
   // 图上一定要能看出"还有多少没画进来"：投影基线覆盖的更早历史没有逐时明细。
   const notes = [];
   if (Number(series.offChartCost) > 0.0001) {
-    notes.push(`另有 ${usageMoney(series.offChartCost, sym)}（约 ${usageNum(series.offChartTokens)} token）属于更早的历史，只有累计值、没有逐时明细，因此不在上图里；所以本图合计会小于「总花费」。`);
+    notes.push(`约 ${usageNum(series.offChartTokens)} token 不在上图里，按累计与采样金额估算的差额为 ${usageMoney(series.offChartCost, sym)}。`);
+  }
+  if (metric === 'cost') notes.push('走势按每次采样时的单价估算，总额中的历史基线按首次接收快照时的单价估算。跨峰谷时，走势合计可能高于或低于总额。');
+  if (metric === 'cost' && series.totals?.cost > series.ledgerCost + 0.0001) {
+    notes.push(`本窗口采样合计比账本总额高 ${usageMoney(series.totals.cost - series.ledgerCost, sym)}，差额不另计费。`);
   }
   if (series.countedSamples === 0) {
     notes.push('所选时间窗内没有采样：要么这段时间真的没调用，要么逐轮明细已被容量上限淘汰（累计总量仍然准确）。');
@@ -6880,7 +7003,7 @@ function renderUsageConversations(r) {
   for (const c of list) {
     const key = String(c.key ?? '');
     const isInternal = key.startsWith('internal:');
-    const type = isInternal ? '<span class="pill b">内部</span>'
+    const type = key.startsWith('未归属:') ? '<span class="pill">未归属</span>' : isInternal ? '<span class="pill b">内部</span>'
       : (key.startsWith('private:') ? '<span class="pill b">私聊</span>' : '<span class="pill g">群</span>');
     const b = c.buckets || {};
     html += '<tr>'
@@ -8779,7 +8902,8 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
   }
   function filterQuery() {
     return {
-      scope: String(document.getElementById('mediaFilterScope')?.value || '').trim().toLowerCase(),
+      scope: String(document.getElementById('mediaFilterScope')?.value || '').trim().toLowerCase()
+        .replace(/^群\s*(?=\d)/, 'group:').replace(/^私聊\s*(?=\d)/, 'private:'),
       type: String(document.getElementById('mediaFilterType')?.value || ''),
       status: String(document.getElementById('mediaFilterStatus')?.value || ''),
     };
@@ -8802,7 +8926,7 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
     const parts = Object.keys(LABELS).map(key => (Number(counts[key]) > 0 ? LABELS[key][0] + ' ' + Number(counts[key]) : '')).filter(Boolean);
     const retain = Number(payload.retentionMs) > 0 ? Math.round(Number(payload.retentionMs) / 60000) + ' 分钟' : '未标明';
     const filtered = Boolean(query.scope || query.type || query.status);
-    summary.textContent = (filtered ? '筛出 ' + events.length + ' / ' : '当前窗口 ') + all.length + ' 条'
+    summary.textContent = (filtered ? '筛出 ' + events.length + ' / ' + (payload.windowTotal ?? all.length) : '当前窗口 ' + all.length) + ' 条'
       + (parts.length ? ' · ' + parts.join(' · ') : '')
       + ' · 事件保留 ' + retain + ' · 服务时间 ' + clock(payload.at);
     if (!events.length) {
@@ -8828,12 +8952,18 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
     }).join('');
     list.innerHTML = '<table class="delivery-table"><thead><tr><th>时间</th><th>会话</th><th>来源</th><th>媒体</th><th>状态</th><th>脱敏原因</th></tr></thead><tbody>' + rows + '</tbody></table>';
   }
-  async function refresh() {
-    if (state.busy) return { ok: false, ignored: true };
+  async function refresh(force = false) {
+    if (state.busy && !force) return { ok: false, ignored: true };
     const seq = ++state.seq;
     state.busy = true;
     try {
-      const payload = await apiRead('/api/operations/media-deliveries');
+      const query = filterQuery();
+      const params = new URLSearchParams();
+      if (query.scope) params.set('scopeQuery', query.scope);
+      if (query.type) params.set('mediaType', query.type);
+      if (query.status === 'processing') params.set('inProgress', '1');
+      else if (query.status) params.set('status', query.status);
+      const payload = await apiRead('/api/operations/media-deliveries' + (params.size ? '?' + params : ''));
       if (seq !== state.seq) return { ok: true, ignored: true };
       if (!payload || !Array.isArray(payload.events)) throw new Error('投递响应缺少 events');
       state.last = payload;
@@ -8872,18 +9002,20 @@ setInterval(() => { if (document.hidden || currentConsolePage !== 'usage') retur
     syncAuto();
     if (this.checked) void refresh();
   });
-  // 筛选是纯前端：只重画已取回的事件，不额外打接口。
+  let filterTimer;
   ['mediaFilterScope', 'mediaFilterType', 'mediaFilterStatus'].forEach((id) => {
     const el = document.getElementById(id);
     if (!el) return;
-    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { if (state.last) render(state.last); });
+    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
+      clearTimeout(filterTimer);
+      filterTimer = setTimeout(() => { void refresh(true); }, el.tagName === 'SELECT' ? 0 : 180);
+    });
   });
   // 待处理列表的「查看投递」：切到运维页 → 填会话筛选 → 重新取一次。
   function focusScope(key) {
     const input = document.getElementById('mediaFilterScope');
     if (input) input.value = String(key || '');
-    if (state.last) render(state.last);
-    void refresh();
+    void refresh(true);
     try { input?.focus({ preventScroll: true }); } catch (error) {}
   }
   window.__consoleVideoDeliveries = () => refresh();

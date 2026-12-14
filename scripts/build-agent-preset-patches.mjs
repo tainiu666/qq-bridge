@@ -60,8 +60,11 @@ const RELATIVE_ROW_REWRITES = new Map([
   // 等）已整批清掉，isKept 的这层兜底继续留着，防止以后再加名字时两边又不一致。
   ['./qq-tool-restrict-lean5.mjs', 'qq-agent-presets/qq-tool-restrict-lean5.mjs'],
   // 2026-11-15：画图改成自己拼节点图，群聊要能调 mcp__comfy__ 的 comfy_draw / comfy_graph。
-  // lean5 仍在清单里（老 preset / 测试仍按旧名引用），但群聊 preset 已指向 lean6。
+  // lean5 / lean6 留在清单里（老 preset / 测试仍按旧名引用），群聊 preset 已指向 lean7。
+  // 2026-12-12：给群聊加云端出图时发现 DSH 进程缓存旧 URL，改 lean6 文件不生效，
+  // 于是按「新文件名」换实现到 lean7（lean6 保留为对照副本，不再被加载）。
   ['./qq-tool-restrict-lean6.mjs', 'qq-agent-presets/qq-tool-restrict-lean6.mjs'],
+  ['./qq-tool-restrict-lean7.mjs', 'qq-agent-presets/qq-tool-restrict-lean7.mjs'],
 ]);
 
 /** 守卫行允许指向的实现（构建期断言，防止改成未登记的实现或写错名后边界静默消失）。 */
@@ -70,6 +73,7 @@ const ALLOWED_GUARD_SPECIFIERS = new Set([
   'qq-agent-presets/qq-tool-restrict-fullpower.mjs',
   'qq-agent-presets/qq-tool-restrict-lean5.mjs',
   'qq-agent-presets/qq-tool-restrict-lean6.mjs',
+  'qq-agent-presets/qq-tool-restrict-lean7.mjs',
 ]);
 
 export const BUNDLE_DIR = path.join(REPO_ROOT, 'plugins', 'qq-agent-presets');

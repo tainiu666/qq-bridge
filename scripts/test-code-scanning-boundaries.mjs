@@ -1,3 +1,4 @@
+import { createGroupScheduler } from '../src/group-scheduler.js';
 // CodeQL 边界回归：真实定时函数配假时钟，真实 HTTP handler 配临时配置与假 DSH。
 // 不读取生产配置、不连接 QQ/DSH、不执行外部程序。
 import assert from 'node:assert/strict';
@@ -24,39 +25,15 @@ function timerFixture(random = 0) {
   const context = vm.createContext({
     Math: math, Date, Number, Promise,
     cfg: { socialV2: { proactive: {} } },
-    currentMode: 'reserved2', socialV2: { paused: false },
+    currentMode: 'reserved2', socialV2: { paused: false, conversations: new Map([['group:456', st]]) },
     social: { pendingTimers: new Map() },
-    // scheduleWakeV2 用它在重复排程时先撤掉上一次的 armer（见 bridge.js 的
-    // `const pendingWakeArmers = new Map()`）。它声明在闭包里、不在被截取的 section 内，
-    // 所以夹具必须自己提供一个同语义的空 Map —— 否则这一整段用例直接 ReferenceError，
-    // 「代码边界扫描」长期挂红，等于这道闸从来没真正拦过东西。
-    pendingWakeArmers: new Map(),
+    getMode: () => 'reserved2',
+    random: math.random,
     getSocialV2State: () => st,
     isSessionAllowedInCurrentMode: () => true,
     isConversationBusyV2: () => false,
-    cancelReplyCheckV2: () => {},
-    ensureWakeableV2: () => {},
-    wakePriorityV2: () => 1,
-    isDirectedWakeReason: (reason) => ['atMention', 'nameMention', 'poke', 'private'].includes(reason),
-    // scheduleWakeV2 里还有一道本地作息窗口闸（src/active-window.js）：本用例只测定时行为，
-    // 给它一个恒开的窗口桩，别让窗口判定混进定时断言。
-    activeWindowState: () => ({ active: true, label: '测试窗口', untilNextChangeMs: 0 }),
-    formatWait: () => '0 秒',
-    // 本地槽位判定：scheduleWakeV2 用它决定把唤醒排进 owner 槽还是 guest 槽。
+    ensureWakeableV2: () => {}, beforeWake() {}, saveSocialV2State() {},
     scopeOwnerFor: () => false,
-    // 本地主动机会（proactive）用的记忆分槽与原因拼装；这里给最小可用实现，
-    // 免得把整段 memory/queue 子系统拖进这个「只测定时」的夹具。
-    memoryBucketOf(st, scope) {
-      const name = scope === 'owner' ? 'owner' : 'guest';
-      st.memory = st.memory && typeof st.memory === 'object' ? st.memory : {};
-      const bucket = st.memory[name] && typeof st.memory[name] === 'object' ? st.memory[name] : (st.memory[name] = {});
-      if (!Array.isArray(bucket.activeTopics)) bucket.activeTopics = [];
-      if (!Array.isArray(bucket.pendingThoughts)) bucket.pendingThoughts = [];
-      if (!bucket.memberImpressions || typeof bucket.memberImpressions !== 'object') bucket.memberImpressions = {};
-      return bucket;
-    },
-    wakeReasonWithSeq: (reason) => String(reason ?? '').trim(),
-    busyReasonV2: () => null,
     log() {},
     sendWakePromptV2: async () => {}, deliverPrompt: async () => {},
     randInt: (min, max) => Math.min(min, max),
@@ -70,12 +47,10 @@ function timerFixture(random = 0) {
   vm.runInContext([
     section('function boundedTimerDelay(', 'const convKey ='),
     section('  function scheduleSocialReply(', '  // 全局扫描'),
-    section('  function scheduleReplyCheckV2(', '  /** 会话此刻算忙'),
-    section('  function scheduleWakeV2(', '  /**\n   * 回合结束后补发'),
-    section('  function scheduleProactiveCheckV2(', '  function clearSocialV2Timers('),
-    'globalThis.fns = { sleep, scheduleSocialReply, scheduleReplyCheckV2, scheduleWakeV2, scheduleProactiveCheckV2 };',
+    'globalThis.fns = { sleep, scheduleSocialReply, boundedTimerDelay };',
   ].join('\n'), context);
-  return { ...context.fns, cfg: context.cfg, st, timers };
+  const scheduler = createGroupScheduler({ ...context, boundedTimerDelay: context.fns.boundedTimerDelay });
+  return { ...context.fns, ...scheduler, cfg: context.cfg, st, timers };
 }
 
 const latestDelay = (h) => h.timers.at(-1).ms;
@@ -110,6 +85,38 @@ const runTimerCases = () => {
     assert.equal(latestDelay(h), 3600000, 'zero proactive min/max must retain the default 30–90 minute range');
   }
   console.log('PASS numeric and string zero preserve the original default intervals');
+
+  const finite = timerFixture();
+  const key = 'group:456';
+  const deadline = new Date(Date.now() + 60000).toISOString();
+  finite.st.wakeTimes = [];
+  finite.st.wakeConfig = { infinite: false, sleepUntil: deadline };
+  finite.setupSleepTimerV2(key);
+  const sleeping = finite.st.sleepTimer;
+  const attempt = finite.beginWakeV2(key, finite.st, 'question@seq5', {}, false);
+  assert.equal(sleeping.cleared, true);
+  assert.equal(finite.st.wakeTimes.length, 1);
+  attempt.rollback();
+  assert.equal(finite.st.wakeTimes.length, 0);
+  assert.equal(finite.st.wakeConfig.sleepUntil, deadline);
+  assert.ok(finite.st.sleepTimer && finite.st.sleepTimer !== sleeping);
+  const restored = finite.st.sleepTimer;
+  finite.scheduleWakeV2(key, 'question', { seq: 5 });
+  assert.equal(restored.cleared, true);
+  const pending = finite.st.pendingWakeTimer;
+  finite.cancelPendingWakeV2(finite.st);
+  assert.equal(pending.cleared, true);
+  assert.equal(finite.st.pendingWakeTrigger, null);
+  assert.equal(finite.st.pendingWakeReason, null);
+  assert.equal(finite.st.wakeConfig.sleepUntil, deadline);
+  console.log('PASS rejected wake restores finite sleep and cancelling a batch preserves its deadline');
+
+  const early = timerFixture();
+  early.scheduleWakeV2('group:456', 'catchup', { delayMs: 500 });
+  assert.equal(latestDelay(early), 1000);
+  early.clearSocialV2Timers('group:456');
+  assert.equal(early.st.pendingWakeTimer, null);
+  assert.ok(early.timers[0].cleared);
 
   const mentioned = timerFixture();
   mentioned.st.wakeConfig.batchWindowMs = 10000;

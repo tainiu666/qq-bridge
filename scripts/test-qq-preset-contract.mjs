@@ -32,8 +32,8 @@ test('local/admin tool restrictions and existing compaction budgets stay intact'
   assert.deepEqual(preset.map((row) => row.id), [
     'persona', 'yesha-armor',
     'tool-fs', 'tool-fs-search', 'tool-pwsh', 'tool-jobs',
-    // 2026-12-07：image-gen 行已从上表删除（provider 无密钥、工作流为空，工具调不通；
-    // 出图统一走 mcp__comfy__ 的 comfy_draw）。这里跟着去掉，否则断言按旧表红。
+    // 2026-12-07：image-gen 行已从上表删除；2026-12-12 恢复云端兜底时仍不加回来——
+    // 出图工具由 profile 全局层的 image-gen 行提供、lean7 放行，preset 里重复挂一套只会多一份 schema。
     'tool-todo', 'qq-tool-restrict', 'compaction',
     // 2026-12-07：mcp-snowluma-host 卸载（只为 snowluma_status 一个工具单开一个进程，
     // 探活已由 qq_status / qq_selfcheck 覆盖）。文件仍保留，脚本/冒烟测试照样能单独起它。
@@ -41,7 +41,7 @@ test('local/admin tool restrictions and existing compaction budgets stay intact'
   ]);
   assert.equal(preset.find((row) => row.id === 'yesha-armor').disabled, true);
   assert.equal(preset.some((row) => row.id === 'tool-web'), false, 'tool-web 行已删除（search/fetch 全关，插件白加载）');
-  assert.equal(preset.find((row) => row.id === 'qq-tool-restrict').name, './qq-tool-restrict-lean6.mjs');
+  assert.equal(preset.find((row) => row.id === 'qq-tool-restrict').name, './qq-tool-restrict-lean7.mjs');
   const compaction = preset.find((row) => row.id === 'compaction');
   assert.deepEqual(compaction.isolate, { compaction: true, toolResultPruner: true });
   assert.deepEqual(compaction.config.find((row) => row.id === 'tool-result-pruner').config, {

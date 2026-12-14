@@ -8,12 +8,12 @@
 // 语义键映射到的 qq_* 名字必须真的在 MCP 里注册过，否则开关指的是不存在的工具。
 // 用法：npm run check:switches   （失败退出码 1）
 import fs from 'node:fs'
+import { groupToolNames } from '../src/console/group-access.js'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const BRIDGE = path.join(ROOT, 'src', 'bridge.js')
 const MCP = path.join(ROOT, 'src', 'mcp-snowluma-safe.js')
 const CONFIG = path.join(ROOT, 'config.json')
 const UI = path.join(ROOT, 'public', 'console.html')
@@ -23,7 +23,6 @@ const warns = []
 const fail = (m) => fails.push(m)
 const uniq = (a) => [...new Set(a)]
 
-const bridge = fs.readFileSync(BRIDGE, 'utf8')
 const mcp = fs.readFileSync(MCP, 'utf8')
 const sample = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.example.json'), 'utf8'))
 const cfg = fs.existsSync(CONFIG) ? JSON.parse(fs.readFileSync(CONFIG, 'utf8').replace(/^\uFEFF/, '')) : sample
@@ -48,20 +47,13 @@ for (const k of uiTools) if (!toolFlags.includes(k)) fail('控制台多开关：
 for (const k of toolFlags) if (!cfgTools.includes(k)) warns.push('config.socialV2.tools 里没有 ' + k + '，默认值为 ' + normalizeSocialToolFlags(cfg.socialV2?.tools)[k])
 for (const k of cfgTools) if (!toolFlags.includes(k)) fail('config 里有 ' + k + '，但后端 toolFlags 不认（写了也没人读）')
 
-const mapStart = bridge.indexOf('const toolMap = {')
-if (mapStart < 0) fail('bridge.js 里找不到 const toolMap = {...}')
-else {
-  const seg = bridge.slice(mapStart, mapStart + 3000)
-  const pairs = [...seg.matchAll(/([A-Za-z]+):\s*'(qq_[a-z_]+)'/g)].map((m) => [m[1], m[2]])
-  if (!pairs.length) fail('toolMap 里解析不出任何 语义键 -> qq_* 映射')
-  for (const [flag, tool] of pairs) {
-    if (registered.includes(tool)) continue
-    fail('toolMap：' + flag + ' 映射到 ' + tool + '，但 MCP 里没注册这个工具')
-  }
-  for (const [flag] of pairs) {
-    if (toolFlags.includes(flag) && !uiTools.includes(flag)) fail('toolMap 的 ' + flag + ' 在控制台没有开关')
+for (const [flag, names] of Object.entries(groupToolNames)) {
+  if (!toolFlags.includes(flag)) fail('工具映射缺少默认开关：' + flag)
+  for (const name of names.split(' / ')) {
+    if (!registered.includes(name)) fail(flag + ' 映射到未注册的工具 ' + name)
   }
 }
+if (!Object.keys(groupToolNames).length) fail('群聊工具映射为空')
 
 for (const w of warns) console.warn('[check:switches] 提示 ' + w)
 if (fails.length) {

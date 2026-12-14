@@ -315,14 +315,18 @@ function mediaDeliveriesFixture(searchParams) {
   const mediaType = String(searchParams.get('mediaType') || '');
   const status = String(searchParams.get('status') || '');
   const scope = String(searchParams.get('scope') || '');
+  const scopeQuery = String(searchParams.get('scopeQuery') || '').trim().toLowerCase();
+  const inProgress = searchParams.get('inProgress') === '1';
   const events = all.filter((row) => {
     const type = row.mediaType || 'video';
     if (MEDIA_TYPES.has(mediaType) && type !== mediaType) return false;
     if (MEDIA_EVENT_STATUSES.has(status) && row.status !== status) return false;
+    if (inProgress && !['queued', 'processing', 'sending'].includes(row.status)) return false;
     if (MEDIA_SCOPE_RE.test(scope) && row.scope !== scope) return false;
+    if (scopeQuery && !row.scope.toLowerCase().includes(scopeQuery)) return false;
     return true;
   });
-  return { at: Date.parse(timestamp), retentionMs: MEDIA_EVENT_MS, maxEvents: 240, counts, events };
+  return { at: Date.parse(timestamp), retentionMs: MEDIA_EVENT_MS, maxEvents: 240, windowTotal: all.length, counts, events };
 }
 
 export function makeFixtureState() {
@@ -413,6 +417,8 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
   // 慢响应注入：delays[path] = 毫秒。用来复现「响应比轮询还慢」的真实场景。
   state.delays = {};
   const requests = [];
+  state.readCounts = {};
+  state.memes = [];
   const unknownRequests = [];
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -433,6 +439,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
       if (method === 'GET' && path === '/__fixture/requests') return json({ requests, unknownRequests });
       if (method === 'GET' && path === '/__fixture/info') return json({ offline: true, htmlPath: file });
       if (!path.startsWith('/api/')) return json({ ok: false, error: 'Offline fixture route not found' }, 404);
+      if (method === 'GET') state.readCounts[path] = (state.readCounts[path] ?? 0) + 1;
 
       let body = {};
       if (method !== 'GET') {
@@ -562,6 +569,13 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           // 支持 mediaType/status/scope 三种筛选；事件行里的 mediaType 是加法字段。
           case '/api/operations/media-deliveries': return json({ ok: true, ...mediaDeliveriesFixture(url.searchParams) });
           case '/api/social': return json({ config: state.social, states: state.socialStates, pendingSummaries: { 'group:123456789': 2 } });
+          case '/api/memewiki/miss': return json({ ok: true, items: [] });
+          case '/api/memewiki': {
+            const offset = Number(url.searchParams.get('offset'));
+            const limit = Number(url.searchParams.get('limit'));
+            const matches = state.memes.filter(item => item.title.includes(url.searchParams.get('q') || ''));
+            return json({ ok: true, total: matches.length, items: matches.slice(offset, offset + limit) });
+          }
           case '/api/socialV2/config': return json({ ok: true, config: state.v2 });
           case '/api/socialV2/activity': return json({ ok: true, paused: state.paused });
           case '/api/socialV2/tool-log': return json({ ok: true, entries: state.toolLog });
@@ -677,7 +691,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           case '/api/roles/rename': {
             const idx = state.roles.indexOf(body.from);
             if (idx >= 0) state.roles[idx] = body.to;
-            state.roleContents[body.to] = state.roleContents[body.from] ?? '';
+            state.roleContents[body.to] = body.content ?? state.roleContents[body.from] ?? '';
             delete state.roleContents[body.from];
             if (state.role === body.from) state.role = body.to;
             return json({ ok: true, role: body.to, renamed: true, currentFollowed: state.role === body.to });
@@ -707,7 +721,23 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           case '/api/whitelist': state.whitelist = body; return json({ ok: true });
           case '/api/social': state.social = body; return json({ ok: true });
           case '/api/social/state': state.socialStates[body.key] = { phase: body.phase }; return json({ ok: true });
-          case '/api/socialV2/config': state.v2 = body; return json({ ok: true });
+          case '/api/memewiki': {
+            const existing = state.memes.find(item => item.title === body.title);
+            if (body.action === 'delete') state.memes = state.memes.filter(item => item !== existing);
+            else if (existing && body.overwrite) Object.assign(existing, body);
+            else if (!existing) state.memes.push(body);
+            return json({ ok: true, existed: Boolean(existing) });
+          }
+          case '/api/socialV2/config': {
+            const applyChanges = (target, changes) => {
+              for (const [name, value] of Object.entries(changes)) {
+                if (value && typeof value === 'object' && !Array.isArray(value)) applyChanges(target[name] ??= {}, value);
+                else target[name] = value;
+              }
+            };
+            applyChanges(state.v2, body);
+            return json({ ok: true, config: state.v2 });
+          }
           case '/api/socialV2/alias': {
             if (body.action === 'list') return json({ ok: true, aliases: state.aliases });
             if (body.action === 'import') {
@@ -724,7 +754,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
             Object.assign(old, { name: body.name, alias: body.alias, note: body.note });
             return json({ ok: true, aliases: state.aliases });
           }
-          case '/api/socialV2/activity': state.paused = body.paused; return json({ ok: true });
+          case '/api/socialV2/activity': state.paused = body.paused; return json({ ok: true, paused: body.paused, persisted: true });
           case '/api/socialV2/tool-log/clear': state.toolLog = []; return json({ ok: true });
           case '/api/socialV2/feedback-clear': state.feedback = []; return json({ ok: true });
           case '/api/socialV2/reset': return json({ ok: true });

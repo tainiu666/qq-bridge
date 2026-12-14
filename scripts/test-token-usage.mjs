@@ -196,6 +196,74 @@ const reloaded = createTokenLedger({ file: ledgerFile, priceTable: DEFAULT_PRICE
 assert(reloaded.stats().samples === stats.samples, '淘汰后重新载入不丢采样');
 assert(near(reloaded.summary().totals.cost, afterEvict.cost, 1e-9), '淘汰结果的累计花费可跨重启复现');
 
+// 压缩、基线与快照重放的组合。用两条明细的容量直接跨过淘汰边界。
+{
+  const options = { maxLines: 2, resolveKey: () => 'group:100' };
+  const sessionId = 's1';
+  const records = [1, 2, 3, 4].map(seq => evMsg(seq, seq, 1, usage(100, 0)));
+  const total = book => book.summary().totals.buckets.cacheMiss;
+  const partial = freshLedger(options);
+  partial.ingestBaseline({ sessionId, at, projection: {
+    asOfSeq: 1, values: { tokenUsage: { uncachedInputTokens: 100 } },
+  } });
+  for (const event of records) partial.ingestEvent({ sessionId, event, at });
+  const loaded = createTokenLedger({ ...options, file: ledgerFile, priceTable: DEFAULT_PRICE_TABLE });
+  const totals = [total(partial), total(loaded)];
+  assert(totals.every(n => n === 400), '淘汰的两条中只有第一条已计入基线，压缩及重载均应为 400，实得 ' + totals.join('/'));
+
+  const partialAgain = freshLedger(options);
+  partialAgain.ingestBaseline({ sessionId, at, projection: {
+    asOfSeq: 1, values: { tokenUsage: { uncachedInputTokens: 100 } },
+  } });
+  for (const event of records) partialAgain.ingestEvent({ sessionId, event, at });
+  partialAgain.ingestBaseline({ sessionId, at: at + 1000, projection: {
+    asOfSeq: 3, values: { tokenUsage: { uncachedInputTokens: 300 } },
+  } });
+  const partialCost = partialAgain.summary().totals.buckets.cacheMiss;
+  const partialReload = createTokenLedger({ ...options, file: ledgerFile, priceTable: DEFAULT_PRICE_TABLE });
+  assert(partialCost === 400 && partialReload.summary().totals.buckets.cacheMiss === 400,
+    '淘汰序号部分被新基线覆盖后，内存和重载均只补未覆盖部分');
+
+  // 淘汰按事件时间排序。同时到达与按时间先后到达的快照都要保持幂等。
+  for (const spacing of [1000, 0]) {
+    const noBase = freshLedger(options);
+    const snapshot = { sessionId, records: records.slice(0, 3).map(event =>
+      ({ ...event, time: at + event.seq * spacing })) };
+    noBase.ingestSnapshotRecords(snapshot);
+    const initial = total(noBase);
+    noBase.ingestSnapshotRecords(snapshot);
+    const replayed = total(noBase);
+    assert(initial === 300 && replayed === 300, '无基线重放已淘汰记录（间隔 ' + spacing
+      + 'ms），累计应保持 300，实得 ' + initial + ' → ' + replayed);
+    const reloadedReplay = createTokenLedger({ ...options, file: ledgerFile, priceTable: DEFAULT_PRICE_TABLE });
+    assert(total(reloadedReplay) === 300, '无基线淘汰组跨重启重放仍幂等（间隔 ' + spacing + 'ms）');
+  }
+}
+
+{
+  const book = freshLedger({ resolveKey: () => 'group:100' });
+  const sessionId = 's1';
+  const records = [
+    evMsg(1, 1, 1, usage(10, 0)), evRetry(2, 1, 1, 1), evMsg(3, 1, 1, usage(20, 0)),
+    evMsg(4, 2, 1, usage(30, 0)), evRetry(5, 2, 1, 1), evMsg(6, 2, 1, usage(40, 0)),
+  ];
+  const replay = () => {
+    book.ingestBaseline({ sessionId, at, projection: {
+      asOfSeq: 6, values: { tokenUsage: { uncachedInputTokens: 100 } },
+    } });
+    book.ingestSnapshotRecords({ sessionId, records, at });
+    const turns = book.conversation('group:100').turns;
+    return [
+      ...[1, 2].map(turn => turns.find(row => row.turn === turn)?.buckets.cacheMiss),
+      book.series({ hours: 1, at: at + 60000 }).totals.tokens,
+      book.summary().totals.buckets.cacheMiss,
+    ];
+  };
+  const views = [replay(), replay()];
+  assert(views.every(view => view.join(',') === '30,70,100,100'),
+    '两轮各重试一次，快照重放前后逐轮、走势、汇总均应为 30/70/100/100，实得 ' + JSON.stringify(views));
+}
+
 // ── 10b. 读取路径是单遍索引：总量不随采样数二次膨胀 ─────────────────────
 ledger = freshLedger({ resolveKey: () => 'group:100', maxLines: 5000 });
 for (let turn = 1; turn <= 40; turn += 1) {
@@ -267,6 +335,70 @@ assert(wide.buckets.length <= 48, '放大窗口后桶数仍受上限约束');
 const emptyWindow = ledger.series({ hours: 1, at: sBase - 60 * 60 * 1000 });
 assert(emptyWindow.countedSamples === 0, '采样发生在窗口之后时不计入');
 assert(emptyWindow.buckets.every((b) => b.cost === 0), '窗口内无用量时全为 0 桶');
+
+ledger = freshLedger({ resolveKey: () => 'group:200' });
+const snapShot = (asOfSeq) => ({
+  asOfSeq,
+  values: { tokenUsage: { uncachedInputTokens: 1e6, outputTokens: 1e6, cacheReadTokens: 0, cacheWriteTokens: 0 } }
+});
+ledger.ingestBaseline({ sessionId: 'snap-session', projection: snapShot(100), at: mon('10:00'), model: 'deepseek-flash' });
+const peakSnapshotCost = ledger.conversation('group:200').cost;
+assert(near(peakSnapshotCost, 10, 1e-9), `峰时快照估算 ¥10（实得 ${peakSnapshotCost.toFixed(6)}）`);
+const replayAccepted = ledger.ingestBaseline({ sessionId: 'snap-session', projection: snapShot(100), at: mon('20:00'), model: 'deepseek-flash' });
+assert(replayAccepted === false, '同一快照重放判为无新增（返回 false）');
+const replayedCost = ledger.conversation('group:200').cost;
+assert(near(replayedCost, 10, 1e-9), `重放后金额不跳变（实得 ${replayedCost.toFixed(6)}）`);
+assert(near(ledger.conversation('group:200').byTier.peak, 10, 1e-9), '重放后仍记在峰时档位');
+assert(fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').length === 1, '重复快照不追加日志行');
+const replayReload = createTokenLedger({ file: ledgerFile, priceTable: DEFAULT_PRICE_TABLE, resolveKey: () => 'group:200' });
+assert(near(replayReload.conversation('group:200').cost, 10, 1e-9), '重放后重启结果与内存一致（保留首次接收时刻）');
+
+ledger = freshLedger({ resolveKey: () => 'group:300' });
+const switchedBase = mon('10:00');
+const evAtMs = (seq, turn, step, ms) => ({ seq, time: ms, type: 'assistant/message', data: { turn, step, usage: usage(100, 10, 0) } });
+for (let turn = 1; turn <= 201; turn += 1) {
+  ledger.ingestEvent({ sessionId: 'old-chat', event: evAtMs(turn, turn, 1, switchedBase + turn * 1000) });
+}
+ledger.ingestEvent({ sessionId: 'new-chat', event: evAtMs(302, 1, 1, switchedBase + 400_000) });
+const switchedView = ledger.conversation('group:300', { turnLimit: 200 });
+assert(switchedView.turns.length === 200, `逐轮明细受上限约束（实得 ${switchedView.turns.length}）`);
+assert(switchedView.turns[0].sessionId === 'new-chat' && switchedView.turns[0].turn === 1,
+  '换会话后最新一轮按结束时间排在最前（不因轮号从 1 重置被挤掉）');
+let switchedOrdered = true;
+for (let i = 1; i < switchedView.turns.length; i += 1) {
+  if (switchedView.turns[i].endedAt > switchedView.turns[i - 1].endedAt) switchedOrdered = false;
+}
+assert(switchedOrdered, '逐轮明细整体按结束时间倒序');
+
+ledger = freshLedger();
+ledger.ingestEvent({ sessionId: 'session-aaaa1111', event: evMsg(10, 1, 1, usage(1000, 100, 0)) });
+ledger.ingestEvent({ sessionId: 'session-bbbb2222', event: evMsg(20, 1, 1, usage(2000, 200, 0)) });
+const orphanSummary = ledger.summary();
+assert(orphanSummary.conversations.length === 2, `两个无映射会话各占一列（实得 ${orphanSummary.conversations.length}）`);
+const orphanKeys = orphanSummary.conversations.map((row) => row.key).sort();
+assert(orphanKeys.join(',') === '未归属:session-aaaa1111,未归属:session-bbbb2222',
+  '未归属键带完整 sessionId（不再被截成同一个名字）');
+const orphanDetail = ledger.conversation('未归属:session-aaaa1111');
+assert(Boolean(orphanDetail) && orphanDetail.turns.length === 1, '按完整未归属键能点开明细');
+assert(orphanDetail.turns[0].sessionId === 'session-aaaa1111', '未归属明细归属到正确会话');
+assert(orphanDetail.buckets.cacheMiss === 1000, '未归属明细的用量与来源一致');
+assert(ledger.conversation('未归属:session-') === null, '缩短的展示名不再被当成可查询标识');
+
+ledger = freshLedger({ resolveKey: () => 'group:400' });
+ledger.ingestEvent({ sessionId: 's1', event: evMsg(10, 1, 1, usage(1000, 100, 0)), model: 'deepseek-flash' });
+const knownSummary = ledger.summary();
+assert(knownSummary.nowTier.estimated === false, '已知模型下档位提示不再声明缺价');
+assert(Boolean(knownSummary.priceTable.models[knownSummary.nowTier.model]), '档位提示的模型在展示的价目表里查得到');
+assert(knownSummary.nowTier.tier === 'peak' || knownSummary.nowTier.tier === 'off', `档位提示仍是峰谷之一（${knownSummary.nowTier.tier}）`);
+assert(near(knownSummary.nowTier.cacheMiss, knownSummary.nowTier.tier === 'peak' ? 2 : 1, 1e-9), '档位单价与峰谷档位一致');
+assert(knownSummary.totals.estimated === false, '已登记模型的用量不被打成估算');
+
+ledger = freshLedger({ resolveKey: () => 'group:500' });
+ledger.ingestBaseline({ sessionId: 's1', projection: snapShot(100), at: mon('20:00'), model: 'deepseek-flash' });
+ledger.ingestEvent({ sessionId: 's1', event: evMsg(90, 1, 1, usage(1e6, 1e6, 0)), at: mon('10:00'), model: 'deepseek-flash' });
+const mixedTier = ledger.series({ hours: 24, at: mon('21:00') });
+assert(near(mixedTier.totals.cost, 10) && near(mixedTier.ledgerCost, 5), '峰时采样和谷时基线保留各自计价，控制台能解释差额');
+assert(near(mixedTier.ledgerCost, ledger.summary().totals.cost), '走势附带的账本总额与汇总一致');
 
 // ── reset ───────────────────────────────────────────────────────────────
 ledger.reset();

@@ -96,8 +96,17 @@ await test('白名单包含这些无害模型侧工具（漏一个就是一次�
   // 2026-12-07：platform_search / multi_search / video_search / domain_search / research /
   // mnemon_* / win_bash 这批幽灵名已从白名单清掉（插件早没了或工具从没注册）。
   // 反向断言，防止有人「补全」时又把死名写回来。
-  for (const name of ['platform_search', 'multi_search', 'video_search', 'domain_search', 'research', 'search_meme_wiki', 'advanced_search', 'generate_image', 'edit_image', 'find_inspiration']) {
+  for (const name of ['platform_search', 'multi_search', 'video_search', 'domain_search', 'research', 'search_meme_wiki', 'advanced_search']) {
     assert.ok(!setBody.includes(`'${name}'`), `SAFE_EXACT 不该再放行幽灵名 ${name}`);
+  }
+  // 2026-12-12 主人要求群聊加云端生图：profile 的 image-gen 行已配 openai-compat（gpt-image-2.6），
+  // 这三个是真实注册的工具，必须在白名单里、且不能再被 restrict 隐藏。
+  for (const name of ['generate_image', 'generate_images', 'edit_image', 'find_inspiration']) {
+    assert.ok(setBody.includes(`'${name}'`), `SAFE_EXACT 必须放行云端出图工具 ${name}`);
+  }
+  const hiddenBody = /const LOCAL_EXECUTION_TOOLS = \[([\s\S]*?)\n\]/.exec(implementation)?.[1] ?? '';
+  for (const name of ['generate_image', 'generate_images', 'edit_image']) {
+    assert.ok(!hiddenBody.includes(`'${name}'`), `${name} 不能再进 LOCAL_EXECUTION_TOOLS（云端兜底要用）`);
   }
   for (const name of ['web_search', 'web_fetch']) {
     assert.ok(!setBody.includes(`'${name}'`), `SAFE_EXACT 不该放行裸 ${name}（请用 mcp__web-search-safe__${name}）`);

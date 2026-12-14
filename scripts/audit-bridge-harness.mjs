@@ -10,6 +10,7 @@ import vm from 'node:vm';
 import { isDeepStrictEqual } from 'node:util';
 import { backupLocalFile } from '../src/local-backup.js';
 import { createVideoDeliveryTracker, videoFileId, videoSourceId } from '../src/video-delivery.js';
+import * as videoClip from '../src/video-clip.js';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as markdown from '../src/md-to-plain.js';
@@ -42,7 +43,6 @@ import { createEmotionReplay } from '../src/emotion-replay.js';
 // ReferenceError: makePlayCache is not defined，auditReady 永远不 resolve ——
 // 表现成 attitude/emotion 集成测试全红，看着像情绪逻辑坏了，其实只是桩少了一个绑定。
 import * as douyin from '../src/douyin.js';
-import * as activeWindow from '../src/active-window.js';
 import * as videoFrames from '../src/video-frames.js';
 // 2026-10-28：bridge.js 现在从 ./nekowhale-stickers.js 直接 import
 // parseStickerMarkers / resolveSticker / ensureStickerFile / stickerPromptHint。
@@ -60,8 +60,18 @@ import { dshModulesDir } from './dsh-modules.mjs';
 import * as voiceEnsure from '../src/voice-ensure.js';
 import * as voiceMarks from '../src/voice-marks.js';
 import { createVoiceOutbox as createVoiceOutboxImpl } from '../src/voice-outbox.js';
+import * as messageSendQueue from '../src/message-send-queue.js';
+import * as messageDelivery from '../src/message-delivery.js';
+import * as voicePersistence from '../src/voice-persistence.js';
+import * as boundedJson from '../src/bounded-json.js';
+import * as workspaceReset from '../src/workspace-reset.js';
+import * as restartState from '../src/restart-state.js';
 import * as videoDelivery from '../src/video-delivery.js';
 import { normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
+// 分槽记忆与唤醒配置的策略模块：bridge.js 用**命名空间**导入（groupMemoryPolicy.xxx），
+// 所以下面要整份命名空间注入，不能只平铺导出的函数名。
+import * as groupMemoryPolicy from '../src/group-memory.js';
+import * as groupWakePolicy from '../src/group-wake.js';
 
 // ── 离线依赖引导 ────────────────────────────────────────────────────────────
 // 夹具要加载**真实的** bridge 依赖（preset-prompt / dsh-client / build-agent-preset-patches），
@@ -124,9 +134,42 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 // 刻意排除两个由夹具显式桩住的名字：guard.mjs（guardAlreadyRunning）与 dsh-endpoint.js
 // （discoverDshBaseUrl）—— 真实实现会去扫本机端口，测试不该做那件事。
 const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本地模块
-  "../src/meme-wiki.js", "../src/draw-gate.js", "../src/lookup.js", "../src/image-lookup.js", "../src/search-deadline.js", "../src/x-image-source.js",
+  "../src/console/router.js",
+  "../src/console/group-access.js",
+  "../src/console/group-state.js",
+  "../src/console/group-prompt.js",
+  "../src/console/group-history.js",
+  "../src/console/group-wake.js",
+  "../src/console/group-wait.js",
+  "../src/console/group-forward.js",
+  "../src/console/group-members.js",
+  "../src/console/mode.js",
+  "../src/console/access.js",
+  "../src/console/models.js",
+  "../src/console/security.js",
+  "../src/console/social.js",
+  "../src/console/config.js",
+  "../src/console/simulation.js",
+  "../src/console/status.js",
+  "../src/console/roles.js",
+  "../src/console/presets.js",
+  "../src/console/slang.js",
+  "../src/console/memes.js",
+  "../src/console/sessions.js",
+  "../src/console/operations.js",
+  "../src/console/emotion.js",
+  "../src/console/stickers.js",
+  "../src/console/feedback.js",
+  "../src/console/memory.js",
+  "../src/console/loras.js",
+  "../src/console/tokens.js",
+  "../src/group-context.js", "../src/group-history.js", "../src/group-state.js", "../src/group-scheduler.js",
+   "../src/meme-wiki.js", "../src/draw-gate.js", "../src/lookup.js", "../src/image-lookup.js", "../src/search-deadline.js", "../src/x-image-source.js",
   "../src/http-client.js", "../src/voice-clone.js", "../src/voice-plan.js", "../src/voice-review.js", "../src/voice-quality.js", "../src/singing.js",
-  "../src/selfcheck.js", "../src/bili-video.js", "../src/dyx-video.js", "../src/dyx-video-ego.js", "../src/x-video-fx.js", "../src/ytdlp-video.js",
+  "../src/selfcheck.js", "../src/bili-video.js", "../src/dyx-video.js", "../src/dyx-video-ego.js", "../src/x-video-fx.js", "../src/ytdlp-video.js", "../src/ytdlp-merge.js",
+  "../src/video-clip.js", "../src/share-card.js", "../src/video-link-batch.js", "../src/video-directives.js", "../src/media-delivery.js", "../src/video-download-scheduler.js",
+  "../src/album-delivery.js",
+  "../src/sing-outbox.js",
   "../src/ego-cookies.js", "../src/web-read.js", "../src/web-browse.js", "../src/chrome-attach.js", "../src/ego-browse.js", "../src/media-fetch.js",
   "../src/video-gif.js", "../src/gallery-dl.js", "../src/x-tweet-ego.js", "../src/snowluma-hook-watchdog.js", "../src/config-docs.js", "../src/voice-listen.js",
   "../src/asmr.js",
@@ -187,15 +230,13 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-audit-bridge-'));
   fs.mkdirSync(path.join(temp, 'src'));
   fs.mkdirSync(path.join(temp, 'state'));
+  fs.mkdirSync(path.join(temp, 'tools', 'ffmpeg'), { recursive: true });
+  fs.writeFileSync(path.join(temp, 'tools', 'ffmpeg', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'), 'fixture');
+  fs.writeFileSync(path.join(temp, 'tools', 'ffmpeg', process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe'), 'fixture');
   fs.writeFileSync(path.join(temp, 'config.json'), JSON.stringify({
     dsh: { authToken: 'fixture-only' }, ownerQQ: 123,
     allow: { private: ['123'], groups: ['456'] }, consolePort: 0,
     consoleToken: 'fixture-console-token', slang: { enabled: false },
-    // 作息窗口必须关掉：默认配置里它是有规则的（工作日 12:00-14:00 / 18:00-22:00 / 周末全天），
-    // 于是**测试结果随墙上时钟漂**——14:00 之前 R1/R2/R3/R4/R15 全绿，一过 14:00 全变成
-    // "作息静默中：当前不在活跃时段"，看起来像代码坏了。测试必须与时间无关。
-    // 想测作息窗口本身的用例自己传 config.activeWindow 覆盖。
-    activeWindow: { enabled: false },
     ...config,
   }));
   if (savedState) fs.writeFileSync(path.join(temp, 'state/sessions.json'), JSON.stringify(savedState));
@@ -244,6 +285,10 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
         })
       };
     }
+    if (/^send_(group|private)_msg$/.test(action)) {
+      const messageId = 9000 + calls.http.filter(entry => /^send_(group|private)_msg$/.test(entry.url.split('/').pop())).length;
+      return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: { message_id: messageId } }) };
+    }
     return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: { message_id: 9001 } }) };
   };
   const success = (value) => ({ result: { ok: true, value } });
@@ -282,8 +327,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
       }
       return { status: 'ok', retcode: 0, data: [] };
     }
-    async sendPrivateMessage(id, text) { calls.sent.push({ kind: 'private', id, text }); }
-    async sendGroupMessage(id, text) { calls.sent.push({ kind: 'group', id, text }); }
+    async sendPrivateMessage(id, message) { calls.sent.push({ kind: 'private', id, text: message, message }); return { message_id: calls.sent.length }; }
+    async sendGroupMessage(id, message) { calls.sent.push({ kind: 'group', id, text: message, message }); return { message_id: calls.sent.length }; }
     async getMessage(id) { return fixtures.messages?.[id] ?? null; }
     async getImage({ file }) {
       calls.images.push(file);
@@ -343,18 +388,18 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
       return true;
     },
     sendToQQ, sendBurstToQQ, sendMessagesV2, sendStickerV2, handleIncoming, handleRecallNotice, handlePokeNotice, handlePendingAnswer, pending, startConsoleServer, cfg, state, api, promptQueues, forwardMediaRefs, rememberForwardMedia, forwardMediaKey, setStickerEntries, getStickerEntries,
-    getSocialV2State, appendSocialV2Message, recordSentMessagesV2,
+    pendingWaits, activeWaits, ensureChatModel, getSocialV2State, appendSocialV2Message, recordSentMessagesV2,
     // 2026-11-14：自动收尾（queueAutoCloseV2/maybeAutoCloseV2）由 socialLoopTick 驱动，
     // 而 harness 把 setInterval 桩成空实现，测试只能手动推 tick —— 三个符号都交出来。
     queueAutoCloseV2, maybeAutoCloseV2, socialLoopTick,
-    buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, socialV2,
+    buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, evaluateWakeTriggerV2, socialV2,
     prefetchForward, forwardHintsForWake, forwardHints, deliverPromptNow,
     syncStickerLibrary, listStickersForV2, getStickerImageData, resolveStickerEntry,
     refreshMode, modeAllowed, trackTurnEvent, replayPendingWakeReasonsV2,
     scheduleCatchupWakeV2, autoAckDisplayedV2, noteModelMessagesV2, requestedReadThroughSeqV2, rotateOversizedContexts,
     // 2026-11-14：turnStartUnreadSeq 这个 Map 已从 bridge.js 删除（改用「未读缓冲差集」判据），
     // 导出它还留在 harness 里会让整个 VM 装载直接抛 ReferenceError —— 所有用例一起挂。
-    collectors, reverse, setupSleepTimerV2,
+    collectors, reverse, setupSleepTimerV2, defaultWakeConfigV2, computeGapsV2, socialState, videoDirectives,
     handleSessionSnapshot, replayDeferredDeliveries, deliveryCursors, dispatchDshFrame, sessionPolicy, replyOrigins, submitBridgePrompt,
     getInitialPrompt, setInitialPrompt, loadInitialPrompts, formatInitialPromptV2,
     initialPrompts, initialPromptMaxChars,
@@ -368,9 +413,26 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
       selfUserId = String(id ?? '');
       selfNickname = selfDisplayName.toLowerCase() || 'deepseek';
     },
-    flushQueue, retireSession, findChickenRunning, sendChainFor,
-    startBiliVideoJob, startDyxVideoJob, noteBiliWakeV2, flushBiliPendingV2,
-    voiceCfg, voiceLibrary, resolveVoicePathForV2, resolveVoicePathForOperator,
+    flushQueue, retireSession, findChickenRunning, sendChainFor: messageSendQueue.current, videoDelivery, handleVideoClipRequest,
+    recentOutboundMessageIds, sendImageToQQ, uploadVideoToQQ,
+    setVideoProbe(fn) { videoProbeOverride = fn; },
+    // 仅替换这个 VM 内的媒体动作，标记拆分、分支选择和 OneBot 正文请求仍走桥接。
+    captureMarkerDeliveries(events) {
+      synthesizeVoiceForV2 = async text => ({ path: text });
+      sendVoiceDirectV2 = async (_key, text) => {
+        events.push('voice:' + text);
+        return { message_id: 1001 };
+      };
+      enqueueVoiceV2 = (_key, items) => events.push(...items.map(item => 'voice:' + item.text));
+      enqueueSingV2 = (_key, songs) => events.push(...songs.map(song => 'sing:' + song));
+      sendStickerRefs = async (_kind, _id, refs) => {
+        events.push(...refs.map(ref => 'sticker:' + ref));
+        return [{ message_id: 1002 }];
+      };
+      return onebotSend;
+    },
+    startBiliVideoJob, startDyxVideoJob, noteClipIntent, flushReadyVideosV2, flushBiliPendingV2, resumeVideoWorkV2, snowlumaHealth,
+    voiceCfg, voiceLibrary, synthesizeVoiceForV2, resolveVoicePathForV2, resolveVoicePathForOperator,
     voiceBudgetCheck, sendVoiceV2, sendVoiceForV2, assertOutboundAuditOk, sendVoiceDirectV2, sendVideoPreviewToQQ,
     // 情绪（emotion.js）的桥接胶水：这些名字都在 bridge.js 里有真实定义（不在 src/ 里另造一套），
     // 测试拿到的是线上同一个 emotionStore 和同一个 emotionCfgOf —— 不在测试里复刻
@@ -391,6 +453,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   const context = vm.createContext({
     fs, os, path, http, crypto, fileURLToPath, URL, Buffer, AbortSignal, isDeepStrictEqual, backupLocalFile,
     createVideoDeliveryTracker, videoFileId, videoSourceId, console: { log() {}, error() {} },
+    ...messageDelivery,
     fetch: fakeFetch,
     // 锁文件探测用（bridge.js 顶层的 consolePortInUse）；
     // 固定桩掉：测试不应该真去 netstat 宿主机。
@@ -399,6 +462,16 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // process 桩要带 env：voice-core / bridge 会读 process.env.FFMPEG_PATH、FFPROBE_PATH 等。
     // 之前只给 pid/platform/kill/exit，导致 `process.env.FFMPEG_PATH` 直接抛 TypeError。
     process: { pid: process.pid, platform: process.platform, kill: process.kill, env: {}, exit: (code) => { throw new Error('unexpected exit ' + code); } },
+    spawnSync: (command, args = []) => {
+      if (/ffprobe(?:\.exe)?$/i.test(String(command)) && args.includes('format=duration')) {
+        const duration = path.basename(String(args.at(-1))) === 'source.mp4' ? '60.000000\n'
+          : path.basename(String(args.at(-1))) === 'fixture-clip.mp4' ? '10.000000\n'
+          : '10.000000\n';
+        return { status: 0, stdout: duration };
+      }
+      if (/ffprobe(?:\.exe)?$/i.test(String(command)) && args.includes('stream=width,height:format=duration')) return { status: 0, stdout: 'width=640\nheight=360\nduration=10\n' };
+      return { status: 0, stdout: '' };
+    },
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
     clearTimeout, setInterval: () => ({ unref() {} }), clearInterval: () => {},
     NodeApiClient: class { constructor() { return api; } },
@@ -409,7 +482,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     discoverDshBaseUrl: async () => null,
     resolveInstalledPreset, synchronizePreset, renderPatch, persistSnowLumaEndpoint, persistToken,
     ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
-    ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...roleCard, ...attitude, ...activeWindow,
+    ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...roleCard, ...attitude,
     ...emotion, createEmotionReplay,
     // douyin 的 makePlayCache 在 bridge.js 模块级就要用（建播放地址缓存），不在 main() 里：
     // 少这一行不是某个用例失败，是整份 harness 在 bridge 顶层就挂，全部集成测试跟着红。
@@ -448,9 +521,17 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // 标记解析是真的：它现在是纯函数，线上与测试必须跑同一份正则，否则
     // 「[voice:…] 原样留在气泡里」这类回归永远测不出来。
     ...voiceMarks,
+    ...messageSendQueue,
+    ...voicePersistence,
+    ...boundedJson,
+    ...workspaceReset,
+    ...restartState,
     // 现代视频回执：bridge.js 用 imageReceiptStatus / albumUrlHash 判回执状态，
     // 只注入 tracker 的三个符号不够，缺那两个就是 ReferenceError。
-    ...videoDelivery, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS,
+    ...videoDelivery, ...videoClip, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS,
+    // bridge.js 里这两处是命名空间导入：平铺注入只能提供函数名，命名空间对象本身必须单独给，
+    // 否则 VM 里首个 groupMemoryPolicy.xxx / groupWakePolicy.xxx 就是 ReferenceError。
+    groupMemoryPolicy, groupWakePolicy,
     // GPU / 克隆服务生命周期在这里**必须是桩**：真跑 ensureCloneService 会拉起 voice-tool
     // 的克隆服务、占显存，reconcileVoiceState 还会扫端口读生产 state。要验证唤醒/退租逻辑
     // 的用例用 globals 覆盖这几个名字即可（globals 展开在最后）。

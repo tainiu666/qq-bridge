@@ -2,6 +2,7 @@
 // 端点、开关、文档一次列全并逐项验证存在性与一致性。
 // 这是"完整检查"的机器可读版本，避免只靠人工翻文件漏项。
 import fs from 'node:fs';
+import { groupToolNames } from '../src/console/group-access.js';
 import path from 'node:path';
 import { normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -151,8 +152,7 @@ console.log('## qq-bridge 语音系统：MCP 工具与开关映射');
   ok(mcp.includes("'qq_list_voices'"), '注册 qq_list_voices');
   ok(/qq_send_voice: 'sendVoice'/.test(mcp) && /qq_list_voices: 'sendVoice'/.test(mcp), '两个工具都受 sendVoice 开关控制');
   ok(/voice\?\.enabled !== false/.test(mcp), '注册期也检查 voice.enabled（关闭时不注册，省 token）');
-  const bridge = read('src/bridge.js');
-  ok(/sendVoice: 'qq_send_voice \/ qq_list_voices'/.test(bridge), 'qq_get_prompt 的 toolMap 含语音工具');
+  ok(groupToolNames.sendVoice === 'qq_send_voice / qq_list_voices', 'qq_get_prompt 的工具映射含语音工具');
   ok(SOCIAL_TOOL_DEFAULTS.sendVoice === false && normalizeSocialToolFlags({ sendVoice: true }).sendVoice === true, '共享语音开关默认关闭且可显式启用');
   const ex = JSON.parse(read('config.example.json'));
   // 这一段查的是**「出厂默认就该是关的」**这类契约 —— 权威声明是随仓库发布的

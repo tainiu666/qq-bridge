@@ -11,12 +11,16 @@
  * 用法：node scripts/test-console-operations.mjs
  * 退出码：全部通过 0，任何失败 1。
  */
+import { deepStrictEqual } from 'node:assert';
 import { readFile, writeFile, unlink } from 'node:fs/promises';
 import fsSync from 'node:fs';
 import crypto from 'node:crypto';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
+import { createConsoleRouter } from '../src/console/router.js';
+import { registerConfigRoutes } from '../src/console/config.js';
+import { registerOperationsRoutes } from '../src/console/operations.js';
 import { startConsoleFixture } from './console-ui-fixture.mjs';
 import { createVideoDeliveryTracker } from '../src/video-delivery.js';
 
@@ -776,25 +780,57 @@ await checkAsync('静态：24 条写请求基线未被改写，且不含 /api/co
   assert(!baseline.some((row) => row.path === '/api/config/raw'), '基线不得包含 config/raw');
 });
 
-await checkAsync('后端源码：旧路由只回 video/gif；config 版本与解析同一快照；会话活动按 QQ 会话 key', async () => {
+await checkAsync('后端契约：旧路由只回 video/gif；config 版本与解析同一快照；会话活动按 QQ 会话 key', async () => {
   const bridge = await readFile(join(projectRoot, 'src/bridge.js'), 'utf8');
-  // 旧 video-deliveries 不能被统一账本带进 image/gallery。
-  assert(/mediaTypes:\s*\['video',\s*'gif'\]/.test(bridge), '旧 video-deliveries 应只回 video/gif');
-  assert(/countsFiltered:\s*true/.test(bridge), '旧路由的 counts 也应只统计视频口径');
-  // 只有新媒体路由显式打开 includeMediaType；旧路由和默认 snapshot 保持旧字段集合。
-  const newRouteAt = bridge.indexOf("url.pathname === '/api/operations/media-deliveries'");
-  const oldRouteAt = bridge.indexOf("url.pathname === '/api/operations/video-deliveries'");
-  assert(newRouteAt > 0 && oldRouteAt > 0, '缺少投递路由');
-  assert(/includeMediaType:\s*true/.test(bridge.slice(newRouteAt, newRouteAt + 1200)), '新媒体路由应显式 includeMediaType:true');
-  assert(!/includeMediaType/.test(bridge.slice(oldRouteAt, oldRouteAt + 900)), '旧视频路由不得带 mediaType 开关');
+  const router = createConsoleRouter();
+  const calls = [];
+  registerOperationsRoutes(router.on, {
+    isAgentCall: () => false,
+    videoDelivery: { snapshot(options) { calls.push(options); return {}; } }
+  });
+  for (const route of ['video-deliveries', 'media-deliveries?mediaType=image&status=sent&scope=group&scopeQuery=456&inProgress=1']) {
+    const url = new URL('/api/operations/' + route, 'http://localhost');
+    let result;
+    assert(await router.dispatch({ req: { method: 'GET' }, url, sendJson: body => { result = body; } }), '缺少投递路由');
+    assert(result?.ok, '路由必须返回快照');
+  }
+  assertEqual(calls.length, 2, '每次查询只读一次账本');
+  deepStrictEqual(calls[0], { limit: 60, mediaTypes: ['video', 'gif'], countsFiltered: true }, '旧接口只统计视频和 GIF');
+  deepStrictEqual(calls[1], { limit: 60, mediaType: 'image', status: 'sent', scope: 'group', scopeQuery: '456', inProgress: true, includeMediaType: true }, '新接口保留全部筛选项和媒体类型');
   const trackerSource = await readFile(join(projectRoot, 'src/video-delivery.js'), 'utf8');
   assert(/includeMediaType = false/.test(trackerSource), 'snapshot 默认不得输出 mediaType');
   // 版本号必须与解析结果来自同一次读取。
   assert(/function readConfigSnapshot\(/.test(bridge), '应存在单次读取快照函数');
   assert(!/configRevisionOf/.test(bridge), '不应再保留「另读一次求 hash」的旧函数');
-  assert(/const disk = readConfigSnapshot\(CONFIG_JSON_FILE\)/.test(bridge), 'POST 的冲突判定应基于快照');
-  assert(/const previous = disk\.config/.test(bridge), '写盘前的 previous 必须复用同一份快照');
-  assert(/config: snapshot\.config, revision: snapshot\.revision/.test(bridge), 'GET 的 config 与 revision 必须同源');
+  const snapshots = [];
+  const configRouter = createConsoleRouter();
+  registerConfigRoutes(configRouter.on, {
+    configStore: {
+      snapshot() {
+        const n = snapshots.push('read');
+        return { revision: String(n), config: { n } };
+      },
+      write() { throw new Error('相同配置不应写盘'); }
+    },
+    cfg: {}, loadConfig: value => value, log() {}, isDeepStrictEqual: Object.is
+  });
+  async function raw(method, body) {
+    let response;
+    await configRouter.dispatch({
+      req: { method }, url: new URL('http://localhost/api/config/raw'),
+      readBody: async () => body, sendJson: data => { response = data; }
+    });
+    return response;
+  }
+  const first = await raw('GET');
+  assertEqual(first.config.n, 1, 'GET 配置来自第一次读取');
+  assertEqual(first.revision, '1', 'GET revision 与配置同源');
+  const conflict = await raw('POST', { revision: '1', config: { n: 1 } });
+  assertEqual(conflict.code, 'config_conflict', '过期版本必须拒绝');
+  assertEqual(snapshots.length, 2, '冲突时只读取一次');
+  const saved = await raw('POST', { revision: '3', config: { n: 3 } });
+  assert(saved.ok, '冲突检查与变更判定复用同一快照');
+  assertEqual(saved.revision, '4', '保存成功后重新读取版本');
   // 真实 handler 函数：按 QQ 会话 key（baseKeyOfConv）取二代状态，而不是 DSH sessionId。
   const start = bridge.indexOf('function lastActivityAtOf(');
   assert(start >= 0, '缺少 lastActivityAtOf');

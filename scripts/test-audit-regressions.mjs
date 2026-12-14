@@ -370,8 +370,8 @@ await test('R17 拆成两条发送的会话令牌同样被拦截', async () => {
 // 时，B 群的一条消息要排在后面等着 —— 实测阻塞约 7.3 秒。除了拖慢，这还是一条
 // **时序侧信道**：观察"我的消息多久被回"可以推断另一个会话正在刷屏，而攻击者本来
 // 不该知道别的会话的存在。
-// 这里把「跨会话不串行」和「同会话仍严格保序」两条一起钉成断言。
-await test('R18 发送队列按会话分链：跨会话不阻塞，同会话仍保序', async () => {
+// 这里钉住跨会话并发、同会话顺序、槽位别名归一和传输失败后的可用性。
+await test('R18 发送队列按会话分链：跨会话并发、同会话别名保序且失败后可继续', async () => {
   const h = await bridgeHarness({
     config: { sendDelayMs: 0, allow: { private: ['123'], groups: ['456', '789'] } }
   });
@@ -412,6 +412,40 @@ await test('R18 发送队列按会话分链：跨会话不阻塞，同会话仍�
 
     // 总耗时应当接近"A 自己那条链"，而不是"A 的链 + B"。
     assert.ok(elapsed < 6 * 400 + 300, `跨会话不得串行等待（总耗时 ${elapsed}ms）`);
+
+    // 同一目标的槽位写法必须使用同一条队列。四种后缀都会被输入规范化识别。
+    order.length = 0;
+    const aliasBurst = h.sendBurstToQQ('group:456', ['s1', 's2'], {
+      burstIntervalMinMs: 80,
+      burstIntervalMaxMs: 80
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const aliases = [
+      h.sendToQQ('group:456.guest', 's3'),
+      h.sendToQQ('group:456#guest', 's4'),
+      h.sendToQQ('group:456~guest', 's5'),
+      h.sendToQQ('group:456:guest', 's6')
+    ];
+    await Promise.all([aliasBurst, ...aliases]);
+    const aliasSeq = order.filter((x) => x.id === '456').map((x) => x.text);
+    assert.deepEqual(aliasSeq, ['s1', 's2', 's3', 's4', 's5', 's6'],
+      `槽位别名不得拆分同一会话发送链，实得 ${aliasSeq.join(',')}`);
+
+    // SDK 传输拒绝本条后，后续发送仍应排队执行。
+    let rejectOnce = true;
+    const stableSend = h.bot.sendGroupMessage;
+    h.bot.sendGroupMessage = async (id, message) => {
+      if (String(id) === '456' && rejectOnce) {
+        rejectOnce = false;
+        throw Object.assign(new Error('fixture connection reset'), { code: 'ECONNRESET' });
+      }
+      return stableSend(id, message);
+    };
+    const failed = await h.sendToQQ('group:456', 'queue failure');
+    assert.equal(failed.unconfirmed, 1, '连接中断应保留未确认状态');
+    const recovered = await h.sendToQQ('group:456', 'queue recovered');
+    assert.equal(recovered.sent, 1, '传输中断后同会话仍可继续发送');
+    h.bot.sendGroupMessage = stableSend;
   } finally { await h.close(); }
 });
 
@@ -420,7 +454,7 @@ await test('R18 发送队列按会话分链：跨会话不阻塞，同会话仍�
 // 背景：上游健康检查 / WS 重连 / OneBot 网关重试都会把同一条消息再投一次。不去重时
 // 同一条会被入库两次：模型看到重复消息、unread 长度虚高、已读水位多走一格
 // —— 而水位只增不减，走多了就再也回不来。
-await test('R19 重复投递的同一条消息幂等入库（按 messageId 去重）', async () => {
+await test('R19 重复投递的同一条消息幂等入库（按会话和 messageId 去重）', async () => {
   const h = await bridgeHarness();
   try {
     h.setMode('reserved2');
@@ -446,6 +480,12 @@ await test('R19 重复投递的同一条消息幂等入库（按 messageId 去�
     assert.equal(st.unread.length, afterFirst, `重放不得增加未读（${afterFirst} → ${st.unread.length}）`);
     assert.equal(st.lastUnreadSeq, seqFirst, `重放不得推高 seq 水位（${seqFirst} → ${st.lastUnreadSeq}）`);
     assert.equal(st.recentMessages.filter((m) => String(m.messageId) === '9001').length, 1, 'recentMessages 里同一条只应有一份');
+
+    const otherGroup = 'group:789';
+    const other = h.appendSocialV2Message(otherGroup, '群友', '其他群的独立消息', '其他群的独立消息', false, false, 9001, [], '999');
+    assert.equal(other.messageId, '9001', '不同会话可以拥有相同的 messageId');
+    assert.equal(h.getSocialV2State(otherGroup).unread.length, 1);
+    assert.equal(h.appendSocialV2Message(otherGroup + '.guest', '群友', '重复', '重复', false, false, 9001, [], '999'), false);
 
     // 但**新** messageId 必须照常入库（去重不能把正常消息也吃掉）
     await h.handleIncoming('group', '456', ev(9002, '第二次'), h.cfg);

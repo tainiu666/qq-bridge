@@ -9,6 +9,7 @@ rem bridge only sees as HTTP 400 tts failed -> silent fallback to edge voice.
 setlocal
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8
+if exist "E:\qq-bridge\state\voice-runtime\open_jtalk_dic_utf_8-1.11\sys.dic" set OPEN_JTALK_DICT_DIR=E:\qq-bridge\state\voice-runtime\open_jtalk_dic_utf_8-1.11
 set TTS_PORT=15080
 set LOG=E:\qq-bridge\state\gsv-task.log
 cd /d F:\tts\GPT-SoVITS-main

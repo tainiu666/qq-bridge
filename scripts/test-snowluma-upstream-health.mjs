@@ -18,6 +18,8 @@
 // postinstall 补丁才能被纯 Node ESM 解析。上游若哪天修好了，这个测试会提醒我们补丁可以退休。
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createConsoleRouter } from '../src/console/router.js';
+import { registerStatusRoutes } from '../src/console/status.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -149,18 +151,32 @@ test('静默检测不得声称能判断 hook 死活（心跳是本地生成的�
   assert.match(silentHint, /心跳/, '静默分支应点明"连心跳都没有"，把结论落在进程/WS 上');
 });
 
-test('/api/status 暴露 snowluma 健康快照，且只给操作者', () => {
-  assert.match(bridgeCode, /snowluma: snowlumaHealthSnapshot\(\)/, '/api/status 必须带 snowluma 字段');
-  // 智能体视图（带 x-agent-token 的那支）不得包含它
-  const agentBranch = bridgeCode.slice(
-    bridgeCode.indexOf("req.headers['x-agent-token'] || req.headers['x-agent-call'] !== undefined"),
-    bridgeCode.indexOf('snowluma: snowlumaHealthSnapshot()'),
-  );
-  assert.ok(agentBranch.length > 0, '应能定位智能体分支与操作者分支');
-  assert.ok(
-    !/snowluma\s*:/.test(agentBranch),
-    '受限的智能体视图不得带 snowluma 诊断字段（那是管理侧观测）',
-  );
+test('/api/status 仅向操作者返回 SnowLuma 和看门狗的实时快照', async () => {
+  const router = createConsoleRouter();
+  const deps = {
+    readRoleState: () => ({}), bootSnapshot: () => ({}), socialV2: {}, cfg: {},
+    readActivityTail: () => [], snowlumaHealthSnapshot: () => ({ good: false }),
+    hookWatchdogRef: null
+  };
+  registerStatusRoutes(router.on, deps);
+  async function status(headers) {
+    let response;
+    assert.ok(await router.dispatch({
+      url: new URL('http://localhost/api/status'), req: { method: 'GET', headers },
+      sendJson: value => { response = value; }
+    }));
+    return response;
+  }
+  assert.equal((await status({})).hookWatchdog, null);
+  deps.hookWatchdogRef = { snapshot: () => ({ lastChatAt: 123 }) };
+  const admin = await status({});
+  assert.deepEqual(admin.snowluma, { good: false });
+  assert.deepEqual(admin.hookWatchdog, { lastChatAt: 123 });
+  for (const headers of [{ 'x-agent-token': 'fixture' }, { 'x-agent-call': '1' }]) {
+    const limited = await status(headers);
+    assert.ok(!('snowluma' in limited));
+    assert.ok(!('hookWatchdog' in limited));
+  }
 });
 
 test('控制台有对应的告警条与卡片', () => {
@@ -208,6 +224,5 @@ test('桥接集成了钩子看门狗（lastChatAt 接线 + startHookWatchdog 启
   assert.match(bridgeCode, /snowluma-hook-watchdog/, '桥接应引入 snowluma-hook-watchdog 模块');
   assert.match(bridgeCode, /lastChatAt/, '桥接应维护 snowlumaHealth.lastChatAt（收到他人消息时更新）');
   assert.match(bridgeCode, /startHookWatchdog\(\)/, '桥接启动时应调用 startHookWatchdog()');
-  assert.match(bridgeCode, /hookWatchdog:\s*hookWatchdogRef/, '/api/status 应暴露 hookWatchdog 快照');
 });
 

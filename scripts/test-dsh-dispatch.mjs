@@ -146,6 +146,14 @@ test('同步 DSH 的在测状态、待审批、原生补充和停止结果', () 
   assert.equal(projectDispatch(history, { running: false, active: false }, job).status, 'paused');
 });
 
+test('尚未建 DSH 会话的本地派工保持待派发状态', () => {
+  const pending = { sessionReady: false, messages: [{ id: 'local-only', accepted: false }] };
+  assert.equal(projectDispatch([], null, pending).status, 'ready');
+
+  const dispatched = { ...pending, sessionReady: true };
+  assert.equal(projectDispatch([], null, dispatched).status, 'queued');
+});
+
 test('发现会话游标回退时不把任务误报成已完成', async () => {
   const api = { async read() { return { cursor: 2 }; } };
   await assert.rejects(readDispatch(api, { sessionReady: true }, [event(3, 'turn/end')]), /游标回退/);

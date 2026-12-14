@@ -9,7 +9,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NODE = process.execPath;
 
 const SERVERS = [
-  { serverName: 'snowluma', script: 'src/mcp-snowluma-safe.js', required: ['qq_get_group_members', 'qq_selfcheck'] },
+  { serverName: 'snowluma', script: 'src/mcp-snowluma-safe.js', required: ['qq_get_group_members', 'qq_selfcheck', 'qq_video_clip'] },
   { serverName: 'snowluma-host', script: 'src/mcp-host-server.js' },
   { serverName: 'web-search-safe', script: 'src/mcp-web-search-safe.js' },
 ];

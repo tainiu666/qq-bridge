@@ -42,6 +42,22 @@ test('最新快照后的自动标读不跨过中间缺口；补看优先补最�
   }, { config: config({ wakeMessageLimit: 2, unreadLimit: 5 }) });
 });
 
+test('积压补看快照区分全队列最新时间与当前较早批次时间', async () => {
+  await withBridge(async (h, st) => {
+    for (let i = 1; i <= 25; i++) append(h, i);
+    const now = Date.now();
+    for (const message of st.unread) message.time = now - (message.seq <= 20 ? 12 * 60_000 : 1000);
+    const snapshot = h.buildWakeSnapshotV2(KEY, 'catchup');
+    assert.deepEqual(seqs(snapshot.messages), Array.from({ length: 20 }, (_, i) => i + 1));
+    assert.equal(snapshot.catchup, true);
+    assert.deepEqual(Array.from(snapshot.displayedSeqRange), [1, 20]);
+    assert.equal(snapshot.newestAgo, '1s', '全队列最新消息仍可见');
+    assert.equal(snapshot.displayedNewestAgo, '12m', '当前批次最新消息单独标注');
+    assert.equal(snapshot.readThroughSeq, 20);
+    assert.equal(snapshot.unreadCount, 25);
+  }, { config: config({ wakeMessageLimit: 20, unreadLimit: 30 }) });
+});
+
 test('未传游标的智能体标读只能确认连续展示过的消息', async () => {
   await withBridge(async (h, st) => {
     append(h, 1);
@@ -175,24 +191,4 @@ test('普通缓冲已经滚掉的消息也能被撤回，补看不会恢复原�
     assert.match(entry.text, /已被撤回/);
     assert.doesNotMatch(entry.text, /withdrawn text/);
   }, { config: config({ unreadLimit: 1, recentLimit: 1 }) });
-});
-
-test('作息窗口拦下首次唤醒后，下次聊天投递仍带初始提示词', async () => {
-  let active = false;
-  await withBridge(async (h, st) => {
-    h.setInitialPrompt(KEY, 'fixture onboarding note');
-    await h.handleIncoming('group', '456', {
-      self_id: 999, user_id: 123, message_id: 42,
-      sender: { nickname: 'fixture' }, message: [{ type: 'text', data: { text: '大家好' } }]
-    }, h.cfg);
-    assert.equal(st.bootstrapSent, false);
-    assert.equal(st.pendingWakeTimer, null);
-    assert.equal(h.calls.prompts.length, 0);
-    active = true;
-    await h.sendWakePromptV2(KEY, 'catchup:window', { silent: true });
-    assert.match(h.calls.prompts[0].content[0].text, /fixture onboarding note/);
-    assert.equal(st.bootstrapSent, true);
-    await h.deliverPromptNow(KEY, '', { wakeReason: 'admin' });
-    assert.doesNotMatch(h.calls.prompts[1].content[0].text, /fixture onboarding note/);
-  }, { globals: { activeWindowState: () => ({ active, label: 'fixture', untilNextChangeMs: 60000 }) } });
 });

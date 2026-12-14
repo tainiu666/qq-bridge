@@ -35,6 +35,8 @@ try {
 }
 
 $py = 'F:/tts/gsv/Scripts/python.exe'
+$jaDict = 'E:/qq-bridge/state/voice-runtime/open_jtalk_dic_utf_8-1.11'
+if (Test-Path (Join-Path $jaDict 'sys.dic')) { $env:OPEN_JTALK_DICT_DIR = $jaDict }
 
 function Test-Port {
   try {

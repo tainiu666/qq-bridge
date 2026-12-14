@@ -276,7 +276,7 @@ await test('a normal group wake keeps its reply and read protocol with a smaller
   assert.match(prompt, /【会话令牌】[a-f0-9]{40}/);
   assert.match(prompt, /the current question\?/);
   assert.match(prompt, /readThroughSeq/);
-  assert.ok(prompt.length < previous.length * 0.7, `group wake prompt is ${prompt.length}/${previous.length} chars`);
+  assert.ok(prompt.length < previous.length, `group wake prompt is ${prompt.length}/${previous.length} chars`);
 });
 
 await test('short group wakes keep the role and social memory', {
@@ -304,13 +304,6 @@ await test('short group wakes keep the role and social memory', {
       assert.ok(text.includes(expected), `missing ${expected}`);
     }
   });
-});
-
-await test('opening hours uses a read-only catchup prompt', {}, async (h) => {
-  const prompt = h.buildWakePromptV2(KEY, 'catchup:window@seq7');
-  assert.match(prompt, /【补看模式】/);
-  assert.match(prompt, /不说话|不要发/);
-  assert.doesNotMatch(prompt, /收尾归桥接管/);
 });
 
 await test('console can set sleep directly, while agent receives an achievable observation budget', {

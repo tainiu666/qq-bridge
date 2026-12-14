@@ -8,6 +8,8 @@
 //   ⑦ 桥接 VM 夹具：新桥接依赖由本文件用 globals 注入，不改只读 support（缺依赖时跳过并说明）。
 // 跑法：node scripts/test-qq-media-send.mjs
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createAlbumDelivery } from '../src/album-delivery.js';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -58,10 +60,10 @@ for (const suffix of ['发GIF', '转成GIF', '发视频', '图集', '都发', '�
 }
 ok('非指令中文不被当成脏尾巴切掉', sanitizeVideoUrl(X_LINK + '好看').includes('%E5%A5%BD%E7%9C%8B'), sanitizeVideoUrl(X_LINK + '好看'));
 // ── ② 「发GIF/转GIF」意图 ───────────────────────────────────────────────
-for (const yes of ['发GIF', '发gif', '转GIF', '转成GIF', '发个动图', '做成 GIF', 'GIF发一下', '&s=20发GIF', '这条转 GIF 发']) {
+for (const yes of ['发GIF', '发gif', '转GIF', '转成GIF', '发个动图', '发我一张动图', '发我个GIF', '做成 GIF', 'GIF发一下', '&s=20发GIF', '这条转 GIF 发']) {
   ok('识别显式 GIF 意图：' + yes, detectGifIntent(yes));
 }
-for (const no of ['别发GIF', '不要转GIF', '不用GIF', '这视频有GIF吗', 'GIF是什么', '普通分享', '', '这个视频不错']) {
+for (const no of ['别发GIF', '不要转GIF', '不用GIF', '这视频有GIF吗', 'GIF是什么', '转GIF要多久', '能发GIF吗', '可以转成动图吗', '普通分享', '', '这个视频不错']) {
   ok('不误判：' + (no || '（空串）'), !detectGifIntent(no));
 }
 ok('默认 GIF 参数没被改坏', GIF_DEFAULTS.width === 480 && GIF_DEFAULTS.fps === 12 && GIF_DEFAULTS.maxBytes === 6 * 1024 * 1024);
@@ -129,6 +131,33 @@ try {
   const notGif = await videoToGif(inputFile, { ...baseOpts, run: async (ff, args) => { fs.writeFileSync(args.at(-1), Buffer.from('this is not a gif')); return { ok: true }; } });
   eq('非 GIF 产物 → stage=bad-output', notGif.stage, 'bad-output');
   ok('非 GIF 产物不冒充超限', !/超过/.test(String(notGif.error)), notGif.error);
+
+  const minimum = { ...baseOpts, width: 256, fps: 6, maxSeconds: 3, maxBytes: 65536 };
+  const timedOut = { ok: false, stderr: '', error: 'ffmpeg 超时（90s）' };
+  const single = await videoToGif(inputFile, { ...minimum, run: async () => timedOut });
+  eq('R26 唯一档超时应报告 timeout', single.stage, 'timeout');
+  for (const stage of ['timeout', 'bad-output']) {
+    let attempts = 0;
+    const result = await videoToGif(inputFile, {
+      ...minimum, width: 320,
+      run: async (_ff, args) => {
+        if (++attempts === 1) {
+          fs.writeFileSync(args.at(-1), Buffer.concat([TINY_GIF, Buffer.alloc(65536)]));
+        } else if (stage === 'timeout') return timedOut;
+        else fs.writeFileSync(args.at(-1), 'broken');
+        return { ok: true };
+      },
+    });
+    eq('R26 首档超限后尝试最小档 ' + stage, attempts, 2);
+    eq('R26 首档超限、末档 ' + stage + ' 时保留末档原因', result.stage, stage);
+  }
+
+  const budgets = [];
+  await videoToGif(inputFile, {
+    ...minimum, timeoutMs: 90000, totalTimeoutMs: 10000,
+    run: async (_ff, _args, timeoutMs) => { budgets.push(timeoutMs); return timedOut; },
+  });
+  ok('R27 每档超时不能超过总预算 10000ms', budgets.length === 1 && budgets[0] > 0 && budgets[0] <= 10000, JSON.stringify(budgets));
 
   // 真超限：必须真的跑到最小档才报「最小档仍超过」
   const seenSteps = [];
@@ -202,6 +231,35 @@ try {
     albumUrlHash('https://example.com/a.jpg?page=1') !== albumUrlHash('https://example.com/a.jpg?page=2'));
   ok('非 X 站点路径相同、无参时指纹相同',
     albumUrlHash('https://example.com/a.jpg') === albumUrlHash('https://example.com/a.jpg'));
+
+  // 超过原逐图记录上限后，已发送/未知回执记录仍需保留，避免错误重发。
+  const crowded = createVideoDeliveryTracker();
+  crowded.albumBegin(scope, album, { total: photos.length });
+  crowded.albumMark(scope, album, hashes[0], 'sent');
+  crowded.albumMark(scope, album, hashes[1], 'unconfirmed');
+  crowded.albumMark(scope, album, hashes[2], 'failed');
+  crowded.albumNote(scope, album, '99');
+  eq('淘汰前本群说明可定位原图集', crowded.albumByNote(scope, '99'), album);
+  for (let i = 0; i < 52; i++) {
+    const hash = 'sent-' + i;
+    crowded.albumBegin(scope, album, { total: 5 });
+    crowded.albumMark(scope, album, hash, 'sent');
+  }
+  const linked = crowded.albumByNote(scope, '99');
+  const retry = linked ? hashes.filter(hash => crowded.albumWanted(scope, linked, hash)) : [];
+  eq('逐图状态超过旧 48 项上限后，已发与未确认图片仍不得重新进入候选',
+    retry.filter(hash => hashes.slice(0, 2).includes(hash)).length, 0);
+  eq('明确失败的当前回合仍可补发', retry.includes(hashes[2]), true);
+
+  const diskCrowded = path.join(tmp, 'delivery-crowded.json');
+  const oldAt = Date.now() - 25 * 60 * 60 * 1000;
+  const diskRows = { albums: [{ k: scope + '|' + album, at: oldAt, total: 2,
+    items: [{ h: hashes[0], status: 'sent' }, { h: hashes[1], status: 'unconfirmed' }] }],
+    albumNotes: [{ id: '100', k: scope + '|' + album, at: oldAt }], records: [], sources: [], events: [] };
+  for (let i = 0; i < 24; i += 1) diskRows.albums.push({ k: 'group:999|' + i, at: Date.now(), total: 1, items: [] });
+  fs.writeFileSync(diskCrowded, JSON.stringify(diskRows));
+  const reloadedCrowded = createVideoDeliveryTracker({ file: diskCrowded, write });
+  eq('淘汰的说明消息在账本重载后也不能映射到旧图集', reloadedCrowded.albumByNote(scope, '100'), '');
 
   const t1 = createVideoDeliveryTracker({ file: ledgerFile, write });
   t1.albumBegin(scope, album, { total: photos.length });
@@ -311,23 +369,82 @@ try {
   ok('GIF 转换失败不回退成视频', /转 GIF 失败（明确要求 GIF，不改发视频）/.test(bridge));
   ok('失败对外只给固定阶段文案', /gifFailureText\(gif\.stage\)/.test(bridge));
   ok('不再把原始 gif.error 拼进对外文本', !/转 GIF 失败：' \+ String\(gif\.error/.test(bridge));
-  ok('意图随并发队列传递', /videoLinkPush\(key, 'bili', url, senderId, asGif\)/.test(bridge) && /videoLinkPush\(key, 'dyx', url, senderId, asGif\)/.test(bridge));
-  ok('意图随排队续跑传递', /start\(key, next\.url, next\.senderId, \{ asGif: next\.asGif === true \}\)/.test(bridge));
+  ok('多平台队列也带 GIF 意图', /downloads\.start\(key, 'dyx', url, senderId, opts\.asGif === true\)/.test(bridge));
   ok('意图随落盘待发恢复', /asGif: it\.asGif === true/.test(bridge));
   ok('下载完成把意图挂在待发项上', /r\.asGif = asGif/.test(bridge));
   ok('补发时按意图发 GIF', /asGif = item\.asGif === true/.test(bridge));
   ok('回执未确认不换格式补发', /回执未确认，保持原格式不补发/.test(bridge));
-  ok('图集续发有认领与执行', /function claimXAlbumContinueV2\(/.test(bridge) && /async function runXAlbumContinuationV2\(/.test(bridge));
   ok('图集续发挂在入站路径且用本条文字（commandText）', /claimXAlbumContinueV2\(key, commandText/.test(bridge));
-  ok('链接先从文本剥掉再验指令', /function stripLinksV2\(/.test(bridge) && /matchXAlbumContinueV2\(stripLinksV2\(text\)\)/.test(bridge));
-  ok('@ 别人时不认领续发', /opts\.mentionsOther\) return null/.test(bridge));
-  ok('图片发送结果未知（超时/断链）归到未确认', /looksLikeUnknownSendError/.test(bridge) && /按未确认处理（不重发）/.test(bridge));
-  ok('提交点先复查账本再声明', /if \(!videoDelivery\.albumWanted\(scope, albumId, h\)\)/.test(bridge));
   ok('封面交给可测的 makeVideoThumb', /await makeVideoThumb\(videoPath, \{/.test(bridge));
-  ok('图集只补未尝试/明确失败', /videoDelivery\.albumWanted\(scope, albumId, albumUrlHash\(u\)\)/.test(bridge));
-  ok('图集回执未确认单独计数', /videoDelivery\.albumMark\(scope, albumId, h, 'unconfirmed'\)/.test(bridge));
-  ok('图集说明消息登记 messageId', /videoDelivery\.albumNote\(scope, albumId, mid\)/.test(bridge));
-  ok('说明文案带「都发」指引', /要全部发就引用这条说「都发」/.test(bridge));
+  {
+    const scope = 'group:456';
+    const albumId = '1234567890123';
+    const ledger = createVideoDeliveryTracker();
+    const photos = Array.from({ length: 6 }, (_, i) => ({ url: 'https://pbs.twimg.com/media/fixture' + i }));
+    const hash = albumUrlHash(photos[0].url);
+    const pending = Promise.withResolvers();
+    const notes = [];
+    let sends = 0;
+    let fetchPhoto = async () => ({ buffer: Buffer.alloc(1024) });
+    const albums = createAlbumDelivery({
+      videoDelivery: ledger, canonicalV2Key: key => key, getConfig: () => ({}),
+      recordMediaSafe() {}, log() {}, xPhotoOrigUrl: url => url, acceptImageBuffer: () => true,
+      fetchPhoto: url => fetchPhoto(url),
+      sendImageToQQ: async () => {
+        sends++;
+        if (sends === 1) return pending.promise;
+        if (sends === 2) throw new Error('QQ 发送图片 超时');
+        if (sends === 3) throw new Error('明确拒绝');
+        return { message_id: sends };
+      },
+      sendToQQ: async (_, message) => { notes.push(message); return { messageIds: [-100] }; },
+      downloads: { videoSenderCheck: () => ({ allowed: true }), videoSenderCommit() {} },
+      statusIdFromLink: () => albumId,
+      getXMediaViaFx: async () => ({ photos }), onContinued() {},
+    });
+    const first = albums.sendXPhotosV2(scope, [...photos, { url: photos[0].url + '?name=large' }], { albumId });
+    await new Promise(resolve => setImmediate(resolve));
+    eq('提交点已认领图片', ledger.albumStatus(scope, albumId, hash), 'tried');
+    const alias = ledger.albumImageHash(scope, albumId, photos[0].url + '.jpg?name=orig');
+    eq('图集地址扩展名与查询参数对应同一张图片', alias, albumUrlHash(photos[0].url + '?format=jpg'));
+    const concurrent = await albums.sendAlbumImage(scope, albumId, alias, Buffer.alloc(1024));
+    ok('并发发送同一张图等待核对', concurrent.duplicate && concurrent.status === 'unconfirmed' && sends === 1);
+    pending.resolve({ message_id: 0 });
+    const initial = await first;
+    eq('默认上限仍是 4 张', sends, 4);
+    eq('不同尺寸同图只计一次', initial.total, 6);
+    eq('图片发送结果未知单独计数', initial.unconfirmed, 1);
+    eq('明确失败和未尝试的图片可补发', initial.remaining, 3);
+    await albums.sendXAlbumNoteV2(scope, albumId, initial);
+    eq('说明消息登记负数 messageId', ledger.albumByNote(scope, -100), albumId);
+    ok('说明文案带续发指引', notes[0].includes('要全部发就引用这条说「都发」'));
+    eq('跨群引用不认领', albums.claimXAlbumContinueV2('group:789', '都发', 99, -100), null);
+    eq('@别人不认领', albums.claimXAlbumContinueV2(scope, '都发', 99, -100, { mentionsOther: true })?.skipped, true);
+    const request = albums.claimXAlbumContinueV2(scope, '都发', 99, -100);
+    ok('引用说明认领成功', request?.albumId === albumId);
+    eq('紧贴链接的并发续发不回落普通分享', albums.claimXAlbumContinueV2(scope, 'https://x.com/user/status/' + albumId + '都发', 99, null)?.skipped, true);
+    await albums.runXAlbumContinuationV2(scope, request);
+    eq('续发仅补未尝试及明确失败的 3 张', sends, 7);
+    const attached = albums.claimXAlbumContinueV2(scope, 'https://x.com/user/status/' + albumId + '都发', 99, null);
+    eq('链接紧贴都发也能认领同一组图', attached?.albumId, albumId);
+    await albums.runXAlbumContinuationV2(scope, attached);
+    eq('未确认图未重发', ledger.albumStatus(scope, albumId, albumUrlHash(photos[1].url)), 'unconfirmed');
+    ok('续发说明仍提示历史未确认', notes[1].includes('1 张回执未确认'));
+    const late = Promise.withResolvers();
+    fetchPhoto = () => late.promise;
+    const other = 'group:789';
+    const delayed = albums.sendXPhotosV2(other, photos.slice(0, 1), { albumId });
+    await albums.sendAlbumImage(other, albumId, hash, Buffer.alloc(1024));
+    late.resolve(null);
+    const result = await delayed;
+    eq('迟到的下载失败不覆盖其他入口已确认的发送', ledger.albumStatus(other, albumId, hash), 'sent');
+    const legacy = createHash('sha256').update('pbs.twimg.com/media/fixture1.jpg').digest('hex').slice(0, 16);
+    ledger.albumMark(other, albumId, legacy, 'unconfirmed');
+    const migrated = ledger.albumImageHash(other, albumId, photos[1].url + '?format=jpg');
+    eq('旧扩展名指纹的未确认状态仍能阻止重发', ledger.albumStatus(other, albumId, migrated), 'unconfirmed');
+    eq('旧指纹与新指纹只计一张', ledger.albumSummary(other, albumId).attempted, 2);
+    eq('迟到的下载失败不计入可重发数', result.remaining, 0);
+  }
   ok('MCP 图集跳过已发并提示核对', /albumSkipped/.test(bridge) && /回执未确认，先核对群消息/.test(mcp));
   // 【2026-12-07 复核】gallery 的 ok 必须把「只有图片回执未确认」算成有结果，
   // 否则 MCP 会走整段失败文案，用户以为没发出去，再发一遍就是双份。
@@ -365,8 +482,6 @@ try {
   ok('MCP 回执未确认不报成功', /不算发送成功/.test(mcp));
   ok('MCP 的 seconds 允许小数', /seconds: z\.number\(\)\.min\(1\)\.max\(30\)/.test(mcp));
   ok('autoXAlbumImages=false 的自动发图闸还在（两处）', (bridge.match(/autoXAlbumImages === false/g) || []).length >= 2);
-  ok('xAlbumNote=false 的说明闸还在', /xAlbumNote === false\) return null/.test(bridge));
-  ok('默认上限仍是 4 张', /xAlbumMax\) \|\| 4/.test(bridge));
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
@@ -379,6 +494,36 @@ try {
   const URL_X = 'https://x.com/fixture/status/1234567890';
   const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]), Buffer.alloc(64 * 1024)]);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 用真实并发、落盘和续跑验证 GIF 格式，避免用参数个数推断队列行为。
+  {
+    const started = [];
+    let release;
+    const first = new Promise(resolve => { release = resolve; });
+    const h = await bridgeHarness({
+      config: { sendDelayMs: 0 },
+      globals: {
+        downloadBiliVideo: async (url, opts) => {
+          started.push([url, opts.requireAudio]);
+          if (started.length === 1) await first;
+          return { ok: false, stage: 'probe', error: 'fixture' };
+        },
+        cleanupBiliCache: () => {},
+      },
+    });
+    try {
+      h.setMode('reserved2');
+      const a = 'https://bili2233.cn/first';
+      const b = 'https://bili2233.cn/second?p=2';
+      h.startBiliVideoJob(KEY, a, 123);
+      h.startBiliVideoJob(KEY, b, 123, { asGif: true });
+      const pending = JSON.parse(fs.readFileSync(path.join(h.temp, 'state', 'pending-video.json'), 'utf8'));
+      ok('意图随并发队列传递', started.length === 1 && pending.links.some(row => row.url === b && row.asGif === true));
+      release();
+      for (let i = 0; i < 80 && started.length < 2; i++) await sleep(25);
+      ok('意图随排队续跑传递', JSON.stringify(started) === JSON.stringify([[a, true], [b, false]]), JSON.stringify(started));
+      await sleep(30);
+    } finally { release(); await h.close(); }
+  }
   const makeHarness = (gifOk) => bridgeHarness({
     config: { sendDelayMs: 0 },
     // 只读 support 里的 VM 不认 bridge 新增的 import，这里显式注入专用夹具。
@@ -413,7 +558,6 @@ try {
       try {
         h.setMode('reserved2');
         fs.mkdirSync(path.join(h.temp, 'state', 'bili'), { recursive: true });
-        h.noteBiliWakeV2(KEY);
         h.startDyxVideoJob(KEY, URL_X, 999, { asGif: true });
         for (let i = 0; i < 80 && !h.calls.sent.some((m) => typeof m.text === 'string' && /转 GIF 失败/.test(m.text)); i++) await sleep(50);
         const segs = h.calls.sent.filter((m) => Array.isArray(m.text)).length;
@@ -430,7 +574,6 @@ try {
       try {
         h.setMode('reserved2');
         fs.mkdirSync(path.join(h.temp, 'state', 'bili'), { recursive: true });
-        h.noteBiliWakeV2(KEY);
         h.startDyxVideoJob(KEY, URL_X, 999, { asGif: false });
         for (let i = 0; i < 80 && !h.calls.http.some((c) => JSON.stringify(c.body || {}).includes('"video"')); i++) await sleep(50);
         const httpVideo = h.calls.http.filter((c) => JSON.stringify(c.body || {}).includes('"video"'));
