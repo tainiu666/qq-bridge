@@ -65,6 +65,39 @@ test('local probes still recognize successful DSH responses', async (t) => {
   assert.equal(await probeDshBaseUrl('http://127.0.0.1:3080'), true);
 });
 
+test('preset-aware probes reject an instance that lacks the required preset', async (t) => {
+  mockCredentials(t);
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (input) => {
+    const path = new URL(input).pathname;
+    seen.push(path);
+    if (path === '/api/settings/describe') {
+      return Response.json({ type: 'server-response', result: { ok: true, value: {} } });
+    }
+    if (path === '/api/agentPresets/list') {
+      return Response.json({ type: 'server-response', result: { ok: true, value: { presets: [{ id: 'standard' }, { id: 'ptc' }] } } });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+  assert.equal(await probeDshBaseUrl('http://127.0.0.1:3080', { requiredPresets: ['qq-chat-v2'] }), false);
+  assert.deepEqual(seen, ['/api/settings/describe', '/api/agentPresets/list']);
+});
+
+test('preset-aware probes accept an instance that exposes the required preset', async (t) => {
+  mockCredentials(t);
+  t.mock.method(globalThis, 'fetch', async (input) => {
+    const path = new URL(input).pathname;
+    if (path === '/api/settings/describe') {
+      return Response.json({ type: 'server-response', result: { ok: true, value: {} } });
+    }
+    if (path === '/api/agentPresets/list') {
+      return Response.json({ type: 'server-response', result: { ok: true, value: { presets: [{ id: 'standard' }, { id: 'qq-chat-v2' }] } } });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+  assert.equal(await probeDshBaseUrl('http://127.0.0.1:3080', { requiredPresets: ['qq-chat-v2'] }), true);
+});
+
 test('authenticated RPC rejects redirect following even if requested by the caller', async (t) => {
   const api = new NodeApiClient('http://127.0.0.1:3080', 1000, { token: 'fixture-token' });
   api.cookie = 'fixture=cookie';

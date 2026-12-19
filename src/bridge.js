@@ -4772,13 +4772,21 @@ async function main() {
     const previous = api.resolveBase();
     let found = null;
     try {
-      found = await discoverDshBaseUrl({ current: previous, log });
+      found = await discoverDshBaseUrl({
+        current: previous,
+        log,
+        // 只认带齐 QQ 公开预设的实例：本机可能另有 `dsh web` 实例在跑，
+        // 它响应探活但没有 qq-chat-v2，连上去会让所有唤醒被 fail-closed 拒绝。
+        requiredPresets: [...new Set([PRESET_NAMES.v1, PRESET_NAMES.v2])],
+      });
     } catch (error) {
       log('DSH 端点自愈异常:', error?.message ?? error);
       return false;
     }
     if (!found || found === previous) return false;
     api.rebind(found);
+    dshPresetIds = []; // 换了实例，旧的 preset 清单作废，让 checkDsh 重新拉
+    dshDefaultPreset = ''; // 默认 preset 同样作废，待新实例的清单/设置重新判定
     log(`DSH 端点已自愈：${previous} → ${found}（桌面版每次启动端口随机）`);
     return true;
   };

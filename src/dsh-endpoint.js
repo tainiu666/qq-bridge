@@ -51,17 +51,10 @@ export function normalizeDshBaseUrl(value) {
  * 因此严格来说这是「把同一个探活请求发给另一个候选地址」。
  * @param baseUrl - 候选 DSH 基址。
  * @param options.timeoutMs - 超时上限。
- * @returns 该地址是否返回 ok 的 server-response。
+ * @param options.requiredPresets - 必须全部存在的 agent preset id；为空时只验 settings/describe。
+ * @returns 该地址是否返回 ok 的 server-response（且带齐所需 preset）。
  */
-export async function probeDshBaseUrl(baseUrl, { timeoutMs = PROBE_TIMEOUT_MS } = {}) {
-  const base = normalizeDshBaseUrl(baseUrl);
-  if (!base || !isLoopbackBase(base)) return false;
-  // 没有签名密钥就没有离线铸造 Cookie；此时不探测（否则每个端口都会 401，白白扫一遍）。
-  const cookie = discoverDshSessionCookie(base);
-  if (!cookie) return false;
-  const endpoint = 'settings/describe';
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+async function probeRpc(base, cookie, endpoint, signal) {
   let response;
   try {
     response = await fetch(`${base}/api/${endpoint}`, {
@@ -74,16 +67,44 @@ export async function probeDshBaseUrl(baseUrl, { timeoutMs = PROBE_TIMEOUT_MS } 
         method: endpoint,
         payload: { args: {} }
       }),
-      signal: controller.signal
+      signal
     });
-    if (!response.ok) return false;
-    const body = await response.json();
-    return body?.type === 'server-response' && body?.result?.ok === true;
+    if (!response.ok) return null;
+    return await response.json();
+  } catch {
+    return null;
+  } finally {
+    try { await response?.body?.cancel(); } catch {}
+  }
+}
+
+export async function probeDshBaseUrl(baseUrl, { timeoutMs = PROBE_TIMEOUT_MS, requiredPresets = [] } = {}) {
+  const base = normalizeDshBaseUrl(baseUrl);
+  if (!base || !isLoopbackBase(base)) return false;
+  // 没有签名密钥就没有离线铸造 Cookie；此时不探测（否则每个端口都会 401，白白扫一遍）。
+  const cookie = discoverDshSessionCookie(base);
+  if (!cookie) return false;
+  const required = [...new Set((Array.isArray(requiredPresets) ? requiredPresets : [])
+    .map((id) => String(id ?? '').trim()).filter(Boolean))];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const describe = await probeRpc(base, cookie, 'settings/describe', controller.signal);
+    if (describe?.type !== 'server-response' || describe?.result?.ok !== true) return false;
+    if (!required.length) return true;
+    // 同一台机器可能同时跑着多个 DSH 实例（桌面版 + 手工 dsh web）。只认「认 Cookie」
+    // 还不够：还得带齐 QQ 会话要用的 preset，否则桥接会连到一个没有 qq-chat-v2 的
+    // 空壳实例，所有唤醒都被 fail-closed 拒绝（表现为大肥鱼突然不回消息）。
+    const presetsBody = await probeRpc(base, cookie, 'agentPresets/list', controller.signal);
+    if (presetsBody?.type !== 'server-response' || presetsBody?.result?.ok !== true) return false;
+    const list = presetsBody.result.value?.presets;
+    if (!Array.isArray(list)) return false;
+    const ids = new Set(list.map((p) => String(p?.id ?? '')));
+    return required.every((id) => ids.has(id));
   } catch {
     return false;
   } finally {
     clearTimeout(timer);
-    try { await response?.body?.cancel(); } catch {}
   }
 }
 
@@ -152,15 +173,17 @@ async function windowsListeningPorts() {
  * 找到真正在跑的 DSH。
  * @param options.current - 配置里的 baseUrl（作为候选之一）。
  * @param options.log - 诊断日志回调。
+ * @param options.requiredPresets - 只接受列出这些 preset 的实例（跳过没有 QQ 预设的旁路 DSH）。
  * @returns 探通的基址；找不到返回 null。
  */
-export async function discoverDshBaseUrl({ current, log = () => {} } = {}) {
+export async function discoverDshBaseUrl({ current, log = () => {}, requiredPresets = [] } = {}) {
   const candidates = await listDshCandidateBaseUrls({ current });
   for (const base of candidates) {
-    if (await probeDshBaseUrl(base)) return base;
+    if (await probeDshBaseUrl(base, { requiredPresets })) return base;
   }
   if (candidates.length > 1) {
-    log(`DSH 端点自愈：试过 ${candidates.length} 个候选地址，没有一个响应 settings/describe`);
+    const suffix = requiredPresets?.length ? '（且提供所需 preset）' : '';
+    log(`DSH 端点自愈：试过 ${candidates.length} 个候选地址，没有一个响应 settings/describe${suffix}`);
   }
   return null;
 }
