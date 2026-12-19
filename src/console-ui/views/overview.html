@@ -1,0 +1,33 @@
+        <section id="section-mode" data-page="overview" class="card span-all">
+      <h2>运行模式</h2>
+      <div class="mode-row" id="modeRow">
+        <button data-mode="chat" aria-pressed="false"><span class="mode-indicator" aria-hidden="true"></span><strong>聊天模式</strong><small>白名单内，随时对话</small></button>
+        <button data-mode="closed-agent" aria-pressed="false"><span class="mode-indicator" aria-hidden="true"></span><strong>封闭 Agent</strong><small>仅管理员，完整工具</small></button>
+        <button data-mode="reserved" aria-pressed="false"><span class="mode-indicator" aria-hidden="true"></span><strong>一代仿真</strong><small>按策略自然参与群聊</small></button>
+        <button data-mode="reserved2" aria-pressed="false"><span class="mode-indicator" aria-hidden="true"></span><strong>二代仿真</strong><small>自主阅读、发言与潜水</small></button>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <label style="flex:1;margin:0">封闭 Agent 使用的 DSH 预设</label>
+        <select id="closedPreset" style="max-width:260px"><option value="">（DSH 默认 preset）</option></select>
+      </div>
+      <div class="meta">切换后即时保存。仿真参数可在左侧对应页面调整；封闭 Agent 仅允许管理员私聊。</div>
+    </section>
+<section id="section-sessions" data-page="sessions" class="card span-all">
+      <h2>会话映射</h2>
+      <div id="sessionFilterRow">
+        <label class="sr-only" for="sessionSearch">按 QQ、名称或会话 ID 搜索会话</label>
+        <input type="search" id="sessionSearch" placeholder="搜索 QQ 号 / 名称 / 会话 ID" autocomplete="off">
+        <span class="meta" id="sessionFilterMsg"></span>
+      </div>
+      <div class="module-state" id="sessionListState" role="status" hidden></div>
+      <div id="sessionList">加载中…</div>
+    </section>
+<section id="section-pending" data-page="sessions" class="card span-all">
+      <h2>挂起审批 / 提问</h2>
+      <div class="module-state" id="pendingListState" role="status" hidden></div>
+      <div id="pendingList">加载中…</div>
+    </section>
+<section id="section-activity" data-page="overview" class="card">
+      <h2>活动日志（最近 100 条）</h2>
+      <pre id="activity">（空）</pre>
+    </section>

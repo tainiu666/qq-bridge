@@ -20,7 +20,7 @@ import { z } from 'zod';
 // 在 MCP 里拦会连「安全拒绝理由」都拿不到，反而让模型无法把话说清楚。
 import { SENSITIVE_RE } from './sensitive.js';
 import { serializeModelData } from './qq-model-view.js';
-import { normalizeSocialToolFlags } from './social-tool-flags.js';
+import { isVoiceOutputEnabled, normalizeSocialToolFlags, VOICE_INPUT_TOOLS, VOICE_OUTPUT_TOOLS } from './social-tool-flags.js';
 import { VIDEO_CLIP_LIMITS } from './video-clip.js';
 // 梗百科（本地 SQLite 词库）：不联网、不跨会话，直接读写本仓库 state/memewiki/memes.db。
 // 2026-12-07 起不再依赖第三方插件 dsh-memewiki —— 那个插件换机后没装过，
@@ -80,6 +80,7 @@ function loadConfig() {
 
 const cfg = loadConfig();
 const socialTools = normalizeSocialToolFlags(cfg.socialV2?.tools);
+const voiceOutputEnabled = isVoiceOutputEnabled(cfg.socialV2?.voice);
 
 function getConfig() {
   return loadConfig();
@@ -485,21 +486,7 @@ const TOOL_CONFIG_FLAGS = {
   qq_slang_query: 'slangQuery',
   qq_slang_submit: 'slangSubmit',
   qq_alias_remember: 'aliasRemember',
-  qq_send_voice: 'sendVoice',
-  qq_list_voices: 'sendVoice',
-  // 【2026-12-07】语音/ASMR/唱歌整组统一挂到 sendVoice 这一个开关下，默认关。
-  // 之前只有 send/list 两个受控，其余 9 个永远注册：开关关着也照样占 6.8K 字 schema，
-  // 而配置里 sendVoice 是 true、预设里又写着"默认关闭"，她干脆一次都不调（全历史 0 次）。
-  // 现在关掉开关 = 11 个工具直接不注册（收回 schema），要用时开开关 + 重启，TTS 服务仍按需懒启动。
-  qq_voice_learn: 'sendVoice',
-  qq_voice_profiles: 'sendVoice',
-  qq_voice_switch: 'sendVoice',
-  qq_listen_voice: 'sendVoice',
-  qq_sing_song: 'sendVoice',
-  qq_asmr_search: 'sendVoice',
-  qq_asmr_tracks: 'sendVoice',
-  qq_asmr_learn: 'sendVoice',
-  qq_asmr_styles: 'sendVoice',
+  ...Object.fromEntries([...VOICE_OUTPUT_TOOLS, ...VOICE_INPUT_TOOLS].map(name => [name, 'sendVoice'])),
   // 下面这些曾经漏登记。漏一个不是"多注册一个工具"那么轻：桥接那边按 `v2ToolEnabled(flag)`
   // 在**调用期**一律 403，而这里不登记就等于"控制台显示已关闭、模型每次请求仍收到它的完整
   // 描述与参数 schema，然后调用它、再拿到 403"——既白烧 token（本文件开头 176 行起就是为省这份
@@ -577,7 +564,8 @@ function normalizeWakeArguments(config) {
   const registerTool = server.registerTool.bind(server);
   server.tool = (name, ...rest) => {
     const flag = TOOL_CONFIG_FLAGS[name];
-    if (flag && socialTools[flag] === false) {
+    const outputDisabled = flag === 'sendVoice' && !voiceOutputEnabled && VOICE_OUTPUT_TOOLS.includes(name);
+    if (outputDisabled || (flag && socialTools[flag] === false)) {
       disabledTools.push(`${name}(${flag})`);
       return undefined;
     }
@@ -1738,7 +1726,7 @@ if (cfg.socialV2?.sticker?.enabled !== false && cfg.socialV2?.tools?.collectStic
   );
 }
 
-if (cfg.socialV2?.voice?.enabled !== false && cfg.socialV2?.tools?.sendVoice !== false) {
+{
   server.tool(
     'qq_send_voice',
     '在指定会话发一条 QQ 语音（把语音库里准备好的音频当语音条发出去）。voice 传 qq_list_voices 返回的 name（文件名，可带子目录），也可以直接传语音库里的文件名（不带扩展名也能匹配）。注意：① 只能发语音库（qq-bridge/audio/）里的文件，不能发任意本地路径，也不能发 URL/base64；② 受时长与频率上限约束（见 qq_list_voices 的 limits），超限会被拒绝；③ 语音是「开口说话」的强表达，别滥用，闲聊里偶尔发一条即可；④ 返回的 verified=true 表示已经用 get_msg 回读到这条消息的 record 段（语音确实落地了）—— 只有 verified=true 才能对用户说你发了语音；⑤ readback 只对「收到的」语音有意义（QQ 会转写别人的语音），自己发的语音一般拿不到转写文本，默认关闭，别依赖它。',
@@ -2013,61 +2001,6 @@ server.tool(
         method: 'GET',
         headers: { 'x-agent-token': token, 'x-lora-key': key },
         timeoutMs: 30000
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
-    }
-  }
-);
-
-// 认图：给一张图反查"这是谁 / 哪部作品 / 原始出处 / 高清原图 / X 账号"。
-// 群里有人甩图问"这是谁"，或者你想确认素材库里的名字对不对，都用它。
-server.tool(
-  'qq_image_lookup',
-  '反查图片出处。传当前会话 key、token 和图片或合并转发所在消息的 messageId，或传公开图片直链 url。找发过同图的 X 账号时给 messageId 和 mode="x-account"；默认查前两张，imageIndex 可指定第几张。matched 表示找到匹配，clues 只是候选。发过同图的账号可能是搬运号，不能确认是照片本人。',
-  {
-    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
-    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    url: z.string().optional().describe('图片的 https 直链（有这个就不用 messageId）'),
-    messageId: z.string().optional().describe('当前会话里带图消息或合并转发外层消息的 id 或 seq'),
-    mode: z.enum(['source', 'x-account']).optional().describe('source=查图片出处（默认）；x-account=找发过这张图的 X 账号'),
-    imageIndex: z.number().int().min(1).max(100).optional().describe('要查第几张图，从 1 开始')
-  },
-  async ({ key, token, url, messageId, mode, imageIndex }) => {
-    try {
-      const payload = { key, url, messageId, mode, imageIndex };
-      const data = await agentApi('/api/image/lookup', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-        headers: { 'x-agent-token': token },
-        timeoutMs: 42000,
-        keepBusinessStatus: true
-      });
-      return { content: [{ type: 'text', text: serializeModelData(data) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: errorText(error, '未知错误') }], isError: true };
-    }
-  }
-);
-
-// 带登录 cookie 真去 X 搜，拿真 handle / 真推文 / 真原图（不是国内资讯站的小图）。
-server.tool(
-  'qq_x_search',
-  '带登录态去 X(Twitter) 搜推文，返回真实结果：posts[].handle 是账号、posts[].url 是推文链接、posts[].images 是原图直链（已是 name=orig 最大图）。找鸡、找某个 coser 的官方账号、确认某个名字对应的 X 号，都用它。约 10 秒。搜不到时 ok=false 但不会报错，换个关键词再试。',
-  {
-    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
-    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    q: z.string().describe('搜索关键词（账号名、英文名、角色名都行）'),
-    media: z.boolean().optional().describe('只搜带图的推文（默认 true，找图时保持 true）')
-  },
-  async ({ key, token, q, media }) => {
-    try {
-      const data = await agentApi('/api/x/search', {
-        method: 'POST',
-        body: JSON.stringify({ q, media: media !== false }),
-        headers: { 'x-agent-token': token },
-        timeoutMs: 90000
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }] };
     } catch (error) {

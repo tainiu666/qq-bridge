@@ -67,7 +67,7 @@ import * as boundedJson from '../src/bounded-json.js';
 import * as workspaceReset from '../src/workspace-reset.js';
 import * as restartState from '../src/restart-state.js';
 import * as videoDelivery from '../src/video-delivery.js';
-import { normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
+import { isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
 // 分槽记忆与唤醒配置的策略模块：bridge.js 用**命名空间**导入（groupMemoryPolicy.xxx），
 // 所以下面要整份命名空间注入，不能只平铺导出的函数名。
 import * as groupMemoryPolicy from '../src/group-memory.js';
@@ -135,6 +135,39 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 // （discoverDshBaseUrl）—— 真实实现会去扫本机端口，测试不该做那件事。
 const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本地模块
   "../src/console/router.js",
+  "../src/group-delivery.js",
+  "../src/console/text-delivery.js",
+  "../src/group-wake-delivery.js",
+  "../src/voice-synthesis.js",
+  "../src/media/video-workers.js",
+  "../src/media/video-sender.js",
+  "../src/media/image-sender.js",
+  "../src/media/video-outbox.js",
+  "../src/console/voice-actions.js",
+  "../src/message-incoming.js",
+  "../src/social-incoming.js",
+  "../src/group-incoming.js",
+  "../src/message-commands.js",
+  "../src/message-turns.js",
+  "../src/message-replay.js",
+  "../src/message-cursors.js",
+  "../src/message-prompt-queue.js",
+  "../src/group-wake-prompt.js",
+  "../src/media/video-clip-handler.js",
+  "../src/group-reply-context.js",
+  "../src/message-outbound-policy.js",
+  "../src/console/restart.js",
+  "../src/console/session-actions.js",
+  "../src/media/file-send-route.js",
+  "../src/media/save-route.js",
+  "../src/console/image-messages.js",
+  "../src/console/web.js",
+  "../src/console/messaging.js",
+  "../src/bridge-lifecycle.js",
+  "../src/console/gallery.js",
+  "../src/media/download-routes.js",
+  "../src/media/video-gif-route.js",
+  "../src/media/video-frames-route.js",
   "../src/console/group-access.js",
   "../src/console/group-state.js",
   "../src/console/group-prompt.js",
@@ -143,6 +176,13 @@ const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本�
   "../src/console/group-wait.js",
   "../src/console/group-forward.js",
   "../src/console/group-members.js",
+  "../src/console/group-send.js",
+  "../src/console/group-stickers.js",
+  "../src/console/voice-profiles.js",
+  "../src/console/avatar.js",
+  "../src/group-send-policy.js",
+  "../src/ffmpeg-async.js",
+  "../src/qq-video-preparation.js",
   "../src/console/mode.js",
   "../src/console/access.js",
   "../src/console/models.js",
@@ -163,8 +203,8 @@ const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本�
   "../src/console/memory.js",
   "../src/console/loras.js",
   "../src/console/tokens.js",
-  "../src/group-context.js", "../src/group-history.js", "../src/group-state.js", "../src/group-scheduler.js",
-   "../src/meme-wiki.js", "../src/draw-gate.js", "../src/lookup.js", "../src/image-lookup.js", "../src/search-deadline.js", "../src/x-image-source.js",
+    "../src/group-context.js", "../src/group-history.js", "../src/group-state.js", "../src/group-scheduler.js",
+   "../src/meme-wiki.js", "../src/draw-gate.js", "../src/draw-prompt.js", "../src/lookup.js",
   "../src/http-client.js", "../src/voice-clone.js", "../src/voice-plan.js", "../src/voice-review.js", "../src/voice-quality.js", "../src/singing.js",
   "../src/selfcheck.js", "../src/bili-video.js", "../src/dyx-video.js", "../src/dyx-video-ego.js", "../src/x-video-fx.js", "../src/ytdlp-video.js", "../src/ytdlp-merge.js",
   "../src/video-clip.js", "../src/share-card.js", "../src/video-link-batch.js", "../src/video-directives.js", "../src/media-delivery.js", "../src/video-download-scheduler.js",
@@ -249,7 +289,13 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, typeof content === 'string' ? content : JSON.stringify(content));
   }
-  const calls = { created: [], archived: [], sent: [], prompts: [], follows: [], forgotten: [], cancelled: [], images: [], faces: [], http: [], responded: [] };
+  const calls = { created: [], archived: [], sent: [], prompts: [], follows: [], forgotten: [], cancelled: [], images: [], faces: [], http: [], responded: [], videoDownloads: [] };
+  // 下载模块自行导入子进程和网络依赖，VM 的 spawn/fetch 桩覆盖不到它们。
+  // 逐路记录离线回退，测试可用 globals 注入指定下载结果。
+  const offlineVideoDownload = provider => async url => {
+    calls.videoDownloads.push({ provider, url });
+    return { ok: false, stage: 'probe', error: 'offline fixture: ' + provider };
+  };
   // 语音出站队列的合成/发送记录（队列本身是真的，只有网络与 GPU 是假的）。
   const voiceOutboxEvents = [];
   // 语音发送在桥接里是**直接 fetch 网关**（与文本/表情共用 sendChain，但要自己带 record 段），
@@ -370,13 +416,15 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     return acc;
   }, { out: [], droppingImport: false }).out.join('\n');
   source = source.replaceAll('import.meta.url', JSON.stringify(pathToFileURL(path.join(temp, 'src/bridge.js')).href));
-  source = source.slice(0, source.indexOf("process.on('SIGINT'"));
+  const startup = source.indexOf('lifecycle.listen();');
+  if (startup < 0) throw new Error('找不到桥接启动边界');
+  source = source.slice(0, startup);
   source = source.replace('  bot.onPrivateMessage(async (event) => {', `
   const setStickerEntries = (next) => { stickerEntries = Array.isArray(next) ? next : []; };
   const getStickerEntries = () => stickerEntries;
   return {
     syncInstalledPreset, installedPresetYaml, ensureSession, ensureSlangLearnerSession, runSlangResearch, resolvePresetName, deliverPrompt, drainPromptQueue,
-    applyHealedTokens, reportTurnFailure, recordVoiceSentV2, rediscoverDshBase,
+    applyHealedTokens, reportTurnFailure, recordVoiceSentV2, rediscoverDshBase, checkDsh,
     getSlangEntries: () => slangEntries,
     completeLearnerTurn(sessionId, output) {
       const waiters = learnerWaiters.get(sessionId) ?? [];
@@ -400,7 +448,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // 2026-11-14：turnStartUnreadSeq 这个 Map 已从 bridge.js 删除（改用「未读缓冲差集」判据），
     // 导出它还留在 harness 里会让整个 VM 装载直接抛 ReferenceError —— 所有用例一起挂。
     collectors, reverse, setupSleepTimerV2, defaultWakeConfigV2, computeGapsV2, socialState, videoDirectives,
-    handleSessionSnapshot, replayDeferredDeliveries, deliveryCursors, dispatchDshFrame, sessionPolicy, replyOrigins, submitBridgePrompt,
+    handleSessionSnapshot, replayDeferredDeliveries, pendingDeliveryReplays, deliveryCursors, dispatchDshFrame, sessionPolicy, replyOrigins, submitBridgePrompt,
     getInitialPrompt, setInitialPrompt, loadInitialPrompts, formatInitialPromptV2,
     initialPrompts, initialPromptMaxChars,
     extractMediaFromSegments, segmentsToText, fetchOneBotImage, fetchMediaData, resolveMediaList,
@@ -413,7 +461,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
       selfUserId = String(id ?? '');
       selfNickname = selfDisplayName.toLowerCase() || 'deepseek';
     },
-    flushQueue, retireSession, findChickenRunning, sendChainFor: messageSendQueue.current, videoDelivery, handleVideoClipRequest,
+    flushQueue, retireSession, sendChainFor: messageSendQueue.current, videoDelivery, handleVideoClipRequest,
     recentOutboundMessageIds, sendImageToQQ, uploadVideoToQQ,
     setVideoProbe(fn) { videoProbeOverride = fn; },
     // 仅替换这个 VM 内的媒体动作，标记拆分、分支选择和 OneBot 正文请求仍走桥接。
@@ -458,10 +506,13 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // 锁文件探测用（bridge.js 顶层的 consolePortInUse）；
     // 固定桩掉：测试不应该真去 netstat 宿主机。
     execFileSync: () => '',
+    execFile: () => { throw new Error('测试夹具禁止启动真实子进程'); },
     guardAlreadyRunning: () => false,
     // process 桩要带 env：voice-core / bridge 会读 process.env.FFMPEG_PATH、FFPROBE_PATH 等。
     // 之前只给 pid/platform/kill/exit，导致 `process.env.FFMPEG_PATH` 直接抛 TypeError。
     process: { pid: process.pid, platform: process.platform, kill: process.kill, env: {}, exit: (code) => { throw new Error('unexpected exit ' + code); } },
+    // 测试夹具禁止真实启动子进程；下载路由回归通过 globals.spawn 注入模拟子进程。
+    spawn: () => { throw new Error('测试夹具禁止启动真实子进程'); },
     spawnSync: (command, args = []) => {
       if (/ffprobe(?:\.exe)?$/i.test(String(command)) && args.includes('format=duration')) {
         const duration = path.basename(String(args.at(-1))) === 'source.mp4' ? '60.000000\n'
@@ -472,8 +523,20 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
       if (/ffprobe(?:\.exe)?$/i.test(String(command)) && args.includes('stream=width,height:format=duration')) return { status: 0, stdout: 'width=640\nheight=360\nduration=10\n' };
       return { status: 0, stdout: '' };
     },
-    setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timers.add(timer); return timer; },
-    clearTimeout, setInterval: () => ({ unref() {} }), clearInterval: () => {},
+    // 只追踪仍需在 close 时取消的定时器，避免压测期间每个请求都保留一个 Timeout。
+    setTimeout(fn, ms, ...args) {
+      const timer = setTimeout(function () {
+        timers.delete(timer);
+        fn.apply(this, args);
+      }, ms);
+      timers.add(timer);
+      return timer;
+    },
+    clearTimeout(timer) {
+      timers.delete(timer);
+      clearTimeout(timer);
+    },
+    setInterval: () => ({ unref() {} }), clearInterval: () => {},
     NodeApiClient: class { constructor() { return api; } },
     SnowLumaWebSocketClient: FakeBot, text: (s) => s,
     discoverDshLaunchToken: () => '', unwrap, createTurnCollector, createReplyOriginTracker,
@@ -489,6 +552,15 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     ...douyin,
     ...nekowhale,
     ...optionalModules.exports,
+    // 进二代模式会预热热榜，离线用例不访问真实站点。
+    hotList: async () => ({ platforms: {} }),
+    downloadBiliVideo: offlineVideoDownload('bili'),
+    downloadWithYtDlp: offlineVideoDownload('yt-dlp'),
+    fetchVideoViaEgo: offlineVideoDownload('ego'),
+    fetchVideoViaDyx: offlineVideoDownload('dyx'),
+    // 默认沿用夹具的媒体桩。仅显式注入 runMediaProcess 的基准执行真实进程。
+    runMediaProcess: async (command, args, { timeoutMs }) => context.spawnSync(command, args, { timeout: timeoutMs, encoding: 'utf8' }),
+    hasAudioStreamAsync: globals.hasAudioStreamAsync ?? globals.hasAudioStream ?? optionalModules.exports.hasAudioStreamAsync,
     // 桥接的出图出口会调归一化（体积/动图抽帧）：VM 里必须能拿到这几个函数。
     normalizeImageForModel: mediaNormalize.normalizeImageForModel,
     sniffImage: mediaNormalize.sniffImage,
@@ -528,7 +600,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     ...restartState,
     // 现代视频回执：bridge.js 用 imageReceiptStatus / albumUrlHash 判回执状态，
     // 只注入 tracker 的三个符号不够，缺那两个就是 ReferenceError。
-    ...videoDelivery, ...videoClip, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS,
+    ...videoDelivery, ...videoClip, isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS,
     // bridge.js 里这两处是命名空间导入：平铺注入只能提供函数名，命名空间对象本身必须单独给，
     // 否则 VM 里首个 groupMemoryPolicy.xxx / groupWakePolicy.xxx 就是 ReferenceError。
     groupMemoryPolicy, groupWakePolicy,
@@ -577,6 +649,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     fixtureBindingCount: Object.keys(optionalModules.exports).length,
     async close() {
       for (const timer of timers) clearTimeout(timer);
+      timers.clear();
       fs.rmSync(temp, { recursive: true, force: true });
     },
   };

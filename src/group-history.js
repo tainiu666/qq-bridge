@@ -1,4 +1,5 @@
-import { groupLinks } from './group-context.js';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { groupLinks, inferLikelyAddressee } from './group-context.js';
 import { refreshTopicMentions } from './group-memory.js';
 import { truncateText, truncateTextTail } from './md-to-plain.js';
 import { compactModelMessage, describeAge } from './qq-model-view.js';
@@ -280,7 +281,13 @@ export function createGroupHistory({
     return msg;
   }
 
-  function recordSentMessagesV2(key, messages) {
+  let pendingSendSave;
+  function saveSentState() {
+    // 只重试本地保存，QQ 已受理的消息不再投递。
+    if (saveSocialV2State() === false) saveSocialV2State();
+  }
+
+  function recordSentMessagesV2(key, messages, { actionAt, shareSave = false } = {}) {
     const st = getSocialV2State(key);
     const now = Date.now();
     const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
@@ -314,7 +321,21 @@ export function createGroupHistory({
     st.preSleepWaitSatisfiedAt = 0;
     st.preSleepWaitObservedAt = 0;
     st.preSleepWaitAccumMs = 0;
-    saveSocialV2State();
+    if (actionAt == null) {
+      saveSocialV2State();
+      return;
+    }
+    st.lastAiReplyAt = actionAt;
+    st.lastActionAt = actionAt;
+    st.wakeConfig.noActionCount = 0;
+    if (!shareSave) return saveSentState();
+
+    // 历史与额度立即可见。同一轮内完成的文字投递共用一份全量快照，各请求等写入后再响应。
+    pendingSendSave ??= nextTurn().then(() => {
+      pendingSendSave = undefined;
+      saveSentState();
+    });
+    return pendingSendSave;
   }
 
   function requestedReadThroughSeqV2(st, body, isAgent) {
@@ -498,6 +519,24 @@ export function createGroupHistory({
       packet.omittedHint = '另有 ' + omitted + ' 条未读没放进这份快照'
         + (topTalkers ? '（主要在说：' + topTalkers + '）' : '')
         + '。要补看就调 qq_get_unread_messages(afterSeq=' + packet.readThroughSeq + ')，别假装全看过了。';
+    }
+    // 把「未点名但明显在接别人话」的推断写进模型实际看到的那条消息里。
+    // 主人在群里问 Eimy 的追问也会带 isOwner:true，模型容易当成在问自己；
+    // 这里补一个结构化收件人提示，和 isOwner（只代表发言人）分开。
+    const ordered = Array.isArray(st.recentMessages) ? st.recentMessages : [];
+    if (ordered.length) {
+      for (const field of ['messages', 'recent']) {
+        for (const view of packet[field]) {
+          if (!view || view.isSelf) continue;
+          const raw = ordered.find(m => m && m.seq === view.seq) || view;
+          const hint = inferLikelyAddressee(ordered, raw, { now });
+          if (!hint) continue;
+          view.likelyAddressee = hint.name;
+          view.addresseeNote = '此条没 @ 你或引用你：' + (raw.sender || '对方') + ' 在 seq' + hint.viaSeq
+            + ' 跟 ' + hint.name + ' 说话，' + hint.name + ' 回了 ' + hint.replies
+            + ' 条，本条大概率仍是对 ' + hint.name + ' 说，不是问你；isOwner:true 只代表发言人身份。';
+        }
+      }
     }
     return packet;
   }

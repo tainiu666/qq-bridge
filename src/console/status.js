@@ -1,3 +1,5 @@
+import { readDrawStats } from '../draw-stats.js';
+
 export function registerStatusRoutes(on, deps) {
   const {
     fs, path, ROOT, netStatusSnapshot, readRoleState, bootSnapshot, socialV2, cfg, snowlumaHealthSnapshot,
@@ -91,7 +93,8 @@ export function registerStatusRoutes(on, deps) {
           id, label, ok, ...(standby ? { standby: true } : {})
         })) });
       } else {
-        sendJson(report);
+        const draws = await readDrawStats(ROOT).catch(() => null);
+        sendJson({ ...report, draws });
       }
     } catch (error) {
       sendJson({ healthy: false, error: agent ? '自检未能完成，请稍后重试' : String(error?.message ?? error) }, 500);

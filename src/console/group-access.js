@@ -1,3 +1,5 @@
+import { VOICE_OUTPUT_TOOLS } from '../social-tool-flags.js';
+
 export const groupToolNames = Object.freeze({
   getPrompt: 'qq_get_prompt',
   getUnread: 'qq_get_unread_messages',
@@ -31,7 +33,7 @@ export const groupToolNames = Object.freeze({
   stickerNote: 'qq_sticker_note',
   collectSticker: 'qq_collect_sticker',
   getSelfImage: 'qq_get_self_image',
-  sendVoice: 'qq_send_voice / qq_list_voices'
+  sendVoice: VOICE_OUTPUT_TOOLS.join(' / ')
 });
 
 // 由桥接先完成控制台鉴权。带会话令牌的请求还要逐项检查目标和工具开关。

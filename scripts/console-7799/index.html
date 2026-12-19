@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>小肥鱼控制台</title>
+  <link rel="icon" href="data:image/webp;base64,{{asset:icon.webp}}">
+  <script>
+    try {
+      const theme = localStorage.getItem('qqb-7799-theme');
+      if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+    } catch {}
+  </script>
+  <style>/* styles */</style>
+</head>
+<body>
+  <a class="skip" href="#dashboard">跳到主内容</a>
+  <header class="topbar">
+    <div class="wrap header-row">
+      <a class="brand" href="#overview">
+        <img width="38" height="38" alt="" src="data:image/webp;base64,{{asset:icon.webp}}">
+        小肥鱼控制台
+      </a>
+      <nav aria-label="控制台页面">
+        <a href="#overview" aria-current="page"><i class="ico" aria-hidden="true">dashboard</i>运行总览</a>
+        <a href="#health"><i class="ico" aria-hidden="true">monitor_heart</i>健康检查<span id="checkAlert" hidden></span></a>
+        <a href="#ports"><i class="ico" aria-hidden="true">lan</i>接口指向</a>
+        <a href="#logs"><i class="ico" aria-hidden="true">terminal</i>运行日志</a>
+      </nav>
+      <div class="tools">
+        <button id="theme" class="icon-btn" aria-label="切换外观" title="切换外观"><i class="ico" aria-hidden="true">dark_mode</i></button>
+        <a class="full-link" id="fullConsole" href="{{FULL_CONSOLE_URL}}" target="_blank" rel="noopener noreferrer" title="打开完整控制台 · 端口 {{FULL_CONSOLE_PORT}}">完整控制台<i class="ico" aria-hidden="true">open_in_new</i></a>
+      </div>
+    </div>
+  </header>
+  <main class="wrap" id="dashboard" tabindex="-1">
+    <div class="notice" id="offlineBar" hidden>
+      <span class="dot" id="offlineDot"></span><span id="offlineText" role="status"></span>
+      <button id="btnRetry" class="text-btn">立即重试</button>
+    </div>
+    <section class="ocean" id="summary" aria-labelledby="txtOverall">
+      <div class="seascape" aria-hidden="true">
+        <div class="waves"></div>
+        <div class="shoal">
+          <span class="bubble"></span><span class="bubble"></span><span class="bubble"></span>
+          <span class="bubble"></span><span class="bubble"></span><span class="bubble"></span>
+          <span class="gleam"></span><span class="gleam"></span><span class="gleam"></span>
+          <img class="whale" src="data:image/webp;base64,{{asset:whale.webp}}" alt="" width="448" height="418">
+        </div>
+      </div>
+      <div class="hero-copy">
+        <h1 aria-live="polite"><span id="dotOverall" class="ico" aria-hidden="true"></span><span id="txtOverall">检测中…</span></h1>
+        <div class="health-line" id="healthLine">正在检查桥接、DSH、网关和账号…</div>
+        <div class="actions">
+          <button id="btnStart" title="按依赖顺序启动全部服务"><i class="ico" aria-hidden="true">play_arrow</i>启动全部</button>
+          <button id="btnRestart" title="依次停止、释放端口、启动并检查服务"><i class="ico" aria-hidden="true">restart_alt</i>安全重启</button>
+          <button id="btnStop" title="关闭全部服务，保留 QQ 客户端"><i class="ico" aria-hidden="true">power_settings_new</i>关闭全部</button>
+        </div>
+      </div>
+    </section>
+
+    <div class="section-head page-head">
+      <h2 id="pageTitle">资源监控</h2>
+      <div class="refresh-controls">
+        <span class="stamp"><span id="updateLabel">更新于</span> <time id="stamp">—</time></span>
+        <button id="btnPause" class="text-btn" aria-pressed="false" aria-keyshortcuts="P" title="暂停自动刷新 (P)">
+          <i class="ico" id="icoPause" aria-hidden="true">pause</i><i class="ico" id="icoPlay" aria-hidden="true" hidden>play_arrow</i><span id="txtPause">暂停</span>
+        </button>
+        <button class="text-btn" id="btnRefresh" aria-keyshortcuts="R" title="立即刷新 (R)"><i class="ico" aria-hidden="true">refresh</i>立即刷新</button>
+      </div>
+    </div>
+    <div data-view="overview">
+      <section class="metrics" aria-labelledby="pageTitle" id="viz">
+        <article class="panel metric blue" id="vram">
+          <h3><i class="ico" aria-hidden="true">memory</i>显存用量</h3>
+          <div class="metric-row"><strong>—</strong><span></span></div>
+          <div class="meter" aria-hidden="true"><div></div></div>
+          <canvas aria-hidden="true"></canvas>
+        </article>
+        <article class="panel metric violet" id="gpu">
+          <h3><i class="ico" aria-hidden="true">developer_board</i>GPU 占用</h3>
+          <div class="metric-row"><strong>—</strong><span></span></div>
+          <div class="meter" aria-hidden="true"><div></div></div>
+          <canvas aria-hidden="true"></canvas>
+        </article>
+        <article class="panel metric teal" id="processes">
+          <h3><i class="ico" aria-hidden="true">layers</i>QQ 进程</h3>
+          <div class="metric-row"><strong>—</strong><span></span></div>
+          <div class="metric-note">—</div>
+          <canvas aria-hidden="true"></canvas>
+        </article>
+        <article class="panel metric orange" id="disk">
+          <h3><i class="ico" aria-hidden="true">hard_drive</i>磁盘剩余</h3>
+          <div class="metric-row"><strong>—</strong><span></span></div>
+          <div class="metric-note">—</div>
+          <canvas aria-hidden="true"></canvas>
+        </article>
+      </section>
+      <div class="section-head">
+        <h2 id="servicesTitle">服务状态</h2>
+        <button class="text-btn" id="toggleServices" aria-controls="cardsFull" disabled>
+          <span>展开明细</span><i class="ico chevron" aria-hidden="true">expand_more</i>
+        </button>
+      </div>
+      <section class="services" id="cardsFull" aria-labelledby="servicesTitle" aria-busy="true">
+        <div class="panel placeholder"></div><div class="panel placeholder"></div><div class="panel placeholder"></div>
+      </section>
+      <details class="panel report" id="restartSec" hidden>
+        <summary>
+          <i class="ico" aria-hidden="true">history</i><strong id="rsTitle">安全重启记录</strong>
+          <span id="rsTime"></span><span id="rsPill"></span><i class="ico chevron" aria-hidden="true">expand_more</i>
+        </summary>
+        <div class="report-body">
+          <div class="report-head"><strong id="rsPhase"></strong><a class="text-btn" href="#logs/restart">重启日志<i class="ico" aria-hidden="true">arrow_forward</i></a></div>
+          <p class="muted" id="rsMeta"></p>
+          <div class="table-wrap">
+            <table class="stack"><thead><tr><th>服务</th><th>停止</th><th>启动</th><th>详情</th></tr></thead><tbody id="rsRows"></tbody></table>
+          </div>
+        </div>
+      </details>
+    </div>
+    <section data-view="health" aria-labelledby="pageTitle" hidden>
+      <div class="panel frame">
+        <div class="frame-head">
+          <strong id="checkBrief">正在获取自检结果…</strong>
+          <label class="filter"><input type="checkbox" id="issuesOnly">只看需关注项</label>
+        </div>
+        <div class="table-wrap">
+          <table class="checks"><thead><tr><th>检查项目</th><th>状态</th><th>详情</th></tr></thead><tbody id="checkTable"></tbody></table>
+        </div>
+      </div>
+    </section>
+    <section data-view="ports" aria-labelledby="pageTitle" hidden>
+      <div class="panel frame">
+        <div class="frame-head"><h3>桥接目标</h3><span id="follow"></span></div>
+        <div id="bindFoot"></div>
+      </div>
+      <div class="panel frame">
+        <div class="frame-head"><h3>SnowLuma 账号</h3></div>
+        <div class="table-wrap">
+          <table class="stack"><thead><tr><th>端口 HTTP / WS</th><th>QQ 账号</th><th>昵称</th><th>登录信息</th><th>桥接使用</th></tr></thead><tbody id="idTable"></tbody></table>
+        </div>
+      </div>
+      <details id="listeners" class="panel report">
+        <summary><i class="ico" aria-hidden="true">settings_ethernet</i><strong>端口监听</strong><i class="ico chevron" aria-hidden="true">expand_more</i></summary>
+        <div class="table-wrap"><table><thead><tr><th>端口</th><th>服务</th><th>监听状态</th></tr></thead><tbody id="portTable"></tbody></table></div>
+      </details>
+    </section>
+    <section data-view="logs" aria-labelledby="pageTitle" hidden>
+      <div class="panel frame">
+        <div id="logNav" aria-label="日志来源">
+          <a href="#logs/bridge">桥接日志</a><a href="#logs/start">启动日志</a><a href="#logs/stop">关闭日志</a><a href="#logs/restart">重启日志</a>
+          <a href="#logs/launcher">启动入口</a><a href="#logs/gsvLazy">语音唤醒</a><a href="#logs/gsvIdle" id="logGsvIdle">TTS 空闲回收</a>
+        </div>
+        <div class="log-tools">
+          <label class="search-box"><i class="ico" aria-hidden="true">search</i><input type="search" id="logSearch" aria-label="筛选当前日志" placeholder="筛选当前日志" autocomplete="off"></label>
+          <span class="muted" id="logCount"></span>
+          <button id="copyLog" class="text-btn" disabled><i class="ico" aria-hidden="true">content_copy</i>复制</button>
+        </div>
+        <p id="logError" role="status" hidden></p>
+        <pre tabindex="0" id="logOutput" aria-label="日志内容">正在读取日志…</pre>
+        <div class="log-meta" id="lastStart" hidden></div>
+      </div>
+    </section>
+    <footer><span id="bootLine"></span><span id="host"></span></footer>
+  </main>
+  <dialog id="confirmAct" aria-labelledby="confirmTitle" aria-describedby="confirmDescription">
+    <form method="dialog">
+      <h2 id="confirmTitle"></h2>
+      <p id="confirmDescription"></p>
+      <div class="decisions">
+        <button autofocus value="cancel">取消</button><button id="acceptAct" value="confirm"></button>
+      </div>
+    </form>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script>/* app */</script>
+</body>
+</html>

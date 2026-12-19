@@ -338,7 +338,7 @@ hq2.resolve = lambda kind, value, required=False: name
 hq2.resolve_lora_layers = lambda values, fallback: values
 hq2.guard_lora_base = lambda *args: None
 hq2.lora_tuning = lambda value: {}
-hq2.lora_prompt = lambda prompt, layers: prompt
+hq2.lora_prompt = lambda prompt, layers, **kwargs: prompt
 
 def simulate(flags):
     def inspect(args):

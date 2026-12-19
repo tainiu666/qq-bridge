@@ -14,6 +14,8 @@
   三项全过才是 PASS；分数只说明画质，结构/身份仍靠人眼。
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from draw_metadata import png_positive_text
 import hashlib
 import json
 import os
@@ -21,6 +23,9 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
+
+from detail_prescreen import hand_policy
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -88,7 +93,8 @@ def fish(path, style=None, ignore_size=False, profile=None):
     return {"error": (err or out or "fish_check 没输出")[:200]}
 
 
-def prescreen(path, conf=0.35):
+def prescreen(path, conf=0.35, want_faces=None, want_hands=0):
+    """跑预筛。把总检已经确定的人数/手数约定传过去，预筛提示才不会与总检结论打架。"""
     py = comfy_python()
     if not py:
         return {"skipped": "找不到 ComfyUI 的 python（需要 torch+ultralytics）"}
@@ -96,6 +102,13 @@ def prescreen(path, conf=0.35):
     out_jpg = os.path.join(PICK, "prescreen_%s.jpg" % os.path.splitext(os.path.basename(path))[0])
     cmd = [py, os.path.join(ROOT, "tools", "detail_prescreen.py"), path,
            "--json", "--out", out_jpg, "--conf", str(conf)]
+    if isinstance(want_faces, int) and not isinstance(want_faces, bool):
+        cmd += ["--faces", str(want_faces)]
+    try:
+        if int(want_hands or 0) > 0:
+            cmd += ["--hands", str(int(want_hands))]
+    except (TypeError, ValueError):
+        pass
     rc, out, err = run(cmd, timeout=300)
     data = last_json(out)
     if isinstance(data, dict):
@@ -104,21 +117,36 @@ def prescreen(path, conf=0.35):
     return {"skipped": "预筛没跑起来：%s" % ((err or out or "")[:160])}
 
 
-def sheet(path, hands=None):
+def hand_box_conflict(prompt, size, boxes):
+    """Flag implausible targets without deleting detections or relaxing the hand limit."""
+    text = str(prompt or "").replace("_", " ")
+    if not re.search(r"\b(?:full[ -](?:body|length)|head[ -]to[ -]toe|feet in frame)\b|全身|从头到脚", text, re.I):
+        return False
+    if not re.search(r"\b(?:hands? (?:behind|above|on) (?:the |her |his )?head|hands (?:resting )?on (?:her |his |the )?(?:knees|hips)|arms? (?:up|raised))\b|双手(?:抱头|举起|放在脑后|放在膝上|叉腰)", text, re.I):
+        return False
+    height = size[1] if size and len(size) >= 2 else 0
+    return bool(height and any(box and len(box) == 4 and (box[1]+box[3]) / 2 >= height*.8
+                               for box in boxes or []))
+
+
+def sheet(path, hands=None, faces=None, handoff=False):
     os.makedirs(PICK, exist_ok=True)
     out_jpg = os.path.join(PICK, "audit_%s.jpg" % os.path.splitext(os.path.basename(path))[0])
     cmd = [PY, os.path.join(ROOT, "tools", "audit_sheet.py"), path, "--out=" + out_jpg]
+    if handoff:
+        cmd.append("--center")
     # 2026-12-05：把预筛的高置信度手框传进去，拼版才会给出真正能数指头的 HAND 块。
     # 以前只给九宫格+FACE+CROTCH，六根手指根本没人看得见。
-    boxes = []
-    for h in (hands or []):
-        b = h.get("box") if isinstance(h, dict) else h
-        if b and len(b) == 4:
-            boxes.append(",".join(str(int(v)) for v in b))
-    if boxes:
-        cmd.append("--hands=" + ";".join(boxes[:4]))
+    for option, detections in (("--hands=", hands), ("--face-boxes=", faces)):
+        boxes = []
+        for det in (detections or []):
+            b = det.get("box") if isinstance(det, dict) else det
+            if b and len(b) == 4:
+                boxes.append(",".join(str(int(v)) for v in b))
+        if boxes:
+            cmd.append(option + ";".join(boxes[:4]))
     rc, out, err = run(cmd, timeout=300)
-    if os.path.exists(out_jpg):
+    if rc == 0 and os.path.exists(out_jpg):
         return out_jpg
     return None
 
@@ -126,12 +154,6 @@ def sheet(path, hands=None):
 
 
 META_JSON = os.path.join(ROOT, "state", "lora-meta.json")
-GENERIC_TRIGGERS = {
-    "1girl", "1boy", "solo", "long hair", "short hair", "white background",
-    "simple background", "looking at viewer", "2girls", "masterpiece", "best quality",
-}
-TRIGGERS_JSON = os.path.join(ROOT, "state", "lora-triggers.json")
-OVERRIDES_JSON = os.path.join(ROOT, "state", "lora-trigger-overrides.json")
 
 
 def _json_or(path, default):
@@ -143,99 +165,92 @@ def _json_or(path, default):
 
 
 def effective_trigger(base):
-    """取出图时**真正注入**的那个触发词，顺序与 comfy_flow.lora_tuning 一致。
-
-    2026-12-06 修：以前直接读 lora-meta.json 的 triggers，那是整串训练词
-    （1girl, long hair, heterochromia, white hair…），拿它判身份两头都不准：
-    真触发词漏了也可能因为命中某个外观词而放行，反过来又会因为没写 heterochromia 误报。
-    """
-    ov = _json_or(OVERRIDES_JSON, {})
-    if isinstance(ov, dict):
-        hit = ov.get(base)
-        if isinstance(hit, str) and hit.strip():
-            return hit.strip()
-    exported = _json_or(TRIGGERS_JSON, {})
-    if isinstance(exported, dict):
-        low = {str(k).casefold(): v for k, v in exported.items()}
-        if base.casefold() in low:
-            val = low[base.casefold()]
-            return val.strip() if isinstance(val, str) else ""
+    """Use the same tuning and fallback as generation, without probing model files during QA."""
+    from comfy_flow import lora_tuning
     meta = _json_or(META_JSON, {})
-    trig = ((meta.get(base) or {}).get("triggers") or "").strip()
-    if not trig:
-        return ""
-    tokens = [x.strip() for x in trig.split(",") if x.strip()]
-    specific = [x for x in tokens if x.casefold() not in GENERIC_TRIGGERS]
-    return specific[0] if specific else ""
-
-
-def _node_text(graph, nid, depth=0):
-    if depth > 4:
-        return ""
-    node = graph.get(str(nid)) or graph.get(nid)
-    if not isinstance(node, dict):
-        return ""
-    inp = node.get("inputs") or {}
-    t = inp.get("text")
-    if isinstance(t, str):
-        return t
-    if isinstance(t, list) and t:
-        return _node_text(graph, t[0], depth + 1)
-    for k in ("prompt", "value", "string"):
-        v = inp.get(k)
-        if isinstance(v, str):
-            return v
-    return ""
+    row = next((v for k, v in meta.items() if k.casefold() == base.casefold()), {})
+    return lora_tuning(base, metadata=row).get("trigger") or ""
 
 
 # 2026-12-05 修：以前用子串匹配，误判极多——「documentary」里有 cum、「sexy」里有 sex、
 # 「裸色高跟鞋」里有 裸，结果正经图全被强制 NEED_EYES 永远发不出去。改成：
 # 英文按词边界匹配，中文只认明确露骨的词元（裸体/全裸/阴部…），不再用光秃秃的「裸」。
 EXPLICIT_RE = re.compile(
-    r"(?:^|[,\s])(?:nude|naked|topless|pussy|vagina|labia|clitoris|vulva|nipple|areola|"
-    r"spread legs|penetration|explicit|nsfw)(?:$|[,\s])"
+    r"(?<![a-z0-9])(?:nude|naked|topless|pussy|vagina|labia|clitoris|vulva|nipples?|areolas?|"
+    r"spread[-_ ]legs|bare[-_ ]breasts?|penetration|explicit|nsfw|r[-_\s]?18g?)(?![a-z0-9])"
+    r"|成人(?:向|插画)|涩图|(?:^|[张幅来画要点个，。,\s])色图(?!片|标|案|表|层|像)"
     r"|裸体|全裸|赤裸|裸身|露骨|阴部|阴唇|私处|下体|乳晕|张开双腿|m字腿",
     re.I)
 
 
+def has_review_marker(text):
+    return bool(EXPLICIT_RE.search(unicodedata.normalize("NFKC", text or "")))
+
+
 def is_explicit(path):
-    """露骨图判定：只看正向提示词（负面词里常写着 nude，不能算）。"""
-    text = png_positive_text(path)
-    if not text:
-        return False
-    return bool(EXPLICIT_RE.search(text))
+    """只查正向文字，忽略负面词中用于排除该内容的标签。"""
+    return has_review_marker(png_positive_text(path))
 
 
-def png_positive_text(path):
-    """挖出真正的正向提示词。顺着采样器的 positive 连线找，负面词不会被带进来。
-    千问用的是 TextEncodeQwenImage21，不是 CLIPTextEncode，靠类名白名单会漏。"""
-    try:
-        from PIL import Image as _I
-        with _I.open(path) as im:
-            raw = (getattr(im, "text", None) or {}).get("prompt") or ""
-        if not raw:
-            return ""
-        graph = json.loads(raw)
-        if not isinstance(graph, dict):
-            return ""
-        for node in graph.values():
-            if not isinstance(node, dict):
-                continue
-            inp = node.get("inputs") or {}
-            pos = inp.get("positive")
-            if isinstance(pos, list) and pos:
-                txt = _node_text(graph, pos[0])
-                if txt.strip():
-                    return txt.lower()
-        parts = []
-        for node in graph.values():
-            if isinstance(node, dict) and "TextEncode" in str(node.get("class_type") or ""):
-                t = (node.get("inputs") or {}).get("text")
-                if isinstance(t, str) and t.strip():
-                    parts.append(t)
-        return "\n".join(parts).lower()
-    except Exception:
-        return ""
+_BACKDROP_COLORS = {
+    "红": (0, "red|crimson"), "橙": (30, "orange|amber"), "黄": (55, "yellow|golden"),
+    "绿": (125, "green|emerald"), "青": (180, "teal|cyan"), "蓝": (225, "blue|navy"),
+    "紫": (275, "violet|purple|lavender"), "粉": (320, "pink|rose"),
+}
+_HUE_BY_NAME = {name: label for label, (_, names) in _BACKDROP_COLORS.items()
+                for name in names.split("|")}
+_BACKDROP = re.compile(
+    r"\b(" + "|".join(_HUE_BY_NAME) + r") (?:velvet |silk |satin |fabric |plain |solid )?"
+    r"(?:background|backdrop|drapes?|curtains?)\b"
+    r"|([红橙黄绿青蓝紫粉])色?(?:的)?(?:天鹅绒|丝绒|绸缎|绒布)?(?:背景|布景|窗帘|帷幕|幕布)")
+
+
+def background_review(prompt, report):
+    """Conservative color cue for review only. Never alter score, verdict or seed."""
+    text = (prompt or "").lower().replace("_", " ")
+    hues = report.get("sideHues")
+    if hues is None and report.get("curtainHues") and any(
+            re.search(r"窗帘|帷幕|幕布|\b(?:curtains?|drapes?)\b", match[0])
+            for match in _BACKDROP.finditer(text)):
+        hues = report["curtainHues"]
+    if not isinstance(hues, list) or len(hues) != 2 or report.get("style") == "monochrome":
+        return None
+    if re.search(r"渐变|多色|双色|黑白|灰度|拼贴|(?:换|改|变)成|去掉|移除|不要|"
+                 r"\b(?:gradient|multicolou?red|two[- ]tone|monochrome|black and white|"
+                 r"remove|replace|without|avoid|instead of)\b|\bno (?!humans?\b|people\b)", text):
+        return None
+    targets = {cn or _HUE_BY_NAME[en] for en, cn in _BACKDROP.findall(text)}
+    if len(targets) != 1:
+        return None
+    target = targets.pop()
+    expected = _BACKDROP_COLORS[target][0]
+    def distance(a, b):
+        return abs((a - b + 180) % 360 - 180)
+    if distance(*hues) > 25 or min(distance(val, expected) for val in hues) < 55:
+        return None
+    observed = min(_BACKDROP_COLORS, key=lambda label:
+                   sum(distance(_BACKDROP_COLORS[label][0], val) for val in hues))
+    return ("背景配色待核对。提示词指定%s色，画面左上和右上边带都偏%s。"
+            "先排除人物遮挡或彩光，确认颜色有没有跑到衣服或头发上。"
+            "若需纠偏，把基础色紧贴对应物体，减弱干扰色光。" % (target, observed))
+
+
+def portrait_warns(prompt, report):
+    """These hints are for visual review, never an automatic rejection."""
+    top = report.get("portraitTop") or {}
+    if not top or not (report.get("params") or {}).get("dsh_loras"):
+        return []
+    text = (prompt or "").casefold().replace("_", " ")
+    if not re.search(r"\b(?:headroom|hair ornament|hair flower|halo|crown|horns?|fox ears|headpiece|hairclip)\b|头饰|留白|发饰", text):
+        return []
+    hints = []
+    if top.get("touch") and not re.search(r"close[- ]?up|cropped head|特写", text):
+        hints.append("上缘有轮廓贴边，放大核对头饰和发顶。若被裁掉，拉远景别并留出头饰空间。")
+    if (report.get("style") != "monochrome" and not report.get("sideHues")
+            and max(top.get("rgb") or [255]) < 42 and _BACKDROP.search(text)
+            and not re.search(r"gradient|multicolor|monochrome|渐变|黑白", text)):
+        hints.append("顶部底色很暗，左右未取到稳定色相。核对指定背景颜色是否仍可辨认。")
+    return hints
 
 
 def identity_warns(path, params):
@@ -247,14 +262,22 @@ def identity_warns(path, params):
     positive = png_positive_text(path)
     if not positive:
         return warns
-    low_pos = positive.casefold()
+    from draw_character import has_identity
     for item in loras.split(","):
-        name = item.rsplit(":", 1)[0]
+        name, sep, weight = item.rpartition(":")
+        if not sep:
+            name = item
+        else:
+            try:
+                if float(weight) <= 0:
+                    continue
+            except ValueError:
+                name = item
         base = os.path.basename(name)
         trig = effective_trigger(base)
         if not trig:
             continue
-        if trig.casefold() not in low_pos:
+        if not has_identity(positive, trig):
             warns.append("身份：LoRA %s 的实际触发词（%s）不在正向 prompt 里，角色特征可能出不来"
                          % (base, trig))
     return warns
@@ -299,10 +322,14 @@ def write_record(rec, sha):
             "path": rec.get("path"),
             "verdict": rec.get("verdict"),
             "score": rec.get("score"),
+            "style": rec.get("style"),
             "reasons": rec.get("reasons") or [],
             "warns": rec.get("warns") or [],
             "faces": rec.get("faces"),
             "hands": rec.get("hands"),
+            "faceBoxes": rec.get("faceBoxes", []),
+            "handBoxes": rec.get("handBoxes", []),
+            "handoff": bool(rec.get("handoff")),
             "detector": rec.get("detector"),
             "explicit": bool(rec.get("explicit")),
             "sheet": rec.get("sheet"),
@@ -385,41 +412,125 @@ def crop_intent(text):
     return any(word in t for word in CROP_INTENT)
 
 
-def expected_faces(path):
-    """从正向提示词推断这片画面该有几个人；推不出来返回 None（= 不设硬上限）。
+_EN_NUM_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+                 "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+_EN_PEOPLE_NOUNS = (
+    r"adults?|people|persons?|girls?|boys?|women|woman|men|man|children|child|kids?|friends?|"
+    r"travel(?:l)?ers?|tourists?|students?|characters?|figures?|models?|ladies|lady|"
+    r"gentlemen|guys?|siblings?"
+)
+_CN_NUM_WORDS = {"一": 1, "二": 2, "两": 2, "俩": 2, "三": 3, "四": 4, "五": 5,
+                 "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_CN_PEOPLE_NOUNS = (
+    r"人|女孩|男孩|女性|男性|少女|少年|儿童|孩子|小孩|朋友|旅客|游客|乘客|学生|角色|模特|"
+    r"情侣|夫妻|姐妹|兄弟|姑娘|女生|男生|女子|男子|女人|男人|成年人|成人|大人|女士|男士|小姐姐|小哥哥"
+)
 
-    2026-12-05 修：千问线主推中文，只认英文标签会把「两个成年人并肩合照」判成单人，
-    然后两张脸反而被当成多脸硬拦。中文数量和常用说法都要认。
-    返回 None 表示「提示词没说人数」：这种情况**不能**默认按 1 个硬卡，
-    多脸只降级成 NEED_EYES 让人确认，不直接判死（语音/合照/群像都可能）。
+
+def _canon_en_person(noun):
+    special = {"women": "woman", "men": "man", "people": "person", "persons": "person",
+               "children": "child", "ladies": "lady", "gentlemen": "gentleman"}
+    if noun in special:
+        return special[noun]
+    return noun[:-1] if noun.endswith("s") and not noun.endswith("ss") else noun
+
+
+def _people_total(counts):
+    # “two adults, one woman and one man” describes two people twice.
+    # Only add disjoint groups, otherwise prefer the explicit total.
+    def group(*labels):
+        return max((counts.get(key, 0) for key in labels), default=0)
+
+    total = max(max(counts.values(), default=0),
+                group("adult", "成年人", "成人", "大人") + group("child", "kid", "儿童", "孩子", "小孩"),
+                group("woman", "lady", "女性", "女人", "女子", "女士") +
+                group("man", "gentleman", "男性", "男人", "男子", "男士") +
+                group("girl", "女孩", "少女", "女生") + group("boy", "男孩", "少年", "男生"))
+    return min(6, total) if total else None
+
+
+def needs_handoff_review(text, count):
+    """Only explicit multi-person transfers need a joint check of both contacts."""
+    if not count or count < 2:
+        return False
+    text = (text or "").replace("_", " ").lower()
+    return bool(re.search(
+        r"交接(?:一|同|礼|包|伞|物)|递给|递出|接过|(?:递|接|交换|送)[^，。,\n]{0,8}(?:伞|礼物|礼盒|盒子|票|花束|书本|杯子|包裹)"
+        r"|\b(?:handing|giving|gives?|receiving|receives?|passing|passes|offering|exchanging)\b"
+        r"[^,，。\n]{0,50}\b(?:gift|present|box|umbrella|bouquet|flowers?|ticket|parcel|book|cup|letter|package|key|bag)\b"
+        r"|\bboth holding (?:the )?same\b", text))
+
+
+def expected_faces(path):
+    """从正向提示词推断画面该有几个人；推不出来返回 None（= 不设硬上限）。
+
+    只认明确的「数量 + 人物」写法：1girl+1boy、two adults、两位旅客、三人合照。
+    同一个数量标签重复出现只算一次（1girl, 1girl 仍是 1 人）；「一对耳朵/一对眼睛」
+    这类量词后面不是人物，不算双人。泛泛的合照/群像不压过具体人数。
+    返回 None 表示提示词没说人数：不能默认按 1 个硬卡，多脸只降级成 NEED_EYES。
     """
-    text = png_positive_text(path)
+    text = png_positive_text(path, scene_only=True)
     if not text:
         return None
-    total = 0
-    for m in re.finditer(r"\b(\d+)\s*(girl|girls|boy|boys|woman|women|man|men|person|people)\b", text):
-        try:
-            total += int(m.group(1))
-        except ValueError:
-            pass
-    if total:
-        return max(1, min(6, total))
-    # 多到数不清的群像：不设上限，交给 NEED_EYES
-    if re.search(r"多人|群像|一群人|众人|人群|group of", text):
+    t = text.casefold()
+    # A reference to "the second person" is ordinal, not a request for two people.
+    t = re.sub(r"第[一二三四五六七八九十\d]+(?:个|位|名)?", "", t)
+    t = re.sub(r"成年(?=女性|男性|男士|女士)", "", t)
+
+    # 1) 英文数字 + 人物标签：2girls / 1boy / 1girl+1boy；同名词取最大，不重复累加。
+    tags = {}
+    for m in re.finditer(r"(?<![\d.])(\d{1,2})\s*(" + _EN_PEOPLE_NOUNS + r")\b", t):
+        n = int(m.group(1))
+        if n:
+            noun = _canon_en_person(m.group(2))
+            tags[noun] = max(tags.get(noun, 0), n)
+    total = _people_total(tags)
+    if total is not None:
+        return total
+
+    # 2) 英文数词 + 人物（two adults / three people），同类重复只取一次。
+    counts = {}
+    if re.search(r"一男一女|一女一男|一位.{1,30}另一位", t):
+        counts["人"] = 2
+    for m in re.finditer(r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+("
+                         + _EN_PEOPLE_NOUNS + r")\b", t):
+        noun = _canon_en_person(m.group(2))
+        counts[noun] = max(counts.get(noun, 0), _EN_NUM_WORDS[m.group(1)])
+    # 3) 中文数量 + 人物：两位旅客 / 三人合照 / 三个人 / 两个成年人。
+    cn = r"(" + _CN_PEOPLE_NOUNS + r")"
+    for m in re.finditer(r"([一二两俩三四五六七八九十])\s*(?:(?:个|位|名)\s*" + cn
+                         + r"|" + cn + r"|(?P<bare_wei>位))", t):
+        noun = m.group(2) or m.group(3)
+        key = noun or m.group("bare_wei")
+        counts[key] = max(counts.get(key, 0), _CN_NUM_WORDS[m.group(1)])
+    for m in re.finditer(r"(?<![\d.])(\d{1,2})\s*(?:(?:个|位|名)\s*" + cn
+                         + r"|" + cn + r"|(?P<bare_wei>位))", t):
+        noun = m.group(2) or m.group(3)
+        key = noun or m.group("bare_wei")
+        counts[key] = max(counts.get(key, 0), int(m.group(1)))
+    total = _people_total(counts)
+    if total is not None:
+        return total
+
+    # 4) 人多到数不清的群像：不设人数上限，交给 NEED_EYES。
+    if re.search(r"多人|群像|一群人|众人|人群|group of", t):
         return None
-    for words, count in (
-        (("双人", "两人", "俩人", "两个人", "二位", "两位", "一对", "情侣", "合照", "并肩", "同框"), 2),
-        (("三人", "三个人", "三位"), 3),
-        (("单人", "一人", "一个人", "独自"), 1),
-    ):
-        if any(word in text for word in words):
-            return count
-    # 「2 个人 / 3 位女性 / 两个女孩」这类混合写法
-    m = re.search(r"([1-6])\s*(?:个|位|名)?\s*(?:人|女孩|男孩|女性|男性|少女|少年)", text)
-    if m:
-        return int(m.group(1))
-    if re.search(r"\b(couple|two shot|two people|both of them)\b", text):
+    # 5) 明确的成对人物（一对情侣）；「一对耳朵/一对眼睛」不是双人，不能只看「一对」。
+    if re.search(r"一对(?:情侣|恋人|夫妻|璧人|新人|伴侣|男女|好朋友|朋友|搭档|双胞胎|人(?!耳|眼|手|脚))", t):
         return 2
+    for words, count in (
+        (("双人", "情侣", "夫妻", "并肩", "同框", "合照"), 2),
+        (("三人", "三个人", "三位"), 3),
+        (("单人", "独自"), 1),
+    ):
+        if any(word in t for word in words):
+            return count
+    if re.search(r"\b(couple|two[- ]shot|two people|both of them|duo)\b", t):
+        return 2
+    # Only the standalone tag counts. "solo focus" can include other people.
+    if (re.search(r"(?:^|[,，;；。\n])\s*solo\s*(?=$|[,，;；。\n])", t)
+            and not re.search(r"\bno (?:humans?|people)\b|无人场景", t)):
+        return 1
     return None
 
 
@@ -439,6 +550,10 @@ def judge(f, p, want_faces, want_hands, crop=False):
 
     warns = []
     eyes = []   # 需要人眼确认（技术过关但不给自动放行）
+    if any(d.get("code") == "exposure" and d.get("borderline") for d in f.get("diagnostics") or []):
+        eyes.append("曝光接近阈值，先按原要求确认主体暗部与亮部仍有细节。")
+    if (f.get("params") or {}).get("dsh_hand_patch"):
+        eyes.append("手部局部修复后须重新看 HAND、腕部接缝和接触点，不能沿用原图确认。")
     if p and not p.get("skipped"):
         # 构图关（2026-12-01）：脸必须完整在画面内、占比不能过小——专抓「头被裁掉/构图崩」
         try:
@@ -493,22 +608,40 @@ def judge(f, p, want_faces, want_hands, crop=False):
 
         # 2026-12-03 主人定：手不要求一定有两只，构图遮挡/出画都正常。
         # 只查「多出来的手」，以及抓到的手要人眼看指头细节。
-        hand_limit = want_hands if want_hands else 2
+        # 明确多人：默认上限=人数×2；显式 --hands 优先；未知人数不按检测到的多脸放宽。
+        hand_limit, multi_people = hand_policy(want_faces, want_hands)
+        try:
+            required_hands = int(want_hands or 0)
+        except (TypeError, ValueError):
+            required_hands = 0
         if nh > hand_limit:
-            reasons.append("抓到 %d 只高置信度手（上限 %d）：疑似多手，真缺陷" % (nh, hand_limit))
-        elif want_hands and nh < want_hands:
-            warns.append("手数 %d（要求 %d）：手可能被遮挡或出画（不算缺陷，仅提示）" % (nh, want_hands))
+            reasons.append("检测到 %d 个高置信度手部候选框（上限 %d）：疑似多手，先查误检" % (nh, hand_limit))
+        else:
+            if multi_people and nh > 2:
+                eyes.append("抓到 %d 只高置信度手（明确多人，上限 %d）：超过 2 只但未超上限，"
+                            "需人眼核实每只手分别属于谁，确认没有多出来的手" % (nh, hand_limit))
+            if required_hands and nh < required_hands:
+                warns.append("手数 %d（要求 %d）：手可能被遮挡或出画（不算缺陷，仅提示）"
+                             % (nh, required_hands))
         if hands_low:
             warns.append("另有 %d 个低置信度疑似手框（%s）按误检忽略，不算多手"
                          % (len(hands_low), "、".join("%.2f" % float(h.get("conf") or 0)
                                                       for h in hands_low)))
         if 0 < nh <= hand_limit:
-            warns.append("抓到 %d 只高置信度手：**指头几根机器数不了**（本机无手部关键点模型），"
+            warns.append("检测到 %d 个高置信度手部候选框，先排除脖颈或脚部误检。**指头几根机器数不了**（本机无手部关键点模型），"
                          "必须看拼版 HAND 块逐指数——多一根/粘连都算废图" % nh)
 
-        # 预筛的 flags 是「提示」不是判决：多手多脸上面已按数量硬判，这里只提醒
+        # 预筛的 flags 是「提示」不是判决：脸/手数量结论一律以本函数为准。预筛若没拿到
+        # 同一份人数/手数约定（或还是旧版），它写的计数结论可能与这里相反，直接丢弃；
+        # 零检出、低置信度等纯信息提示照常带出，避免同一个包里既要求核实又写重画。
+        legacy_count_flags = ("疑似多手，重画", "确认是否多人，单人图出现多脸=重画")
         for flag in p.get("flags") or []:
-            warns.append("预筛：" + flag)
+            text_flag = str(flag)
+            if any(mark in text_flag for mark in legacy_count_flags):
+                continue
+            if text_flag.startswith("检测到") and ("张脸" in text_flag or "只手" in text_flag):
+                continue
+            warns.append("预筛：" + text_flag)
 
     if reasons:
         return "FAIL", reasons, warns
@@ -524,9 +657,10 @@ def main():
     ap.add_argument("--faces", type=int, default=None,
                     help="期望脸数：不填按正向提示词自动推断（2girls/1girl and 1boy 等）；双人图也可显式写 2；0=不检查")
     ap.add_argument("--hands", type=int, default=0,
-                    help="要求的手数；默认 0＝不要求数量（手被遮挡/出画不算缺陷，只查多余手），双人图可显式写数")
+                    help="手数约定；显式值优先于默认多手上限。默认 0＝上限按明确人数×2"
+                         "（未知人数/单人按 2），手被遮挡/出画只提示，明确多人抓到 3~上限 只需人眼核实归属")
     ap.add_argument("--no-prescreen", action="store_true", help="跳过 YOLO 预筛")
-    ap.add_argument("--sheet", action="store_true", help="额外出结构拼版（九宫格 + FACE + CROTCH + HAND = 13 块；预筛检出手框时按 12+N 扩到 13~16 块）")
+    ap.add_argument("--sheet", action="store_true", help="额外出结构拼版（九宫格及按检测框放大的局部，按原比例显示）")
     ap.add_argument("--explicit", action="store_true",
                     help="强制按露骨图处理：永不自动 PASS，只给 NEED_EYES（默认从正向提示词自动判断）")
     ap.add_argument("--conf", type=float, default=0.35)
@@ -539,7 +673,7 @@ def main():
                     help="记「这张图已经过完九宫格」：必须在 --sheet-seen 之后（先看后确认），"
                          "否则返回 no_sheet。FAIL/未知判定不会被确认翻案")
     ap.add_argument("--sheet-seen", action="store_true",
-                    help="记「这张图的结构拼版（13 块）已经真的送到眼前」（comfy_audit 出图后调用）。"
+                    help="记「这张图的结构拼版已经真的送到眼前」（comfy_audit 出图后调用）。"
                          "这是复核的第一步，单独它不算确认")
     ap.add_argument("--audit-note", default="", help="复核备注（谁看、看了什么），最多 200 字")
     ap.add_argument("--json", action="store_true")
@@ -574,20 +708,35 @@ def main():
         if not os.path.exists(path):
             results.append({"file": path, "verdict": "FAIL", "reasons": ["文件不存在"]})
             continue
-        f = fish(path, args.style, args.ignore_size, args.profile)
-        p = None if args.no_prescreen else prescreen(path, args.conf)
         # 脸数期望：显式 --faces 优先；没给就按正向提示词推断（中英文都认）。
         # 推断不出来是 None＝不设硬上限（未知人数不能默认按 1 卡）。
         prompt_text = png_positive_text(path)
         want_faces = args.faces if args.faces is not None else expected_faces(path)
         crop = crop_intent(prompt_text)
+        # 预筛和总检用同一份人数/手数约定，提示才不会互相打架。
+        # The CPU pixel check and detector read the same finished PNG independently.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pixels = worker.submit(fish, path, args.style, args.ignore_size, args.profile)
+            p = None if args.no_prescreen else prescreen(path, args.conf, want_faces, args.hands)
+            f = pixels.result()
         verdict, reasons, warns = judge(f, p, want_faces, args.hands, crop)
+        # Two hand detections may be a grip and a hand far away from the object.
+        handoff = ((f.get("params") or {}).get("dsh_spatial_pose") == "handoff_box"
+                   or needs_handoff_review(prompt_text, want_faces))
+        if handoff and verdict != "FAIL":
+            verdict = "NEED_EYES"
+            warns.append("多人交接待复核：对照原要求检查场景、双方站位和递接方向，看 CENTER 和 HAND 确认各自的手与同一件道具的关系。")
         # 2026-12-03：技术分只说明「画质干净」，管不了解剖和构图。
         # 露骨图一律不给自动 PASS——必须人眼过九宫格，机器只负责把可疑的拦下来。
-        explicit = args.explicit or is_explicit(path)
+        sha = file_sha256(path)
+        prev = read_record(sha) or {}
+        # A review requirement follows the exact PNG even when the next caller
+        # omits the flag. An edited PNG has a new hash and no inherited approval.
+        explicit = bool(args.explicit or prev.get("explicit") or has_review_marker(prompt_text)
+                        or str((f.get("params") or {}).get("dsh_parent_explicit")) == "1")
         if verdict != "FAIL" and explicit:
             verdict = "NEED_EYES"
-            warns.append("露骨图：技术分 %s 只代表画质干净，裆部/四肢/连接处必须人眼过九宫格" % f.get("score"))
+            warns.append("成人向插画需逐块复核。核对画风、面部明暗、关节连接、手指与遮挡。技术分 %s 不能确认结构正确。" % f.get("score"))
         warns += identity_warns(path, f.get("params"))
         if args.no_prescreen:
             detector = "disabled"
@@ -602,14 +751,13 @@ def main():
             verdict = "NEED_EYES"
             warns.append("结构检测不可用（找不到 ComfyUI 的 python / torch+ultralytics，或预筛跑挂）："
                          "这一关没检查过，不算自动通过——过拼版确认后再发")
-        sha = file_sha256(path)
-        prev = read_record(sha) or {}
         rec = {
             "file": os.path.basename(path),
             "path": path,
             "sha256": sha,
             "size": f.get("size"),
             "score": f.get("score"),
+            "style": f.get("style"),
             "verdict": verdict,
             "reasons": reasons,
             "warns": warns,
@@ -625,8 +773,26 @@ def main():
             "prescreen_note": (p or {}).get("skipped"),
         }
         rec["explicit"] = explicit
+        if explicit and want_faces == 1:
+            rec["warns"][:0] = portrait_warns(prompt_text, f)
+        palette_note = background_review(prompt_text, f)
+        if palette_note:
+            rec["backgroundReview"] = palette_note
+            # Existing clients and the on-disk ledger consume warns. Add this
+            # only after grading, so a color cue never changes the verdict.
+            rec["warns"].insert(0, palette_note)
+        rec["handoff"] = handoff
+        # Persist only detector coordinates for the same image hash, never a prompt or reference.
+        for key, field in (("faces", "faceBoxes"), ("hands", "handBoxes")):
+            rec[field] = [d["box"] for d in (p or {}).get(key) or []
+                          if isinstance(d, dict) and d.get("box")
+                          and (key == "faces" or float(d.get("conf") or 0) >= .5)][:4]
+        if hand_box_conflict(prompt_text, f.get("size") or (p or {}).get("size"), rec["handBoxes"]):
+            warns.insert(0, "指定手位与底部 HAND 框冲突，可能误认双脚。对照全图和 FEET，不要在该框修手。")
+            if verdict != "FAIL":
+                verdict = rec["verdict"] = "NEED_EYES"
         if args.sheet or explicit:
-            rec["sheet"] = sheet(path, (p or {}).get("hands"))
+            rec["sheet"] = sheet(path, rec["handBoxes"], rec["faceBoxes"], handoff)
         # 复核确认是「绑定这张图」的独立事实：重跑判定不会凭空产生它，也不会把它洗掉。
         rec["audited"] = bool(prev.get("auditedAt"))
         if rec["audited"]:
@@ -659,7 +825,7 @@ def main():
             for issue in r["issues"][:4]:
                 print("       · " + issue)
             if r.get("sheet"):
-                print("       拼版：%s（人眼过：九宫格+FACE+CROTCH+HAND 手部放大）" % r["sheet"])
+                print("       拼版：%s（九宫格、固定分区及检测到的脸手）" % r["sheet"])
             print("       发送：%s（detector=%s, 期望脸数=%s, 复核=%s）" % (
                 "可以普通发送" if r.get("sendable") else "不许普通发送",
                 r.get("detector"), r.get("want_faces"), "已确认" if r.get("audited") else "未确认"))

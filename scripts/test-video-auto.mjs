@@ -34,7 +34,7 @@ for (const suffix of ['截取前10秒', '，请截前10秒', ' 截取前10秒', 
 }
 
 for (const separator of ['', ',', '，']) {
-  test('R25 别发视频' + separator + '只发GIF，原片不得发出', async context => {
+  test((separator ? 'R25' : 'R22') + ' 别发视频' + separator + '只发GIF，原片不得发出', async context => {
     const { h, requests, videos, gifs, idle } = await fixture(context);
     await incomingText(h, firstPart + ' 别发视频' + separator + '只发GIF');
     await until(() => requests.length > 0 && idle());
@@ -175,6 +175,9 @@ async function fixture(t, { pending, records = [], globals = {} } = {}) {
         fs.writeFileSync(file, Buffer.alloc(9000, requests.length));
         return { ok: true, file, bytes: 9000, sourceUrl: url };
       },
+      downloadWithYtDlp: async () => ({ ok: false, stage: 'probe', error: 'fixture-no-ytdlp' }),
+      fetchVideoViaEgo: async () => ({ ok: false, error: 'fixture-no-ego' }),
+      probeVideoMetaV2: async () => ({ duration: 5 }),
       getXMediaViaFx: async (url) => {
         requests.push(url);
         return { kind: 'video', videos: [{ url: 'https://video.twimg.com/ext_tw_video/12/a.mp4' }] };
@@ -217,6 +220,44 @@ async function fixture(t, { pending, records = [], globals = {} } = {}) {
 function job(url, extra = {}) {
   return { key, url, lane: url === bili ? 'bili' : 'dyx', at: Date.now() - 1000, ids: [videoSourceId(url)], ...extra };
 }
+test('网关上传后未返回群消息回执，明确提示去重时长，重贴、换 GIF 或重启都不会补发', async t => {
+  let attempts = 0;
+  const { h, requests, gifs, idle } = await fixture(t, { globals: {
+    fetch: async (_url, init) => {
+      const { message } = JSON.parse(init.body);
+      assert.equal(message[0].type, 'video');
+      attempts++;
+      return { ok: true, status: 200, json: async () => ({
+        status: 'failed', retcode: 100,
+        wording: 'group message delivery was not confirmed: QQ returned no message receipt; check the conversation before retrying'
+      }) };
+    }
+  } });
+  const submit = (message_id, text) => h.handleIncoming('group', '456', {
+    message_id, user_id: 123, self_id: 10002, group_id: 456,
+    sender: { card: '测试' }, message: [{ type: 'text', data: { text } }]
+  }, h.cfg);
+  await submit(801, bili);
+  await until(() => attempts && idle());
+  const ids = [videoSourceId(bili)];
+  assert.equal(h.videoDelivery.lookup(key, ids)?.status, 'unconfirmed');
+  await submit(802, bili);
+  await submit(803, bili + ' 发GIF');
+  await h.flushReadyVideosV2(key);
+  assert.deepEqual(requests, [bili]);
+  assert.equal(attempts, 1);
+  assert.equal(gifs.length, 0);
+  const { records } = JSON.parse(fs.readFileSync(path.join(h.temp, 'state/video-delivery.json'), 'utf8'));
+  const restored = await fixture(t, { records, pending: { active: [job(bili)] } });
+  await restored.h.resumeVideoWorkV2();
+  assert.equal(restored.h.videoDelivery.lookup(key, ids)?.status, 'unconfirmed');
+  assert.equal(restored.h.startBiliVideoJob(key, bili, 123), false);
+  assert.equal(restored.requests.length, 0);
+  assert.equal(h.calls.sent.length, 2, '未确认提示 + 重贴链接被去重时的明确提示');
+  assert.match(h.calls.sent[0].message, /QQ 没给视频回执.*先核对群消息.*不会自动重发/);
+  assert.match(h.calls.sent[0].message, /10 分钟内重贴同一链接会被跳过.*确认没收到.*过后再发/);
+  assert.match(h.calls.sent[1].message, /回执还没确认.*先核对记录.*不会自动重发/);
+});
 for (const [name, url] of [['B站小程序', bili], ['抖音', dy], ['X 指定位次', x]]) {
   test(name + ' 潜水时单次入站即发，重复入站不再发', async t => {
     const { h, st, videos, requests, idle } = await fixture(t);
@@ -318,6 +359,44 @@ test('短链解析后命中已投递分 P，归还额度给下一条', async t =
   assert.ok(idle());
 });
 
+test('恢复成品时，同一排队编号的回执只影响原会话', async t => {
+  const ids = ['queued-video:shared-fixture', videoSourceId(bili)];
+  const at = Date.now() - 11 * 60000;
+  const { h, disk, videos } = await fixture(t, {
+    records: [{ key: 'group:789', ids, at, status: 'unconfirmed' }],
+  });
+  const items = [key, 'group:789', 'private:789'].map((scope, index) => {
+    const file = path.join(h.temp, 'queued-' + index + '.mp4');
+    fs.writeFileSync(file, movie);
+    return { key: scope, ids, at, file, lane: 'bili' };
+  });
+  fs.writeFileSync(path.join(h.temp, 'state/pending-video.json'), JSON.stringify({ items }));
+  h.cfg.socialV2.biliVideo.enabled = false;
+  await h.flushReadyVideosV2(key);
+  assert.deepEqual(disk().items.map(item => item.key), [key, 'private:789']);
+  assert.deepEqual(items.map(item => fs.existsSync(item.file)), [true, false, true]);
+  h.cfg.socialV2.biliVideo.enabled = true;
+  await Promise.all([h.flushReadyVideosV2(key), h.flushReadyVideosV2(key)]);
+  assert.equal(videos.length, 1);
+  assert.deepEqual(disk().items.map(item => item.key), ['private:789']);
+});
+
+test('重启前账本发生其他写入，仍按排队编号识别已提交的视频', async t => {
+  const ids = ['queued-video:restart-before-load', videoSourceId(bili)];
+  const at = Date.now() - 11 * 60000;
+  const { h, videos, idle } = await fixture(t, { records: [{ key, ids, at, status: 'sending' }] });
+  const file = path.join(h.temp, 'before-load.mp4');
+  fs.writeFileSync(file, movie);
+  fs.writeFileSync(path.join(h.temp, 'state/pending-video.json'), JSON.stringify({ items: [{ key, ids, file, at }] }));
+  h.videoDelivery.claim('group:789', ['url:other'], 'queued');
+  assert.equal(h.videoDelivery.lookup(key, [videoSourceId(bili)]), undefined);
+  assert.equal(h.videoDelivery.pendingFor(key, [videoSourceId(bili)]), null);
+  await h.flushReadyVideosV2(key);
+  assert.equal(videos.length, 0);
+  assert.equal(idle(), true);
+  assert.ok(h.videoDelivery.claim(key, [videoSourceId(bili)], 'processing').record);
+});
+
 test('全局暂停和禁用时不出站，恢复后无需新消息即可发送旧成品', async t => {
   const { h, videos, idle } = await fixture(t);
   const file = path.join(h.temp, 'ready.mp4');
@@ -355,13 +434,13 @@ test('一个人限频不阻塞其他群员的已排队任务', async t => {
   assert.deepEqual(disk().links.map(v => v.url), [bili + 'a']);
 });
 
-test('队列满时保留先排好的 8 条，拒绝新链接', async t => {
+test('队列满时保留先排好的 16 条，拒绝新链接', async t => {
   const { h, disk, videos, idle } = await fixture(t);
   h.cfg.socialV2.biliVideo.senderMaxPer10min = 20;
-  const urls = Array.from({ length: 10 }, (_, i) => bili + i);
+  const urls = Array.from({ length: 18 }, (_, i) => bili + i);
   for (const url of urls) h.startBiliVideoJob(key, url, 123);
-  assert.deepEqual(disk().links.map(v => v.url), urls.slice(1, 9));
-  await until(() => videos.length === 9 && idle());
+  assert.deepEqual(disk().links.map(v => v.url), urls.slice(1, 17));
+  await until(() => videos.length === 17 && idle());
 });
 
 test('同一小程序在群聊和私聊各回传一次，卡片标题不触发转 GIF', async t => {
@@ -447,3 +526,427 @@ for (const action of ['暂停', '裁剪']) {
     } else assert.equal(idle(), true);
   });
 }
+test('X 选源：HEAD 未知体积时并行探测并按最高分辨率先试，不退回最低档', async t => {
+  const high = 'https://video.twimg.com/ext_tw_video/12/pu/vid/high.mp4';
+  const mid = 'https://video.twimg.com/ext_tw_video/12/pu/vid/mid.mp4';
+  const low = 'https://video.twimg.com/ext_tw_video/12/pu/vid/low.mp4';
+  const trial = [];
+  const { h, videos, idle } = await fixture(t, { globals: {
+    getXMediaViaFx: async () => ({ ok: true, kind: 'video', videos: [{ url: high, width: 1920, height: 1080, type: 'video',
+      variants: [{ url: high, width: 1920, height: 1080 }, { url: mid, width: 1280, height: 720 }, { url: low, width: 640, height: 360 }] }] }),
+    fetch: async (url, init) => {
+      if (init?.method === 'HEAD') {
+        trial.push(String(url));
+        await new Promise(resolve => setTimeout(resolve, 15));
+        return { ok: true, headers: { get: () => '' } };
+      }
+      const data = JSON.parse(init?.body || '{}');
+      if (data.message?.[0]?.type === 'video') videos.push(data);
+      return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: { message_id: 88 } }) };
+    },
+    safeFetchRawBuffer: async (url) => { trial.push('GET ' + url); return { buffer: movie }; },
+  } });
+  h.startDyxVideoJob(key, x, 123);
+  await until(() => videos.length && idle());
+  assert.deepEqual(trial.slice(0, 3).sort(), [high, mid, low].sort(), '三个档位并行 HEAD');
+  assert.equal(trial[3], 'GET ' + high, '体积未知时先试最高分辨率，由下载器按上限校验');
+  assert.equal(videos.length, 1);
+});
+
+test('X 选源：最高档确认超限时改选可容纳的最高档', async t => {
+  const high = 'https://video.twimg.com/ext_tw_video/13/pu/vid/high.mp4';
+  const mid = 'https://video.twimg.com/ext_tw_video/13/pu/vid/mid.mp4';
+  const low = 'https://video.twimg.com/ext_tw_video/13/pu/vid/low.mp4';
+  const head = [];
+  let fetched = '';
+  const { h, videos, idle } = await fixture(t, { globals: {
+    getXMediaViaFx: async () => ({ ok: true, kind: 'video', videos: [{ url: high, width: 1920, height: 1080, type: 'video',
+      variants: [{ url: high, width: 1920, height: 1080 }, { url: mid, width: 1280, height: 720 }, { url: low, width: 640, height: 360 }] }] }),
+    fetch: async (url, init) => {
+      if (init?.method === 'HEAD') {
+        head.push(String(url));
+        const len = String(url) === high ? String(150 * 1024 * 1024) : '9000';
+        return { ok: true, headers: { get: () => len } };
+      }
+      const data = JSON.parse(init?.body || '{}');
+      if (data.message?.[0]?.type === 'video') videos.push(data);
+      return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: { message_id: 88 } }) };
+    },
+    safeFetchRawBuffer: async (url) => { fetched = String(url); return { buffer: movie }; },
+  } });
+  h.startDyxVideoJob(key, x, 123);
+  await until(() => videos.length && idle());
+  assert.equal(head.length, 3, '所有候选都并行探测过');
+  assert.equal(fetched, mid, '跳过已确认超限的最高档，选可容纳的最高档');
+});
+
+test('视频转码超过 200MB 时提高 CRF 重试，产物可清理', async () => {
+  const { createQqVideoPreparation } = await import('../src/qq-video-preparation.js');
+  const files = new Map([['C:/fixture/source.mp4', 60 * 1024 * 1024]]);
+  const calls = []; const logs = [];
+  const fakeFs = {
+    existsSync: (p) => p === 'ffmpeg' || p === 'ffprobe' || files.has(p),
+    statSync: (p) => ({ size: files.get(p) ?? 0 }),
+    unlinkSync: (p) => { files.delete(p); },
+  };
+  const runProcess = async (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === 'ffprobe' && args.includes('stream=codec_name')) return { status: 0, stdout: 'av1\n', stderr: '' };
+    if (cmd === 'ffmpeg') {
+      const crf = args[args.indexOf('-crf') + 1];
+      const out = args[args.length - 1];
+      files.set(out, crf === '23' ? 210 * 1024 * 1024 : 180 * 1024 * 1024);
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    return { status: 1, stdout: '', stderr: 'unexpected' };
+  };
+  const prep = createQqVideoPreparation({
+    getFfmpegPath: () => 'ffmpeg', runProcess, makeThumbnail: async () => 'thumb.jpg', probeAudio: async () => true,
+    fsImpl: fakeFs, pathImpl: path.posix, now: () => 1000, log: (m) => logs.push(m),
+  });
+  const prepared = await prep.prepareVideoForQq('C:/fixture/source.mp4', { requireAudio: true });
+  assert.equal(prepared.ok, true);
+  assert.equal(prepared.transcoded, true);
+  const crfs = calls.filter(([cmd]) => cmd === 'ffmpeg').map(([, args]) => args[args.indexOf('-crf') + 1]);
+  assert.deepEqual(crfs, ['23', '28']);
+  assert.equal(files.get(prepared.filePath), 180 * 1024 * 1024);
+  assert.match(logs.join('\n'), /超过 200MB 上限（CRF 23）/);
+  prepared.cleanup();
+  assert.equal(files.has(prepared.filePath), false, '清理转码产物');
+});
+
+test('视频转码多次仍超过 200MB 时保留原片且不留超限产物', async () => {
+  const { createQqVideoPreparation } = await import('../src/qq-video-preparation.js');
+  const files = new Map([['C:/fixture/source.mp4', 60 * 1024 * 1024]]);
+  const crfs = []; const logs = [];
+  const fakeFs = {
+    existsSync: (p) => p === 'ffmpeg' || p === 'ffprobe' || files.has(p),
+    statSync: (p) => ({ size: files.get(p) ?? 0 }),
+    unlinkSync: (p) => { files.delete(p); },
+  };
+  const runProcess = async (cmd, args) => {
+    if (cmd === 'ffprobe' && args.includes('stream=codec_name')) return { status: 0, stdout: 'hevc\n', stderr: '' };
+    if (cmd === 'ffmpeg') {
+      crfs.push(args[args.indexOf('-crf') + 1]);
+      files.set(args[args.length - 1], 230 * 1024 * 1024);
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    return { status: 1, stdout: '', stderr: 'unexpected' };
+  };
+  const prep = createQqVideoPreparation({
+    getFfmpegPath: () => 'ffmpeg', runProcess, makeThumbnail: async () => 'thumb.jpg', probeAudio: async () => true,
+    fsImpl: fakeFs, pathImpl: path.posix, now: () => 1000, log: (m) => logs.push(m),
+  });
+  const prepared = await prep.prepareVideoForQq('C:/fixture/source.mp4', { requireAudio: true });
+  assert.equal(prepared.ok, true);
+  assert.equal(prepared.transcoded, false);
+  assert.equal(prepared.filePath, 'C:/fixture/source.mp4');
+  assert.deepEqual(crfs, ['23', '28', '32']);
+  assert.deepEqual([...files.keys()], ['C:/fixture/source.mp4'], '超限转码产物全部删除');
+  assert.match(logs.join('\n'), /放弃转码，保留原片/);
+});
+test('下载失败冷却跳过时提示重试等待秒数', async t => {
+  const { createVideoDownloadScheduler } = await import('../src/video-download-scheduler.js');
+  const { createVideoDeliveryTracker } = await import('../src/video-delivery.js');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  try {
+    const tracker = createVideoDeliveryTracker();
+    const notices = [];
+    const scheduler = createVideoDownloadScheduler({
+      videoDelivery: tracker,
+      workers: { bili: async ({ fail }) => { fail(); }, dyx: async ({ fail }) => { fail(); } },
+      getLimits: () => ({ senderMaxPer10min: 5, senderWindowMin: 10 }),
+      autoMediaAllowed: () => true, hasClipIntent: () => false,
+      gifDeliveryPolicy: () => ({ format: 'gif' }), videoPlatformName: () => 'B站',
+      savePendingVideoV2: () => {}, ttlMs: 1800000,
+      notifyVideoGate: (noticeKey, text) => notices.push({ key: noticeKey, text }), log: () => {},
+    });
+    assert.equal(scheduler.start(key, 'bili', firstPart, 42), true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(notices.length, 0, '首次失败走正常错误回执，不额外发冷却提示');
+    t.mock.timers.tick(1000);
+    assert.equal(scheduler.start(key, 'bili', firstPart, 42), false);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].key, key);
+    assert.match(notices[0].text, /刚才这条链接处理失败，\d+ 秒后可重试/);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('抽帧逐个尝试全部候选临时目录，不再截断为前三个', () => {
+  const src = fs.readFileSync(new URL('../src/video-frames.js', import.meta.url), 'utf8');
+  assert.match(src, /for \(const base of frameTempBases\(o\)\) \{/);
+  assert.doesNotMatch(src, /frameTempBases\(o\)\.slice\(0, 3\)/);
+});
+test('B站自动回传直连失败时带 cookie 回落 yt-dlp', async t => {
+  const calls = [];
+  const { h, videos, idle } = await fixture(t, { globals: {
+    downloadBiliVideo: async (url, opts) => { calls.push(['direct', opts]); return { ok: false, stage: 'probe', error: 'direct-fail' }; },
+    downloadWithYtDlp: async (url, opts) => {
+      calls.push(['ytdlp', opts]);
+      fs.mkdirSync(opts.dir, { recursive: true });
+      const file = path.join(opts.dir, 'yt-fallback.mp4');
+      fs.writeFileSync(file, movie);
+      return { ok: true, file, bytes: movie.length, sourceUrl: url, title: 'yt-fallback' };
+    },
+    fetchVideoViaEgo: async () => { calls.push(['ego']); return { ok: false, error: 'should-not-run' }; },
+  } });
+  fs.mkdirSync(path.join(h.temp, 'state', 'cookies'), { recursive: true });
+  fs.writeFileSync(path.join(h.temp, 'state', 'cookies', 'default.txt'), '# cookies\n');
+  h.startBiliVideoJob(key, firstPart, 123);
+  await until(() => videos.length && idle());
+  assert.equal(calls.length, 2, 'yt-dlp 成功后不再调用第三方站');
+  assert.equal(calls[0][0], 'direct');
+  assert.equal(calls[1][0], 'ytdlp');
+  assert.ok(calls[0][1].cookieFile.endsWith('default.txt'), '官方直连带 cookie');
+  assert.ok(calls[1][1].cookieFile.endsWith('default.txt'), 'yt-dlp 回落带 cookie');
+  assert.equal(calls[1][1].requireAudio, true);
+  assert.equal(calls[1][1].maxBytes, 100 * 1024 * 1024);
+  assert.equal(calls[1][1].maxDurationSec, 600);
+  assert.equal(videos.length, 1);
+});
+
+test('B站自动回传 yt-dlp 也失败时回落 ego，GIF 不强制音轨', async t => {
+  let audioChecks = 0;
+  let egoFile = '';
+  const { h, gifs, videos, idle } = await fixture(t, { globals: {
+    downloadBiliVideo: async () => ({ ok: false, stage: 'probe', error: 'direct-fail' }),
+    downloadWithYtDlp: async () => ({ ok: false, stage: 'probe', error: 'ytdlp-fail' }),
+    fetchVideoViaEgo: async (url, opts) => {
+      fs.mkdirSync(opts.dir, { recursive: true });
+      egoFile = path.join(opts.dir, 'ego-fallback.mp4');
+      fs.writeFileSync(egoFile, movie);
+      return { ok: true, file: egoFile, bytes: movie.length, title: 'ego-fallback' };
+    },
+    hasAudioStream: () => { audioChecks++; return false; },
+  } });
+  h.startBiliVideoJob(key, bili, 123, { asGif: true });
+  await until(() => gifs.length && idle());
+  assert.equal(gifs.length, 1);
+  assert.equal(gifs[0], egoFile);
+  assert.equal(videos.length, 0, '明确要求 GIF 时只走 GIF 通道');
+  assert.equal(audioChecks, 0, 'GIF 不要求音轨');
+});
+
+test('B站 ego 兜底缺少可确认音轨时丢弃文件并拦截视频发送', async t => {
+  let egoFile = '';
+  const { h, videos, idle } = await fixture(t, { globals: {
+    downloadBiliVideo: async () => ({ ok: false, stage: 'probe', error: 'direct-fail' }),
+    downloadWithYtDlp: async () => ({ ok: false, stage: 'probe', error: 'ytdlp-fail' }),
+    fetchVideoViaEgo: async (url, opts) => {
+      fs.mkdirSync(opts.dir, { recursive: true });
+      egoFile = path.join(opts.dir, 'ego-silent.mp4');
+      fs.writeFileSync(egoFile, movie);
+      return { ok: true, file: egoFile, bytes: movie.length, title: 'ego-silent' };
+    },
+    hasAudioStream: () => false,
+  } });
+  h.startBiliVideoJob(key, firstPart, 123);
+  await until(() => h.calls.sent.some(row => /没有取得可确认的音轨/.test(row.message || '')) && idle());
+  assert.equal(videos.length, 0);
+  assert.equal(fs.existsSync(egoFile), false, '拦截后的无声文件已删除');
+});
+
+test('B站直连确认超限时不换源重试', async t => {
+  let directCalls = 0;
+  const { h, videos, idle } = await fixture(t, { globals: {
+    downloadBiliVideo: async () => { directCalls++; return { ok: false, stage: 'limit', error: '超过 10 分钟上限' }; },
+    downloadWithYtDlp: async () => { throw new Error('不应回落 yt-dlp'); },
+    fetchVideoViaEgo: async () => { throw new Error('不应回落 ego'); },
+  } });
+  h.startBiliVideoJob(key, firstPart, 123);
+  await until(() => h.calls.sent.some(row => /超过 10 分钟上限/.test(row.message || '')) && idle());
+  assert.equal(directCalls, 1);
+  assert.equal(videos.length, 0);
+});
+test('图集续发分流只剔除本次图集链接，B站与其它多平台各自保留', () => {
+  const src = fs.readFileSync(new URL('../src/group-incoming.js', import.meta.url), 'utf8');
+  assert.match(src, /let restDirectives = directives;/);
+  assert.match(src, /restDirectives = \{ \.\.\.directives, multi: directives\.multi\.filter\(\(url\) => xStatusIdOfV2\(url\) !== albumId\) \};/);
+  assert.match(src, /restDirectives = \{ \.\.\.directives, multi: \[\] \};/);
+  assert.match(src, /maybeHandleBiliShareV2\(key, videoText, event\.message \?\? \[\], event\.user_id, restDirectives\)/);
+  assert.match(src, /if \(!albumContinue \|\| restDirectives\.multi\.length\) \{[\s\S]{0,260}maybeHandleDyxShareV2\(key, videoText, event\.message \?\? \[\], event\.user_id, restDirectives\)/);
+});
+
+test('B站 ego 兜底超过时长上限时丢弃文件并报超限', async t => {
+  let egoFile = '';
+  const { h, videos, idle } = await fixture(t, { globals: {
+    downloadBiliVideo: async () => ({ ok: false, stage: 'probe', error: 'direct-fail' }),
+    downloadWithYtDlp: async () => ({ ok: false, stage: 'probe', error: 'ytdlp-fail' }),
+    fetchVideoViaEgo: async (url, opts) => {
+      fs.mkdirSync(opts.dir, { recursive: true });
+      egoFile = path.join(opts.dir, 'ego-too-long.mp4');
+      fs.writeFileSync(egoFile, movie);
+      return { ok: true, file: egoFile, bytes: movie.length, title: 'ego-too-long' };
+    },
+    createQqVideoPreparation: () => ({ probeVideoMeta: async () => ({ duration: 601 }), prepareVideoForQq: async (file) => ({ ok: true, filePath: file }) }),
+    hasAudioStream: () => true,
+  } });
+  h.startBiliVideoJob(key, firstPart, 123);
+  await until(() => h.calls.sent.some(row => /超过 10 分钟上限/.test(row.message || '')) && idle());
+  assert.equal(videos.length, 0);
+  assert.equal(fs.existsSync(egoFile), false, '超限兜底文件已删除');
+});
+
+test('裁剪探测等待期间其他群可发文字，同一片段只裁一次并保留小数秒', { timeout: 10000 }, async t => {
+  const probing = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const cuts = [];
+  const probes = [];
+  const { h, videos } = await fixture(t, { globals: {
+    resolveAllowedVideoPath: (file, roots) => resolveAllowedVideoPath(file, roots, { realpath: fs.realpathSync.native }),
+    runMediaProcess: async (_command, args, { timeoutMs }) => {
+      if (!args.includes('format=duration')) return { status: 0, stdout: '' };
+      const original = args.at(-1) === source;
+      probes.push([original, timeoutMs]);
+      if (original) {
+        probing.resolve();
+        await resume.promise;
+      }
+      return { status: 0, stdout: original ? '60.375000' : '2.125000' };
+    },
+    clipVideo: async (_input, { output, startSec, seconds }) => {
+      cuts.push([startSec, seconds]);
+      fs.writeFileSync(output, movie);
+      return { ok: true, file: output };
+    },
+  } });
+  h.cfg.allow.groups.push('457');
+  const source = path.join(h.temp, 'source.mp4');
+  fs.writeFileSync(source, Buffer.concat([movie, Buffer.from('original')]));
+  async function request() {
+    let result;
+    await h.handleVideoClipRequest({ key, path: source, startSec: 58.25, seconds: 10 }, data => { result = data; });
+    return result;
+  }
+  const first = request();
+  try {
+    await Promise.race([probing.promise, first.then(() => assert.fail('裁剪跳过了异步时长探测'))]);
+    assert.equal((await h.sendToQQ('group:457', '跨群文字')).sent, 1);
+    const duplicate = await request();
+    assert.equal(duplicate.sendStatus, 'processing');
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(cuts.length, 0);
+    assert.equal(videos.length, 0);
+  } finally {
+    resume.resolve();
+    await first;
+  }
+  const sent = await first;
+  assert.equal(sent.sendStatus, 'sent', JSON.stringify(sent));
+  assert.deepEqual([sent.startSec, sent.seconds], [58.25, 2.125]);
+  assert.deepEqual(cuts, [[58.25, 2.125]]);
+  assert.deepEqual(probes, [[true, 30000], [false, 30000]]);
+  assert.equal(videos.length, 1);
+});
+
+for (const [audio, reason] of [[false, '截取片段没有音轨'], [null, '无法确认截取片段音轨']]) {
+  test('裁剪等待异步验音结果并清理失败产物，' + reason, async t => {
+    let outputFile;
+    let checked;
+    const { h, videos } = await fixture(t, { globals: {
+      resolveAllowedVideoPath: (file, roots) => resolveAllowedVideoPath(file, roots, { realpath: fs.realpathSync.native }),
+      clipVideo: async (_input, { output }) => {
+        outputFile = output;
+        fs.writeFileSync(output, movie);
+        return { ok: true, file: output };
+      },
+      hasAudioStreamAsync: async file => { checked = file; return audio; },
+    } });
+    const source = path.join(h.temp, 'source.mp4');
+    fs.writeFileSync(source, Buffer.concat([movie, Buffer.from('original')]));
+    let result;
+    await h.handleVideoClipRequest({ key, path: source, seconds: 10 }, data => { result = data; });
+    assert.equal(result.sendStatus, 'failed');
+    assert.equal(result.error, reason);
+    assert.ok(outputFile);
+    assert.equal(checked, outputFile);
+    assert.equal(fs.existsSync(outputFile), false);
+    assert.equal(fs.existsSync(source), true);
+    assert.equal(videos.length, 0);
+  });
+}
+
+for (const broken of [0, 3]) {
+  test('X 七动图后接另一帖，失败项 ' + broken, async t => {
+    const post = x.split('/video/')[0];
+    const next = post + '1';
+    const urls = Array.from({ length: 7 }, (_, i) => 'https://video.twimg.com/tweet_video/g' + (i+1) + '.mp4');
+    const { h, gifs, videos, idle } = await fixture(t, { globals: {
+      getXMediaViaFx: async url => ({ kind: 'video', videos: url === post
+        ? urls.map(url => ({ url, type: 'gif' })) : [{ url: 'https://video.twimg.com/ext_tw_video/9876/a.mp4' }] }),
+      safeFetchRawBuffer: async url => {
+        const n = urls.indexOf(url) + 1;
+        if (broken && n === broken) throw Error('fixture');
+        return { buffer: Buffer.concat([movie, Buffer.from([n])]) };
+      },
+    } });
+    await incomingText(h, post + ' ' + next + ' 都发');
+    await until(() => idle());
+    assert.equal(gifs.length, broken ? 6 : 7);
+    assert.equal(videos.length, 1);
+    for (const [i, url] of urls.entries()) {
+      const record = h.videoDelivery.lookup(key, [videoSourceId(url)]);
+      assert.equal(record?.status, i + 1 === broken ? undefined : 'sent');
+    }
+  });
+}
+
+test('恢复多动图跳过已交接的项，同一链接再次出现只提交一次', async t => {
+  const post = x.split('/video/')[0];
+  const urls = ['a','b','c'].map(id => 'https://video.twimg.com/tweet_video/' + id + '.mp4');
+  const fetched = [];
+  const { h, gifs, idle } = await fixture(t, {
+    pending: { active: [{ key, lane: 'dyx', at: Date.now(), url: post, completed: [videoSourceId(urls[0])] }] },
+    globals: {
+      getXMediaViaFx: async () => ({ kind: 'video', videos: urls.map(url => ({ url, type: 'gif' })) }),
+      safeFetchRawBuffer: async url => {
+        fetched.push(url);
+        return { buffer: Buffer.concat([movie, Buffer.from(url)]) };
+      },
+    },
+  });
+  h.resumeVideoWorkV2();
+  await until(() => fetched.length && idle());
+  assert.deepEqual(fetched, urls.slice(1));
+  assert.equal(gifs.length, 2);
+  assert.equal(h.startDyxVideoJob(key, post, 123), false);
+});
+
+test('同帖首项 GIF 回执未知，第二项继续，指定首项直链不重复提交', async t => {
+  const post = x.split('/video/')[0];
+  const urls = ['first','second'].map(id => 'https://video.twimg.com/tweet_video/' + id + '.mp4');
+  const { h, gifs, idle } = await fixture(t, { globals: {
+    getXMediaViaFx: async () => ({ kind: 'video', videos: urls.map(url => ({ url, type: 'gif' })) }),
+    safeFetchRawBuffer: async url => ({ buffer: Buffer.concat([movie, Buffer.from(url)]) }),
+  } });
+  let attempts = 0;
+  h.bot.sendGroupMessage = async (_, message) => {
+    if (message[0]?.type === 'image' && ++attempts === 1) return null;
+    return { message_id: 100 + attempts };
+  };
+  h.startDyxVideoJob(key, post, 123);
+  await until(idle);
+  assert.deepEqual(urls.map(url => h.videoDelivery.lookup(key, [videoSourceId(url)])?.status), ['unconfirmed', 'sent']);
+  assert.equal(h.startDyxVideoJob(key, urls[0], 123, { asGif: true }), false);
+  assert.equal(attempts, 2);
+  assert.equal(gifs.length, 2);
+});
+
+test('单条消息中的 12 个 X 链接按顺序处理，不在第 8 条截断', async t => {
+  const urls = Array.from({ length: 12 }, (_, i) => 'https://x.com/fixture/status/' + (1234567890 + i));
+  const seen = [];
+  const { h, videos, idle } = await fixture(t, { globals: {
+    getXMediaViaFx: async url => {
+      seen.push(url);
+      return { kind: 'video', videos: [{ url: 'https://video.twimg.com/ext_tw_video/' + url.split('/').pop() + '/a.mp4' }] };
+    },
+    safeFetchRawBuffer: async url => ({ buffer: Buffer.concat([movie, Buffer.from(url)]) }),
+  } });
+  h.cfg.socialV2.biliVideo.senderMaxPer10min = 20;
+  await incomingText(h, urls.join(' '));
+  await until(idle);
+  assert.deepEqual(seen, urls);
+  assert.equal(videos.length, urls.length);
+});

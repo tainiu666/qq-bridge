@@ -516,15 +516,19 @@ await test('模式未确定时快照先暂存，refreshMode 之后再决定（�
   const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
   try {
     // 注意：这里刻意不调用 setMode，模拟 mux 快照先于 checkDsh/refreshMode 到达。
+    await h.handleSessionSnapshot('retired', { records: turn('stale', '旧会话') });
+    assert.equal(h.pendingDeliveryReplays.size, 0);
     h.state.sessions[KEY] = SID;
     h.state.sessionPolicies[KEY] = h.sessionPolicy(KEY);
     h.reverse.set(SID, KEY);
     await h.handleSessionSnapshot(SID, { records: turn('T1', '历史回复') });
     assert.equal(h.calls.sent.length, 0);
     assert.equal(h.deliveryCursors.get(SID), undefined, '模式未知时不得读写交付游标');
+    assert.equal(h.pendingDeliveryReplays.size, 1);
 
     await h.refreshMode(); // 夹具 settings 无 qq-mode → 回退本地 mode.json（缺失时保持 chat）
-    await h.replayDeferredDeliveries();
+    await Promise.all([h.replayDeferredDeliveries(), h.replayDeferredDeliveries()]);
+    assert.equal(h.pendingDeliveryReplays.size, 0);
     assert.equal(h.calls.sent.length, 0, '暂存快照只用于建立游标，不得补发历史');
     assert.equal(h.deliveryCursors.get(SID).deliveredTurn, 'T1');
   } finally { await h.close(); }

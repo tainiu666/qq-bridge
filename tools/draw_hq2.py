@@ -27,9 +27,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from draw_policy import retry_fits, wait_for_images, RetryPrompt, draw_seeds, history_timing, resolve_style
 
+from draw_character import outfit_negative
 from comfy_flow import (
-    CHECK_STYLES, MAX_SIDE, NEG_EXTRA_EARS, NEG_ILI, _parse_hires, check_style_tag,
+    CHECK_STYLES, MAX_SIDE, NEG_EXTRA_EARS, NEG_ILI, _parse_hires, check_style_tag, illustration_negative,
     cleanup_candidates, fish_score,
     image_preview,
     guard_lora_base, lora_base, lora_prompt, lora_tuning, prompt_payload, resolve, resolve_ckpt,
@@ -127,16 +129,18 @@ def build_graph(a):
 
     layers = parse_loras(a.loras, a.lora_default_weight)
     detail = (
-        a.quality == "on"
+        a.quality in ("on", "cel")
         or (a.quality == "auto" and not any(
             weight > 0 and lora_tuning(name).get("trigger") for name, weight in layers
         ))
     )
     if detail and not any(name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == DEFAULT_DETAIL.casefold()
                           for name, _ in layers):
-        name = resolve("lora", DEFAULT_DETAIL, required=a.quality == "on")
+        name = resolve("lora", DEFAULT_DETAIL, required=a.quality in ("on", "cel"))
         if name:
-            layers.append((name, 0.9))
+            preset = lora_tuning(name)
+            weight = preset["cel_weight"] if a.quality == "cel" else preset.get("recommended_weight", 0.9)
+            layers.append((name, weight))
     guard_lora_base(layers, "illustrious", bool(getattr(a, "allow_mismatch", False)))
     for name, weight in layers:
         node = add("LoraLoader", model=model, clip=clip, lora_name=name,
@@ -151,7 +155,8 @@ def build_graph(a):
         model = [node, 0]
 
     # 2026-12-06 主人定：二次元线（含 Q 版）一律不补妆，只有千问写实女性才补。
-    _pos_text = lora_prompt(a.prompt, layers)
+    _pos_text = lora_prompt(a.prompt, layers, identity=getattr(a, "character_identity", False),
+                            negative=a.negative)
     # 2026-12-06：把实际挂上的 LoRA、触发词、权重打出来，画不像时先核这行。
     if layers:
         _bits = []
@@ -160,7 +165,8 @@ def build_graph(a):
             _bits.append("%s（触发词 %s，权重 %.2f）" % (os.path.basename(_n), _t, _w))
         print("[lora] 已挂 %d 条：%s" % (len(layers), "；".join(_bits)), file=sys.stderr)
     pos = add("CLIPTextEncode", text=_pos_text, clip=clip)
-    neg = add("CLIPTextEncode", text=a.negative, clip=clip)
+    neg_text = outfit_negative(a.prompt, a.negative, layers) if getattr(a, "remove_outfit", False) else a.negative
+    neg = add("CLIPTextEncode", text=neg_text, clip=clip)
 
     # 第一段：底图
     lat = add("EmptyLatentImage", width=a.width, height=a.height, batch_size=1)
@@ -237,7 +243,10 @@ def build_graph(a):
 
 def run(a):
     graph, save_id = build_graph(a)
+    if time.monotonic() >= a.deadline:
+        raise RuntimeError("准备耗时超出限制，尚未提交绘图任务。")
     client = "draw-hq2-%d" % random.randint(1000, 9999)
+    submitted = time.time_ns() // 1_000_000
     try:
         r = http_json("/prompt", prompt_payload(graph, client, a.check_style))
     except urllib.error.HTTPError as e:
@@ -252,26 +261,7 @@ def run(a):
     if not pid:
         raise SystemExit("没拿到 prompt_id：%s" % json.dumps(r, ensure_ascii=False)[:400])
 
-    deadline = time.time() + a.timeout
-    images = []
-    while time.time() < deadline:
-        time.sleep(1.5)
-        try:
-            h = http_json("/history/%s" % pid)
-        except Exception:
-            continue
-        entry = h.get(pid)
-        if not entry:
-            continue
-        status = entry.get("status", {})
-        if status.get("status_str") == "error":
-            raise SystemExit("执行出错：%s" % json.dumps(status, ensure_ascii=False)[:800])
-        found = entry.get("outputs", {}).get(save_id, {}).get("images", [])
-        if found:
-            images = found
-            break
-    if not images:
-        raise SystemExit("超时（%d 秒）没等到输出，可能是显存不够或模型没加载完" % a.timeout)
+    images, status = wait_for_images(http_json, pid, [save_id], a.deadline)
 
     os.makedirs(a.out_dir, exist_ok=True)
     saved = []
@@ -310,7 +300,7 @@ def run(a):
             info.add_text("dsh_upscale", "none" if (a.no_upscale or not a.upscale) else str(a.upscale_model))
             info.add_text("dsh_seed", str(a.seed))
             info.add_text("dsh_loras", lora_desc)
-            _img0.save(dest, pnginfo=info)   # 内存里的副本写回，避开 Windows 文件锁
+            _img0.save(dest, pnginfo=info, compress_level=2)   # 内存里的副本写回，避开 Windows 文件锁
         except Exception as _e:
             print("元数据写入失败（不影响出图）：%s" % _e, file=sys.stderr)
         saved.append((dest, len(data)))
@@ -324,7 +314,11 @@ def run(a):
         "upscale": None if (a.no_upscale or not a.upscale) else a.upscale_model,
     }
     dest = saved[-1][0]
+    timing = history_timing(status, submitted)
+    started = time.monotonic()
     result = fish_score(dest, a.check_style) if a.check else None
+    if a.check:
+        timing["checkMs"] = round((time.monotonic() - started) * 1000)
     score, details = result if result else (None, {})
     issues = details.get("issues") or []
     if a.check and score is None:
@@ -335,7 +329,7 @@ def run(a):
         "base_size": [a.width, a.height], "check": score, "issues": issues,
         "check_report": details if result else None,
         "passed": score >= PASS_SCORE if score is not None else None,
-        "engine": "hq2", "meta": meta,
+        "engine": "hq2", "meta": meta, "timing": timing,
         "loras": [f'{node["inputs"]["lora_name"]}:{node["inputs"]["strength_model"]}'
                   for node in graph.values() if node["class_type"] == "LoraLoader"],
     }
@@ -344,7 +338,7 @@ def run(a):
 def main():
     ap = argparse.ArgumentParser(description="定稿版出图链路（两段 hires + FaceDetailer + 超分）")
     ap.add_argument("--prompt", required=True)
-    ap.add_argument("--negative", default=NEG_BASE, help="覆盖默认负面词")
+    ap.add_argument("--negative", help="覆盖默认负面词")
     ap.add_argument("--extra-negative", help="追加到默认负面词")
     ap.add_argument("--no-extra-ears", action="store_true",
                     help="压制多耳（她自己写实化时人耳和鲸鳍耳会同时出现）；挂大肥鱼 LoRA 时自动开")
@@ -354,8 +348,8 @@ def main():
     ap.add_argument("--loras", help="逗号分隔的名字或名字:权重，已调校的 LoRA 可省略权重")
     ap.add_argument("--allow-mismatch", action="store_true", help="底座不匹配也强行放行（默认拦下）")
     ap.add_argument("--lora-default-weight", type=float, default=1.0, help=argparse.SUPPRESS)
-    ap.add_argument("--quality", choices=("auto", "on", "off"), default="off",
-                    help="默认 off；on 挂光辉细节 LoRA（0.9），auto 仅在没有已调校角色时挂")
+    ap.add_argument("--quality", choices=("auto", "on", "cel", "off"), default="off",
+                    help="默认 off，on 加光辉细节 LoRA（0.9），cel 用平涂档（0.55），auto 仅在没有已调校角色时挂。手填同款优先")
     # 2026-12-02 实测换默认：euler_ancestral + normal 两个 seed 都赢
     # （93.4/93.8 对 86.1/89.2），发丝分明、双眼不被刘海遮、构图更完整
     ap.add_argument("--sampler", default="euler_ancestral")
@@ -405,7 +399,7 @@ def main():
 
     ap.add_argument("--out-dir", default=DEFAULT_OUT)
     ap.add_argument("--tag", default="hq2")
-    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--timeout", type=int, help="含重试的绘图等待上限（秒）")
     ap.add_argument("--json", dest="json_out", action="store_true",
                     help="机器可读输出（给 MCP 用）：path/seed/size/check/tries/issues")
     ap.add_argument("--preview", action="store_true", help="配合 --json，附带 base64 JPEG 预览")
@@ -413,17 +407,26 @@ def main():
                     help="出图后自动技术自检，低于 %d 分换 seed 重画，仍不过关就删除成图" % PASS_SCORE)
     ap.add_argument("--keep-failed", action="store_true",
                     help="自检不合格也保留成图（默认删除，避免废图流出去）")
-    ap.add_argument("--check-style", choices=CHECK_STYLES, default="standard")
-    ap.add_argument("--retry", type=int, default=3, help="自检不过换 seed 重画次数（默认 3）")
+    ap.add_argument("--check-style", choices=("auto", *CHECK_STYLES), default="auto")
+    ap.add_argument("--retry", type=int, default=3, help="含首张的总尝试次数（默认 3）")
+    ap.add_argument("--retry-on-quality-failure", action="store_true", help="允许固定种子首张技术分不足时换种子")
+    ap.add_argument("--preserve-prompt", action="store_true", help="技术重试不追加修正词")
+    ap.add_argument("--character-identity", action="store_true", help="按单人角色卡补缺失的外观词，不补原服装")
+    ap.add_argument("--remove-outfit", action="store_true", help="已核实成年、明确全裸的单人插画，按卡排除原服装")
 
     a = ap.parse_args()
+    if a.timeout is None:
+        a.timeout = 600 if a.no_hires else 655
+    a.deadline = time.monotonic() + a.timeout
+    a.check_style = resolve_style(a.prompt, a.check_style)
     a.width, a.height = parse_size(a.size)
     if not 64 <= a.long_side <= MAX_SIDE:
         ap.error("--long-side 必须在 64–%d 像素之间" % MAX_SIDE)
     if a.hires is not None:
         a.hires_scale, a.hires_denoise, a.hires_steps = _parse_hires(
             a.hires, (a.hires_scale, a.hires_denoise, a.hires_steps))
-    a.negative = ", ".join(filter(None, (a.negative, a.extra_negative)))
+    defaults = illustration_negative(a.prompt, NEG_BASE) if a.negative is None else a.negative
+    a.negative = ", ".join(filter(None, (defaults, a.extra_negative)))
     # 她自己出镜就压多耳：人耳＋鲸鳍耳同时出现是最高发的废图缺陷（2026-11-28）
     probe = ((a.prompt or "") + ", " + a.negative).casefold()
     fish_self = ("deepseekchan" in (a.loras or "").casefold()
@@ -433,19 +436,24 @@ def main():
     # 剥掉压制色情的私处负词
     a.negative = strip_genital_neg(a.negative)
     a.out_dir = os.path.abspath(a.out_dir)
-    random_seed = a.seed is None or a.seed < 0
-    tries = max(1, a.retry) if a.check and random_seed else 1
-    for attempt in range(1, tries + 1):
-        if random_seed:
-            a.seed = random.randint(1, 2 ** 31 - 1)
+    scores, timings = [], []
+    retry_prompt = RetryPrompt(a.prompt, "illustrious", a.check_style, locked=a.preserve_prompt)
+    for attempt, tries, a.seed in draw_seeds(a):
+        attempt_started = time.monotonic()
         try:
             result = run(a)
         except RuntimeError as e:
             raise SystemExit(str(e))
-        result["tries"] = attempt
+        scores.append(result.get("check"))
+        timings.append(result.pop("timing", {}))
+        result.update(tries=attempt, scores=scores, timings=timings, **retry_prompt.receipt())
         if not a.check or result["passed"] or result["check"] is None:
             break
         if attempt < tries:
+            if not retry_fits(a.deadline, attempt_started):
+                result["issues"].append("按本次耗时估算，剩余时间不足以重画。")
+                break
+            a.prompt = retry_prompt.next_prompt(result["check"], result.get("check_report"))
             # 2026-12-05：这张自己没达标就先清掉它自己的文件再换 seed。
             # 以前只删最后一张，中间被替换掉的废图全留在 refs/out 里，随手挑就可能发出去。
             removed = cleanup_candidates(result.get("files") or [result["path"]], a.keep_failed)

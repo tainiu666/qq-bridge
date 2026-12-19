@@ -22,7 +22,6 @@ import json
 import math
 import os
 from pathlib import Path
-import random
 import re
 import struct
 import subprocess
@@ -32,6 +31,10 @@ import time
 import uuid
 import urllib.error
 import urllib.request
+from draw_character import COSTUMES, character_traits, missing_traits, model_key, normalized, outfit_negative
+
+from draw_policy import retry_fits, wait_for_images, STYLES as CHECK_STYLES, RetryPrompt, anime_intent, draw_seeds, history_timing, resolve_style
+from draw_spatial import condition_regions, handoff_guide, parse_spatial, styled_text
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -74,6 +77,24 @@ NEG_COMMON = ("text, letters, watermark, signature, logo, artist name, copyright
 NEG_ILI = NEG_COMMON + (", flat color, cel shading, flat lighting, sticker, plain shading, "
                         "2d cutout, washed out, grey haze")
 
+
+def illustration_negative(prompt, defaults=NEG_ILI, spatial=None):
+    """Resolve only built-in style conflicts. Keep custom negatives separate."""
+    shared = (spatial or {}).get("shared_style", "")
+    text = re.sub(r"[-_]+", " ", (prompt + ", " + shared).casefold())
+    tags = [re.sub(r":\s*[\d.]+$", "", part.strip(" ()[]（）"))
+            for part in re.split(r"[,，、;；。\n]", text)]
+    cel = any(re.fullmatch(r"(?:(?:clean|crisp|sharp|soft|anime|classic|simple|2d) )*cel shad(?:ing|ed)(?: anime| illustration| style)?|(?:日系|日式)?赛璐[璐珞](?:风格?|上色)?", tag)
+              for tag in tags)
+    flat = any(re.fullmatch(r"flat colou?rs?|flat shading|(?:纯色|日系)?平涂(?:风格?|上色)?", tag)
+               for tag in tags)
+    if not cel and not flat:
+        return defaults
+    # Tonal separation can still coexist with deliberate cel shading.
+    omit = {"cel shading", "flat color", "plain shading"}
+    return ", ".join(tag for tag in defaults.split(", ") if tag not in omit)
+
+
 NEG_QWEN = ("low quality, worst quality, blurry, jpeg artifacts, watermark, text, logo, "
             "signature, extra fingers, deformed hands, distorted face, oversaturated")
 
@@ -89,17 +110,6 @@ NEG_REAL = ("anime, cartoon, illustration, 3d render, cgi, doll-like, plastic sk
 NEG_REAL_SOFT = ("3d render, cgi, doll-like, plastic skin, airbrushed, waxy skin, over-smooth skin, "
                  "beauty filter, poreless, oversaturated skin, harsh flash, flat lighting, "
                  "deformed face, asymmetrical eyes")
-# 创作意图判定：中文词和 danbooru 常见的二次元/插画词都算。
-ANIME_INTENT = ("二次元", "动漫", "动画风", "日系", "插画", "赛璐璐", "赛璐珞", "漫画", "番剧",
-                "anime", "2d", "cel shading", "cel-shading", "illustration", "danbooru",
-                "manga", "pixiv", "chibi", "lineart", "flat color")
-
-
-def anime_intent(prompt):
-    """提示词是不是在要二次元/插画风。只在自动负词时用，不改用户的词。"""
-    text = (prompt or "").casefold()
-    return any(word in text for word in ANIME_INTENT)
-
 # 抗"丑"负面基线（2026-12-04 爸爸反馈「画的人物丑得要命」后加）：
 # 千问对「成熟 / 身材丰满 / 丰满的大乳房 / 乳头挺立」这类正向词反应很直，会把人物直接
 # 推成 40+ 微胖、双下巴、胸下垂。NEG_REAL 只压塑料感和动漫脸，压不住年龄和体型，这里补上。
@@ -185,7 +195,6 @@ def strip_genital_neg(text):
 
 MAX_SIDE = 2048          # 别超：4096 实测 10.7MB，必超 QQ 12MB 上限
 UPLOAD_TTL = 8 * 3600    # 上传缓存有效期（秒）
-CHECK_STYLES = ("standard", "monochrome", "soft", "low_key")
 EDIT_MODES = ("outfit", "pose", "restyle")
 
 LORA_TUNING = {
@@ -285,7 +294,7 @@ LORA_TUNING.update({
     },
     "zzz_qingyi_ilv1.0.safetensors": {
         "aliases": ["青衣（绝区零）", "青衣", "Qingyi"],
-        "trigger": "qingyi (zenless zone zero)",
+        "trigger": "q1ngyi",
         "recommended_weight": 0.8,
         "usage": "绝区零角色，触发词写进正向最前面；换装时保留触发词。",
     },
@@ -322,7 +331,8 @@ LORA_TUNING.update({
     "add_detail_slider_illustrious_v1.2.safetensors": {
         "aliases": ["加细节滑块", "Add Detail Slider", "add_detail"],
         "recommended_weight": 0.9,
-        "usage": "唯一实测有效的画质增强：0.9 权高频细节 +9%、锐度 +7%，发丝/衣褶明显更清楚且不改画风。无触发词，挂上即生效。",
+        "cel_weight": 0.55,
+        "usage": "平涂人像要保留背景层次可先试 0.55。0.9 在部分画面会简化褶皱、改变眼形，固定种子复核。无触发词。",
     },
     "detail_tweaker_illustrious_v3.safetensors": {
         "aliases": ["细节调节器", "Detail Tweaker"],
@@ -416,9 +426,9 @@ LORA_TUNING.update({
     },
     "zzz_lucy_il.safetensors": {
         "aliases": ["露西·德·蒙特菲奥（绝区零）", "露西·德·蒙特菲奥"],
-        "trigger": "lucy (zenless zone zero)",
+        "trigger": "",
         "recommended_weight": 0.8,
-        "usage": "danbooru 标准标签；文件词表只有外观词。换装/换姿势保留触发词，服饰词可删。",
+        "usage": "文件词表和作者推荐词都没有独立角色词，按原设定写外观。",
     },
     "zzz_hoshimimiyabi_ilv2.0.safetensors": {
         "aliases": ["星见雅（绝区零）", "星见雅"],
@@ -464,9 +474,9 @@ LORA_TUNING.update({
     },
     "Robertlu1021_kafka_honkai_star_rail_v1.0-000010.safetensors": {
         "aliases": ["卡芙卡（星穹铁道）", "卡芙卡"],
-        "trigger": "",
+        "trigger": r"kafka_\(honkai_star_rail\)",
         "recommended_weight": 0.8,
-        "usage": "文件词表只有 purple eyes/hair 这类外观词。换装/换姿势保留触发词，服饰词可删。",
+        "usage": "作者提供的多套外观共用这个角色词，外套和眼镜按要求选。文件高频词没有收录角色名。",
     },
     "claude_illi_v5.safetensors": {
         "aliases": ["Claude 娘（原创）", "Claude 娘"],
@@ -500,9 +510,29 @@ LORA_TUNING.update({
         "usage": "星穹铁道风堇（Hyacine）。触发词必须写进正向最前面，服饰词可删。",
     },
 })
+# Exact identity phrases from the local model tags and author-provided trainedWords.
+# The generic fallback skips multi-word names. Do not append the remaining outfit tags.
+for _file, _alias, _trigger in (
+    ("Robertlu1021_the_herta_honkai_star_rail_v2.0-000010", "大黑塔", r"the_herta_\(honkai_star_rail\)"),
+    ("Cantarella-ill-Tanger", "坎特蕾拉", r"cantarella \(wuthering waves\)"),
+    ("c1_iuno (wuthering waves)_ilv1.0-xl", "尤诺", r"iuno \(wuthering waves\)"),
+    ("c2_constance_(honkai_star_rail)_ilv1.0-xl", "康丝坦丝", r"constance \(honkai star rail\)"),
+    ("c_phrolova_(wuthering_waves)_ilv1.0_xl", "弗洛洛", r"phrolova \(wuthering waves\)"),
+    ("deniaV2-000005", "达妮娅", r"denia \(wuthering waves\)"),
+    ("genshin-shenhe-officialart-illustriousxl-lora-nochekaiser", "申鹤", "genshin shenhe"),
+    ("lupa (wuthering waves)_Illustrious", "露帕", r"lupa \(wuthering waves\)"),
+    ("raiden-shogun-officialart-illustriousxl-lora-nochekaiser", "雷电将军", "raiden shogun"),
+    ("yae-miko-officialart-illustriousxl-lora-nochekaiser", "八重神子", "yae miko"),
+    ("zani-ill-Tanger", "赞妮", r"zani \(wuthering waves\)"),
+    ("zhuangfangyi_v1_ill-000008", "庄方宜", r"zhuang fangyi \(arknights\)"),
+    ("Phoebe(Wuthering Waves)-1", "菲比", r"phoebe\(wuthering waves\)"),
+):
+    LORA_TUNING[_file + ".safetensors"] = {"trigger": _trigger, "aliases": [_alias], "recommended_weight": 0.8}
+
 TRIGGER_SKIP = {
     "1girl", "1boy", "2girls", "solo", "breasts", "smile", "3d", "looking at viewer",
     "baseout", "moonout", "white background", "simple background", "long hair", "short hair",
+    "jewelry", "horns", "earrings", "bangs", "twintails", "necklace", "ponytail", "braid",
     "masterpiece", "best quality", "detailed", "very aesthetic", "absurdres",
 }
 
@@ -557,7 +587,7 @@ def _tuning_index():
     return _TUNING_CF
 
 
-def lora_tuning(name):
+def lora_tuning(name, metadata=None):
     tuning = _tuning_index().get(os.path.basename(name).casefold(), {})
     ov = lora_trigger_override(name)
     if ov:
@@ -573,18 +603,20 @@ def lora_tuning(name):
     # 2026-12-01：调校表没 trigger 时回落到 lora-meta.json 的 triggers（Civitai/文件头来源），
     # 只取第一个「像角色名」的短词，避免把 baseout / 1girl / looking at viewer 这类塞进 prompt。
     try:
-        raw = (lora_meta(name).get("triggers") or "").strip()
+        row = lora_meta(name) if metadata is None else metadata
+        raw = (row.get("triggers") or "").strip()
     except Exception:
         raw = ""
-    if raw:
-        for tok in [t.strip() for t in raw.split(",") if t.strip()]:
-            low = tok.casefold()
-            if low in TRIGGER_SKIP or len(tok) > 40 or ":" in tok or " " in tok:
-                continue
-            tuning = dict(tuning)
-            tuning["trigger"] = tok
-            break
-    return tuning
+    trigger = training_trigger(raw)
+    return {**tuning, "trigger": trigger} if trigger else tuning
+
+
+def training_trigger(raw):
+    for token in str(raw or "").split(","):
+        token = token.strip()
+        if token and token.casefold() not in TRIGGER_SKIP and len(token) <= 40 and ":" not in token and " " not in token:
+            return token
+    return ""
 
 
 # ----------------------------------------------------------------------------
@@ -617,7 +649,7 @@ def _json(path, payload=None, timeout=30):
         raise RuntimeError("ComfyUI %s %s -> HTTP %s\n%s" % (
             "POST" if payload is not None else "GET", path, e.code, _friendly_error(detail)))
     except urllib.error.URLError as e:
-        raise RuntimeError("连不上 ComfyUI（%s）：%s。先把 ComfyUI 开起来，或者用 dashscope 通道。" %
+        raise RuntimeError("连不上 ComfyUI（%s）：%s。" %
                            (COMFY, e.reason))
     if not raw:
         return {}
@@ -744,6 +776,17 @@ def resolve(kind, want, required=True):
     if want in opts:
         return want
     low = want.lower()
+    if kind in ("cn", "controlnet") and low in ("canny", "depth", "openpose"):
+        # CLI values are control types, not abbreviated user filenames. Only use
+        # an unambiguous SDXL model; generic fuzzy matching rejects short names.
+        names = [o for o in opts if re.search(r"(?<![a-z0-9])" + low + r"(?![a-z0-9])", o.lower())
+                 and re.search(r"sd[-_ ]?xl|illustrious", o, re.I)]
+        if len(names) == 1:
+            return names[0]
+        if not names and not required:
+            return None
+        raise RuntimeError("需要唯一的 SDXL %s 控制模型，匹配 %d 个：%s" %
+                           (low, len(names), ", ".join(names[:8]) or "无"))
     exact2 = [o for o in opts if o.lower() == low or os.path.splitext(o)[0].lower() == low]
     if len(exact2) == 1:
         return exact2[0]
@@ -1012,19 +1055,18 @@ def resolve_lora_layers(loras, fallback_weight=1.0):
     return layers
 
 
-def lora_prompt(prompt, loras):
-    def normalized(tag):
-        tag = re.sub(r":[+-]?(?:\d+(?:\.\d*)?|\.\d+)\)+$", "", tag.strip())
-        return " ".join(tag.strip("()[] ").replace("_", " ").casefold().split())
-
-    tags = {normalized(tag) for tag in prompt.split(",")}
+def lora_prompt(prompt, loras, *, identity=False, negative=""):
+    tags = {normalized(tag) for tag in re.split(r"[,，、;\n；]", prompt)}
     triggers = []
     for name, weight in loras:
         trigger = lora_tuning(name).get("trigger")
         if weight > 0 and trigger and normalized(trigger) not in tags:
             triggers.append(trigger)
             tags.add(normalized(trigger))
-    return ", ".join([*triggers, prompt])
+    traits = missing_traits(prompt, negative, loras) if identity else []
+    if traits:
+        print("[lora] 已补身份 " + ", ".join(traits), file=sys.stderr)
+    return ", ".join([*triggers, *traits, prompt])
 
 
 def pick_base(base, loras):
@@ -1233,28 +1275,24 @@ def append_upscale(g, image, w, h, target, model=None):
 
 
 def reference_edit_prompt(prompt, mode, paired):
+    # The paired guide is cropped into image_2 before encoding. It is not a second subject.
     if mode == "restyle":
-        return ("Restyle the subject of <image1> as instructed below. Preserve recognizable facial features, "
-                "expression, hairstyle, colors, outfit and pose unless the instruction requests a change. "
-                + prompt + " Return a single finished image.")
-    subject = "Edit the subject in the reference image."
+        return (f"按要求编辑 <image1>：{prompt}。除明确要求改变的部分，保留原图主体、相对位置、"
+                "材质细节、光影和裁切。如有人物，保留其身份特征。只输出一张完整成图。")
+    outfit = mode == "outfit"
+    guide = ""
     if paired:
-        purpose = ("the garments only, ignoring the mannequin's body, pose and photographic rendering"
-                   if mode == "outfit" else "the body pose only, ignoring the guide's appearance and line-art style")
-        subject = ("Edit the character from the first reference image (left panel). "
-                   "Use the second reference image (right panel) for %s." % purpose)
-    keep = ("Keep the original face, eyes, expression, hair, distinctive features and rendering style. "
-            "Keep the original pose and camera angle when changing clothes."
-            if mode == "outfit" else
-            "Keep the original face, eyes, expression, hair, costume, distinctive features and rendering style.")
-    finish = "Return a single finished image of the edited subject."
-    if paired:
-        finish += " Show one character, with no second figure, reference panel or divider."
-    return " ".join((subject, keep, prompt, finish))
+        borrow = "服装的版型、材质和配色" if outfit else "身体姿势与关节方向"
+        guide = f"只从 <image2> 借用{borrow}。只输出一位角色，避免分屏或分隔线。"
+    preserve = "姿势、机位、构图、背景及原有手部遮挡关系" if outfit else "服装、配饰与配色"
+    change = prompt.rstrip("。 \n")
+    return (f"以 <image1> 的人物为主体。{guide}{change}。除指定修改外保留原人物的脸、发型、"
+            f"表情、标志性细节、画风和{preserve}。只输出一张完整成图。")
 
 
 def draw_graph(args, prompt, negative, loras, seed):
     edit_mode = args.edit_mode
+    spatial = getattr(args, "spatial", None)
     base = pick_base(args.base or ("qwen21" if edit_mode else None), loras)
     if edit_mode and base != "qwen21":
         raise SystemExit("参考编辑使用 qwen21。")
@@ -1319,9 +1357,11 @@ def draw_graph(args, prompt, negative, loras, seed):
             latent = g.out(resized, 0)
     else:
         model, clip, vae = build_illustrious(g, args, prompt, negative, loras, seed)
-        pos_n = g.add("CLIPTextEncode", text=prompt, clip=clip)
+        pos_n = g.add("CLIPTextEncode", text=styled_text(spatial, "global", prompt) if spatial else prompt, clip=clip)
         neg_n = g.add("CLIPTextEncode", text=negative, clip=clip)
         pos, neg = g.out(pos_n, 0), g.out(neg_n, 0)
+        if spatial:
+            pos = condition_regions(g, clip, pos, w, h, spatial)
         if args.image:
             load = g.add("LoadImage", image=upload_framed(args.image, w, h))
             scaled = g.add("ImageScale", image=g.out(load, 0), upscale_method="lanczos",
@@ -1338,6 +1378,9 @@ def draw_graph(args, prompt, negative, loras, seed):
         # 常用来「depth 锁形体 + openpose 锁关节」。第二个务必给低一点的 strength，
         # 双重强约束会把人体锁成塑料人。
         cn_specs = []
+        if spatial and spatial.get("pose"):
+            # Generated hint, never a latent source. Keep the frame aligned with the masks.
+            cn_specs.append(("canny", None, .5, 0., 1.))
         for cn_idx, cn_kind in ((1, args.controlnet), (2, args.controlnet2)):
             if not cn_kind:
                 continue
@@ -1355,8 +1398,14 @@ def draw_graph(args, prompt, negative, loras, seed):
 
         for cn_kind, cn_file, cn_strength, cn_start_at, cn_end_at in cn_specs:
             cn_name = resolve("cn", cn_kind)
-            cn_image = upload_framed(cn_file, w, h,
-                                     fill="black" if cn_kind == "openpose" else None)
+            if cn_file is None:
+                with tempfile.TemporaryDirectory(prefix="qqb-pose-") as folder:
+                    hint = os.path.join(folder, "handoff_box.png")
+                    handoff_guide(w, h).save(hint)
+                    cn_image = upload(hint)
+            else:
+                cn_image = upload_framed(cn_file, w, h,
+                                         fill="black" if cn_kind == "openpose" else None)
             load_cn = g.add("LoadImage", image=cn_image)
             cn_src = load_cn
             if cn_kind == "canny":
@@ -1438,38 +1487,21 @@ def prompt_payload(graph, client, check_style=None):
     return payload
 
 
-def submit(graph, save_id, timeout=600, out_dir=None, check_style=None):
+def submit(graph, save_id, timeout=600, out_dir=None, check_style=None, timing=None):
+    if timeout <= 0:
+        raise RuntimeError("剩余时间不足，未提交绘图任务。")
+    deadline = time.monotonic() + timeout
     save_ids = [save_id] if isinstance(save_id, str) else save_id
     client = uuid.uuid4().hex
+    submitted = time.time_ns() // 1_000_000
     resp = _json("/prompt", prompt_payload(graph, client, check_style), timeout=60)
     pid = resp.get("prompt_id")
     if not pid:
         raise RuntimeError("ComfyUI 没返回 prompt_id：%s" % json.dumps(resp, ensure_ascii=False)[:400])
-    t0 = time.time()
-    last_note = 0
-    while True:
-        hist = _json("/history/%s" % pid, timeout=30)
-        rec = hist.get(pid)
-        if rec:
-            status = rec.get("status") or {}
-            if status.get("status_str") == "error" or status.get("completed") is False and status.get("status_str") == "error":
-                msgs = status.get("messages") or []
-                raise RuntimeError("ComfyUI 执行失败：%s" % json.dumps(msgs, ensure_ascii=False)[:900])
-            outs = rec.get("outputs") or {}
-            got = [img for nid in save_ids for img in (outs.get(nid, {}).get("images") or [])]
-            if got:
-                return [_download(img, out_dir) for img in got]
-            if status.get("completed") or rec.get("outputs"):
-                raise RuntimeError("ComfyUI 跑完了但没出图（SaveImage 没接上？）")
-        if time.time() - t0 > timeout:
-            raise RuntimeError("等图超时（%ds）。Qwen 首跑要加载模型，可以再等一次；反复超时就换 illustrious 线。" % timeout)
-        if time.time() - last_note > 20:
-            last_note = time.time()
-            # 2026-12-09：原来这里是空 if 体（只更新时间戳），长任务全程静默，
-            # 调用方分不清「在排队」还是「卡死」。每 20 秒打一行进度。
-            print("[comfy] 等图中 %ds（Qwen 首跑要加载模型，属正常）" % (time.time() - t0),
-                  file=sys.stderr)
-        time.sleep(1.0)
+    got, status = wait_for_images(_json, pid, save_ids, deadline)
+    if timing is not None:
+        timing.update(history_timing(status, submitted))
+    return [_download(img, out_dir) for img in got]
 
 
 def stamp_png(paths, meta):
@@ -1487,7 +1519,7 @@ def stamp_png(paths, meta):
                 info.add_text(str(k), str(v))
             for k, v in meta.items():
                 info.add_text(k, str(v))
-            im2.save(p, pnginfo=info)
+            im2.save(p, pnginfo=info, compress_level=2)
     except Exception as e:
         print("元数据写入失败（不影响出图）：%s" % e, file=sys.stderr)
 
@@ -1537,7 +1569,7 @@ def fish_score(path, style=None):
     return None
 
 
-def fidelity_score(src, gen, denoise=None, panel=None, paired=False):
+def fidelity_score(src, gen, denoise=None, panel=None, paired=False, edit_mode=None):
     """成图相对源图的结构保真度（ssim / 边缘重合 / 色偏）。源图不存在时返回 None。
 
     panel：源图是 refs.py compose 的左右拼版时只比哪一栏（'left'/'right'/'whole'/'auto'）。
@@ -1556,6 +1588,8 @@ def fidelity_score(src, gen, denoise=None, panel=None, paired=False):
             args += ["--src-panel", str(panel)]
         if paired:
             args += ["--paired-reference"]
+        if edit_mode:
+            args += ["--edit-mode", edit_mode]
         p = subprocess.run(args, capture_output=True, text=True,
                            encoding="utf-8", timeout=180)
         lines = [x for x in (p.stdout or "").strip().splitlines() if x.strip()]
@@ -1610,16 +1644,19 @@ def cmd_catalog(args):
     rows = []
     for n in loras:
         m = lora_meta(n)
-        if args.base:
-            compatible = (m["base"] == "qwen_image_2" if args.base == "qwen21" else m["base"].startswith("sdxl"))
-            if not compatible:
-                continue
+        kind = lora_base_kind(n)
+        if args.base and kind != args.base:
+            continue
         tuning = lora_tuning(n)
-        detail = {key: tuning[key] for key in ("aliases", "recommended_weight", "outfit_trigger", "usage")
+        detail = {key: tuning[key] for key in ("aliases", "recommended_weight", "cel_weight", "outfit_trigger", "usage")
                   if key in tuning}
         label = (tuning.get("aliases") or [None])[0] or lora_label(n)
-        rows.append({"name": n, "base": m.get("base", ""), "source": m.get("source", ""),
-                     "label": label, "triggers": tuning.get("trigger") or m.get("triggers") or "",
+        if character_traits(n):
+            detail["identity_tags"] = character_traits(n)
+        if model_key(n) in COSTUMES:
+            detail["outfit_tags"] = COSTUMES[model_key(n)]
+        rows.append({"name": n, "base": m.get("base", ""), "baseKind": kind, "source": m.get("source", ""),
+                     "label": label, "triggers": tuning.get("trigger") or "",
                      **detail})
     data = {
         "comfy": COMFY,
@@ -1647,8 +1684,9 @@ def cmd_catalog(args):
             v = data[key]
             if key == "loras":
                 for it in v:
-                    flag = "" if it["source"] != "unknown" else "  ⚠底座未知，别硬挂"
-                    print("%-16s %-46s %s%s" % (it["base"], it["label"][:44], it["name"], flag))
+                    flag = "  ⚠底座未知，别硬挂" if it["baseKind"] == "unknown" else ""
+                    print("%-16s %-46s %s%s  trigger=%s" % (it["baseKind"], it["label"][:44], it["name"], flag,
+                                                            it["triggers"] or "无"))
             else:
                 for it in v:
                     print(it)
@@ -1667,8 +1705,8 @@ def cmd_catalog(args):
     print("scheduler  : %s" % ", ".join(data["schedulers"]))
     print("LoRA (%d):" % len(rows))
     for it in rows:
-        flag = "" if it["source"] != "unknown" else "  ⚠底座未知"
-        print("  %-16s %-44s %s%s" % (it["base"], it["label"][:42], it["name"], flag))
+        flag = "  ⚠底座未知" if it["baseKind"] == "unknown" else ""
+        print("  %-16s %-44s %s%s" % (it["baseKind"], it["label"][:42], it["name"], flag))
     return 0
 
 
@@ -1701,12 +1739,22 @@ def cmd_nodes(args):
 
 
 def cmd_draw(args):
+    deadline = time.monotonic() + args.timeout
     prompt = args.prompt or ""
+    args.spatial = parse_spatial(getattr(args, "spatial", None))
+    if args.spatial:
+        if args.edit_mode or args.paired_reference or (args.base and pick_base(args.base, []) != "illustrious"):
+            raise SystemExit("区域控制只支持光辉 SDXL，不能与千问参考编辑混用。")
+        if args.spatial.get("pose") and (args.image or args.denoise is not None or args.controlnet
+                                         or args.cn_image or args.controlnet2 or args.cn_image2):
+            raise SystemExit("内置交接姿势与外部参考冲突。已有姿势图请省略 spatial.pose。")
+        args.base = "illustrious"
     if args.prompt_file:
         with open(args.prompt_file, encoding="utf-8") as f:
             prompt = f.read().strip()
     if not prompt:
         raise SystemExit("要给 --prompt 或 --prompt-file。画什么得说清楚。")
+    args.check_style = resolve_style(prompt, args.check_style)
     # 2026-12-05：保真的两个前置条件在**提交图之前**就查掉，别等画完才发现参数自相矛盾。
     # ① --no-fidelity 与 --min-fidelity 同时给 = 既说不检查又要硬门槛，直接报错；
     # ② 显式给了 --min-fidelity 却没有参考源（没有 --image / --fidelity-src）= 没有可比对的东西，
@@ -1769,8 +1817,14 @@ def cmd_draw(args):
     # 于是「只挂千问 LoRA、不点 --base」这条最常见写法永远不补妆——工具默默少做一件事。
     base = pick_base(args.base, loras)
     guard_lora_base(loras, base, getattr(args, "allow_mismatch", False))
-    prompt = lora_prompt(prompt, loras)
-    prompt, _makeup_note = apply_makeup(prompt, enabled=not getattr(args, "no_makeup", False),
+    if getattr(args, "remove_outfit", False) and (base != "illustrious" or args.image or args.spatial):
+        raise SystemExit("原服装抑制只用于光辉单人文生图，不能用于原图或分区。")
+    requested_prompt = prompt
+    prompt = lora_prompt(prompt, loras, identity=getattr(args, "character_identity", False)
+                         and base == "illustrious" and not args.spatial and not args.image,
+                         negative=args.negative)
+    keep_look = base == "qwen21" and args.image and args.edit_mode in ("outfit", "pose")
+    prompt, _makeup_note = apply_makeup(prompt, enabled=not keep_look and not getattr(args, "no_makeup", False),
                                        base=base)
     if _makeup_note:
         print("[妆容] " + _makeup_note, file=sys.stderr)
@@ -1788,7 +1842,7 @@ def cmd_draw(args):
             and looks_like_lineart(args.image)):
         args.denoise = 0.88
 
-    base_neg = NEG_QWEN if base == "qwen21" else NEG_ILI
+    base_neg = NEG_QWEN if base == "qwen21" else illustration_negative(prompt, spatial=args.spatial)
     negative = args.negative or ""
     if not args.raw_negative:
         negative = ", ".join(filter(None, (base_neg, negative)))
@@ -1806,31 +1860,30 @@ def cmd_draw(args):
         if args.neg_preset == "real":
             negative = ", ".join(filter(None, (negative, NEG_REAL)))
         elif args.neg_preset == "auto" and base == "qwen21":
-            if anime_intent(prompt):
+            if keep_look or anime_intent(prompt):
                 negative = ", ".join(filter(None, (negative, NEG_REAL_SOFT)))
-                print("[负词] 提示词要二次元/插画风：auto 档只补质感压制（塑料感/过曝/畸形脸），"
+                print("[负词] 保留参考风格或画插画时，auto 档只补质感压制（塑料感/过曝/畸形脸），"
                       "不把 anime/illustration/cartoon 写进负面词。确实要强行写实请显式 --neg-preset real。",
                       file=sys.stderr)
             else:
                 negative = ", ".join(filter(None, (negative, NEG_REAL)))
-    # 抗丑基线：千问写实一律补（--raw-negative 才关），专门压年龄、体型和下垂
-    if not args.raw_negative and base == "qwen21":
+    # Do not suppress requested mature features in an illustration or change a reference's identity.
+    if base == "qwen21" and not args.raw_negative and not keep_look and not anime_intent(prompt):
         negative = ", ".join(filter(None, (negative, NEG_UGLY)))
-    risky = [w for w in RISKY_POS if w in prompt]
-    if risky and not args.raw_negative:
-        print("[写实] 提示词里有「%s」——这几个词会把人物推成 40+ 微胖、双下巴、胸下垂"
-              "（2026-12-04 实测）。建议换成「年轻清秀 / 身材匀称 / 胸部自然」，"
-              "已自动补抗丑负向，但最好直接改词。" % "、".join(risky), file=sys.stderr)
+        if any(word in prompt for word in RISKY_POS):
+            print("[写实] 核对人物年龄、体型与默认人像负面词有无冲突。", file=sys.stderr)
     # 剥掉压制色情的私处负词
     negative = strip_genital_neg(negative)
+    if getattr(args, "remove_outfit", False):
+        negative = outfit_negative(requested_prompt, negative, loras)
 
-    tries = 0
-    seed = args.seed
-    attempts = max(1, int(args.retry or 1)) if args.check and seed is None else 1
+    scores, timings = [], []
+    retry_prompt = RetryPrompt(prompt, base, args.check_style,
+                               locked=bool(args.image or args.controlnet or args.spatial or args.preserve_prompt))
     best = None
-    while tries < attempts:
-        tries += 1
-        s = seed if seed is not None else random.randint(1, 2 ** 31 - 1)
+    for tries, attempts, s in draw_seeds(args):
+        attempt_started = time.monotonic()
+        timing = {}
         g, save, (w, h), (steps, cfg, sampler, scheduler, denoise, base_size) = draw_graph(args, prompt, negative, loras, s)
         if args.dry_run:
             print(json.dumps(g.dump(), ensure_ascii=False, indent=1))
@@ -1838,7 +1891,7 @@ def cmd_draw(args):
                   (s, w, h, steps, cfg, sampler, scheduler, denoise))
             return 0
         try:
-            files = submit(g.dump(), save, timeout=args.timeout, out_dir=args.out, check_style=args.check_style)
+            files = submit(g.dump(), save, timeout=deadline - time.monotonic(), out_dir=args.out, check_style=args.check_style, timing=timing)
         except RuntimeError as e:
             msg = str(e)
             # 超分是纯放大，显存不够时退回不超分重跑，别让一张图把整个请求打挂
@@ -1846,7 +1899,7 @@ def cmd_draw(args):
                 print("[超分显存不够，退回不超分重跑]", file=sys.stderr)
                 args.upscale = None
                 g, save, (w, h), _m = draw_graph(args, prompt, negative, loras, s)
-                files = submit(g.dump(), save, timeout=args.timeout, out_dir=args.out, check_style=args.check_style)
+                files = submit(g.dump(), save, timeout=deadline - time.monotonic(), out_dir=args.out, check_style=args.check_style, timing=timing)
             else:
                 raise
         stamp_png(files, {
@@ -1856,20 +1909,29 @@ def cmd_draw(args):
             "dsh_hires": "none" if not getattr(args, "hires", None) else str(args.hires),
             "dsh_upscale": "none" if getattr(args, "upscale", None) is None else str(args.upscale_model or "auto"),
             "dsh_seed": s,
+            **({"dsh_spatial_pose": args.spatial["pose"]} if args.spatial and args.spatial.get("pose") else {}),
             "dsh_loras": ",".join("%s:%s" % (n, wt) for n, wt in loras),
             "dsh_denoise": "%.2f" % denoise,
         })
         score = None
         info = None
         if args.check:
+            started = time.monotonic()
             r = fish_score(files[0], args.check_style)
+            timing["checkMs"] = round((time.monotonic() - started) * 1000)
             if r:
                 score, info = r
+        scores.append(score)
+        timings.append(timing)
         rec = {"path": files[0], "files": files, "seed": s, "size": image_size(files[0]), "base": base,
                 "base_size": base_size,
                "steps": steps, "cfg": cfg, "sampler": sampler, "scheduler": scheduler,
                 "denoise": denoise, "check": score, "tries": tries,
+                **retry_prompt.receipt(),
                 "edit_mode": args.edit_mode,
+                "spatial": ({"pose": args.spatial.get("pose"), "split": args.spatial["split"],
+                             "region_end": args.spatial["region_end"],
+                             "regions": 3 if "center" in args.spatial else 2} if args.spatial else None),
                 "paired_reference": args.paired_reference,
                 "upscaled": args.upscale is not None,
                 "loras": ["%s:%s" % (name, weight) for name, weight in loras],
@@ -1888,9 +1950,13 @@ def cmd_draw(args):
         if not args.check or score is None or score >= args.min_score:
             break
         if tries < attempts:
+            if not retry_fits(deadline, attempt_started):
+                best.setdefault("issues", []).append("按本次耗时估算，剩余时间不足以重画。")
+                break
+            prompt = retry_prompt.next_prompt(score, info)
             print("[自检 %.1f < %.0f，换 seed 重画 %d/%d]" % (score, args.min_score, tries, attempts - 1),
                   file=sys.stderr)
-    best["tries"] = tries
+    best.update(tries=tries, scores=scores, timings=timings)
     # 分数关与保真关要分开判定：否则保真失败把 passed 拉成 False 后，
     # 分数字段删除块会误报「100 分 < 85」并重复删图（2026-11-30 实测踩到）。
     score_failed = args.check and not (best["check"] is not None and best["check"] >= args.min_score)
@@ -1906,13 +1972,13 @@ def cmd_draw(args):
     # ③ --no-fidelity 与 --min-fidelity 同时出现是自相矛盾，直接报错，不静默放行。
     # ③ --no-fidelity 与 --min-fidelity 的冲突已在函数开头拦掉（提交前），这里不再重复。
     fdel = False
-    if args.image and not getattr(args, "no_fidelity", False):
+    if not score_failed and args.image and not getattr(args, "no_fidelity", False):
         fid_src = getattr(args, "fidelity_src", None) or args.image
         # 给了原角色文件就按整张比对（它就是角色本人）；没给时拼版只比左栏。
         fid_panel = "whole" if getattr(args, "fidelity_src", None) else (
             "left" if args.paired_reference else "auto")
         fd = fidelity_score(fid_src, best["path"], best.get("denoise"), fid_panel,
-                            bool(args.paired_reference) and fid_panel != "whole")
+                            bool(args.paired_reference) and fid_panel != "whole", args.edit_mode)
         if fd:
             fd["src"] = fid_src
             fd["restyle"] = args.edit_mode == "restyle"
@@ -1963,8 +2029,9 @@ def cmd_draw(args):
             if f.get("ssim") is None:
                 print("FIDELITY=无法评分 VERDICT=%s" % f.get("verdict"))
             else:
-                print("FIDELITY=%.3f VERDICT=%s WORST=%s(%.3f) PANEL=%s"
-                      % (f["ssim"], f["verdict"], f["worst_cell"], f["worst_ssim"],
+                status = "参考值" if args.edit_mode and args.min_fidelity is None else "VERDICT=" + f["verdict"]
+                print("FIDELITY=%.3f %s WORST=%s(%.3f) PANEL=%s"
+                      % (f["ssim"], status, f["worst_cell"], f["worst_ssim"],
                          f.get("panel") or "whole"))
             if f.get("ssim") is not None and f.get("whole_ssim") is not None and f.get("panel") not in (None, "whole"):
                 print("  （整图 SSIM %.3f 仅参考：拼版整图分数没有判定意义，判定用角色那一栏）"
@@ -2094,6 +2161,7 @@ def main():
     c.add_argument("--no-auto-denoise", action="store_true",
                    help="关闭源图自适应（线稿自动抬到 0.88 / 彩图 0.6）")
     c.add_argument("--controlnet", dest="controlnet", choices=["canny", "openpose", "depth"], help="锁姿势/构图（主）")
+    c.add_argument("--spatial", help="光辉双人分区 JSON，left/right 必填，可带 left_identity、right_identity、shared_style、region_end、center、split、strength、pose=handoff_box")
     c.add_argument("--cn-image")
     c.add_argument("--cn-strength", type=float, default=0.5)
     c.add_argument("--cn-start", type=float, default=0.0)
@@ -2121,8 +2189,12 @@ def main():
     c.add_argument("--no-makeup", action="store_true",
                    help="不补妆容（默认人像会自动补；要素颜/裸妆也写在提示词里）")
     c.add_argument("--check", action="store_true", help="出图自动技术自检")
-    c.add_argument("--check-style", choices=CHECK_STYLES, default="standard")
-    c.add_argument("--retry", type=int, default=3, help="技术自检不过时最多尝试几次；指定 seed 时只跑一次")
+    c.add_argument("--check-style", choices=("auto", *CHECK_STYLES), default="auto")
+    c.add_argument("--retry-on-quality-failure", action="store_true", help="允许固定种子首张技术分不足时换种子")
+    c.add_argument("--preserve-prompt", action="store_true", help="技术重试不追加修正词")
+    c.add_argument("--character-identity", action="store_true", help="光辉单人文生图按角色卡补缺失的外观词，不补原服装")
+    c.add_argument("--remove-outfit", action="store_true", help="已核实成年、明确全裸的单人插画，按卡排除原服装")
+    c.add_argument("--retry", type=int, default=3, help="含首张的总尝试次数（默认 3）；固定 seed 默认只跑一次")
     c.add_argument("--min-score", type=float, default=85.0,
                    help="技术分下限（2026-11-30 主人从 70 提到 85）")
     c.add_argument("--keep-failed", action="store_true",

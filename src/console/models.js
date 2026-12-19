@@ -17,10 +17,11 @@ export function registerModelsRoutes(on, deps) {
   // ── DSH 模型与思考强度 ───────────────────────────────────────────────
 
   on('GET', '/api/dsh/model', async ({ sendJson }) => {
-    const provider = String(cfg.dsh?.provider || 'deepseek-official');
-    const model = String(cfg.dsh?.model || 'deepseek-flash');
+    const selection = cfg.dsh;
+    const provider = String(selection?.provider || 'deepseek-official');
+    const model = String(selection?.model || 'deepseek-flash');
     // 档位优先取 DSH 实际公布的能力（DSH 换档位词汇或换 provider 时自动跟随），失败退回内置白名单。
-    let options = REASONING_EFFORT_OPTIONS.slice();
+    let options = REASONING_EFFORT_OPTIONS.filter(id => ['low', 'high', 'max'].includes(id));
     let labels = {};
     let providerDefault = null;
     let catalogSource = 'fallback';
@@ -29,7 +30,7 @@ export function registerModelsRoutes(on, deps) {
     let modelGroups = [];
     try {
       if (!modelCatalogInFlight) {
-        modelCatalogInFlight = withTimeout(fetchModelCatalog(), 3000, 'session/modelCatalog')
+        modelCatalogInFlight = withTimeout(fetchModelCatalog(), 3000, 'DSH 模型目录')
           .finally(() => { modelCatalogInFlight = null; });
       }
       const catalog = unwrap(await modelCatalogInFlight, 'session.modelCatalog');
@@ -63,7 +64,7 @@ export function registerModelsRoutes(on, deps) {
     sendJson({
       provider,
       model,
-      reasoningEffort: String(cfg.dsh?.reasoningEffort || REASONING_EFFORT_DEFAULT),
+      reasoningEffort: String(selection?.reasoningEffort || REASONING_EFFORT_DEFAULT),
       options,
       labels,
       default: REASONING_EFFORT_DEFAULT,
@@ -92,7 +93,7 @@ export function registerModelsRoutes(on, deps) {
     // 必须在 DSH 公布的目录里，避免写进一个根本不存在的组合让 QQ 侧哑掉。
     let known = false;
     try {
-      const catalog = unwrap(await withTimeout(fetchModelCatalog(), 5000, 'session/modelCatalog'), 'session.modelCatalog');
+      const catalog = unwrap(await withTimeout(fetchModelCatalog(), 5000, 'DSH 模型目录'), 'session.modelCatalog');
       const group = (catalog?.groups ?? []).find((g) => String(g?.id ?? '') === provider);
       known = !!group && (group.models ?? []).some((m) => String(m?.id ?? '') === model);
     } catch (error) {

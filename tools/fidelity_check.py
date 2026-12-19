@@ -99,7 +99,16 @@ def verdict_of(s):
     return 'FAIL'
 
 
-def advice(v, s, denoise, panel, restyle):
+def advice(v, s, denoise, panel, restyle, edit_mode=None):
+    if edit_mode or restyle:
+        mode = edit_mode or "restyle"
+        scope = "原图" if panel == "whole" else ("拼版左栏" if panel == "left" else "拼版右栏")
+        review = {
+            "outfit": "换装会改变服装区域。核对旧衣残留、新衣细节、脸、手持物和背景。",
+            "pose": "换姿势会改变轮廓。核对身份、服饰、关节和遮挡。",
+            "restyle": "改图可能改变质感。核对改动边界、主体和保留项。",
+        }[mode]
+        return f"与{scope}的灰度结构相似度为 {s:.3f}，不能据此判断身份。{review}仅显式保真门槛参与拦截。"
     head = {
         'KEEP': '结构保住了：表情/光线/质感改得动，脸和配饰基本没被重画。',
         'WARN': '改动可见但不是重画，逐块核对脸、饰品、衣服配色是否还在预期内。',
@@ -108,8 +117,6 @@ def advice(v, s, denoise, panel, restyle):
     }[v]
     if v == 'WARN' and denoise is not None and denoise >= 0.7:
         head += ' denoise %.2f 本来就该有这种幅度，重点看有没有改坏而不是有没有改。' % denoise
-    if restyle:
-        head += ' 这是 restyle：换画风/改质感本来就该掉分，只用来抓「改过头」，不是锁脸。'
     if panel != 'whole':
         head += ' 比的是合成图%s栏（角色本体），不是整张拼版。' % ('左' if panel == 'left' else '右')
     head += ' 另外：SSIM 不等于锁脸——换衣服、换姿势会自然掉分，脸被换人却可能高分，人眼必须过一遍。'
@@ -136,6 +143,7 @@ def main():
                          '（旧版 compose 图）。**普通图别加**，照片里的竖灰线会被当成中缝。')
     ap.add_argument('--restyle', action='store_true',
                     help='本次是 restyle/改画风：只解释分数，不暗示结构被破坏')
+    ap.add_argument('--edit-mode', choices=('outfit', 'pose', 'restyle'), help='按千问编辑目标解释保真分数')
     ap.add_argument('--json', action='store_true')
     a = ap.parse_args()
 
@@ -193,7 +201,7 @@ def main():
         'blocks': blocks,
         'rgb_shift': dmean, 'sat_shift': dsat,
         'verdict': v,
-        'advice': advice(v, s, a.denoise, panel, a.restyle),
+        'advice': advice(v, s, a.denoise, panel, a.restyle, a.edit_mode),
     }
     if panel != 'whole':
         report['panel_note'] = ('源图是左右合成图，已只比%s栏（角色本体）；'

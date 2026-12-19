@@ -17,6 +17,71 @@
 import path from 'node:path';
 
 export const QA_THRESHOLD = 85;
+
+export const DRAW_ROUTE_RULE = '【出图：本地优先，云端兜底】默认 comfy_draw。本地确实连不上、显存不足或确认超时未产图才用可用的 generate_image（改图 edit_image），不要传 provider。云端明确报 Service temporarily unavailable（包括 400）或 503 时停止云端重试，若本轮本地未试且允许切换，保留要求和参考图改走一次 comfy_draw。已试过两端就说明原因并停止。超时结果未知先核对原任务，禁止重复提交。参数错误、内容拒绝、质检失败或限定通道不切换。换通道要说明，仍须自检。';
+
+export function isCloudDrawing(tool) {
+  return tool === 'generate_image' || tool === 'generate_images' || tool === 'edit_image';
+}
+
+export function temporaryCloudFailure(message) {
+  return /service temporarily unavailable|image request failed \(503\)|HTTP 503\b/i.test(String(message || ''));
+}
+
+// Only share an expiry per operation. Never carry prompts or conversation IDs between chats.
+export function createDrawRouting(now = Date.now) {
+  const until = new Map();
+  return {
+    observe({ type, tool, ok, error }) {
+      if (type !== 'result' || !isCloudDrawing(tool)) return;
+      const op = tool === 'edit_image' ? '改图' : '生图';
+      if (ok === true) until.delete(op);
+      else if (ok === false && temporaryCloudFailure(error)) until.set(op, now() + 120000);
+    },
+    hint() {
+      const active = [...until].filter(([, end]) => end > now()).map(([op]) => op);
+      return DRAW_ROUTE_RULE + (active.length
+        ? ' 当前云端' + active.join('、') + '刚报临时不可用，本轮避开该通道。若限定该通道请告知稍后重试。' : '');
+    },
+  };
+}
+
+export function localDrawFailure(stderr, err, got, techFailed) {
+  if (techFailed) {
+    const low = got.check_report?.diagnostics?.some(d => d.issue === 'low_saturation');
+    return { status: low ? 'low_saturation' : 'technical' };
+  }
+  if (got?.fidelity?.gate && got.fidelity.gate !== 'ok') {
+    return { status: 'fidelity', message: '参考图保真未达标或无法评分，不能发送。请检查源图与编辑幅度。' };
+  }
+  const msg = String(stderr || '');
+  if (err?.killed || /等图超时|超时（\d+ 秒）没等到输出|timed? ?out|TimeoutError/i.test(msg)) {
+    const id = msg.match(/\bprompt_id=([a-f0-9-]{32,36})(?![\w-])/i)?.[1];
+    const task = id ? ' prompt_id=' + id : '';
+    return { status: 'timeout', message: '等待超时' + task + '，任务可能仍在运行。先查 ComfyUI 队列和历史，不要重复提交。' };
+  }
+  if (/连不上 ComfyUI/.test(msg)) {
+    return { status: 'offline', message: '连不上 ComfyUI。请按本轮画图通道规则处理，已提交的任务先核对结果。' };
+  }
+  if (/CUDA out of memory|OutOfMemoryError|CUDA_ERROR_OUT_OF_MEMORY|not enough GPU memory/i.test(msg)) {
+    return { status: 'oom', message: 'ComfyUI 显存不足。检查排队任务、尺寸和超分设置。' };
+  }
+  return { status: 'error' };
+}
+
+export function drawStatsLine(got, { status, engine, base, totalMs, qaMs }) {
+  const times = got?.timings || [];
+  const sum = key => times.length && times.every(t => Number.isFinite(t[key]))
+    ? times.reduce((n, t) => n + t[key], 0) : undefined;
+  const data = { status, engine, base, totalMs, qaMs, queueMs: sum('queueMs'),
+    executionMs: sum('executionMs'), checkMs: sum('checkMs'), tries: got?.tries,
+    scores: got?.scores?.map(n => n ?? '-').join('/'), seed: got?.seed,
+    style: got?.check_report?.style, size: got?.base_size?.join('x'),
+    steps: got?.meta?.steps ?? got?.steps, loras: got?.loras?.length,
+    colorRetry: got?.color_retry ? 1 : undefined };
+  return 'DRAW ' + Object.entries(data).filter(([, value]) => value != null)
+    .map(([k, v]) => k + '=' + v).join(' ');
+}
 export const KNOWN_VERDICTS = Object.freeze(['PASS', 'WARN', 'NEED_EYES', 'FAIL']);
 
 // ---------------------------------------------------------------------------
@@ -231,12 +296,18 @@ export function translateHq2Args(input = {}) {
 export function translateFlowArgs(input = {}) {
   const args = [];
   const notes = [];
+  if (input.spatial) {
+    if ([input.base, input.effectiveBase].some(x => x && x !== 'illustrious') || input.editMode)
+      return { error: '区域控制只支持光辉 SDXL，不能与千问参考编辑混用。' };
+    args.push('--spatial', JSON.stringify(input.spatial));
+  }
   if (input.base) args.push('--base', String(input.base));
   if (input.ckpt) args.push('--ckpt', String(input.ckpt));
   args.push('--lora-default-weight', String(input.loraDefaultWeight ?? 0.8));
   for (const spec of input.loraSpecs || []) args.push('--lora', spec);
   if (input.negative) args.push('--negative', String(input.negative));
   if (input.negPreset) args.push('--neg-preset', String(input.negPreset));
+  if (input.noMakeup) args.push('--no-makeup');
   if (input.noExtraEars) args.push('--no-extra-ears');
   if (input.size) args.push('--size', String(input.size));
   if (input.framing) args.push('--framing', String(input.framing));
@@ -295,7 +366,7 @@ export function translateFlowArgs(input = {}) {
  */
 export function routeDraw(input = {}) {
   const explicitSdxl = Boolean(input.ckpt || input.denoise != null
-    || input.controlnet || input.controlnetImage);
+    || input.controlnet || input.controlnetImage || input.spatial);
   const out = { base: input.base, editMode: input.editMode, notes: [] };
   if (!out.base) {
     if (input.editMode || input.editReference) out.base = 'qwen21';

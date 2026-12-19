@@ -578,9 +578,12 @@ await test('QQ 小程序入站从 qqdocurl 启动一次下载，卡片标题不�
       }, h.cfg);
       assert.ok(st.unread.at(-1).text.includes(url));
       assert.ok(!st.unread.at(-1).text.includes('gtimg'));
-      assert.deepEqual(downloads, command === '发前十秒' ? [] : [[url, !command]]);
-      if (command === '发前十秒') assert.equal(st.pendingWakeReason, 'videoClip');
       await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(downloads, command === '发前十秒' ? [] : [[url, !command]]);
+      assert.deepEqual(h.calls.videoDownloads, command === '发前十秒' ? [] : [
+        { provider: 'yt-dlp', url }, { provider: 'ego', url }
+      ]);
+      if (command === '发前十秒') assert.equal(st.pendingWakeReason, 'videoClip');
     }, { biliVideo: { enabled: true } }, {
       downloadBiliVideo: async (target, opts) => {
         downloads.push([target, opts.requireAudio]);
@@ -725,9 +728,11 @@ await test('视频回执不确定只投递一次，明确拒绝才转 GIF', asyn
       const first = await send();
       assert.equal(first.status, 200, JSON.stringify(first.data));
       assert.equal(first.data.sendStatus, item === 'unknown' ? 'unconfirmed' : 'fallback');
+      assert.equal(first.data.ok, item !== 'unknown', '只有已确认送达或明确回退成功才返回 ok=true');
       assert.equal(first.data.messageId, item === 'unknown' ? undefined : 99);
       const second = await send();
       assert.equal(second.data.sendStatus, first.data.sendStatus);
+      assert.equal(second.data.ok, item !== 'unknown', '命中未确认旧记录也不能返回 ok=true');
       assert.equal(second.data.duplicate, true);
       assert.equal(second.data.sent, false);
       assert.equal(gifs, item === 'unknown' ? 0 : 1);
@@ -1078,6 +1083,10 @@ await test('selfcheck 只向绑定会话返回健康状态，控制台保留诊�
     healthy: false, summary: '1/2 项不通', checks: [
       { id: 'gsv', label: '语音克隆', ok: true, standby: true, detail: '内部服务地址' },
       { id: 'comfyui', label: '出图', ok: false, detail: '本机目录', hint: '内部排查信息' }
+    ],
+    draws: [
+      { channel: 'local', failures: {}, meanMs: null, needsReview: 0, ok: 0, p95Ms: null, timed: 0, total: 0 },
+      { channel: 'cloud', failures: {}, meanMs: null, needsReview: 0, ok: 0, p95Ms: null, timed: 0, total: 0 }
     ]
   };
   await withBridge(async ({ request }) => {

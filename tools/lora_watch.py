@@ -197,6 +197,15 @@ def acquire_lock():
         raise
 
 
+def owns_lock():
+    # Windows 会拒绝从第二个句柄读取已锁定的首字节，即使它属于同一个进程。
+    handle = LOCK_HANDLE
+    if handle is None or handle.closed or not os.path.samefile(handle.fileno(), LOCK):
+        return False
+    handle.seek(0)
+    return int(handle.read().strip()) == os.getpid()
+
+
 FP_FILE = os.path.join(STATE, "lora-watch.fp")
 
 
@@ -252,6 +261,13 @@ def main():
         return 0 if ok else 1
     while True:
         time.sleep(interval)
+        try:
+            if not owns_lock():
+                log("锁被接管，退出")
+                return 0
+        except (OSError, ValueError) as e:
+            log("锁状态异常，停止本实例：%s" % e)
+            return 1
         cur = fingerprint(root)
         if cur != last:
             # 等文件写稳（连续两次一致）再动，避免搬到半个文件
@@ -275,16 +291,6 @@ def main():
                 time.sleep(30)
             if sync_once():
                 last = fingerprint(root)
-        if os.path.exists(LOCK):
-            try:
-                with open(LOCK, encoding="ascii") as f:
-                    lock_pid = int(f.read().strip())
-                if lock_pid != os.getpid():
-                    log("锁被接管，退出")
-                    return 0
-            except Exception as e:
-                log("锁状态异常，停止本实例：%s" % e)
-                return 1
 
 
 if __name__ == "__main__":

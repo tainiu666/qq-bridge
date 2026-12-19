@@ -6,7 +6,7 @@ export const CONFIG_DOCS = {
   'dsh.baseUrl': 'DSH 桌面版地址。端口每次启动可能变，由 guard 自动改写，不要手填',
   'dsh.provider': '模型供应商 id（对应 DSH 里的 provider）',
   'dsh.model': 'QQ 会话使用的模型 id',
-  'dsh.reasoningEffort': '思考强度 low/high/max；越低越快，QQ 闲聊建议 low',
+  'dsh.reasoningEffort': '思考强度按模型支持 low/medium/high/xhigh/max；越低越快，QQ 闲聊建议 low',
   'dsh.contextRotateTokens': '上下文超过多少 token 自动归档旧会话重建；20 万=200000，0=关闭',
   'dsh.authToken': '调 DSH 接口的令牌；留空则由握手流程自动获取',
   'dsh.authHeader': '令牌放在哪个请求头',

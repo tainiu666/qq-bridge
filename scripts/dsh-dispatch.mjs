@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDispatchApi, deliverDispatch, DISPATCH_PRESET, DshDispatchError, readDispatch } from '../src/dsh-dispatch.mjs';
 import { DispatchFiles, dispatchPrompt, supplementParts, supplementText } from '../src/dsh-dispatch-files.mjs';
+import { assertApplyAcceptance } from '../src/dsh-auto-route.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const HELP = `在 DeepSeek Harness 创建可见的 OPS (PTC) 隔离派工会话。
@@ -14,6 +15,7 @@ const HELP = `在 DeepSeek Harness 创建可见的 OPS (PTC) 隔离派工会话�
   node scripts/dsh-dispatch.mjs status|watch|recover|pause <任务ID>
   node scripts/dsh-dispatch.mjs followup <任务ID> [--task 补充要求 ...] [--watch]
   node scripts/dsh-dispatch.mjs followup <任务ID> --defer --task 待合并项
+  node scripts/dsh-dispatch.mjs steer <任务ID> --task 优先要求 [--watch]
   node scripts/dsh-dispatch.mjs resume <任务ID> [--task 继续要求]
   node scripts/dsh-dispatch.mjs review <任务ID>
   node scripts/dsh-dispatch.mjs verify <任务ID> --digest 摘要 --test 离线测试文件
@@ -21,7 +23,8 @@ const HELP = `在 DeepSeek Harness 创建可见的 OPS (PTC) 隔离派工会话�
   node scripts/dsh-dispatch.mjs cleanup <任务ID>
 
 --file、--task、--support 和 --test 可重复；多条 --task 合并成一条排队补充。--base 只接受本机 DSH 地址，默认自动发现。
-start、followup、resume、recover 可加 --watch。followup 不带 --task 时合并发送已有草稿，旧 steer 命令仍可用。
+start、followup、steer、resume、recover 可加 --watch。followup 不带 --task 时合并发送已有草稿。
+steer 直接插入正在运行的原会话，不能和 --defer 同用。
 --defer 只存本地草稿，不能和 --watch 同用。
 --support 冻结只读验收依赖，不计入交付 diff 和合入；--subagents 在提示词里加并行约定。
 --provider 和 --model 指定 start 的模型，默认沿用此项目确认过的 DeepSeek 线路。
@@ -160,7 +163,7 @@ async function main() {
       || extra.length || (command === 'start' ? id !== undefined : !id)) throw new Error('参数不正确，见 --help');
 
   if (command !== 'start' && options.support.length) throw new Error('--support 只用于 start');
-  if (options.defer && !['followup', 'steer'].includes(command)) throw new Error('--defer 只用于 followup 或 steer');
+  if (options.defer && command !== 'followup') throw new Error('--defer 只用于 followup');
   if (options.defer && options.watch) throw new Error('--defer 只写本地草稿并完全离线，不能和 --watch 一起用');
   const files = new DispatchFiles(ROOT);
   let job;
@@ -227,7 +230,20 @@ async function main() {
       emit('pause-requested', { jobId: id, sessionId: job.sessionId });
       return;
     }
-    const followup = command === 'followup' || command === 'steer';
+    if (command === 'steer') {
+      if (job.applied || job.applying) throw new Error('已开始合入的任务请另开一单，保留原验收记录');
+      const tasks = requireTasks(options);
+      if (!job.sessionReady) throw new Error('派工会话尚未建立，不能插入优先消息');
+      if (job.paused) throw new Error('任务已暂停，请用 resume 恢复后再插入优先消息');
+      if (files.draftTexts(job).length) throw new Error('本地仍有待合并草稿，请先用 followup 发出');
+      job.messages.push({ id: randomUUID(), mode: 'steer', text: dispatchText(job, supplementText(tasks)), accepted: false });
+      save(job);
+      await deliverDispatch(api, job, save);
+      emit('steered', { jobId: id, sessionId: job.sessionId, base: api.base });
+      return;
+    }
+
+    const followup = command === 'followup';
     if (followup || command === 'resume') {
       if (job.applied || job.applying) throw new Error('已开始合入的任务请另开一单，保留原验收记录');
       const tasks = taskTexts(options);
@@ -307,6 +323,9 @@ async function main() {
     if (job.verified?.digest !== snapshot.digest || job.verified.turnSeq !== turnSeq) {
       throw new Error('这一版补丁需要先通过 verify');
     }
+    // Keep the existing digest/turn checks and add the shared route-layer guard
+    // immediately before any workspace write. This is the final apply gate.
+    assertApplyAcceptance({ job, snapshot, dshStatus: 'completed' });
     const resume = !!job.applying;
     if (resume && (job.applying.digest !== snapshot.digest || job.applying.turnSeq !== turnSeq)) {
       throw new Error('有一次未结束的合入，请先用原摘要核对工作区和备份');

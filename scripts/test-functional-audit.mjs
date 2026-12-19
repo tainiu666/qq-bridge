@@ -45,6 +45,12 @@ async function deliveredToolPrompt(context, text, tools) {
   return { prompt, fallback: bridge.calls.prompts.at(-1).fallback ?? null };
 }
 
+test('R24 群聊请求发语音时，工具默认关闭仍可用语音标记', async context => {
+  const { prompt } = await deliveredToolPrompt(context, '发语音说句话', {});
+  assert.doesNotMatch(prompt, /qq_(?:send_voice|list_voices|voice_\w+|sing_song)\b/);
+  assert.match(prompt, /\[voice:/);
+});
+
 test('R28 群聊想听唱歌且语音工具默认关闭时，只推荐标记', async context => {
   const { prompt } = await deliveredToolPrompt(context, '你唱一首歌', {});
   assert.deepEqual(prompt.match(/qq_(?:sing_song|send_voice|voice_profiles|voice_switch)\b/g) ?? [], []);

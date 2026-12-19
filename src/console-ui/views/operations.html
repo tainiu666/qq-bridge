@@ -1,0 +1,109 @@
+<section id="section-selfcheck" data-page="operations" class="card span-all">
+      <h2>运行自检</h2>
+      <div class="meta">检查 QQ 网关、DSH 和媒体服务，查看异常原因和处理建议。</div>
+      <div class="row" style="margin-top:10px;flex-wrap:wrap;align-items:center">
+        <button id="selfcheckRun" class="small primary" type="button">运行自检</button>
+        <span class="meta" id="selfcheckMsg">尚未运行。</span>
+      </div>
+      <div class="meta" id="selfcheckSummary"></div>
+      <div id="selfcheckList"></div>
+      <div class="meta">本次启动以来的实际请求。命中指来源返回结果，最终出处仍需核实。点「运行自检」刷新，不上传图片。</div>
+      <div id="imageSourceHealth" class="meta" aria-live="polite">等待自检。</div>
+      <h3>画图表现</h3>
+      <div class="meta">每个通道取现有日志中最近 50 次已结束的调用。耗时含失败与重画，调用成功仍可能需要复核。队列和显存见上方 ComfyUI。</div>
+      <div id="drawHealth" class="meta" aria-live="polite">等待自检。</div>
+    </section>
+<section id="section-video-deliveries" data-page="operations" class="card span-all">
+      <h2>最近媒体投递</h2>
+      <div class="meta">最近的图片、图集、GIF 与视频发送结果：未确认、替代预览和去重命中都记在这里，原因已脱敏。</div>
+      <div class="media-filter-row">
+        <label class="sr-only" for="mediaFilterScope">按会话筛选媒体投递</label>
+        <input type="search" id="mediaFilterScope" placeholder="筛选会话，例如 群 123456 或 QQ 号" autocomplete="off">
+        <label class="sr-only" for="mediaFilterType">媒体类型</label>
+        <select id="mediaFilterType" style="width:118px">
+          <option value="">全部媒体</option>
+          <option value="image">图片</option>
+          <option value="gallery">图集</option>
+          <option value="gif">GIF</option>
+          <option value="video">视频</option>
+        </select>
+        <label class="sr-only" for="mediaFilterStatus">投递状态</label>
+        <select id="mediaFilterStatus" style="width:128px">
+          <option value="">全部状态</option>
+          <option value="unconfirmed">未确认</option>
+          <option value="failed">失败</option>
+          <option value="sent">已发送</option>
+          <option value="deduped">去重</option>
+          <option value="processing">处理中</option>
+        </select>
+      </div>
+      <div class="row" style="margin-top:10px;flex-wrap:wrap;align-items:center">
+        <button id="videoDeliveriesRefresh" class="small" type="button">刷新</button>
+        <label class="hint" style="margin:0"><input type="checkbox" id="videoDeliveriesAuto"> 本页可见时每 5 秒自动刷新</label>
+        <span class="meta" id="videoDeliveriesMsg">尚未读取。</span>
+      </div>
+      <div class="meta" id="videoDeliveriesSummary"></div>
+      <div id="videoDeliveriesList"></div>
+    </section>
+<section id="section-test-send" data-page="operations" class="card">
+      <h2>测试发送</h2>
+      <div class="row">
+        <select id="tsKind" style="width:100px">
+          <option value="group">群</option>
+          <option value="private">私聊</option>
+        </select>
+        <input type="text" id="tsId" placeholder="群号 / QQ 号" style="width:140px">
+      </div>
+      <label>消息内容</label>
+      <textarea id="tsMsg" placeholder="这是一条测试消息"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button id="tsSend">发送测试</button>
+        <span class="meta" id="tsMsg2"></span>
+      </div>
+      <div class="meta">目标必须在白名单内，否则拒绝。</div>
+    </section>
+<section id="section-maintenance" data-page="operations" class="card">
+      <h2>桥接控制</h2>
+      <details id="operationsAdvanced" class="settings-group">
+        <summary>高级操作</summary>
+        <div class="settings-content">
+          <div class="row">
+            <button id="restartBtn" class="danger">重启桥接</button>
+            <span class="meta" id="restartMsg"></span>
+          </div>
+          <div class="row" style="margin-top:10px">
+            <button id="restartAllBtn" class="danger">重启桥接和配套服务（保留 DSH）</button>
+            <span class="meta" id="restartAllMsg"></span>
+          </div>
+          <div id="restartAllBox" style="display:none;margin-top:8px"></div>
+          <div class="row" style="margin-top:10px">
+            <button id="clearWsBtn" class="danger">清空 QQ 聊天工作区</button>
+            <span class="meta" id="clearWsMsg"></span>
+          </div>
+          <div class="restart-health" id="restartHealth" hidden>
+            <div data-service="bridge"><span class="rh-name">桥接 HTTP</span><span class="meta" data-state>未检查</span></div>
+            <div data-service="dsh"><span class="rh-name">DSH</span><span class="meta" data-state>未检查</span></div>
+            <div data-service="qq"><span class="rh-name">QQ 网关</span><span class="meta" data-state>未检查</span></div>
+            <div class="meta" data-summary>换到新进程后才判断就绪</div>
+          </div>
+          <div class="meta">由守护窗口启动时，重启后 5 秒自动恢复；清空工作区会归档全部 QQ 会话并清空活动日志。</div>
+        </div>
+      </details>
+    </section>
+<section id="section-notify" data-page="operations" class="card span-all">
+      <h2>后台控制端引导</h2>
+      <div class="meta">直接向指定 QQ 会话的 DSH agent 投递一条“后台控制端提醒”，用于给 AI 引导/提醒；该消息不是群友消息。二代模式（reserved2）下会自动附带会话令牌和二代工具协议说明，AI 的文本输出不会自动转发，发言需通过发送工具。</div>
+      <div class="row" style="margin-top:10px">
+        <select id="aiNotifyKind" style="width:110px">
+          <option value="group">群</option>
+          <option value="private">私聊</option>
+        </select>
+        <input type="text" id="aiNotifyId" placeholder="群号 / QQ 号" style="width:180px">
+      </div>
+      <label>提醒内容（发给 DSH agent 的引导/提醒）</label>
+      <textarea id="aiNotifyMessage" placeholder="例如：接下来群里聊到某个话题时，你可以更主动一点；或：先潜水，等我叫你。"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button id="aiNotifySend">发送到 DSH</button>
+        <span class="meta" id="aiNotifyMsg"></span>
+      </div>
+    </section>

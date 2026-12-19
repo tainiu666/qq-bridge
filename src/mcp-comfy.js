@@ -15,12 +15,15 @@ import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { inspectDrawPrompt, needsIllustrationReview, reviewDrawing } from './draw-prompt.js';
+import { applyDrawRecipe, listDrawRecipes, readDrawRecipe, recordDrawRecipeUse, rememberDrawRecipe } from './draw-recipes.js';
 // 参数转译与质量判定抽在 draw-gate.js：桥接发图闸、MCP、验收脚本共用同一份口径。
-import { drawVerdict, routeDraw, translateFlowArgs, translateHq2Args } from './draw-gate.js';
+import { drawVerdict, routeDraw, translateFlowArgs, translateHq2Args, drawStatsLine, localDrawFailure } from './draw-gate.js';
 import { resolveMcpImageOutput, resolveMcpImagePath, stageMcpImageUrl, removeMcpTemporaryImage } from './mcp-image-paths.js';
 
 const REPO = fileURLToPath(new URL('../', import.meta.url));
@@ -29,12 +32,11 @@ const HQ2 = path.join(REPO, 'tools', 'draw_hq2.py');
 const REFS = path.join(REPO, 'tools', 'refs.py');
 const IMG_COMPARE = path.join(REPO, 'tools', 'img_compare.py'); // 身份对照：并排拼生成图 vs 官方参考
 const ANIME_TAGS = path.join(REPO, 'tools', 'anime_tags.py'); // 中文→Danbooru 标签库
-const AUDIT = path.join(REPO, 'tools', 'audit_sheet.py'); // 结构审查：九宫格 + FACE + CROTCH + HAND 手部放大（13 块）
+const AUDIT = path.join(REPO, 'tools', 'audit_sheet.py'); // 九宫格、定位分区和检测到的脸手放大块
 const PRESCREEN = path.join(REPO, 'tools', 'detail_prescreen.py');
 const QA = path.join(REPO, 'tools', 'qa.py'); // 出图总检：技术关 + 参数关 + 结构关，一份 verdict
-// 露骨提示词识别（只用于「出图后必须人眼过」的强提醒，不参与任何打分）
-// 2026-12-05 修：旧正则要求「裸」后面跟逗号/空格，所以中文写「裸体」「全裸」反而不触发兜底
-// （漏保护）；同时和 qa.py 统一成一套判定：英文按词边界，中文只认明确词元。
+const DRAW_RECIPE_FILE = process.env.QQB_DRAW_RECIPES_FILE || path.join(REPO, 'state', 'draw-recipes.json');
+// Legacy Qwen sizing only. The review verdict is owned by qa.py.
 const EXPLICIT_RE = new RegExp(
   '(?:^|[,\\s])(?:nude|naked|topless|pussy|vagina|labia|clitoris|vulva|nipple|areola|'
   + 'spread legs|penetration|explicit|nsfw)(?:$|[,\\s])'
@@ -44,7 +46,7 @@ const EXPLICIT_RE = new RegExp(
 const COMFY_PY = process.env.COMFY_PY || 'F:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/.venv/Scripts/python.exe';
 const PY_CANDIDATES = [
   process.env.DSH_PYTHON,
-  'C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe',
+  path.join(homedir(), '.dsh', 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'python.exe'),
   'python',
 ].filter(Boolean);
 let PY = null;
@@ -83,8 +85,10 @@ function runFlow(args, timeout = TIMEOUT) {
   return runScript(FLOW, args, timeout);
 }
 
-function runHq2(args, timeout = TIMEOUT) {
-  return runScript(HQ2, args, timeout);
+function runHq2(args) {
+  // QQ allows 725 s. Reserve 25 s for download/encoding and 30 s for QA and delivery.
+  if (args.includes('--no-hires')) return runScript(HQ2, args);
+  return runScript(HQ2, [...args, '--timeout', '670'], 695000);
 }
 
 // 用 ComfyUI 的 venv 跑需要 torch/ultralytics 的脚本（预筛）
@@ -167,8 +171,9 @@ function checkAdvice(report) {
 // 出图总检：技术分 + 参数关 + YOLO 结构关 + 露骨待复核，一条命令出 verdict。
 // 用 qa.py 而不是自己拼，是因为桥接发图闸读的是同一份判定（按 sha256 记账），
 // 两边各写一套迟早走偏：这边说通过、那边说待复核，图就卡在中间。
-async function runQa(p, { record = true, style = null, faces = null } = {}) {
+async function runQa(p, { record = true, style = null, faces = null, adultIllustration = false } = {}) {
   const args = ['--json'];
+  if (adultIllustration) args.push('--explicit');
   if (record) args.push('--record');
   if (style) args.push('--style', style);
   if (faces != null) args.push('--faces', String(faces));
@@ -186,6 +191,7 @@ function qaLine(qa) {
     + ' 脸 ' + (qa.faces == null ? '?' : qa.faces)
     + '/' + (qa.want_faces == null ? '?' : '期望 ' + qa.want_faces)
     + ' 手 ' + (qa.hands == null ? '?' : qa.hands));
+  if (qa.backgroundReview) bits.push(qa.backgroundReview);
   return bits.join(' · ');
 }
 
@@ -283,8 +289,8 @@ const server = new McpServer({ name: 'comfy', version: '1.0.0' });
 // ---------------------------------------------------------------------------
 server.tool(
   'comfy_catalog',
-  '列出本机 ComfyUI 现在能吃的东西：底模、Qwen unet/vae/clip、全部 LoRA（带底座标签 sdxl_base_v1-0 或 qwen_image_2）、ControlNet、采样器、调度器。'
-  + '找角色、画风、手部辅助时用 kind="lora" 加 query。可用 base="qwen21" 筛选本机 Qwen LoRA。已调校的条目有推荐权重、触发词和用法。',
+  '列出本机底模、Qwen unet/vae/clip、LoRA、ControlNet、采样器、调度器。LoRA 按 baseKind 匹配底模，base 保留原始标签，可能是 unknown。'
+  + '查角色用 kind="lora" 加 query。triggers 是实际触发词，空值时靠外观描述。identity_tags 是不含原服装的外观提示，不能作为角色年龄证明。',
   {
     kind: z.enum(['ckpt', 'unet', 'vae', 'clip', 'cn', 'lora', 'sampler', 'scheduler', 'upscale']).optional()
       .describe('只看某一类；不填就全给'),
@@ -331,18 +337,46 @@ server.tool(
 );
 
 server.tool(
+  'comfy_recipes',
+  '管理已经通过质量闸的本地画法配方。配方保存提示词、底模、LoRA、尺寸和采样参数，不保存图片路径。先 list 找配方，再把 id 传给 comfy_draw 的 recipe_id。get 会返回完整提示词供核对。',
+  {
+    action: z.enum(['list', 'get']).describe('list 列出配方摘要，get 读取一条完整配方'),
+    id: z.string().max(40).optional().describe('get 时传配方 id，例如回执中的 RECIPE_ID=dr-...'),
+  },
+  async ({ action, id }) => {
+    if (action === 'list') {
+      const rows = listDrawRecipes(DRAW_RECIPE_FILE);
+      return text(rows.length ? JSON.stringify({ recipes: rows }, null, 1) : '还没有保存的画法配方。');
+    }
+    if (!id) return { ...text('get 配方时必须传 id。'), isError: true };
+    const rows = listDrawRecipes(DRAW_RECIPE_FILE);
+    const recipe = rows.find(row => row.id === id);
+    if (!recipe) return { ...text('没有找到这个画法配方。先用 action=list 查看当前配方。'), isError: true };
+    const full = readDrawRecipe(DRAW_RECIPE_FILE, id);
+    return text(full ? JSON.stringify(full, null, 1) : '没有找到这个画法配方。');
+  }
+);
+
+server.tool(
   'comfy_draw',
   '用本地 ComfyUI 现场拼节点图出图，没有预设工作流。**画图前先读 docs/DRAW-SDXL.md 的「参数速查表」，照表抄 size/steps/hires/face/upscale；读不到就停手问主人，别凭印象写。** '
   + '【走哪条线】文生图默认光辉 illustrious；传 image 不给 base 自动 qwen21 + edit_mode=restyle；带 ckpt / denoise / controlnet 一律走光辉。 '
   + '【挂角色】先 comfy_catalog(kind="lora", query=角色) 拿触发词、推荐权重、底座，再按角色设定写发色瞳色服饰，最后才传 loras（可用中文名，权重可省）。回执里 [lora] 已挂…（触发词 X，权重 Y）是实际生效值，不像就先核这一行。底座不匹配（千问 LoRA 配光辉 / 光辉角色卡配千问 / 视频 LoRA）会在提交前拦下，只有 allow_mismatch=true 才放行。 '
   + '【改图】光辉 img2img：传 image + 描述改动，denoise 控幅度（0.45 起，0.55 是定稿档）；要锁构图用 canny，要锁姿势用 depth（直接取 refs 里 __depth 那批）。千问参考编辑：base=qwen21 + image + edit_mode（outfit 换装 / pose 换动作 / restyle 换画风），第二张目标参考传 edit_reference。 '
-  + '【出图后】自检默认开、及格线 85。NEED_EYES 必须两步：先 comfy_audit(path) 看 13 块拼版（含 HAND），逐块看完再 comfy_audit(path, confirm=true) 记账——只出拼版不算确认；FAIL 一律不发。img2img 自动算保真，要硬拦再传 min_fidelity。 '
-  + '【默认值】不传 size：光辉 896×1216 + 两段 hires ×1.68 → 1504×2040；千问 1024×1536（上限 2048 长边，hires 对千问无效，要更大只能改 size）。成片默认不超分，要像素超分才传 upscale。对比 LoRA 时固定 seed 并设 hires=false、upscale=false、face=false、hand=false。',
+  + '【经验复用】合意且 PASS/WARN 的本地图可传 save_recipe 保存；之后先 comfy_recipes(action="list")，再用 recipe_id 复用。配方只继承未显式覆盖的底模、LoRA、画幅和采样参数，新主体和动作必须重写。 '
+  + '【出图后】自检默认开、及格线 85。NEED_EYES 先 comfy_audit(path) 看拼版，逐块确认后用 comfy_audit(path, confirm=true) 记账。只出拼版不算确认。按手腕核对左右手与道具接触点，检测框合并也不能跳过。FAIL 一律不发。img2img 自动算保真，要硬拦再传 min_fidelity。 '
+  + '【默认值】不传 size：光辉 896×1216 + 两段 hires ×1.68 → 1504×2040；千问 1024×1536（上限 2048 长边，hires 对千问无效，要更大只能改 size）。成片默认不超分，要像素超分才传 upscale。对比 LoRA 时固定 seed 和采样参数，定稿保留二次采样。超时按回执中的 prompt_id 核对原任务。',
   {
-    prompt: z.string().describe('画面描述。可以沿用 lora:文件名:权重 前缀，会自动抽成真正的 LoRA 层。'
+    preview_prompt: z.boolean().optional().describe('传 true 仅查文字冲突和缺项，含画风、材质、站位、握点和换装范围。不出图、不查模型。修订后去掉本参数再画。'),
+    adult_illustration: z.boolean().optional().describe('明确成年角色的成人向非写实插画传 true。预检年龄线索、画风、光影与材质，光辉还提示潜在墨点和串色。强制逐图复核。背景配色提示仅供定位，不自动改词或叠加模型。'),
+    no_makeup: z.boolean().optional().describe('千问写实人像传 true 关闭补妆。换装与换姿势默认保留原妆。'),
+    recipe_id: z.string().max(40).optional().describe('复用已保存配方。省略 prompt 时沿用配方提示词，显式传入的 prompt 会覆盖配方提示词；未传的底模、LoRA、尺寸和采样参数沿用配方。先用 comfy_recipes(action="list") 查 id。'),
+    reuse_identity: z.boolean().optional().describe('同一对人物换动作时传 true、光辉 recipe_id、新 prompt 和 spatial.left/right。只沿用左右身份词和共用画风，显式新值优先。LoRA、采样等按需另传。'),
+    save_recipe: z.string().max(80).optional().describe('质量判定 PASS/WARN 后保存本次画法，例如 save_recipe="花店角色立绘"。FAIL、NEED_EYES 或未开启检查时不会保存。'),
+    prompt: z.string().optional().describe('光辉用英文短标签，千问用中文句子。按本轮画图构思写主体、可见动作和构图。可以沿用 lora:文件名:权重 前缀，会自动抽成真正的 LoRA 层。'
     + '**只有千问画写实风女性才会自动补妆**（眼影/眼线/睫毛/眉/腮红/哑光唇）；二次元、Q 版、男性、光辉线一律不补，别自己加妆句。要素颜就写「素颜」或传 no_makeup'),
     engine: z.enum(['hq2', 'flow']).optional()
-      .describe('默认 hq2：底模+LoRA+两段 hires，默认不超分、不开 FaceDetailer（实测同分）。img2img、ControlNet 和 qwen21 自动走 flow。'),
+      .describe('默认 hq2：底模+LoRA+两段 hires，默认不超分、不开 FaceDetailer。img2img、ControlNet、spatial 和 qwen21 自动走 flow。'),
     ckpt: z.string().optional()
       .describe('SDXL 底模文件名。默认光辉主力底模（常规立绘与 nsfw 都用它，尺度靠正向 prompt 控，negative 里的私处词会被自动剥离）；'
         + '用 comfy_catalog(kind="ckpt") 看本机有哪些'),
@@ -353,8 +387,8 @@ server.tool(
     ])).optional().describe('LoRA 列表，可用文件名、别名或 "文件名.safetensors:0.8"。省略权重时先用推荐值。可查 qq_list_loras 的 baseKind 和 usage'),
     allow_mismatch: z.boolean().optional()
       .describe('默认 false。底座不匹配（千问 LoRA 配光辉、光辉角色卡配千问、视频 LoRA）会被拦下并说明哪条要哪个底模；只有明确知道自己在故意混挂时才传 true。'),
-    negative: z.string().optional().describe('额外负面词（内置通用负面已在）'),
-    neg_preset: z.enum(['auto', 'real', 'none']).optional().describe('负面词预设：auto 在 qwen21 下自动补写实压制（anime/塑料脸/磨皮），real 强制补，none 不补'),
+    negative: z.string().optional().describe('额外负面词。光辉正向或共用画风明确要求赛璐璐、平涂时，默认词不压这两种画法。手填画风负词仍保留。'),
+    neg_preset: z.enum(['auto', 'real', 'none']).optional().describe('千问负面词预设。auto 在换装、换姿势和插画时保留画风与人物年龄特征。real 强制写实，none 不加这组画风预设。'),
     no_extra_ears: z.boolean().optional().describe('压制多耳：画她自己写实化时人耳和鲸鳍耳会同时长出来，打开更稳（prompt 带 whale 锚点时自动开）'),
     framing: z.enum(['portrait', 'full_body', 'square', 'landscape', 'wide']).optional()
       .describe('portrait=896×1216（默认，与 hq2 默认一致），full_body=832×1216，square=1024²，landscape=1216×832，wide=1344×768。没传时有参考图就按其比例；size 优先'),
@@ -372,13 +406,23 @@ server.tool(
     edit_reference: z.string().optional().describe('千问换装或换姿势的目标参考路径。图库素材先 refs_pick，用户第二张图先保存。省略时用文字描述改动'),
     denoise: z.number().optional().describe('普通 img2img 强度，低值多保留原图'),
     controlnet: z.enum(['canny', 'openpose', 'depth']).optional().describe('控制类型。轮廓线稿用 canny，骨架用 openpose，深度图用 depth。从 refs_search(kind="depth" 或 "anime_line") 找图，用 refs_pick 返回的 PATH 填 controlnet_image。'),
+    spatial: z.object({
+      left: z.string().trim().min(1).max(300), right: z.string().trim().min(1).max(300),
+      center: z.string().trim().min(1).max(300).optional(),
+      left_identity: z.string().trim().min(1).max(300).optional(),
+      right_identity: z.string().trim().min(1).max(300).optional(),
+      shared_style: z.string().trim().min(1).max(300).optional().describe('全图和每区共用的画风、线条与光线。两人固定外观分写在 left_identity / right_identity，动作仍填 left / right。'),
+      region_end: z.number().min(.4).max(1).optional().describe('分区控制结束进度，默认 1。可在试稿时提前收束，后段只按全图词绘制，可能损失局部特征。'),
+      split: z.number().min(.3).max(.7).optional(), strength: z.number().min(.1).max(2).optional(),
+      pose: z.literal('handoff_box').optional(),
+    }).strict().optional().describe('仅光辉 flow。按画面给 left/right 两人各写局部词，center 可写共享道具和握点。split 默认 0.5，区域强度 strength 默认 1.2。腰上双人递盒可加 pose=handoff_box，自动使用居中侧身线稿，此时不用外部参考。'),
     controlnet_image: z.string().optional().describe('控制图路径；不给就用 image'),
     controlnet_strength: z.number().optional().describe('控制引导的权重；留空默认 0.5'),
     controlnet_start: z.number().min(0).lt(1).optional().describe('从哪个采样进度开始控制；默认 0'),
     controlnet_end: z.number().gt(0).max(1).optional()
       .describe('进度到多少停止控制；默认 1。早停可让后段恢复服装、表情等细节'),
-    hires: z.union([z.boolean(), z.string()]).optional().describe('二次采样加倍。**千问（qwen21 / 带 image / edit_mode）不支持，传了会被忽略**，那类图要更大只能改 size（上限 2048）')
-      .describe('二次采样：true 时 hq2 用默认 "1.68:0.55:26"（实测最清楚、无锯齿）、flow 用其默认 "1.5:0.45:12"；或自定 "缩放:denoise:步数"。这是细节量的真正来源；denoise 超 0.5 会开始改结构'),
+    hires: z.union([z.boolean(), z.string()]).optional()
+      .describe('光辉 hq2 定稿省略或 true 用 1.68:0.55:26，false 为单次采样试稿。flow 传 true 用其默认值。可传 缩放:denoise:步数。二采可能改变五官和动作，需复核。千问忽略。'),
     upscale: z.union([z.boolean(), z.string(), z.number()]).optional()
       .describe('省略或 false=不超分（默认，靠 hires 到长边约 2040）；true=真的开 --upscale（长边 2048）；数字=超分到该长边（--upscale --long-side N）。2026-12-05 修：以前 true/数字只改长边、根本没超分。千问忽略此参数'),
     upscale_model: z.string().optional().describe('指定超分模型名，只在 upscale=true 或数字时生效。hq2 默认 4x_fatal_Anime_500000_G，它锐化偏猛、缩回 2048 时睫毛和蕾丝边缘会出锯齿，所以默认不超分；真要超分可用 4x_foolhardy_Remacri'),
@@ -388,15 +432,30 @@ server.tool(
     hand: z.boolean().optional().describe('hq2 手部重绘。手是画面重点或底图出现粘连时按需开启'),
     hand_denoise: z.number().min(0.0001).max(1).optional()
       .describe('hq2 手部重绘强度，默认 0.5。小幅修整手型时可降低'),
-    quality: z.boolean().optional().describe('hq2 专用。默认不加画质 LoRA；true 加光辉细节 LoRA（0.9），false 关闭'),
-    check: z.boolean().optional().describe('默认 true：出图自动技术自检'),
+    quality: z.union([z.boolean(), z.literal('cel')]).optional().describe('hq2 专用。默认关闭。光辉细节滑块 true 用 0.9，"cel" 用平涂档 0.55。手填同款 LoRA 优先，不重复加载。flow 直接传 loras 和权重。'),
+    check: z.boolean().optional().describe('默认开启技术自检。成人向插画标记或正向评级要求强制复核，不能用 false 跳过。'),
     fidelity: z.boolean().optional().describe('保真自检，img2img/参考图编辑默认开启：量化成图相对源图改了多少结构（脸、饰品、衣服配色、姿势）。技术分查不出这些，这一关补。'),
     min_fidelity: z.number().min(0).max(1).optional().describe('保真硬门槛：ssim 低于它就判不合格并删除成图（如 0.85）；算不出分也算不合格。与 fidelity=false 同传会直接报错，不会静默放行。不传只报告不拦。'),
     prescreen: z.boolean().optional().describe('出图后结构预筛（YOLO 查脸/手数量）。**默认开**且已并入 qa.py 判定，不用手动调；传 false 只在明确要关掉检测时用（关掉后检测器状态记为 disabled，不再降级 NEED_EYES）。'),
-    check_style: checkStyleSchema,
+    check_style: z.enum(['auto', 'standard', 'monochrome', 'soft', 'low_key']).optional()
+      .describe('默认 auto，只按明确的整图画风标签选择黑白、柔焦或暗调，其余 standard。局部黑白配色不算黑白画。'),
+    max_attempts: z.number().int().min(1).max(3).optional().describe('含首张最多尝试 1–3 张，默认 3。仅技术分不足时重画。'),
+    preserve_prompt: z.boolean().optional().describe('要求逐字复现时传 true，技术重试不追加对焦、高光或配色修正词。'),
+    character_identity: z.boolean().optional().describe('光辉单人角色卡文生图按 identity_tags 补缺失的发色、瞳色、发型和标志物，不补原服装。明确成年插画默认启用，preserve_prompt 时须显式开启。false 只用原有触发词。'),
+    remove_outfit: z.boolean().optional().describe('仅限已核实成年、明确全裸要求的单人二次元光辉文生图。目录有 outfit_tags 才能启用，按卡追加原服装负词。默认关闭。不用于改图或真实人物。'),
+    retry_on_quality_failure: z.boolean().optional().describe('固定 seed 默认只画一次。只有对方明确允许质量失败换种子时才传 true。'),
     tag: z.string().optional().describe('文件名标记，方便找'),
   },
   async (input) => {
+    const started = performance.now();
+    let usedRecipe = null;
+    if (input.reuse_identity && !input.recipe_id) return { ...text('沿用身份需要有效的 recipe_id。'), isError: true };
+    if (input.recipe_id) {
+      usedRecipe = readDrawRecipe(DRAW_RECIPE_FILE, input.recipe_id);
+      if (!usedRecipe) return { ...text('没有找到这个画法配方。先用 comfy_recipes(action="list") 查看。'), isError: true };
+      try { input = applyDrawRecipe(input, usedRecipe); }
+      catch (error) { return { ...text(error.message), isError: true }; }
+    }
     // 2026-11-30 主人要求：图生图默认走千问，不再默认光辉。
     // 显式 base 优先；带 ControlNet / denoise 的仍走光辉 SDXL img2img（千问走不了这两样）。
     // 2026-12-05：路由规则统一到 draw-gate.routeDraw()，和 tools/comfy_flow.py cmd_draw 开头
@@ -413,12 +472,83 @@ server.tool(
         denoise: input.denoise,
         controlnet: input.controlnet,
         controlnetImage: input.controlnet_image,
+        spatial: input.spatial,
         ckpt: input.ckpt,
       });
       input.base = route.base;
       input.edit_mode = route.editMode;
       routeNotes = route.notes || [];
     }
+    // 兼容旧肌肉记忆：prompt 里的 lora:xxx:0.8 前缀自动抽出来
+    let prompt = String(input.prompt || '');
+    const extracted = [];
+    prompt = prompt.replace(/(?:^|[,\s])lora:\s*([^:,]+?)\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*,?/gi, (_m, name, w) => {
+      extracted.push([name.trim(), w]);
+      return ', ';
+    }).replace(/^\s*,\s*/, '').trim();
+
+    if (!prompt) return { ...text('请先写画面描述。'), isError: true };
+    if (input.spatial) {
+      if (input.base !== 'illustrious' || input.edit_mode || input.edit_reference)
+        return { ...text('区域控制只支持光辉 SDXL，不能与千问参考编辑混用。'), isError: true };
+      if (input.spatial.pose && (input.image || input.controlnet || input.controlnet_image || input.denoise != null
+          || (input.spatial.split ?? .5) !== .5))
+        return { ...text('内置交接姿势要求居中、不传外部参考和 denoise。已有姿势图请省略 spatial.pose。'), isError: true };
+    }
+    const loras = [...extracted];
+    for (const it of input.loras || []) {
+      if (typeof it === 'string') {
+        const s = it.trim();
+        if (!s) continue;
+        const m = s.match(/^(.*?)\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))$/);
+        loras.push(m ? [m[1].trim(), m[2]] : [s, null]);
+      } else if (it && it.name) {
+        loras.push([String(it.name), it.weight ?? null]);
+      }
+    }
+    const base = input.base ?? 'illustrious';
+    const needFlow = input.engine === 'flow'
+      || Boolean(input.image) || Boolean(input.controlnet) || Boolean(input.spatial) || base === 'qwen21';
+    const engine = needFlow ? 'flow' : 'hq2';
+    const adultIllustration = needsIllustrationReview(prompt, input.spatial, input.adult_illustration || input.remove_outfit);
+    const promptNotes = inspectDrawPrompt({ prompt, negative: input.negative,
+      base: input.base, editMode: input.edit_mode, paired: Boolean(input.edit_reference), spatial: input.spatial,
+      adultIllustration });
+    // Only inspect literal names here. Preview must not query the model catalog.
+    const detail = loras.filter(([name]) => /^(?:add_detail_slider_illustrious_v1\.2(?:\.safetensors)?|加细节滑块|add detail slider|add_detail)$/i.test(name.trim().split(/[\\/]/).pop()));
+    const wrongEngine = engine === 'flow' && input.quality === 'cel';
+    if (wrongEngine) promptNotes.push('quality="cel" 仅适用于 hq2。光辉 flow 请在 loras 中指定细节滑块权重，千问不挂光辉模型。');
+    const keepCharacter = base === 'illustrious' && !input.image && !input.spatial && loras.length > 0 &&
+      (input.character_identity ?? (adultIllustration && !input.preserve_prompt));
+    if (keepCharacter && loras.some(([name, weight]) => (weight == null || Number(weight) > 0) &&
+        !detail.some(([slider]) => slider === name))) {
+      if (input.preview_prompt) promptNotes.push('已请求补角色身份。只对有独立外观词的单人角色卡生效，查目录确认 identity_tags，不要重复堆词。');
+      if (prompt.split(/[,，、；;\n]/).filter(t => t.trim()).length >= 17)
+        promptNotes.push('角色词较多。精简重复描述，把指定背景和景别提前，带高头饰时拉远构图并核对上缘。');
+    }
+    if (detail.length > 1) promptNotes.push('细节滑块重复指定，检查提示词前缀与 loras，只保留一次。');
+    if (engine === 'hq2' && input.quality && detail.length)
+      promptNotes.push('手填细节滑块优先于 quality，同名预设不会再加一层。省略手填权重会使用目录推荐值。');
+    const detailWeight = detail.length ? Number(detail[0][1] ?? 0.9)
+      : engine === 'hq2' && input.quality === true ? 0.9 : 0;
+    if (base === 'illustrious' && detailWeight >= 0.9 && /cel[-_ ]shad(?:ing|ed)|flat[-_ ](?:shading|colou?rs?)|赛璐[璐珞]|平涂/i.test(prompt))
+      promptNotes.push('平涂使用较高细节权重，核对眼形、发丝和背景褶皱。需要保留层次时可同种子试 0.55。');
+    if (engine === 'hq2' && input.hires === false && /全身|从头到脚|\b(?:full[-_ ]body|head[-_ ]to[-_ ]toe)\b/i.test(prompt))
+      promptNotes.push('全身单次采样按试稿检查。定稿建议用 hq2 默认二次采样，并放大看脸和手脚。');
+    if (input.remove_outfit && (!input.adult_illustration || base !== 'illustrious' || input.image || input.spatial ||
+        input.edit_mode || input.edit_reference || !loras.some(([,w]) => w == null || w > 0) ||
+        !/(?:^|[,，]\s*)(?:(?:fully|completely) )?(?:nude|naked|全裸|裸体)\s*(?:[,，]|$)/i.test(prompt) ||
+        promptNotes.some(n => /未成年或年龄冲突|画风冲突|年龄未明确|未指定插画画法/.test(n))))
+      return { ...text('先核对成年原设定与非写实画风，原服装抑制只用于明确全裸的单人光辉角色卡文生图，需 adult_illustration=true。'), isError:true };
+    if (input.preview_prompt) {
+      return text([
+        '提示词预检（未出图，未校验素材、参数、模型和 LoRA） · ' + input.base + (input.edit_mode ? ' / ' + input.edit_mode : ''),
+        ...(input.spatial ? ['SPATIAL=' + (input.spatial.center ? 3 : 2) + ' 区 · ' + (input.spatial.pose || '自定分区')] : []),
+        ...(promptNotes.length ? promptNotes.map(s => '· ' + s) : ['未发现已知文字冲突，仍需核对原要求和角色设定。']),
+        '确认后去掉 preview_prompt 再提交。',
+      ].join('\n'));
+    }
+    if (wrongEngine) return { ...text('quality="cel" 仅适用于 hq2。请移除该参数，光辉 flow 可手动指定 loras。'), isError: true };
     if ((input.edit_mode || input.edit_reference) && input.base !== 'qwen21') {
       return { ...text('参考编辑走千问。传角色原图 image，edit_mode 选 outfit/pose/restyle；base 不给会自动补 qwen21。'), isError: true };
     }
@@ -472,35 +602,10 @@ server.tool(
       sizeNote = '画幅来源：调用方只给了 ' + (wantW ? 'width=' + String(input.width) : 'height=' + String(input.height))
         + '，另一维按 ' + framing + '（' + fW + '×' + fH + '）比例补成 ' + sizeArg + '。';
     }
-    // 兼容旧肌肉记忆：prompt 里的 lora:xxx:0.8 前缀自动抽出来
-    let prompt = String(input.prompt || '');
-    const extracted = [];
-    prompt = prompt.replace(/(?:^|[,\s])lora:\s*([^:,]+?)\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*,?/gi, (_m, name, w) => {
-      extracted.push([name.trim(), w]);
-      return ', ';
-    }).replace(/^\s*,\s*/, '').trim();
-
-    const loras = [...extracted];
-    for (const it of (Array.isArray(input.loras) ? input.loras : [])) {
-      if (typeof it === 'string') {
-        const s = it.trim();
-        if (!s) continue;
-        const m = s.match(/^(.*?)\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))$/);
-        loras.push(m ? [m[1].trim(), m[2]] : [s, null]);
-      } else if (it && it.name) {
-        loras.push([String(it.name), it.weight ?? null]);
-      }
-    }
-
-    const checked = input.check !== false;
+    const checked = adultIllustration || input.check !== false;
     const safeTag = (input.tag || 'qq').replace(/[^A-Za-z0-9_-]/g, '_');
     const rows = loras.length ? await loraRows() : [];
     const selected = loras.map(([name, weight]) => ({ name, weight, row: matchLoraRow(name, rows) }));
-    const base = input.base ?? 'illustrious';
-    // hq2 只做文生图；要 img2img / ControlNet / qwen21 写实，只能走 flow
-    const needFlow = input.engine === 'flow'
-      || Boolean(input.image) || Boolean(input.controlnet) || base === 'qwen21';
-    const engine = needFlow ? 'flow' : 'hq2';
 
     // 2026-12-04：底座不匹配的判定统一交给 python 侧的 guard_lora_base()（tools/comfy_flow.py、
     // tools/draw_hq2.py、comfy_flow graph 三条路共用同一份文案），这里不再各写一套，避免同一个
@@ -525,11 +630,16 @@ server.tool(
 
     let args;
     let flowHiresNote = null;   // 千问被忽略的 hires，回执里要告诉她
-    let explicitAutoNote = null; // 露骨图自动兜底改了什么，回执里要告诉她
+    let explicitAutoNote = null;
 
     let r;
     const checkArgs = checked ? ['--check'] : [];
     if (input.check_style) checkArgs.push('--check-style', input.check_style);
+    if (input.max_attempts != null) checkArgs.push('--retry', String(input.max_attempts));
+    if (input.retry_on_quality_failure) checkArgs.push('--retry-on-quality-failure');
+    if (input.preserve_prompt) checkArgs.push('--preserve-prompt');
+    if (keepCharacter) checkArgs.push('--character-identity');
+    if (input.remove_outfit) checkArgs.push('--remove-outfit');
     if (engine === 'hq2') {
       const t = translateHq2Args({
         size: sizeArg || (input.framing ? fW + 'x' + fH : null),
@@ -537,7 +647,7 @@ server.tool(
         allowMismatch: input.allow_mismatch,
         loraSpecs,
         loraDefaultWeight: 0.8,
-        quality: input.quality === true ? 'on' : 'off',
+        quality: input.quality === 'cel' ? 'cel' : input.quality === true ? 'on' : 'off',
         negative: input.negative,
         noExtraEars: input.no_extra_ears,
         steps: input.steps,
@@ -557,40 +667,19 @@ server.tool(
       flowHiresNote = t.notes.length ? t.notes.join('；') : null;
       r = await runHq2(args);
     } else {
-      // 2026-12-04 爸爸反馈「千问默认画的又丑又崩，还发出来了」：根因不在提示词写得差，
-      // 而在裸体图没兜住——①尺寸超千问原生约 1MP，比例被拉崩；②步数不够画不住复杂解剖；
-      // ③不挂解剖 LoRA 时胸、胯、腿必崩。露骨图在这里强制兜底，不靠她自己记得。
-      if (EXPLICIT_RE.test(String(input.prompt || ''))) {
-        const effBase0 = String(base || input.base || (input.image || input.edit_mode ? 'qwen21' : ''));
-        if (!effBase0 || /qwen/i.test(effBase0)) {
-          const px = (() => { const m = /(\d+)\s*x\s*(\d+)/.exec(String(sizeArg || '')); return m ? Number(m[1]) * Number(m[2]) : 0 })();
-          const add = (s) => { explicitAutoNote = explicitAutoNote ? explicitAutoNote + '；' + s : s };
-          if (!px || px > 1080000) { sizeArg = '832x1216'; add('尺寸压到 832×1216（千问原生约 1MP，超了身体比例会被拉崩）'); }
-          if (!input.steps || Number(input.steps) < 26) { input.steps = 26; add('步数提到 26（复杂解剖 20 步画不住）'); }
-          // 2026-12-05 修：以前无条件挂解剖 LoRA，结果全身站姿也挂了 → 裆部被推到画面焦点，
-          // 画出一根凸出的肉柱（实测 ref1nude_00001_.png）。DRAW-EXPLICIT 第 1 节写得很清楚：
-          // 全身/半身「别挂解剖 LoRA」，那条 LoRA 只给特写用。
-          const isCloseup = /特写|近景|近拍|局部|closeup|close-up|close up|裆部占满|阴部占满/i.test(String(input.prompt || ''));
-          if (isCloseup) {
-            if (!loraSpecs.some((s) => String(s).includes('解剖特写'))) {
-              loraSpecs.push('非角色\\千问-解剖特写\\qwen2_1-femaledVaginus-nsfw-v1_3-fine_L22-31.safetensors:0.75');
-              add('自动挂了解剖 LoRA 0.75（特写不挂必崩成肉块）');
-            }
-          } else {
-            // 全身/半身：不挂解剖 LoRA，改用文档实测的安全句，把外阴画成「自然闭合、与肤色一致」，
-            // 而不是让模型自由发挥成凸出肉块。已写过类似描述就不重复塞。
-            const hasSafe = /外阴|自然闭合|形状秀气/.test(String(input.prompt || ''));
-            if (!hasSafe) {
-              // 2026-12-09 修：这句以前写在 input.prompt 上，可真正送进 python 的是上面那个
-              // 局部 prompt 变量（--prompt 传的就是它），于是回执说「已补安全句」、模型根本没收到。
-              prompt = String(prompt || '').replace(/\s*$/, '')
-                + ' 下体画成干净整洁的外阴自然闭合、形状秀气含蓄、与周围肤色一致无明显色差。';
-              add('全身/半身补了「外阴自然闭合」安全句（露骨全身不挂解剖 LoRA，挂了会凸出成肉柱）');
-            } else {
-              add('全身/半身不挂解剖 LoRA（挂了会把裆部推成凸出肉柱，要清楚请改特写构图）');
-            }
-          }
+      // Keep legacy text-to-image sampling defaults independent from content.
+      // Never infer anatomy or extra LoRAs from a rating, edit or facial close-up.
+      if (base === 'qwen21' && !input.image && !adultIllustration && EXPLICIT_RE.test(prompt)) {
+        const notes = [];
+        if (!sizeArg && !input.framing) {
+          sizeArg = '832x1216';
+          notes.push('默认尺寸 832×1216');
         }
+        if (!input.steps) {
+          input.steps = 26;
+          notes.push('默认 26 步');
+        }
+        explicitAutoNote = notes.join('，');
       }
       const t = translateFlowArgs({
         base: input.base,
@@ -599,6 +688,7 @@ server.tool(
         loraDefaultWeight: 0.8,
         negative: input.negative,
         negPreset: input.neg_preset,
+        noMakeup: input.no_makeup,
         noExtraEars: input.no_extra_ears,
         size: sizeArg,
         framing: input.framing,
@@ -617,6 +707,7 @@ server.tool(
         controlnet: input.controlnet,
         controlnetImage: input.controlnet_image,
         controlnetStrength: input.controlnet_strength,
+        spatial: input.spatial,
         controlnetStart: input.controlnet_start,
         controlnetEnd: input.controlnet_end,
         hires: input.hires,
@@ -632,6 +723,8 @@ server.tool(
       r = input.edit_mode ? await runReferenceEdit(args, input) : await runFlow(args);
     }
     const got = parseJson(r.stdout);
+    const stats = (status, qaMs) => drawStatsLine(got, { status, engine, base, qaMs,
+      totalMs: Math.round(performance.now() - started) });
     // python 的 resolve() 遇到「名字近似但文件不同」会把提醒写到 stderr，出图成功时也要带回去，
     // 否则写错一个字母就悄悄换成别的角色，画出来人不对还查不出原因。
     // 只有 [lora] 前缀的模糊命中才算警告；文本编码器/底模的模糊命中由 python 侧标成
@@ -639,20 +732,20 @@ server.tool(
     const stderrLines = String(r.stderr || '').split('\n').map((l) => l.trim());
     const loraNotes = stderrLines.filter((l) => l.includes('[lora] 名字不完全匹配'));
     // 「已挂 …（触发词 X，权重 Y）」是要她核对的**信息**，不是警告，单独用 ℹ️ 带出去。
-    const loraInfo = stderrLines.filter((l) => l.includes('[lora] 已挂'));
+    const loraInfo = stderrLines.filter((l) => /\[lora\] 已(?:挂|补身份|排除原服装)/.test(l));
     const techFailed = checked && got && (!Number.isFinite(got.check) || got.check < 85);
     if (r.err || !got?.path || !got.preview || techFailed) {
+      const failure = localDrawFailure(r.stderr, r.err, got, techFailed);
       const msg = techFailed
-        ? ['技术自检未通过（85 分线），成图不可发送，文件已删除。',
+        ? ['技术自检未通过（85 分线），成图不可发送。' + (got.deleted ? '文件已删除。' : ''),
           ...(Number.isFinite(got.check) ? ['CHECK=' + got.check] : []),
           ...(got.issues || []), ...checkAdvice(got.check_report)].join('\n')
         // python 原文（python.exe 绝对路径 / Traceback / 整条命令行含 prompt）不外泄
-        : (sanitizeFailure(r.stderr || r.stdout || r.err?.message) || '没有拿到可检查的成图');
+        : (failure.message || sanitizeFailure(r.stderr || r.err?.message) || '没有拿到可检查的成图');
       return {
         content: [{
           type: 'text',
-          text: '出图失败：\n' + msg
-            + (/\u8fde\u4e0d\u4e0a/.test(msg) ? '\n\u2192 ComfyUI 没开。要么先开，要么这一张改用 generate_image(provider="dashscope") 并告诉对方换了通道。' : ''),
+          text: ['出图失败：', stats(failure.status), msg, ...(techFailed ? [...promptNotes, ...reviewDrawing(input, got)] : [])].join('\n'),
         }],
         isError: true,
       };
@@ -664,10 +757,15 @@ server.tool(
     // 桥接发图闸读的就是同一条记录——这边说能发、那边说不能发的情况不会再出现。
     let qa = null;
     let machine = null;
+    let savedRecipe = null;
+    let recipeUseError = null;
+    let qaMs;
     if (checked) {
-      qa = await runQa(got.path, { record: true, style: input.check_style });
+      const qaStarted = performance.now();
+      qa = await runQa(got.path, { record: true, style: got.check_report?.style, adultIllustration });
+      qaMs = Math.round(performance.now() - qaStarted);
       machine = drawVerdict(qa);
-      if (!qa || machine.verdict === 'FAIL') {
+      if (!qa || machine.verdict === 'FAIL' || machine.verdict === 'UNKNOWN') {
         const why = machine ? machine.reasons : ['qa.py 没有输出：质量状态未知，按未通过处理'];
         return {
           content: [
@@ -675,14 +773,16 @@ server.tool(
               type: 'text',
               text: [
                 '出图失败：质量判定未通过，这张不可发送。',
+                stats(qa ? 'qa_fail' : 'qa_unknown', qaMs),
                 // 故意不写标准 PATH=：这条线一直在给模型「可发路径」，它照抄就会拿去发。
                 // 预览和诊断路径保留，但不给可发语义。
                 'REJECTED=' + got.path + '（诊断用，不是可发路径）',
                 'CHECK=' + (got.check ?? '未检'),
                 qaLine(qa),
+                ...promptNotes,
                 ...why.map((x) => '✗ ' + x),
-                ...((qa && qa.warns) || []).slice(0, 4).map((x) => '? ' + x),
-                '按上面这些改：换 seed 重画、改构图或补参数；不要口头声称已经过关。',
+                ...((qa && qa.warns) || []).filter(x => x !== qa.backgroundReview).slice(0, 4).map((x) => '? ' + x),
+                ...(machine.verdict === 'UNKNOWN' ? ['状态未知，先核实质检结果，不重复提交。'] : reviewDrawing(input, got, qa)),
               ].join('\n'),
             },
             { type: 'image', data: got.preview, mimeType: 'image/jpeg' },
@@ -690,32 +790,60 @@ server.tool(
           isError: true,
         };
       }
+      if (usedRecipe && ['PASS', 'WARN'].includes(machine.verdict)) {
+        try {
+          if (!recordDrawRecipeUse(DRAW_RECIPE_FILE, usedRecipe.id)) {
+            recipeUseError = '原配方已不存在，使用次数未更新';
+          }
+        } catch (error) {
+          recipeUseError = errorMessage(error);
+        }
+      }
+      if (input.save_recipe && ['PASS', 'WARN'].includes(machine.verdict)) {
+        try {
+          savedRecipe = rememberDrawRecipe(DRAW_RECIPE_FILE, {
+            ...input, prompt, engine, base: got.base || base,
+            check_style: got.check_report?.style || input.check_style,
+            size: Array.isArray(got.size) ? got.size.join('x') : input.size,
+          }, input.save_recipe);
+        } catch (error) {
+          savedRecipe = { error: errorMessage(error) };
+        }
+      }
     }
     const sampling = got.meta || got;
     const needsEyes = machine?.verdict === 'NEED_EYES';
     const lines = [
       needsEyes
-        ? '技术分过了，但结构判定是 NEED_EYES（待复核）：**还不能发**。先调 comfy_audit(path) 看拼版（含 HAND 手部放大，用来数指头），确认后才用 comfy_audit(path, confirm=true) 记账；只出拼版不算确认，口头说看过也不算。'
+        ? 'NEED_EYES 待复核，暂不可发。先调 comfy_audit(path) 看拼版，有 HAND 时放大检查手指。逐块确认后才用 comfy_audit(path, confirm=true) 记账。'
         : checked
           ? '技术自检通过（85 分线），结构预筛未见硬缺陷。请核对预览再发送。'
           : '调试成图。发送前先跑 comfy_check（85 分线）并核对预览。',
       'PATH=' + got.path,
-      'SEED=' + got.seed + '\uff08\u8981\u4e00\u6a21\u4e00\u6837\u518d\u6765\u4e00\u5f20\u5c31\u586b\u8fd9\u4e2a\u6570\uff09',
+      stats(machine?.verdict || 'unchecked', qaMs),
+      'SEED=' + got.seed + '（复现需保留同一提示词和采样参数）',
       'SIZE=' + got.size.join('x'),
       'BASE_SIZE=' + got.base_size.join('x'),
       'BASE=' + (got.base || base),
+      ...(usedRecipe ? ['RECIPE_USED=' + usedRecipe.id] : []),
+      ...(savedRecipe?.id ? ['RECIPE_ID=' + savedRecipe.id + '（已保存，后续可用 recipe_id 复用）'] : []),
+      ...(savedRecipe?.error ? ['配方未保存：' + savedRecipe.error] : []),
+      ...(recipeUseError ? ['配方使用次数未更新：' + recipeUseError] : []),
       ...(Array.isArray(got.loras) ? ['LORA=' + (got.loras.join(', ') || '无')] : []),
       ...(loraNotes.length ? ['警告：' + loraNotes.join('；') + '（确认画的是你要的角色）'] : []),
       ...loraInfo.map((l) => 'ℹ️ ' + l.replace(/^\[lora\]\s*/, '')),
       'CHECK=' + (got.check ?? '未检') + (got.tries > 1 ? '（尝试 ' + got.tries + ' 次）' : ''),
       ...(got.check_report ? ['CHECK_STYLE=' + got.check_report.style] : []),
       'ENGINE=' + engine,
+      ...(got.spatial ? ['SPATIAL=' + got.spatial.regions + ' 区 · 分界 ' + got.spatial.split
+        + ' · 分区结束 ' + got.spatial.region_end
+        + (got.spatial.pose ? ' · 姿势 ' + got.spatial.pose + ' (Canny)' : '')] : []),
       'SAMPLE=' + sampling.sampler + '/' + sampling.scheduler + ' ' + sampling.steps + ' 步 CFG ' + sampling.cfg,
       ...(got.edit_mode
-        ? ['EDIT_MODE=' + got.edit_mode, '改图后请与角色原图核对脸型、五官和发型，再确认指定的改动。']
+        ? ['EDIT_MODE=' + got.edit_mode]
         : input.image ? ['DENOISE=' + got.denoise] : []),
       ...(got.fidelity ? [
-        'FIDELITY=' + got.fidelity.ssim + ' VERDICT=' + got.fidelity.verdict
+        'FIDELITY=' + got.fidelity.ssim + (got.edit_mode && input.min_fidelity == null ? '（结构相似度，仅供参考）' : ' VERDICT=' + got.fidelity.verdict)
           + ' 改动最大块=' + got.fidelity.worst_cell + '(' + got.fidelity.worst_ssim + ')',
         '保真建议：' + (got.fidelity.advice || ''),
       ] : []),
@@ -727,7 +855,8 @@ server.tool(
       ] : []),
     ];
     if (sizeNote) lines.push(sizeNote); // 只给了一维，另一维是按画幅推的
-    if (engine === 'flow' && upscale !== false && !got.upscaled) {
+    if (promptNotes.length) lines.push('提示词复核（未改写） ' + promptNotes.join(' '));
+    if (engine === 'flow' && base !== 'qwen21' && upscale !== false && !got.upscaled) {
       lines.push('超分显存不足，预览和路径对应未放大的版本。');
     }
     if (engine === 'flow' && (input.face || input.hand || input.face_denoise != null || input.hand_denoise != null)) {
@@ -737,21 +866,15 @@ server.tool(
     // 结构/待复核的结论来自 qa.py（它内部已经跑过 YOLO 预筛并出好标注图），这里不再重复跑一遍。
     if (qa) {
       lines.push('质量判定 ' + qaLine(qa) + (qa.sha256 ? ' sha=' + String(qa.sha256).slice(0, 12) : ''));
-      const warns = (qa.warns || []).filter(Boolean).slice(0, 5);
+      const warns = (qa.warns || []).filter(x => x && x !== qa.backgroundReview).slice(0, 5);
       if (warns.length) lines.push('结构/身份提示：' + warns.join('；'));
       if (qa.sheet) lines.push('拼版：' + qa.sheet + '（comfy_audit(path) 会把这张直接给你看）');
     }
-    // 2026-12-03：露骨图的 100 分最会骗人——裆部崩成肉柱也照样满分，这里强制提醒
-    if (EXPLICIT_RE.test(String(input.prompt || ''))) {
-      const stemX = got.path ? path.basename(got.path).replace(/\.(png|jpe?g|webp)$/i, '') : '';
-      lines.push('⚠️ 这是露骨图：分数与 HANDS/FACES 都不能当放行条。必须过 '
-        + 'refs/pick/audit_' + stemX + '.jpg 的九宫格：裆部形状（崩成肉柱/拉长/和腿粘连）、四肢连接、'
-        + '手指数量，任一崩就换构图重画；确认无问题后用 comfy_audit(path, confirm=true) 记账才允许发送。');
-    }
+    if (qa?.explicit) lines.push('待复核。先用 comfy_audit(path) 对照原要求检查画风、光向、关节与遮挡。无法确认时保留待复核状态。');
     if (routeNotes.length) lines.push('ℹ️ 路由：' + routeNotes.join('；'));
     if (flowHiresNote) lines.push('ℹ️ ' + flowHiresNote);
-    if (explicitAutoNote) lines.push('ℹ️ 露骨图已自动兜底：' + explicitAutoNote + '。这几项是硬要求，别再手动改回去。');
-    lines.push('看整图核对角色、人数、动作、构图，再放大看脸和手。画她自己另看双耳（人耳＋鲸鳍耳同时长就是废图）和加分项（蓝渐变发、蓝眼、围裙或鲸鱼元素、鲸尾、鳍耳，凑 2 项就算她），写实档不强求鳍耳。画别的角色按对方自己的特征比对。');
+    if (explicitAutoNote) lines.push('千问采样参数 ' + explicitAutoNote);
+    lines.push(...reviewDrawing(input, got, qa), '按本轮【成图复核】先看整图，再看局部。只修画面中实际存在的问题。');
     return { content: [
       { type: 'text', text: lines.join('\n') },
       { type: 'image', data: got.preview, mimeType: 'image/jpeg' },
@@ -807,7 +930,7 @@ server.tool(
         ...(machine.warnings.length ? ['结构提示：' + machine.warnings.slice(0, 3).join('；')] : []),
         ...checkAdvice(got.check_report),
         machine.verdict === 'NEED_EYES'
-          ? '待复核：先 comfy_audit(path) 看拼版（含 HAND 块数指头），确认后再 comfy_audit(path, confirm=true)。'
+          ? '待复核。先用 comfy_audit(path) 看拼版，逐块核对后再用 comfy_audit(path, confirm=true)。'
           : '核对预览再发。',
       ].join('\n') },
       { type: 'image', data: got.preview, mimeType: 'image/jpeg' },
@@ -816,6 +939,41 @@ server.tool(
 );
 
 // ---------------------------------------------------------------------------
+server.tool(
+  'comfy_repair_hands',
+  '已检查的本地光辉成图只重绘手框。先确认框住手，抬手姿势与底部框冲突时停止。保留原图，复用底模、LoRA 和种子，逐像素核对框外。占一次出图和一次纠偏。新图须重新审查，失败不重试。',
+  {
+    path: z.string().describe('原始成图 PATH，须有本张检测记录。'),
+    side: z.enum(['left', 'right', 'both']).optional().describe('按画面选手框，两框可选左或右，默认 both 修所有已检出的手（最多两个）。'),
+    prompt: z.string().trim().min(1).max(500).describe('只写手势、接触点、周围材质和原画风，不加新人物。'),
+    denoise: z.number().min(.1).max(.6).optional().describe('手部重绘幅度，默认 0.5。'),
+  },
+  async ({ path: source, side = 'both', prompt, denoise = .5 }) => {
+    const start = performance.now();
+    try { source = resolveMcpImagePath(source); }
+    catch (error) { return { ...text('修手输入被拒绝：' + error.message), isError: true }; }
+    const response = await runScript(path.join(REPO, 'tools', 'draw_hand.py'),
+      [source, '--side', side, '--prompt=' + prompt, '--denoise', String(denoise)]);
+    const got = parseJson(response.stdout);
+    if (response.err || !got?.preview || !got?.path)
+      return { ...text('局部修手未完成，保留原图，先核对任务状态。' + sanitizeFailure(response.stderr || response.err?.message || '未收到结果')), isError: true };
+    const qaStart = performance.now();
+    const qa = await runQa(got.path, { record: true, style: got.style });
+    const machine = drawVerdict(qa);
+    const accepted = machine?.verdict === 'NEED_EYES';
+    const report = [
+      accepted ? '修手完成，未放行。先看 comfy_audit 的手指、袖口、道具接触点，与原图对照后再确认。' : '局部修手未通过复核要求，不可发送。',
+      (accepted ? 'PATH=' : 'REJECTED=') + got.path, qaLine(qa),
+      'HAND_PATCH=' + JSON.stringify(got.layout.boxes) + ' 框外像素变化 0，框内变化 ' + got.changed,
+      drawStatsLine({ seed: got.seed, tries: 1, timings: [got.timing || {}], scores: [qa?.score] },
+        { status: accepted ? 'NEED_EYES' : qa ? 'qa_fail' : 'qa_unknown', engine: 'hand', base: 'illustrious',
+          qaMs: Math.round(performance.now() - qaStart), totalMs: Math.round(performance.now() - start) }),
+      ...(machine?.reasons || []), ...(machine?.warnings || []),
+    ].join('\n');
+    return { content: [{ type: 'text', text: report }, { type: 'image', data: got.preview, mimeType: 'image/jpeg' }], isError: !accepted };
+  }
+);
+
 server.tool(
   'comfy_graph',
   '直接提交一整张 ComfyUI api-format 节点图（{ "1": {class_type, inputs}, ... }），完全由你自己搭，不经过任何封装。'
@@ -902,7 +1060,7 @@ server.tool(
         pending++;
         out.push('第 ' + (i + 1) + ' 张待复核（NEED_EYES，还不能发）：' + p,
           '  ' + qaLine(qa),
-          '  → 先 comfy_audit(path) 看拼版（含 HAND 块数指头），确认后才 comfy_audit(path, confirm=true)');
+          '  → 先 comfy_audit(path) 看拼版，逐块确认后才用 comfy_audit(path, confirm=true)');
       } else {
         out.push('第 ' + (i + 1) + ' 张未通过（不可发送）：REJECTED=' + p, '  ' + qaLine(qa),
           ...(m.reasons.length ? m.reasons.slice(0, 3).map((x) => '✗ ' + x) : ['✗ 质量判定未知']));
@@ -982,7 +1140,7 @@ server.tool(
 server.tool(
   'comfy_tags',
   '中→英标签查询：把「双马尾 / 泡泡袖 / 二郎腿 / 泳装」这类中文描述翻成 Danbooru 标准英文 tag。'
-  + '写图或视频 prompt 前先把中文关键词查成 tag 再拼，别自己硬翻。',
+  + '光辉二次元提示词需要时查，千问保留中文自然句。',
   {
     query: z.string().describe('中文关键词，空格=同时满足，| =或，例如：双马尾；泡泡袖 白'),
     mode: z.enum(['outfit', 'hair', 'pose']).optional().describe('限定类别：outfit 服装 / hair 发型 / pose 姿势'),
@@ -1002,7 +1160,7 @@ server.tool(
 
 server.tool(
   'comfy_audit',
-  '把成图切成九宫格 + FACE + CROTCH + HAND 手部放大共 13 块拼版（HAND 块专门用来数指头），直接作为图片返回，让你真的看见每一块：手指数量、脚趾是否分开、裆部位置形状、有没有多耳或多肢。'
+  '按原比例展示九宫格与局部放大图。FACE/HAND 标记脸手框。TOP/SIDE/LOWER 和全身图的 HIPS、FEET-L/R 是固定裁切，左右按画面分，不代表检测结果。多人交接或多人缺手框时另看 CENTER 中央格。'
   + '技术分只说明画质干净、不说明画的是个人，定稿发图前必须过这一关。'
   + '先不带 confirm 调一次看图；逐块确认没问题后，再带 confirm=true 调一次记账——只有记账这一下才算「复核通过」，'
   + '光生成拼版不算，口头说看过也不算。NEED_EYES 的图在记账前发不出去。',
@@ -1022,7 +1180,7 @@ server.tool(
     const r = await runScript(AUDIT, [p, '--out=' + target], 180000);
     const outText = String(r.stdout || '').trim();
     // 结构检测/拼版失败必须明确回报，不能悄悄返回一个「已出」让人以为审过了。
-    if (r.err && !outText) {
+    if (r.err) {
       return { ...text('审查拼版生成失败：' + (sanitizeFailure(r.stderr || r.err?.message) || '未知错误')
         + '\n（拼版没出来 = 这一关没做，别当成看过了）'), isError: true };
     }
@@ -1035,9 +1193,9 @@ server.tool(
     }
     const payload = image.toString('base64');
     const lines = [
-      '审查拼版（九宫格 + FACE + CROTCH + HAND 共 13 块）：' + path.relative(REPO, target),
+      '审查拼版（九宫格与局部放大，按需补 CENTER）：' + path.relative(REPO, target),
       outText,
-      '逐块看：脸（眼鼻嘴、耳朵数）、双手（指头数量/指缝粘连）、双脚（脚趾分开）、裆部（形状位置、有没有和腿粘连）、躯干髋（三条腿/糊成一坨）。',
+      '按 gXY 对照整图，左上 g00、右下 g22。只核对画面中能看见的部位。多人按位置检查每只手的归属，遮挡时不要臆断。',
     ];
     const reasonText = (reason) => ({
       ok: '',

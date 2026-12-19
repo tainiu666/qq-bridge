@@ -1,22 +1,5 @@
-// 铁律 L7 的注册期断言：仿真会话的 preset **不得包含本地执行能力**。
-//
-// 为什么必须有这个文件
-// --------------------
-// `QSH_PLAN.md` §0.1 的结论是：QQ 动作闸门全部跑在桥接进程内，而 OneBot 的
-// 127.0.0.1:3000 HTTP 接口可被任何本机进程用 Bearer token 直接调用。因此
-// **"仿真会话拿不到 shell"是整个分层安全模型唯一的真边界**。
-//
-// 但在此之前没有任何断言检查过这件事：
-//   · `test-audit-setup-guards.mjs` 把工具名**喂**给 guard，验证它拒绝——这证明
-//     guard 逻辑对，**不证明本地工具已从工具清单里隐藏**；
-//   · `probe-tools.mjs` 只断言"模型某一轮没有调用本地工具"——**没调用 ≠ 不在清单里**。
-//
-// 本测试补上注册期那一半：从**真实 preset 文件**里解析出 preset 组成，断言
-// 工具守卫被挂载，并且守卫的 restrict 名单覆盖每一个已知本地执行工具。
-// 它不依赖运行中的 DSH，因此可以进 `npm run test:audit`，每次回归都跑。
-//
-// 口径说明：这里断言的是"preset 声明会隐藏/拒绝这些名字"。真正的端到端断言
-// （注册出来的清单里确实没有）需要活的 DSH，属 `probe-tools.mjs` 的范畴。
+// 群聊精干版的注册和调用策略。KEPT_BY_LEAN 记录明确保留的本地工具。
+// 离线测试加载实际预设并注入工具服务。单独运行时也检查安装包里的工具名和来源。
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -24,12 +7,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pathToFileURL } from 'node:url';
-import { collectDshToolNames as collectDshToolNamesShared } from './dsh-tool-names.mjs';
+import { collectDshToolNames, compareDshToolNames, DESKTOP_TOOL_SOURCES } from './dsh-tool-names.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const PRESETS_DIR = path.join(ROOT, 'dsh', 'agent-presets');
 
-/** 仿真模式使用的 preset（不允许有任何本地执行能力）。 */
+/** 使用精干版的群聊预设。 */
 // 2026-12-07：一代 qq-chat 已于 2026-12-06 删除，这里只剩 v2（旧名单会让整组断言
 // 因为「preset 目录不存在」直接红，与守卫本身无关，属于测例滞后）。
 const SIMULATION_PRESETS = ['qq-chat-v2'];
@@ -49,8 +32,7 @@ const CLOSED_AGENT_PRESETS = ['qsh-closed'];
  *
  * 两类失败模式，本文件都要防：
  *   ① **漏**（本地工具不在守卫名单里 ⇒ 留在 schema）——由 test 3 对账 RESTRICTED_TOOL_NAMES 防；
- *   ② **拼错假名**（名字根本不存在 ⇒ `tools.restrict` 抛错被吞 ⇒ 静默失效）——
- *      由 test 6 用「假 restrict 会对未知名字抛错」来防。
+ *   ② **拼错假名**由安装包对账与登记来源测试捕获。
  *
  * 2026-09-29 针对 DSH 0.2.0-rc.2 重新对账（用 `scripts/scan-dsh-tool-names.mjs`
  * 从安装包里抽真实工具名双向求差）。旧名字全部还在（0 假名），新增 13 个危险语义名字：
@@ -62,7 +44,7 @@ const CLOSED_AGENT_PRESETS = ['qsh-closed'];
  *   · schedule_*（无人值守的自我调度）。
  */
 const LOCAL_EXECUTION_TOOLS = [
-  'pwsh', 'bash',
+  'pwsh', 'bash', 'win_bash',
   'read', 'read_image', 'write', 'edit', 'str_replace_editor',
   'glob', 'grep',
   'load_workspace_dependencies',
@@ -85,54 +67,17 @@ const LOCAL_EXECUTION_TOOLS = [
   'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list',
   'session_search', 'session_trace', 'session_event_read', 'session_event_search', 'session_event_trace',
   'plugin_market', 'create_worktree', 'wait_agent',
-  // 按需安装的可选组合包才注册的名字：0.2.1 起默认不存在，但一旦装上就要挡，
-  // 所以仍在名单里；对账时按「可选项」处理（见下方 OPTIONAL_BUNDLE_TOOLS）。
+  // 按需安装的可选组合包启用后也要隐藏。
   'subagent_codex', 'subagent_claude_code',
+  ...Object.values(DESKTOP_TOOL_SOURCES).flat(),
 ];
-
-/** 0.2.1 起 Codex / Claude Code 改为按需安装：这组名字默认扫不到，不算拼错假名。 */
-const OPTIONAL_BUNDLE_TOOLS = new Set(['subagent_codex', 'subagent_claude_code']);
-
-/**
- * 工具名 → 真实存在与否。抽取实现在 `scripts/dsh-tool-names.mjs`（唯一实现，
- * 与 `scan-dsh-tool-names.mjs` 共用），用来抓"拼错的假名"。
- *
- * 历史坑：本测试过去自带一份**模糊**抽取器（全文件乱扫 `name: 'x'` + 只认少数
- * 包名前缀 + 只读包根目录的 cordis.patch.yml）。0.2.0 对账时它把 10 个**真实存在**
- * 的工具名报成假名：`dsh-mcp-resources` / `dsh-experimental-tool-agent-team` 不匹配
- * 它的包名白名单，`subagent_codex` 写在 `dsh-web-app/presets/*.patch.yml` 而非包根。
- * 误判方向很危险——它会逼人把真名字从守卫名单里删掉，等于自己拆掉安全边界。
- * 现在只保留一条实现，两边不可能再漂移。
- */
-function collectDshToolNames() {
-  if (process.env.QQ_BRIDGE_TEST_LIVE === '0') {
-    console.log('  ⏭  离线套件不枚举实机 DSH 工具包；升级后请单独运行 npm run scan:tool-names');
-    return null;
-  }
-  let shared;
-  try {
-    shared = collectDshToolNamesShared();
-  } catch (err) {
-    // 没装 DSH（干净 clone / CI）不是"测试失败"，是"前提不满足"：走到下面调用方
-    // 已有的 null ⇒ 跳过 分支，而不是让整个套件变红。装了 DSH 的机器（含作者本机）
-    // 仍然会真的跑这条 L7 断言——跳过时会打印原因，不会静默当作通过。
-    if (err?.code === 'DSH_MODULES_NOT_FOUND') {
-      console.log('  ⏭  ' + String(err.message).split('\n')[0]);
-      return null;
-    }
-    throw err;
-  }
-  const { names } = shared;
-  return names.size === 0 ? null : new Set(names.keys());
-}
-/** 允许出现在名单里、但不属于"本地执行"语义的名字（开发/注入器）。 */
-const DEV_TOOL_PREFIX = /^dev_/;
 
 /** 允许出现的 MCP 命名空间前缀（QQ 动作面）。 */
 const EXPECTED_SAFE_PREFIXES = [
   'mcp__snowluma__',
   'mcp__snowluma-host__',
   'mcp__web-search-safe__',
+  'mcp__comfy__',
 ];
 
 function readPreset(id) {
@@ -154,11 +99,10 @@ test('模拟会话的 preset 都挂了工具守卫（否则 L7 没有任何载�
     );
     // 源文件里仍是 preset 目录内的相对名；DSH 0.1.7 下真正装进 DSH 的是 bundle patch
     // （scripts/build-agent-preset-patches.mjs 生成），那里会把它改写成从 profile 目录
-    // 可解析的 `qq-agent-presets/qq-tool-restrict-lean5.mjs`——这条断言钉的是"源里必须有守卫行"，
+    // 可解析的 `qq-agent-presets/qq-tool-restrict-lean7.mjs`——这条断言钉的是"源里必须有守卫行"，
     // 改写结果由 test-agent-preset-patches.mjs 钉住。
     //
-    // 2026-11-10：守卫实现统一到 lean5（lean/lean2/lean3/lean4/minimal 旧副本已删）。
-    assert.match(yml, /\.\/qq-tool-restrict-lean6\.mjs/, `${id} 的守卫要指向当前精干版 lean6`);
+    assert.match(yml, /\.\/qq-tool-restrict-lean7\.mjs/, `${id} 的守卫要指向当前精干版 lean7`);
   }
 });
 
@@ -185,7 +129,7 @@ const KEPT_BY_LEAN = new Set([
   'pwsh', 'bash',
   'read', 'read_image', 'write', 'edit', 'glob', 'grep',
   'job_list', 'job_output', 'job_kill',
-  // 【2026-11-27 复核】守卫那边已清掉这批「白名单放了、插件却没挂」的名字（见 lean6 注释）：
+  // 【2026-11-27 复核】守卫那边已清掉这批「白名单放了、插件却没挂」的名字（见 lean7 注释）：
   // subagent / skill / present / goal 那 15 个名字在群聊会话里根本不存在，放行等于空转。
   // 测试清单必须与守卫逐字一致，否则这条一致性断言会红。
   'working_directory',
@@ -255,31 +199,26 @@ test('守卫导出的名单与本测试的清单一致（防两份名单各自�
   }
 });
 
-test('守卫名单里的每个名字都是 DSH 真实注册的工具（防拼错假名静默失效）', async () => {
-  // 为什么必须测：`tools.restrict()` 对未知名字会**抛错**，而守卫逐个 try/catch
-  // 只打日志 ⇒ 拼错的名字 = **静默 no-op**。这正是本名单初版的真实缺陷：
-  // pwsh_persistent / bash_persistent / cordis / goal_write / goal_read 五个假名
-  // 让整批限制悄悄少生效，而套件当时全绿。
-  const dshNames = collectDshToolNames();
-  if (dshNames === null) {
-    console.log('  ⏭  跳过：未找到 DSH 工具包（设 DSH_TOOL_PACKAGES 指向 @deepseek-ai 目录即可启用）');
-    return;
+test('守卫清单与安装包的工具名及版本登记来源一致', async t => {
+  if (process.env.QQ_BRIDGE_TEST_LIVE === '0') return t.skip('离线套件跳过实机 DSH 包检查');
+  let inventory;
+  try {
+    inventory = collectDshToolNames();
+  } catch (err) {
+    if (err?.code === 'DSH_MODULES_NOT_FOUND') return t.skip('未找到 DSH 安装');
+    throw err;
   }
-  // 2026-11-10：扫描口径可能落后于 DSH 的改名（0.2.x 用 ops_* 一族替代了部分旧名）。
-  // 一旦连「每个版本都必然存在」的样本名都扫不到，说明这是**环境/口径**问题，
-  // 不是「守卫写了假名」——继续断言只会把真名误报成假名，进而逼人删掉有效的安全条目。
-  if (!dshNames.has('read') && !dshNames.has('ops_read_files') && !dshNames.has('pwsh')) {
-    console.log('  ⏭  跳过：扫描结果与当前 DSH 工具名口径不一致（不是假名问题）');
-    return;
-  }
+  if (!inventory.packages.length && !process.env.DSH_TOOL_PACKAGES && !inventory.version) return t.skip('未找到 DSH 包');
+  assert.ok(['read', 'ops_read_files', 'pwsh'].some(name => inventory.names.has(name)),
+    '缺少 DSH 核心工具，请将 DSH_TOOL_PACKAGES 指向完整目录或 app.asar');
   for (const id of SIMULATION_PRESETS) {
     const { dir } = readPreset(id);
     const mod = await import(pathToFileURL(path.join(dir, 'qq-tool-restrict.mjs')).href);
-    const fabricated = mod.RESTRICTED_TOOL_NAMES
-      .filter((n) => !DEV_TOOL_PREFIX.test(n) && !OPTIONAL_BUNDLE_TOOLS.has(n) && !dshNames.has(n));
-    assert.deepEqual(fabricated, [],
-      `${id}: 以下名字在 DSH 已安装的工具包里找不到 ⇒ restrict 会抛错并被吞掉，`
-      + `限制静默失效：${fabricated.join(', ')}`);
+    const result = compareDshToolNames(inventory, mod);
+    t.diagnostic([id, inventory.version, '候选', inventory.names.size, '兼容保留', result.compatibility.join(', ')].join(' '));
+    assert.deepEqual(result.unverified, [], '核实守卫内缺少登记证据的名字');
+    assert.deepEqual(result.wrongSources, [], '核实工具的登记包');
+    assert.deepEqual(result.missing, [], '核实安装包新增的工具');
   }
 });
 
@@ -315,7 +254,7 @@ test('守卫仍放行 QQ MCP 命名空间与无害模型侧工具', async () => 
   }
 });
 
-test('封闭 agent 的预设在创建后必须与仿真 preset 明确区分', () => {
+test('封闭 agent 的预设在创建后必须与仿真 preset 明确区分', t => {
   // qsh-closed 由 ADR 0003 定义为**故意**拥有完整本地工具面：它的守卫只负责
   // "哪些 QQ 动作可见"，不负责"本地工具权限边界"。
   //
@@ -325,8 +264,7 @@ test('封闭 agent 的预设在创建后必须与仿真 preset 明确区分', ()
   const present = CLOSED_AGENT_PRESETS.filter((id) => fs.existsSync(path.join(PRESETS_DIR, id)));
   if (present.length === 0) {
     // 不是失败，但必须让人看见"这条闸门还没被真正覆盖"。
-    console.log('  ⏭  qsh-closed 尚未创建（ADR 0003 待落地）；此项覆盖暂为空，不是通过。');
-    return;
+    return t.skip('qsh-closed 尚未创建（ADR 0003 待落地）');
   }
   for (const id of present) {
     const yml = fs.readFileSync(path.join(PRESETS_DIR, id, 'agent.cordis.yml'), 'utf8');

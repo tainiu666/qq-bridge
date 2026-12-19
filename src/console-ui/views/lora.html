@@ -1,0 +1,45 @@
+    <section id="section-lora-roles" data-page="lora-roles" class="card span-all">
+      <div class="lr-head">
+        <h2 style="margin:0">LoRA 角色表</h2>
+        <span class="lr-live" id="loraRolesLive">● 自动刷新 25s</span>
+      </div>
+      <div class="meta">按分类和作品筛选，卡片上直接点触发词复制。数据由 <code>lora_watch.py</code> 自动建表后经 <code>/api/loras/list</code> 提供，新增 LoRA 会在下一次轮询自动出现。</div>
+      <div class="lr-stats" id="loraRolesStats"></div>
+      <div class="lr-toolbar">
+        <input id="loraRolesSearch" type="search" placeholder="搜角色 / 文件 / 触发词 / 作品" />
+        <div class="lr-seg" id="loraRolesSeg">
+          <button data-cat="char" class="active">角色</button>
+          <button data-cat="all">全部</button>
+          <button data-cat="style">风格画质</button>
+          <button data-cat="pose">姿势表情</button>
+          <button data-cat="cloth">服装</button>
+          <button data-cat="anatom">解剖</button>
+          <button data-cat="video">视频</button>
+        </div>
+        <label class="meta" style="display:flex;align-items:center;gap:6px;font-size:12px;white-space:nowrap">当前底模
+          <select id="loraTargetBase" style="font-size:12px;padding:4px 8px;border-radius:8px;border:1px solid var(--card-border);background:transparent;color:inherit">
+            <option value="guanghui">光辉 SDXL</option>
+            <option value="qwen">千问 qwen21</option>
+            <option value="h3">H3 视频</option>
+          </select>
+        </label>
+        <button class="small" id="loraRolesView" type="button">表格视图</button>
+        <button class="small" id="loraRolesRefresh" type="button">刷新</button>
+      </div>
+        <div class="lr-seg" id="loraBaseSeg" style="margin-top:6px">
+          <button data-base="all" class="active">全部底座</button>
+          <button data-base="guanghui">光辉 SDXL</button>
+          <button data-base="qwen">千问 qwen21</button>
+          <button data-base="h3">H3 视频</button>
+          <button data-base="other">其他底座</button>
+        </div>
+      <div class="lr-chips" id="loraRolesChips"></div>
+      <div class="lr-grid" id="loraRolesCards"><div class="lr-empty">加载中…</div></div>
+      <div style="overflow:auto;margin-top:10px;border:1px solid var(--card-border);border-radius:10px;max-height:560px" id="loraRolesTableWrap" hidden>
+        <table>
+          <thead><tr><th>角色</th><th>触发词</th><th>文件</th><th>底座</th><th>大小</th><th>评分</th><th>操作</th></tr></thead>
+          <tbody id="loraRolesBody"><tr><td colspan="7" class="meta">加载中…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="lr-foot"><span id="loraRolesMsg"></span><span id="loraRolesUpdated"></span></div>
+    </section>

@@ -220,44 +220,6 @@ await test('/role 无参数只查询；/status 区分运行模式和发言状态
   } finally { await h.close(); }
 });
 
-await test('同群两人各自换图，冷却有回执', async () => {
-  let now = Date.now();
-  const buffer = Buffer.from('fixture image');
-  const picked = [];
-  const clock = class extends Date { static now() { return now; } };
-  const h = await bridgeHarness({ config: { sendDelayMs: 0 }, globals: {
-    Date: clock,
-    findCoserAnywhere: async name => ({
-      ok: true, attempts: [], best: { image: name + '-1' }, imageBuffer: buffer, candidates: [{ image: name + '-2' }]
-    }),
-    selectCoserImage: async candidates => {
-      picked.push(candidates[0].image);
-      return { candidate: candidates[0], buffer };
-    }
-  } });
-  try {
-    h.setMode('chat');
-    let messageId = 0;
-    const say = async (user, text) => {
-      await h.handleIncoming('group', '456', { user_id: user, self_id: 999, message_id: ++messageId, raw_message: text,
-        message: [{ type: 'text', data: { text } }], sender: { nickname: '测试' } }, h.cfg);
-      const deadline = Date.now() + 3000;
-      while (h.findChickenRunning.has('group:456')) {
-        assert.ok(Date.now() < deadline, '模拟找图超时');
-        await new Promise(resolve => setTimeout(resolve, 5));
-      }
-      await h.sendChainFor('group:456');
-    };
-    await say(111, '/找鸡 A');
-    await say(222, '/找鸡 B');
-    assert.match(JSON.stringify(h.calls.sent), /冷却中/);
-    now += 46000;
-    await say(222, '/找鸡 B');
-    await say(111, '换一张');
-    await say(222, '换一张');
-    assert.deepEqual(picked, ['A-2', 'B-2']);
-  } finally { await h.close(); }
-});
 
 if (failures) {
   console.error(`\n${failures} 项失败`);

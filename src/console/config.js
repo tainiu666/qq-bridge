@@ -1,9 +1,22 @@
 export function registerConfigRoutes(on, deps) {
   const {
     CONFIG_DOCS, configStore, cfg, isDeepStrictEqual, loadConfig, refreshAllDefaultWakeConfigsV2,
-    reconcileSessionPolicies, log
+    reconcileSessionPolicies, socialV2, setSocialPaused, log
   } = deps;
-  const pendingRestartConfig = new Map();
+  const restartOnly = new Set(['consolePort', 'consoleToken', 'snowluma', 'dsh', 'pricing']);
+  const configuredDshBaseUrl = deps.configuredDshBaseUrl ?? cfg.dsh?.baseUrl;
+
+  function pendingRestartKeys(normalized) {
+    return [...restartOnly].filter(key => {
+      if (key !== 'dsh' || !cfg.dsh || !normalized.dsh) return !isDeepStrictEqual(cfg[key], normalized[key]);
+      // 自动发现只改变运行地址。启动配置和当前地址都可直接使用。
+      const runtime = { ...cfg.dsh };
+      const configured = { ...normalized.dsh };
+      if (configured.baseUrl === configuredDshBaseUrl) runtime.baseUrl = configuredDshBaseUrl;
+      if (!runtime.authTokenExplicit && !configured.authTokenExplicit) runtime.authToken = configured.authToken;
+      return !isDeepStrictEqual(runtime, configured);
+    });
+  }
   // ── 整份 config.json 的读取 / 保存（2026-11-12，爸爸要「web 设置页能看到全部设置」）──
   // 目的：控制台里有专门 UI 的设置只有那几个，剩下的（阈值、超时、媒体上限、唤醒参数、
   // 定价、主动机会、语音克隆参数……）以前只能手动开文件改。这里给一个权威入口：
@@ -18,7 +31,8 @@ export function registerConfigRoutes(on, deps) {
     try {
       // config 与 revision 必须来自同一次读取快照，否则可能把新版本号配给旧配置。
       const snapshot = configStore.snapshot();
-      sendJson({ ok: true, file: 'config.json', config: snapshot.config, revision: snapshot.revision, needRestart: [...pendingRestartConfig.keys()] });
+      const needRestart = pendingRestartKeys(loadConfig(snapshot.config, { startup: false }));
+      sendJson({ ok: true, file: 'config.json', config: snapshot.config, revision: snapshot.revision, needRestart });
     } catch (error) {
       sendJson({ ok: false, error: String(error?.message ?? error) }, 500);
     }
@@ -63,9 +77,12 @@ export function registerConfigRoutes(on, deps) {
       sendJson({ ok: false, error: 'consolePort 必须是 1 到 65535 之间的整数' }, 400);
       return;
     }
-    const changed = [...new Set([...Object.keys(previous), ...Object.keys(next)])]
-      .filter(key => !isDeepStrictEqual(previous[key], next[key]));
-    const restartOnly = new Set(['consolePort', 'consoleToken', 'snowluma', 'dsh', 'pricing']);
+    if (next.socialV2?.paused !== undefined && typeof next.socialV2.paused !== 'boolean') {
+      sendJson({ ok: false, error: 'socialV2.paused 必须是布尔值' }, 400);
+      return;
+    }
+    const keys = [...new Set([...Object.keys(previous), ...Object.keys(next)])];
+    const changed = keys.filter(key => !isDeepStrictEqual(previous[key], next[key]));
     let normalized;
     try {
       normalized = loadConfig(next, { startup: false });
@@ -77,24 +94,37 @@ export function registerConfigRoutes(on, deps) {
       sendJson({ ok: false, error: `写入失败：${error?.message ?? error}` }, 500);
       return;
     }
-    for (const key of changed) {
-      if (restartOnly.has(key)) {
-        if (!pendingRestartConfig.has(key)) pendingRestartConfig.set(key, previous[key]);
-        if (isDeepStrictEqual(pendingRestartConfig.get(key), next[key])) pendingRestartConfig.delete(key);
-      } else if (Object.hasOwn(normalized, key)) {
+    // 仅在内存中保留动态会话设置，避免把临时覆盖值写进其他配置的保存请求。
+    if (normalized.socialV2 && cfg.socialV2?.wakeConfigs &&
+        isDeepStrictEqual(next.socialV2?.wakeConfigs, previous.socialV2?.wakeConfigs)) {
+      normalized.socialV2.wakeConfigs = cfg.socialV2.wakeConfigs;
+    }
+    const paused = next.socialV2?.paused;
+    const keepTemporaryPause = socialV2?.activityPersisted === false && paused === previous.socialV2?.paused;
+    if (normalized.socialV2 && socialV2 && (paused === undefined || keepTemporaryPause)) {
+      normalized.socialV2.paused = socialV2.paused;
+    }
+    const applied = keys.filter(key => !restartOnly.has(key) && (key !== 'ownerQQ' || changed.includes(key))
+      && !isDeepStrictEqual(cfg[key], normalized[key]));
+    for (const key of applied) {
+      if (Object.hasOwn(normalized, key)) {
         Object.defineProperty(cfg, key, { value: normalized[key], writable: true, enumerable: true, configurable: true });
       } else {
         delete cfg[key];
       }
     }
-    if (changed.includes('role')) deps.updateRoleLimit(cfg.role?.maxInjectChars);
-    if (changed.includes('socialV2')) refreshAllDefaultWakeConfigsV2();
-    if (changed.some(key => ['allow', 'deny', 'ownerQQ', 'allowAllWhenEmpty', 'agentPreset', 'socialV2'].includes(key))) {
+    if (socialV2 && typeof paused === 'boolean' && !keepTemporaryPause) {
+      if (socialV2.paused !== paused) setSocialPaused(paused);
+      socialV2.activityPersisted = true;
+    }
+    if (applied.includes('role')) deps.updateRoleLimit(cfg.role?.maxInjectChars);
+    if (applied.includes('socialV2')) refreshAllDefaultWakeConfigsV2();
+    if (applied.some(key => ['allow', 'deny', 'ownerQQ', 'allowAllWhenEmpty', 'agentPreset', 'socialV2'].includes(key))) {
       reconcileSessionPolicies();
     }
     const added = changed.filter(key => !Object.hasOwn(previous, key));
     const removed = changed.filter(key => !Object.hasOwn(next, key)).length;
-    const needRestart = [...pendingRestartConfig.keys()];
+    const needRestart = pendingRestartKeys(normalized);
     log(`[config] 控制台保存整份 config.json（新增 ${added.length} 项，移除 ${removed} 项）`);
     sendJson({
       ok: true,

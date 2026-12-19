@@ -101,7 +101,7 @@ console.log('## 4. bundle 声明与安全边界');
   const shimMatch = read(canonicalShim).match(/^export \* from '(.+)';?$/m);
   const canonical = shimMatch ? path.resolve(BUNDLE_DIR, shimMatch[1]) : canonicalShim;
   const canonicalText = read(canonical);
-  for (const needle of ["const SAFE_PREFIXES", "'mcp__snowluma__'", "'mcp__web-search-safe__'", 'SAFE_EXACT', 'return `工具 "']) {
+  for (const needle of ["const SAFE_PREFIXES", "'mcp__snowluma__'", "'mcp__web-search-safe__'", "'mcp__comfy__'", 'SAFE_EXACT', 'return `工具 "']) {
     ok(canonicalText.includes(needle), `权威守卫包含 ${needle}`);
   }
   // 一份实现：两个 preset 目录下的同名文件必须是 re-export 壳，且导出同名成员。
@@ -134,7 +134,7 @@ console.log('## 4. bundle 声明与安全边界');
     restricted.includes('dev_install_package') && restricted.includes('list_mcp_resources'),
     'restrict 名单含开发注入器与会话越权工具',
   );
-  for (const name of ['ask_user_question', 'todo_write', 'mcp__snowluma__qq_send_message', 'mcp__web-search-safe__web_fetch']) {
+  for (const name of ['ask_user_question', 'todo_write', 'mcp__snowluma__qq_send_message', 'mcp__web-search-safe__web_fetch', 'mcp__comfy__comfy_recipes']) {
     assert.equal(guardFn({ name, agent: { id: 'qqb-g-1' }, arguments: { key: 'group:1' } }), undefined, `白名单应放行 ${name}`);
   }
   ok(true, '白名单放行 QQ MCP 与无害模型侧工具');

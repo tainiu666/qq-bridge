@@ -13,6 +13,7 @@ import { resolveBiliPartUrl } from './bili-links.js';
 import { BILI_RE, videoLinkPart, videoSegmentTexts } from './share-card.js';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { runMediaProcess } from './ffmpeg-async.js';
 import { downloadViaDyx, siteDownloadUrl } from './dyx-video.js';
 import { buildYtDlpDownloadArgs, finalizeDownload, hasAudioStream, resolveFfmpegDir, YTDLP_FORMAT_1080P } from './ytdlp-merge.js';
 import { buildYtDlpSectionArgs, resolveVideoClipRange } from './video-clip.js';
@@ -101,7 +102,7 @@ export function extractBiliUrls(text) {
     if (u !== raw) console.warn('[video] URL 已净化 raw=' + String(raw).slice(0, 90) + ' clean=' + u.slice(0, 90));
     if (!out.includes(u)) out.push(u);
   }
-  return out.slice(0, 8);
+  return out;
 }
 
 /**
@@ -460,14 +461,14 @@ export function videoThumbArgs({ videoPath, out, seekSec = 1, width = 360, quali
  * 生成视频封面；成功返回图片路径，失败返回空串。
  * 取样顺序：1 秒 → 首帧（只在这两步，不额外乱试）。
  * @param {string} videoPath 本地视频
- * @param {object} [opts] out（必填）/ ffmpegPath / width / quality / timeoutMs / spawn（测试注入）/ log
+ * @param {object} [opts] out（必填）/ ffmpegPath / width / quality / timeoutMs / runProcess / spawn（旧测试注入）/ log
  */
 export async function makeVideoThumb(videoPath, opts = {}) {
   const out = String(opts.out || '').trim();
   const src = String(videoPath || '').trim();
   if (!out || !src) return '';
   const ffmpeg = String(opts.ffmpegPath || process.env.FFMPEG_PATH || 'ffmpeg');
-  const run = typeof opts.spawn === 'function' ? opts.spawn : spawnSync;
+  const run = opts.runProcess ?? runMediaProcess;
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const width = Number(opts.width) || 360;
   const timeoutMs = Number(opts.timeoutMs) || 60000;
@@ -476,12 +477,16 @@ export async function makeVideoThumb(videoPath, opts = {}) {
     try { fs.unlinkSync(out); } catch {}
     const args = videoThumbArgs({ videoPath: src, out, seekSec, width });
     let r = null;
-    try { r = run(ffmpeg, args, { encoding: 'utf8', timeout: timeoutMs }); }
+    try {
+      r = typeof opts.spawn === 'function'
+        ? await opts.spawn(ffmpeg, args, { encoding: 'utf8', timeout: timeoutMs })
+        : await run(ffmpeg, args, { timeoutMs, stage: 'video-thumbnail' });
+    }
     catch (error) { r = { status: -1, stderr: String(error?.message ?? error) }; }
     let size = 0;
     try { size = fs.statSync(out).size; } catch {}
     if (r && r.status === 0 && size > THUMB_MIN_BYTES) return out;
-    log('[bili] 封面取样失败（seek=' + seekSec + 's，' + size + 'B）：' + String((r?.stderr || '').trim()).slice(0, 120));
+    log('[bili] 封面取样失败（seek=' + seekSec + 's，' + size + 'B）：' + String(r?.stderr || r?.error?.message || '').trim().slice(0, 120));
     try { fs.unlinkSync(out); } catch {}
   }
   return '';

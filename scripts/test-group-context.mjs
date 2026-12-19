@@ -4,7 +4,8 @@ import { once } from 'node:events';
 import path from 'node:path';
 import { writeFileSync } from 'node:fs';
 import test from 'node:test';
-import { groupAddress, groupLinks } from '../src/group-context.js';
+import { groupAddress, groupLinks, inferLikelyAddressee } from '../src/group-context.js';
+import { createMessageOutboundPolicy } from '../src/message-outbound-policy.js';
 import { bridgeHarness, startFixtureQqTurn } from './audit-bridge-harness.mjs';
 import { addMemeWiki, listMemeWiki, memePrefetchText, searchMemeWiki } from '../src/meme-wiki.js';
 // 分槽记忆与唤醒配置的纯策略模块：不启动桥接也能验证（见文件末尾那组用例）。
@@ -138,8 +139,50 @@ test('短补句延续 @ 别人的收件人，不会因问句或概率唤醒来�
   assert.equal(snapshot.messages.at(-1).previousAddress, 'other');
 });
 
-async function sending(t, socialV2 = {}) {
-  const { h, st } = await fixture(t, { config: { sendDelayMs: 0, socialV2 } });
+test('inferLikelyAddressee：主人对群友的追问不会被当成在问小鲸鱼', () => {
+  const now = Date.now();
+  const prev = { seq: 10, userId: '123', sender: 'Liberation', address: 'other', replyToSeq: 9,
+    plain: '@Eimy_✨ 你这任务这么长吗', text: '...@Eimy_✨ 你这任务这么长吗', time: now - 13 * 60000 };
+  const eimy1 = { seq: 11, userId: '789', sender: 'Eimy_✨', plain: '我经常给他无限时间限制', text: '我经常给他无限时间限制', time: now - 7 * 60000 };
+  const eimy2 = { seq: 12, userId: '789', sender: 'Eimy_✨', plain: '从40%多到90的进度', text: '从40%多到90的进度', time: now - 6 * 60000 };
+  const cur = { seq: 13, userId: '123', sender: 'Liberation', plain: '你用的6.3持续模式吗', text: '你用的6.3持续模式吗', time: now - 10 * 1000 };
+  assert.deepEqual(inferLikelyAddressee([prev, eimy1, eimy2, cur], cur, { now }),
+    { name: 'Eimy_✨', userId: '789', viaSeq: 10, replies: 2 });
+  // 中间小鲸鱼插过话、点名了小鲸鱼、或不是同一个目标，都不能猜
+  const selfMsg = { seq: 11, userId: '10002', sender: '小鲸鱼', isSelf: true, plain: '插一句', time: now - 60000 };
+  assert.equal(inferLikelyAddressee([prev, selfMsg, eimy2, cur], cur, { now }), null);
+  assert.equal(inferLikelyAddressee([prev, eimy1, { ...cur, address: 'self' }], { ...cur, address: 'self' }, { now }), null);
+  assert.equal(inferLikelyAddressee([prev, eimy1, { seq: 12, userId: '888', sender: '路人', plain: '路过', time: now - 1000 }, cur], cur, { now }), null);
+  assert.equal(inferLikelyAddressee([prev, eimy1, eimy2, { ...cur, time: now + 31 * 60000 }], { ...cur, time: now + 31 * 60000 }, { now }), null);
+});
+
+test('主人在群里问 Eimy 的追问：快照标出 likelyAddressee，非定向唤醒先判收件人', async t => {
+  const { h, st } = await fixture(t);
+  st.wakeConfig.triggers.probability = 0;
+  const send = (text, userId, card, segments = []) => h.handleIncoming('group', 456, {
+    user_id: userId, self_id: 10002, group_id: 456, message_id: 9500 + st.lastUnreadSeq,
+    sender: { card }, message: [...segments, { type: 'text', data: { text } }],
+  }, h.cfg);
+  await send('你这任务这么长吗', 123, 'Liberation', [at(789)]);
+  await send('我经常给他无限时间限制去研究一下东西', 789, 'Eimy_✨');
+  await send('从之前的算法优化40%多到90的进度', 789, 'Eimy_✨');
+  await send('你用的6.3持续模式吗', 123, 'Liberation');
+  const cur = st.unread.at(-1);
+  assert.equal(cur.address, undefined, '没 @ 没引用，不能武断标成别人');
+  assert.equal(cur.isOwner, true, '主持人身份仍保留');
+  const snapshot = h.buildWakeSnapshotV2(key, `question@seq${cur.seq}`);
+  const view = snapshot.messages.find(m => m.seq === cur.seq);
+  assert.equal(view.likelyAddressee, 'Eimy_✨');
+  assert.match(view.addresseeNote, /不是问你/);
+  const prompt = h.buildWakePromptV2(key, `question@seq${cur.seq}`);
+  assert.match(prompt, /只触发看群/);
+  assert.match(prompt, /先判收件人·硬约束/);
+  assert.match(prompt, /isOwner:true 只表示发言人是主人，不代表他在叫你/);
+  assert.doesNotMatch(prompt, /先接 seq=|桥接已确认对方是主人|【接主人的这条消息】/);
+});
+
+async function sending(t, socialV2 = {}, globals = {}) {
+  const { h, st } = await fixture(t, { config: { sendDelayMs: 0, socialV2 }, globals });
   const server = h.startConsoleServer();
   if (!server.listening) await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -154,7 +197,7 @@ async function sending(t, socialV2 = {}) {
     return { status: res.status, ...await res.json() };
   };
   const send = (targetSeq, messages) => request('send-message', { targetSeq, messages, gapMode: 'fixed', gapMs: 0 });
-  return { st, append, send, request, count: () => h.calls.http.filter(c => c.url.endsWith('/send_group_msg')).length };
+  return { h, st, append, send, request, count: () => h.calls.http.filter(c => c.url.endsWith('/send_group_msg')).length };
 }
 
 test('乙对丙的补句“别发了”不拦截给甲的回复', async t => {
@@ -167,6 +210,19 @@ test('乙对丙的补句“别发了”不拦截给甲的回复', async t => {
   const result = await send(1, '吃了');
   assert.deepEqual([result.status, result.sent, count()], [200, 1, 1], result.code);
   assert.equal(st.recentMessages.at(-1).inReplyToSeq, 1);
+});
+
+test('目标撤回时整批取消并退额，向调用方保留撤回原因', async t => {
+  const { h, st, append, send, count } = await sending(t);
+  append('这条随后撤回');
+  const { messageId, seq } = st.unread.at(-1);
+  assert.equal(h.handleRecallNotice({ notice_type: 'group_recall', group_id: 456, message_id: messageId }), true);
+  const result = await send(seq, ['第一条', '第二条']);
+  assert.equal(result.status, 409);
+  assert.equal(result.code, 'qq_target_recalled');
+  assert.equal(result.sent, 0);
+  assert.equal(count(), 0);
+  assert.equal(st.sendTimes.length, 0);
 });
 
 test('1% 改 3% 时整批不发、不消耗额度、不冒充已读，补读后只发送新回复', async t => {
@@ -232,6 +288,72 @@ test('排队期间收到更正，先前已开送的批次完整送完，后面�
   assert.equal(count, 2);
   st.modelSeenSeqs.add(2);
   assert.equal((await send(['三个点'])).sent.length, 1);
+});
+
+// 用真实节流策略，在它等待时注入群事件，避免依赖机器快慢或真实网关。
+async function pacedSending(t, warmup) {
+  let clock = 100000;
+  const duringWait = [];
+  const fixture = await sending(t, {
+    send: { burstIntervalMinMs: 0 },
+    voice: { enabled: true },
+    qqPacing: { enabled: true, sendGapMinMs: 250, sendGapMaxMs: 250, voiceGapMinMs: 250, voiceGapMaxMs: 250 }
+  }, {
+    createMessageOutboundPolicy: deps => createMessageOutboundPolicy({
+      ...deps, now: () => clock,
+      sleep: async ms => {
+        clock += ms;
+        duringWait.shift()?.();
+      }
+    }),
+    resolveSticker: async stem => ({ stem }),
+    ensureStickerFile: async () => stickerFile,
+    createVoiceSynthesis: () => ({ synthesizeVoiceForV2: async () => ({ path: 'fixture.wav' }) }),
+    inspectAudio: async () => ({ ok: true })
+  });
+  const { h, st, send, append, request } = fixture;
+  h.setSelfIdentity('fixture', 10002);
+  const stickerFile = path.join(h.temp, 'fixture.gif');
+  writeFileSync(stickerFile, Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64'));
+  assert.equal((await send(undefined, warmup)).sent, 1);
+  append('用掉一个点');
+  const { seq, messageId } = st.unread.at(-1);
+  await request('unread?key=' + key);
+  const recall = () => h.handleRecallNotice({ notice_type: 'group_recall', group_id: 456, message_id: messageId });
+  return { ...fixture, seq, duringWait, recall };
+}
+
+for (const [kind, warmup, first] of [
+  ['文字', '暖场', '一个点'],
+  ['表情', '[sticker:笑]', '[sticker:笑][sticker:赞]'],
+  ['语音', '[voice:暖场]', '[voice:一个点][voice:很省]']
+]) {
+  for (const code of ['qq_context_changed', 'qq_target_recalled']) {
+    test('首条' + kind + '节流期间整批取消并退额 ' + code, async t => {
+      const { st, send, append, request, count, seq, duringWait, recall } = await pacedSending(t, warmup);
+      const correction = code === 'qq_context_changed';
+      duringWait.push(correction ? () => append('三个点才对') : recall);
+      const result = await send(seq, [first, '很省']);
+      assert.equal(duringWait.length, 0);
+      assert.deepEqual([result.status, result.code, result.sent], [409, code, 0]);
+      assert.deepEqual([count(), st.sendTimes.length], [1, 1], '只有暖场消息已发且占用额度');
+      if (correction) {
+        assert.equal(result.updateSeq, seq + 1);
+        assert.equal(st.modelSeenSeqs.has(result.updateSeq), false);
+        await request('unread?key=' + key);
+        assert.equal((await send(result.updateSeq, '原来是三个点')).sent, 1);
+        assert.equal(count(), 2);
+      }
+    });
+  }
+}
+
+test('首条节流期间的无关插话放行，第二条等待期间的更正保留已开送批次', async t => {
+  const { send, append, count, seq, duringWait } = await pacedSending(t, '暖场');
+  duringWait.push(() => append('吃饭啦', 777), () => append('三个点才对'));
+  const result = await send(seq, ['一个点', '很省']);
+  assert.equal(duringWait.length, 0);
+  assert.deepEqual([result.status, result.sent, count()], [200, 2, 3]);
 });
 
 test('只开放近期消息时可补读，滚出未读的旧消息不会重复拦截', async t => {
@@ -570,5 +692,4 @@ test('批量窗口夹取、点名 2 秒上限、滑动封顶与合并升级', ()
   assert.equal(shouldUpgradePendingWake({ pendingReason: 'atMention', newReason: 'atMention', directed: true, owner: true, pendingOwner: false }), true);
   assert.equal(shouldUpgradePendingWake({ pendingReason: 'atMention', newReason: 'atMention' }), false);
 });
-
 

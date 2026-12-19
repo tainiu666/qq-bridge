@@ -81,7 +81,7 @@ await test('图片搜索按 limit 截取后端多给的结果', async () => {
   }
 });
 
-await test('图片反查 POST 连接固定到已验证 IP，且拒绝重定向', async () => {
+await test('固定到已验证 IP 的 POST 连接拒绝重定向', async () => {
   const originalLookup = dns.promises.lookup;
   const originalRequest = https.request;
   const originalHttpRequest = http.request;

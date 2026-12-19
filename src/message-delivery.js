@@ -186,9 +186,18 @@ export function toolSendBlocksFallback(message) {
 }
 
 /** Common outbound message-id bookkeeping with per-conversation bounds and stable-ID dedupe. */
-export function createOutboundMessageLedger({ canonicalKey = key => String(key ?? ''), limit = 40 } = {}) {
+export function createOutboundMessageLedger({ canonicalKey = key => String(key ?? ''), limit = 40, maxConversations = 2000 } = {}) {
   const byConversation = new Map();
   const safeLimit = Number.isSafeInteger(limit) && limit > 0 ? limit : 40;
+  const safeMaxConversations = Number.isSafeInteger(maxConversations) && maxConversations > 0 ? maxConversations : 2000;
+
+  function touch(scope, list) {
+    byConversation.delete(scope);
+    byConversation.set(scope, list);
+    if (byConversation.size > safeMaxConversations) {
+      byConversation.delete(byConversation.keys().next().value);
+    }
+  }
 
   function record(key, receipt, info = {}) {
     if (receipt?.status != null && receipt.status !== 'sent') return false;
@@ -204,6 +213,7 @@ export function createOutboundMessageLedger({ canonicalKey = key => String(key ?
       duplicate.preview = String(info.preview ?? duplicate.preview).slice(0, 60);
       list.splice(list.indexOf(duplicate), 1);
       list.push(duplicate);
+      touch(scope, list);
       return false;
     }
     list.push({
@@ -213,7 +223,7 @@ export function createOutboundMessageLedger({ canonicalKey = key => String(key ?
       preview: String(info.preview ?? '').slice(0, 60)
     });
     if (list.length > safeLimit) list.splice(0, list.length - safeLimit);
-    byConversation.set(scope, list);
+    touch(scope, list);
     return true;
   }
 

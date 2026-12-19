@@ -9,7 +9,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { backupLocalFile } from './src/local-backup.js'
-import { isBridgeProcess, nodeScript, parseLockPid, windowsProcess } from './scripts/stop-bridge-instance.mjs'
+import { isBridgeProcess, windowsProcess } from './scripts/stop-bridge-instance.mjs'
+import { acquireGuardLock, guardAlreadyRunning as guardLockAlreadyRunning } from './src/guard-instance.js'
+import {
+  bridgeAlreadyRunning as detectBridgeAlreadyRunning,
+  createBridgeLifecycle
+} from './src/guard-lifecycle.js'
+export { waitChildExit } from './src/guard-lifecycle.js'
+export { isGuardNodeProcess } from './src/guard-instance.js'
 // 【2026-12-08】TTS 看门狗共用桥接那一套配置/租约判定：端口取 cloneUrl、阈值取
 // idleStopMinutes、清理租约按 holder 区分。全部从 voice-ensure 取，避免两处各算一套。
 import {
@@ -22,6 +29,14 @@ import {
   ttsListenerPids,
   voiceWatchdogSettings
 } from './src/voice-ensure.js'
+// TTS 看门狗的纯决策（心跳解析、阈值/租约优先级、回收原因）在 src/guard-tts-watchdog.js；
+// 这里只注入真实租约判定并装配进程查询、回收、日志与计时状态。
+import {
+  TTS_NO_HEART_MS,
+  parseTtsLastUse,
+  ttsWatchdogDecision as decideTtsWatchdog,
+  ttsWatchdogReapReason
+} from './src/guard-tts-watchdog.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)))
 const STATE = path.join(ROOT, 'state')
@@ -61,35 +76,26 @@ function log(msg) {
   try { process.stdout.write(line) } catch {}
 }
 
-// 单实例
+// 单实例：锁的解析与归属校验在 src/guard-instance.js（纯模块，可离线单测）；
+// 这里只注入真实的文件读写、进程查询、日志和退出，启动与守护运行顺序保持不变。
 function acquire() {
-  try {
-    const old = Number(fs.readFileSync(LOCK, 'utf8').trim())
-    if (old && old !== process.pid) {
-      // 2026-11-09 修复：只验「PID 还活着」是不够的 —— Windows 会把 PID 回收给别的进程，
-      // 那时守护会把自己判成重复实例并 exit(0)，桥接从此没人监管（和 113-117 行记的桥接事故同因）。
-      if (pidIsGuard(old)) { log(`已有守护进程在跑 (PID ${old})，本实例退出`); process.exit(0) }
-      log(`锁文件里的 PID ${old} 不是守护进程（可能被回收），按残留锁覆盖`)
-    }
-  } catch {}
-  fs.writeFileSync(LOCK, String(process.pid))
-}
-
-export function isGuardNodeProcess(proc, root = ROOT) {
-  if (!proc || !/^node(?:\.exe)?$/i.test(proc.name)) return false
-  const entry = path.win32.normalize(nodeScript(proc.commandLine)).toLowerCase()
-  // 已有任务的旧启动器用相对路径，调用方通过本项目的 guard.lock 找到该 PID。
-  return entry === 'guard.mjs' || entry === path.win32.join(root, 'guard.mjs').toLowerCase()
-}
-
-function pidIsGuard(pid) {
-  try { return isGuardNodeProcess(windowsProcess(pid)) }
-  catch { return false }
+  acquireGuardLock({
+    readLock: () => fs.readFileSync(LOCK, 'utf8'),
+    writeLock: (rawLock) => fs.writeFileSync(LOCK, rawLock),
+    pid: process.pid,
+    root: ROOT,
+    queryProcess: windowsProcess,
+    log,
+    exit: (code) => process.exit(code)
+  })
 }
 
 export function guardAlreadyRunning() {
-  try { return pidIsGuard(parseLockPid(fs.readFileSync(LOCK, 'utf8'))) }
-  catch { return false }
+  return guardLockAlreadyRunning({
+    readLock: () => fs.readFileSync(LOCK, 'utf8'),
+    root: ROOT,
+    queryProcess: windowsProcess
+  })
 }
 /** 找 DeepSeek Harness.exe 在监听的 127.0.0.1 端口 */
 function dshCandidatePorts() {
@@ -172,11 +178,35 @@ function writeConfig(c) {
   }
 }
 
-let child = null
-let childStartedAt = 0
-let currentUrl = ''
-let childDshUrl = ''
-let stoppingOnPurpose = false
+// 桥接子进程生命周期全部交给 src/guard-lifecycle.js；这里只注入真实进程、锁、
+// 配置读写、DSH 发现和系统时钟。真实 spawn 前仍按旧行为准备 bridge-stdout.log。
+const bridgeLifecycle = createBridgeLifecycle({
+  spawnBridge: () => {
+    let outFd = null
+    try {
+      if (rotateIfBig(STDIO_LOG)) log('bridge-stdout.log 超过 8MB，已滚动为 .1')
+      fs.appendFileSync(STDIO_LOG, `\n===== ${new Date().toLocaleString('zh-CN', { hour12: false })} 新进程 =====\n`)
+      outFd = fs.openSync(STDIO_LOG, 'a')
+    } catch {}
+    try {
+      return spawn(NODE, [BRIDGE], {
+        cwd: ROOT,
+        stdio: outFd === null ? 'ignore' : ['ignore', outFd, outFd],
+        windowsHide: true
+      })
+    } finally {
+      if (outFd !== null) { try { fs.closeSync(outFd) } catch {} }
+    }
+  },
+  readRawLock: () => fs.readFileSync(BRIDGE_LOCK, 'utf8'),
+  readConsolePort: () => readConfig()?.consolePort,
+  alive: pidAlive,
+  isBridge: pidIsBridge,
+  listening: portListening,
+  killBridge: (proc) => proc.kill(),
+  resolveDshUrl: () => resolveGuardDshUrl(),
+  log
+})
 
 function portListening(port) {
   try {
@@ -272,7 +302,6 @@ function pidAlive(pid) {
   } catch { return false }
 }
 
-/** 是否已经有一个桥接实例在跑：控制台端口被占，或 bridge.lock 里的 PID 还活着。 */
 /** PID 现在到底是不是桥接：命令行里必须有 bridge.js。
  *  不能只看"PID 还活着"——Windows 会把 PID 回收给别的进程。实测这一轮：锁里记的
  *  9952 被 SnowLuma 的子进程接手，guard 便坚信"桥接在跑"，再也不拉起，3100 空了
@@ -284,101 +313,7 @@ function pidIsBridge(pid) {
 
 /** 是否已经有一个桥接实例在跑：控制台端口被占，或 bridge.lock 里的 PID 确实是桥接。 */
 export function bridgeAlreadyRunning({ rawLock, port, listening = portListening, alive = pidAlive, isBridge = pidIsBridge }) {
-  const pid = parseLockPid(rawLock)
-  if (pid !== null && alive(pid) && isBridge(pid)) return true
-  const consolePort = Number(port ?? 3100)
-  return Number.isInteger(consolePort) && consolePort > 0 && consolePort <= 65535 && listening(consolePort)
-}
-
-function bridgeLockAndPort() {
-  let rawLock
-  let port
-  try { rawLock = fs.readFileSync(BRIDGE_LOCK, 'utf8') } catch {}
-  try { port = readConfig()?.consolePort } catch {}
-  return { rawLock, port }
-}
-
-let lastSkipLogAt = 0
-
-function startBridge() {
-  if (child) return
-  if (bridgeAlreadyRunning(bridgeLockAndPort())) {
-    // 【2026-11-12】这行原来每 15 秒写一次，guard.log 几千行全是它，真事件被埋了。
-    // 现在 10 分钟最多记一条。
-    const nowTs = Date.now()
-    if (nowTs - lastSkipLogAt > 600000) {
-      lastSkipLogAt = nowTs
-      log('检测到已有桥接在运行（端口或单实例锁有效），跳过拉起')
-    }
-    return
-  }
-  // 桥接自己的 acquireLock 会验证并接管残留锁，守护进程不抢删锁文件。
-  childStartedAt = Date.now()
-  // 2026-10-31 修：原来 stdio:'ignore'，桥接的原生崩溃（V8 OOM/abort）堆栈全被丢掉，
-  // guard.log 里只剩一句 code=4294967295，等于没有任何线索。改成把 stdout/stderr 追加到
-  // state/bridge-stdout.log：JS 异常走 bridge.log，原生崩溃走这里，两边都能对上。
-  let outFd = null
-  try {
-    // 【2026-11-11 修·P2】stdout 日志原来没有任何轮转，实测已 3.57MB 且随每次重启继续涨。
-  // 超过 8MB 就滚一份 .1（只留最近一份，够做崩溃取证即可）。逻辑与 guard.log 共用 rotateIfBig。
-  if (rotateIfBig(STDIO_LOG)) log('bridge-stdout.log 超过 8MB，已滚动为 .1')
-  fs.appendFileSync(STDIO_LOG, `\n===== ${new Date().toLocaleString('zh-CN', { hour12: false })} 新进程 =====\n`)
-    outFd = fs.openSync(STDIO_LOG, 'a')
-  } catch {}
-  const spawned = spawn(NODE, [BRIDGE], {
-    cwd: ROOT,
-    stdio: outFd === null ? 'ignore' : ['ignore', outFd, outFd],
-    windowsHide: true
-  })
-  child = spawned
-  childDshUrl = currentUrl
-  if (outFd !== null) { try { fs.closeSync(outFd) } catch {} }
-  log(`拉起桥接 PID ${spawned.pid}（DSH=${currentUrl || '?'}）`)
-  // 2026-11-09 修复：spawn 失败（bridge.js 被删、node 权限、EMFILE）会 emit 未捕获的 'error'，
-  // 原来没有监听 → guard 自己崩掉，锁还留在盘上，正好反噬 acquire 的 PID 判定。
-  spawned.on('error', (error) => {
-    if (child !== spawned) return
-    log(`拉起桥接失败：${error?.message ?? error}，15 秒后重试`)
-    child = null
-    setTimeout(() => { if (!child) startBridge() }, 15000)
-  })
-  spawned.on('exit', (code, signal) => {
-    // 2026-11-09 修复：迟到的旧 exit 不能把新 child 置空，否则下一个 tick 会再拉一个、
-    // 两个桥接抢 3100 与单实例锁。
-    if (child !== spawned) { log(`旧桥接 PID ${spawned.pid} 的退出事件已过期，忽略`); return }
-    const fast = Date.now() - childStartedAt < 15000
-    child = null
-    if (stoppingOnPurpose) {
-      // 这是守护自己按计划停的（端口变了/主动重启），不在这里抢着重拉，交给 tick
-      stoppingOnPurpose = false
-      log('旧桥接已按计划退出')
-      return
-    }
-    if (code === 2) {
-      // 桥接的 exit 2 = 「已有实例在运行 / 控制台端口被占」。
-      // 这种情况硬拉只会让两个实例互相抢锁、越拉越乱，退避 30 秒再看。
-      log('桥接退出 code=2（端口或单实例锁被占用），30 秒后重试')
-      setTimeout(() => { if (!child) startBridge() }, 30000)
-      return
-    }
-    log(`桥接退出 code=${code} signal=${signal}，${fast ? 15 : 5} 秒后重拉`)
-    setTimeout(() => { if (!child) startBridge() }, fast ? 15000 : 5000)
-  })
-}
-
-/** 等一个子进程真正退出（最多 timeoutMs），避免新旧实例抢端口/抢锁。 */
-export function waitChildExit(target, timeoutMs = 8000) {
-  if (!target || target.exitCode != null || target.signalCode != null) return Promise.resolve(true)
-  return new Promise((resolve) => {
-    const onExit = () => finish(true)
-    const finish = (exited) => {
-      clearTimeout(timer)
-      target.off('exit', onExit)
-      resolve(exited)
-    }
-    const timer = setTimeout(() => finish(false), timeoutMs)
-    target.once('exit', onExit)
-  })
+  return detectBridgeAlreadyRunning({ rawLock, port, listening, alive, isBridge })
 }
 
 export async function resolveGuardDshUrl({ read = readConfig, discover = findDshPort, write = writeConfig } = {}) {
@@ -394,30 +329,6 @@ export async function resolveGuardDshUrl({ read = readConfig, discover = findDsh
   return { url, updated: true }
 }
 
-async function pollDsh() {
-  const { url, updated } = await resolveGuardDshUrl()
-  if (updated) log(`DSH 地址确认为 ${url}，config.json 已更新`)
-  if (url) {
-    currentUrl = String(url)
-    if (child && childDshUrl !== url) {
-      log('DSH 端口变了，先停旧桥接再拉新（避免抢锁）')
-      stoppingOnPurpose = true
-      const old = child
-      const exited = waitChildExit(old)
-      try { old.kill() } catch {}
-      if (!await exited) {
-        log('旧桥接尚未确认退出，保留进程记录和锁，下次检查再试')
-        return
-      }
-      if (child === old) child = null
-      stoppingOnPurpose = false
-    }
-  } else if (!currentUrl) {
-    log('暂未发现 DSH（等它启动）')
-  }
-  if (!child) startBridge()
-}
-
 // ── TTS 看门狗（2026-12-08，同日改：阈值/端口跟桥接同一套配置）──────────────
 // 回收定时器活在桥接进程里：桥接或 guard 一挂，被拉起的 TTS 就没人管（实测留下
 // stale gpu-lease，唱歌要白等 90 秒；心跳文件被清掉时服务还会永久占 2.5GB）。
@@ -428,55 +339,25 @@ async function pollDsh() {
 //   - 只回收「确属 api_v2」的进程，认不出归属就不动手；
 //   - 有人在唱歌（活跃 sing 租约）时一律不回收，也绝不删那份租约。
 const TTS_HEARTBEAT = path.join(STATE, 'gsv-lastuse.json')
-const TTS_NO_HEART_MS = 15 * 60000
 let ttsNoHeartSince = 0
 let ttsNoteAt = 0
 
-/** 读心跳（gsv-lastuse.json）。旧格式（直接是数字）也认，坏文件当没有心跳。 */
+/** 读心跳（gsv-lastuse.json）。旧格式（直接是数字）也认，坏文件当没有心跳；解析在纯模块。 */
 export function readTtsLastUse(file = TTS_HEARTBEAT) {
-  try {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
-    const at = Number(typeof raw === 'number' ? raw : (raw && raw.at))
-    return Number.isFinite(at) && at > 0 ? at : 0
-  } catch { return 0 }
+  try { return parseTtsLastUse(fs.readFileSync(file, 'utf8')) } catch { return 0 }
 }
 
 /**
- * 看门狗单轮决策（纯函数，单测直接覆盖）。返回 { action, noHeartSince }：
- *   idle          端口没在听（顺手清陈旧租约，活跃 sing 租约保留）
- *   sing-busy     唱歌租约活跃 → 本轮什么都不做
- *   wait          还没到空闲阈值
- *   count         没有心跳记录，开始计宽限
- *   grace         宽限期内
- *   reap-idle     空闲到点，可以回收
- *   reap-no-heart 无心跳超时，可以回收
- *   reap-blocked  该回收但认不出进程归属 → 跳过（不碰别人的进程）
+ * 看门狗单轮决策的 guard 门面：决策本身在 src/guard-tts-watchdog.js（纯函数，离线可直测）。
+ * 这里只注入桥接同一套租约判定：启动中的 TTS 租约优先于监听检查，活跃 sing 租约绝不回收。
+ * 返回值与旧实现完全一致：{ action, noHeartSince, idle?, waited? }。
  */
-export function ttsWatchdogDecision({
-  now = Date.now(),
-  listening = false,
-  verified = true,
-  lastUseAt = 0,
-  noHeartSince = 0,
-  idleMs = 120000,
-  graceMs = TTS_NO_HEART_MS,
-  lease = null
-} = {}) {
-  if (isStartingTtsLease(lease, now)) return { action: 'tts-starting', noHeartSince: 0 }
-  if (!listening) return { action: 'idle', noHeartSince: 0 }
-  if (isActiveSingLease(lease, now)) return { action: 'sing-busy', noHeartSince }
-  const at = Number(lastUseAt)
-  const idleLimit = Number(idleMs) > 0 ? Number(idleMs) : 120000
-  if (Number.isFinite(at) && at > 0) {
-    const idle = now - at
-    if (idle >= idleLimit) return { action: verified ? 'reap-idle' : 'reap-blocked', noHeartSince: 0, idle }
-    return { action: 'wait', noHeartSince: 0, idle }
-  }
-  if (!noHeartSince) return { action: 'count', noHeartSince: now }
-  const waited = now - Number(noHeartSince)
-  const graceLimit = Number(graceMs) > 0 ? Number(graceMs) : TTS_NO_HEART_MS
-  if (waited >= graceLimit) return { action: verified ? 'reap-no-heart' : 'reap-blocked', noHeartSince: 0, waited }
-  return { action: 'grace', noHeartSince }
+export function ttsWatchdogDecision(options = {}) {
+  return decideTtsWatchdog({
+    ...options,
+    isStartingTtsLease: typeof options.isStartingTtsLease === 'function' ? options.isStartingTtsLease : isStartingTtsLease,
+    isActiveSingLease: typeof options.isActiveSingLease === 'function' ? options.isActiveSingLease : isActiveSingLease
+  })
 }
 
 /**
@@ -559,9 +440,7 @@ export function ttsWatchdogStep(deps = {}) {
       break
     case 'reap-idle':
     case 'reap-no-heart': {
-      const reason = decision.action === 'reap-idle'
-        ? '空闲 ' + Math.round(Number(decision.idle || 0) / 60000) + ' 分钟'
-        : '无心跳超时'
+      const reason = ttsWatchdogReapReason(decision)
       // 真要动手了才确认归属：认不出是谁就一个都不碰（别人的进程不能当 TTS 杀）。
       const owner = (typeof deps.verifyPids === 'function' ? deps.verifyPids : ttsListenerPids)(port)
       const owned = Array.isArray(owner && owner.pids) ? owner.pids : []
@@ -591,19 +470,15 @@ let ticking = false
 async function tick() {
   if (ticking) return
   ticking = true
-  try { ensureComfy(); await pollDsh(); ttsWatchdog() }
+  try { ensureComfy(); await bridgeLifecycle.pollDsh(); ttsWatchdog() }
   finally { ticking = false }
 }
 
 // 手动运行时（双击 cmd / Ctrl+C）要顺手把桥接子进程带走，避免留下孤儿进程占着 3100。
 function stopChildOnExit(reason) {
-  try {
-    if (child) {
-      log(`收到 ${reason}，停止守护并结束桥接 PID ${child.pid}`)
-      child.kill()
-    }
-  } catch {}
+  try { bridgeLifecycle.shutdown(reason) } catch {}
 }
+
 if (path.resolve(process.argv[1] ?? '') === path.resolve(fileURLToPath(import.meta.url))) {
   fs.mkdirSync(STATE, { recursive: true })
   acquire()

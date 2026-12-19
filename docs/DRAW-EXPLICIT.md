@@ -1,4 +1,6 @@
-# 特写 / 色图分册（AGENTS.md 分册）
+# 特写 / 色图分册（历史记录）
+
+> 当前的成人向绘图范围和检查方法见 [成年角色插画](DRAW-SDXL.md#成年角色插画)。下文为早期试验记录，不作为运行期指令。当前工具不从评级或特写推断身体部位、衣物或附加模型。
 
 > 本文命令里的 `$PY` 指本机 Python：先执行 `PY="C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe"` 再跑下面命令，别直接复制 `$PY` 当命令。
 

@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import test from 'node:test';
 import { createDispatchApi, deliverDispatch, DISPATCH_PRESET, dispatchEvents, projectDispatch, readDispatch } from '../src/dsh-dispatch.mjs';
-import { DispatchFiles, dispatchFileName, supplementParts, supplementText } from '../src/dsh-dispatch-files.mjs';
+import { DispatchFiles, dispatchFileName, dispatchPrompt, supplementParts, supplementText } from '../src/dsh-dispatch-files.mjs';
+
+// Keep every fixture and shared workspace under the current project's
+// .dispatch-tmp (the isolated snapshot already provides one during verify).
+const TEST_TMP = path.join(process.cwd(), '.dispatch-tmp');
+fs.mkdirSync(TEST_TMP, { recursive: true });
+process.env.TMPDIR = TEST_TMP;
+process.env.TMP = TEST_TMP;
+process.env.TEMP = TEST_TMP;
 
 const route = { provider: 'fixture', model: 'deepseek-fixture' };
 const event = (seq, type, data = {}) => ({ seq, type, data });
@@ -86,14 +95,37 @@ test('OPS (PTC) 不可用时保留任务且不改动宿主会话', async () => {
   await assert.rejects(deliverDispatch(api, job, () => assert.fail('任务不应标记为已投递')), /ops-ptc/);
 });
 
-test('旧任务等待投递的 steer 补充亦排队，只写原派工会话', async () => {
+test('steer 补充直接插入原派工会话', async () => {
   const writes = [];
   const api = { read: dispatchRead, async write(method, params) { writes.push([method, params]); return { accepted: true }; } };
   const job = { ...route, sessionReady: true, sessionId: 'ours', messages: [{ id: 'fixed', mode: 'steer', text: '补验' }] };
   await deliverDispatch(api, job, () => {});
   assert.deepEqual(writes, [['session/prompt', {
-    sessionId: 'ours', requestId: 'fixed', mode: 'queue', content: [{ type: 'text', text: '补验' }],
+    sessionId: 'ours', requestId: 'fixed', mode: 'steer', content: [{ type: 'text', text: '补验' }],
   }]]);
+});
+
+test('steer 回执丢失后按相同请求 ID 和插入模式重投', async () => {
+  const writes = [];
+  let loseReply = true;
+  const api = { read: dispatchRead, async write(method, params) {
+    assert.equal(method, 'session/prompt');
+    writes.push(params);
+    if (loseReply) { loseReply = false; throw new Error('lost steer reply'); }
+    return { accepted: true };
+  } };
+  const job = { ...route, sessionReady: true, sessionId: 'ours', messages: [
+    { id: 'steer-fixed', mode: 'steer', text: '优先检查' }
+  ] };
+
+  await assert.rejects(deliverDispatch(api, job, () => {}), /lost steer reply/);
+  await deliverDispatch(api, job, () => {});
+
+  assert.deepEqual(writes, [
+    { sessionId: 'ours', requestId: 'steer-fixed', mode: 'steer', content: [{ type: 'text', text: '优先检查' }] },
+    { sessionId: 'ours', requestId: 'steer-fixed', mode: 'steer', content: [{ type: 'text', text: '优先检查' }] }
+  ]);
+  assert.equal(job.messages[0].accepted, true);
 });
 
 test('恢复派发时核对原会话当前的模型线路', async () => {
@@ -105,6 +137,107 @@ test('恢复派发时核对原会话当前的模型线路', async () => {
   await assert.rejects(deliverDispatch(api, { ...route, sessionReady: true, sessionId: 's', messages: [
     { id: 'resume-id', text: '补充' }
   ] }, () => {}), /不一致/);
+  assert.equal(wrote, false);
+});
+
+test('成功读取但缺少模型目录默认项时不改从设置推断' , async () => {
+  let settingsRead = false;
+  let wrote = false;
+  const api = {
+    async read(method) {
+      if (method === 'session/modelCatalog') return {};
+      if (method === 'settings/describe') settingsRead = true;
+      return dispatchRead(method);
+    },
+    async write() { wrote = true; }
+  };
+  await assert.rejects(deliverDispatch(api, { ...route, sessionReady: false, sessionId: 'new-session', messages: [
+    { id: 'request-empty-catalog', text: '不得入队', accepted: false }
+  ] }, () => {}), /模型目录未返回默认模型/);
+  assert.equal(settingsRead, false);
+  assert.equal(wrote, false);
+});
+
+test('旧版 Harness 不支持模型目录 RPC 时回退到 agent-default-model 设置', async () => {
+  const reads = [];
+  const writes = [];
+  const api = {
+    async read(method, request) {
+      reads.push(method);
+      if (method === 'session/projections') return { values: {} };
+      if (method === 'session/modelCatalog') throw new Error('transport failure for /api/session/modelCatalog: HTTP 404');
+      if (method === 'settings/describe') return {
+        namespaces: [{ ns: 'agent-default-model', value: route }]
+      };
+      return dispatchRead(method);
+    },
+    async write(method, request) { writes.push({ method, request }); return { accepted: true }; }
+  };
+  const job = { ...route, sessionReady: true, sessionId: 'session-existing', messages: [
+    { id: 'request-fallback', text: '继续派工', accepted: false }
+  ] };
+
+  await deliverDispatch(api, job, () => {});
+
+  assert.deepEqual(reads, ['session/projections', 'session/modelCatalog', 'settings/describe']);
+  assert.deepEqual(writes, [{ method: 'session/prompt', request: {
+    sessionId: 'session-existing', requestId: 'request-fallback', mode: 'queue',
+    content: [{ type: 'text', text: '继续派工' }]
+  } }]);
+  assert.equal(job.messages[0].accepted, true);
+});
+
+test('模型目录 RPC 非端点缺失错误时不回退到设置值', async () => {
+  let settingsRead = false;
+  let wrote = false;
+  const api = {
+    async read(method) {
+      if (method === 'session/projections') return { values: {} };
+      if (method === 'session/modelCatalog') throw new Error('Harness unavailable');
+      if (method === 'settings/describe') settingsRead = true;
+      return { namespaces: [{ ns: 'agent-default-model', value: route }] };
+    },
+    async write() { wrote = true; }
+  };
+  await assert.rejects(deliverDispatch(api, { ...route, sessionReady: true, sessionId: 's', messages: [
+    { id: 'request-unavailable', text: '不应派发' }
+  ] }, () => {}), /Harness unavailable/);
+  assert.equal(settingsRead, false);
+  assert.equal(wrote, false);
+});
+
+test('旧版 Harness 的默认模型与派工线路不匹配时不提交任务', async () => {
+  let wrote = false;
+  const api = {
+    async read(method) {
+      if (method === 'session/projections') return { values: {} };
+      if (method === 'session/modelCatalog') throw new Error('transport failure for /api/session/modelCatalog: HTTP 404');
+      if (method === 'settings/describe') return {
+        namespaces: [{ ns: 'agent-default-model', value: { provider: 'other', model: 'different' } }]
+      };
+      return dispatchRead(method);
+    },
+    async write() { wrote = true; }
+  };
+  await assert.rejects(deliverDispatch(api, { ...route, sessionReady: false, sessionId: 'new-session', messages: [
+    { id: 'request-model-mismatch', text: '不得入队', accepted: false }
+  ] }, () => {}), /DSH 当前模型 other\/different 与本任务/);
+  assert.equal(wrote, false);
+});
+
+test('旧版 Harness 缺少 agent-default-model 设置时保留模型校验并拒绝猜测', async () => {
+  let wrote = false;
+  const api = {
+    async read(method) {
+      if (method === 'session/modelCatalog') throw new Error('transport failure for /api/session/modelCatalog: HTTP 404');
+      if (method === 'settings/describe') return { namespaces: [] };
+      return dispatchRead(method);
+    },
+    async write() { wrote = true; }
+  };
+  await assert.rejects(deliverDispatch(api, { ...route, sessionReady: false, sessionId: 'new-session', messages: [
+    { id: 'request-model-missing', text: '不得入队', accepted: false }
+  ] }, () => {}), /DSH 当前模型 \?\/\? 与本任务/);
   assert.equal(wrote, false);
 });
 
@@ -146,12 +279,28 @@ test('同步 DSH 的在测状态、待审批、原生补充和停止结果', () 
   assert.equal(projectDispatch(history, { running: false, active: false }, job).status, 'paused');
 });
 
-test('尚未建 DSH 会话的本地派工保持待派发状态', () => {
+test('未接到回执的本地消息保持待派发，只有真实队列才计为排队', () => {
   const pending = { sessionReady: false, messages: [{ id: 'local-only', accepted: false }] };
   assert.equal(projectDispatch([], null, pending).status, 'ready');
 
-  const dispatched = { ...pending, sessionReady: true };
-  assert.equal(projectDispatch([], null, dispatched).status, 'queued');
+  const created = { ...pending, sessionReady: true };
+  const idle = { cursor: -1, running: false, pendingInput: [], queue: [] };
+  const localOnly = projectDispatch([], idle, created);
+  assert.equal(localOnly.status, 'ready');
+  assert.equal(localOnly.label, '等待派发');
+  assert.equal(localOnly.queued, 0);
+  assert.equal(localOnly.ownQueued, 0);
+
+  const queued = projectDispatch([], { ...idle, queue: [
+    { id: 'queued-own', rpcId: 'local-only', content: [{ type: 'text', text: '已进入 Harness 队列' }] }
+  ] }, created);
+  assert.equal(queued.status, 'queued');
+  assert.equal(queued.queued, 1);
+  assert.equal(queued.ownQueued, 1);
+  assert.deepEqual(queued.pendingUserInputs, []);
+
+  const running = projectDispatch([], { ...idle, running: true }, created);
+  assert.equal(running.status, 'running');
 });
 
 test('发现会话游标回退时不把任务误报成已完成', async () => {
@@ -161,7 +310,7 @@ test('发现会话游标回退时不把任务误报成已完成', async () => {
 
 function fixture(t) {
   const temp = fs.realpathSync(os.tmpdir());
-  const root = fs.mkdtempSync(path.join(temp, 'qqb-dispatch-test-'));
+  const root = fs.mkdtempSync(path.join(temp, 't-'));
   const files = new DispatchFiles(root);
   const workspaces = new Set();
   t.after(() => {
@@ -411,15 +560,33 @@ test('只读依赖沿用路径校验：缺失、同名、配置和逃逸', (t) =
   assert.throws(() => f.files.create({ ...base, support: ['a.js', './a.js'] }), /只读依赖只能列一次/);
 });
 
-test('--subagents 只在提示词里约定并行范围', (t) => {
+test('--subagents 与冻结依赖在落盘记录和后续补充提示中保留', (t) => {
   const f = fixture(t);
   fs.writeFileSync(path.join(f.root, 'a.js'), 'a');
-  const parallel = f.track(f.files.create({ title: 'p', prompt: '正文', files: ['a.js'], subagents: true, ...route }));
+  fs.writeFileSync(path.join(f.root, 'pkg.json'), '{}');
+  const parallel = f.track(f.files.create({ title: 'p', prompt: '正文', files: ['a.js'], support: ['pkg.json'], subagents: true, ...route }));
   assert.match(parallel.messages[0].text, /子代理/);
   assert.match(parallel.messages[0].text, /同一文件/);
+  assert.match(parallel.messages[0].text, /只读验收依赖（派工已冻结原件.*pkg\.json/);
   assert.equal(parallel.subagents, true);
+  assert.equal(parallel.support[0].name, 'pkg.json');
+
+  const saved = f.files.read(parallel.id);
+  assert.equal(saved.subagents, true);
+  assert.deepEqual(saved.support.map((entry) => entry.name), ['pkg.json']);
+  const followup = dispatchPrompt('继续检查', saved.files.map((entry) => entry.name), saved.workSubdir,
+    { support: saved.support.map((entry) => entry.name), subagents: saved.subagents === true });
+  assert.match(followup, /只读验收依赖（派工已冻结原件.*pkg\.json/);
+  assert.match(followup, /子代理/);
+  assert.match(followup, /同一文件/);
+  assert.match(followup, /继续检查$/);
+
   const serial = f.stage(['a.js']);
   assert.doesNotMatch(serial.messages[0].text, /子代理/);
+  const serialSaved = f.files.read(serial.id);
+  assert.equal(serialSaved.subagents, false);
+  assert.doesNotMatch(dispatchPrompt('继续', serialSaved.files.map((entry) => entry.name), serialSaved.workSubdir,
+    { support: [], subagents: serialSaved.subagents === true }), /子代理/);
 });
 
 test('status 排队数包含脚本已派发的补充', () => {
@@ -442,4 +609,154 @@ test('resume 顺序：先扣留项，再草稿，最后新要求', () => {
   assert.equal(supplementText(parts), '最早的补充\n\n本地草稿\n\n新要求');
 });
 
+test('隔离目录只有核心交付文件时可导入并运行注入式连接', (t) => {
+  const f = fixture(t);
+  fs.mkdirSync(path.join(f.root, 'src'), { recursive: true });
+  fs.copyFileSync(new URL('../src/dsh-dispatch.mjs', import.meta.url), path.join(f.root, 'src', 'dsh-dispatch.mjs'));
+  const probe = [
+    "import assert from 'node:assert/strict';",
+    "import { createDispatchApi, projectDispatch } from './src/dsh-dispatch.mjs';",
+    "const summary = projectDispatch([], { cursor: 0, running: false, queue: [], pendingInput: [] }, { sessionReady: true, messages: [{ id: 'm', accepted: true }] });",
+    "assert.equal(summary.status, 'queued');",
+    "const calls = [];",
+    "const api = createDispatchApi({",
+    "  base: 'http://127.0.0.1:7001/',",
+    "  probe: async (base) => { calls.push(['probe', base]); return true; },",
+    "  discover: async () => { throw new Error('不应重新发现'); },",
+    "  createClient: (base) => ({ async callUnary(method, payload) { calls.push(['call', base, method, payload]); return { result: { ok: true, value: { cursor: 2 } } }; } }),",
+    "});",
+    "assert.equal(api.base, 'http://127.0.0.1:7001');",
+    "assert.deepEqual(await api.read('session/state', { sessionId: 's' }), { cursor: 2 });",
+    "assert.deepEqual(calls[0], ['probe', 'http://127.0.0.1:7001']);",
+    "assert.deepEqual(calls[1], ['call', 'http://127.0.0.1:7001', 'session/state', { request: { sessionId: 's' } }]);",
+    "assert.throws(() => createDispatchApi({ base: 'http://example.com:7001' }), /本机 HTTP 地址/);",
+    "console.log('ISOLATED_OK');"
+  ].join('\n');
+  fs.writeFileSync(path.join(f.root, 'probe.mjs'), probe);
+  const child = spawnSync(process.execPath, ['probe.mjs'], { cwd: f.root, encoding: 'utf8', timeout: 30000 });
+  assert.equal(child.status, 0, child.stderr || child.stdout);
+  assert.match(child.stdout, /ISOLATED_OK/);
+});
 
+test('接单回执缺失或未明确接受时不写入 accepted', async () => {
+  for (const receipt of [undefined, {}, { accepted: false }]) {
+    const job = { ...route, sessionReady: true, sessionId: 'ours', messages: [{ id: 'request-receipt', text: '不要误记接单', accepted: false }] };
+    let saves = 0;
+    const api = { read: dispatchRead, async write(method) { assert.equal(method, 'session/prompt'); return receipt; } };
+    await assert.rejects(deliverDispatch(api, job, () => { saves += 1; }), /DSH 未确认接单/);
+    assert.equal(job.messages[0].accepted, false);
+    assert.equal(saves, 0);
+  }
+});
+
+test('原生补充没有 rpcId 时仍列入 pendingUserInputs，不冒充己方排队', () => {
+  const job = { sessionReady: true, messages: [{ id: 'ours', accepted: true }] };
+  const state = { cursor: 2, running: false, queue: [
+    { id: 'q1', rpcId: 'ours', content: [{ type: 'text', text: '脚本补充' }] },
+    { id: 'q2', content: [{ type: 'text', text: '无 rpc 的原生补充' }] },
+    { id: 'q3', rpcId: '', content: [{ type: 'text', text: '空 rpc 的原生补充' }] },
+    { id: 'q4', rpcId: 'desktop', content: [{ type: 'text', text: '桌面补充' }] }
+  ] };
+  const summary = projectDispatch([], state, job);
+  assert.equal(summary.queued, 4);
+  assert.equal(summary.ownQueued, 1);
+  assert.deepEqual(summary.pendingUserInputs.map((item) => item.text), ['无 rpc 的原生补充', '空 rpc 的原生补充', '桌面补充']);
+});
+
+test('冻结依赖测试被作业副本篡改后仍按冻结原件验收与合入', (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.root, 'value.mjs'), 'export const value = 1;\n');
+  fs.writeFileSync(path.join(f.root, 'main.mjs'), 'export const main = 1;\n');
+  const checker = [
+    "import assert from 'node:assert/strict';",
+    "import { value } from './value.mjs';",
+    'assert.equal(value, 1);'
+  ].join('\n');
+  fs.writeFileSync(path.join(f.root, 'support-test.mjs'), checker);
+  const job = f.track(f.files.create({ title: 'support', prompt: 'p', files: ['main.mjs'],
+    support: ['value.mjs', 'support-test.mjs'], ...route }));
+  fs.writeFileSync(path.join(job.workspace, 'main.mjs'), 'export const main = 2;\n');
+  const snapshot = f.files.snapshot(job);
+  fs.writeFileSync(path.join(job.workspace, 'value.mjs'), 'export const value = 99;\n');
+  fs.writeFileSync(path.join(job.workspace, 'support-test.mjs'), "throw new Error('worker tampered test');\n");
+  const tampered = f.files.snapshot(job);
+  assert.equal(tampered.digest, snapshot.digest);
+  assert.ok(tampered.support.every((entry) => entry.current !== entry.original));
+  assert.deepEqual(f.files.verify(job, tampered, ['support-test.mjs']), ['support-test.mjs']);
+  const patch = fs.readFileSync(f.files.review(job, tampered), 'utf8');
+  assert.doesNotMatch(patch, /value\.mjs|support-test\.mjs/);
+  f.files.apply(job, tampered);
+  assert.equal(fs.readFileSync(path.join(f.root, 'main.mjs'), 'utf8'), 'export const main = 2;\n');
+  assert.equal(fs.readFileSync(path.join(f.root, 'value.mjs'), 'utf8'), 'export const value = 1;\n');
+  assert.equal(fs.readFileSync(path.join(job.workspace, 'value.mjs'), 'utf8'), 'export const value = 99;\n');
+});
+
+test('冻结依赖原件哈希不符时拒绝验收', (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.root, 'value.mjs'), 'export const value = 1;\n');
+  fs.writeFileSync(path.join(f.root, 'main.mjs'), 'export const main = 1;\n');
+  fs.writeFileSync(path.join(f.root, 'check.mjs'), "import { value } from './value.mjs'; if (value !== 1) process.exit(1);\n");
+  const job = f.track(f.files.create({ title: 'support', prompt: 'p', files: ['main.mjs', 'check.mjs'],
+    support: ['value.mjs'], ...route }));
+  const snapshot = f.files.snapshot(job);
+  fs.writeFileSync(path.join(f.files.directory(job.id), 'support-original', 'value.mjs'), 'export const value = 2;\n');
+  assert.throws(() => f.files.verify(job, snapshot, ['check.mjs']), /只读依赖原件已损坏：value\.mjs/);
+});
+
+test('并发创建待新增文件或改写待删除文件时拒绝合入', (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.root, 'gone.js'), 'old gone');
+  const job = f.stage(['added.js', 'gone.js']);
+  fs.writeFileSync(path.join(job.workspace, 'added.js'), 'new added');
+  fs.rmSync(path.join(job.workspace, 'gone.js'));
+  const snapshot = f.files.snapshot(job);
+  assert.deepEqual(snapshot.changes.map((entry) => entry.name), ['added.js', 'gone.js']);
+
+  fs.writeFileSync(path.join(f.root, 'added.js'), 'user created');
+  assert.throws(() => f.files.apply(job, snapshot), /已有人改过 added\.js/);
+  assert.equal(fs.readFileSync(path.join(f.root, 'added.js'), 'utf8'), 'user created');
+  assert.equal(fs.readFileSync(path.join(f.root, 'gone.js'), 'utf8'), 'old gone');
+
+  fs.rmSync(path.join(f.root, 'added.js'));
+  fs.writeFileSync(path.join(f.root, 'gone.js'), 'user changed');
+  assert.throws(() => f.files.apply(job, snapshot), /已有人改过 gone\.js/);
+  assert.equal(fs.readFileSync(path.join(f.root, 'gone.js'), 'utf8'), 'user changed');
+  assert.equal(fs.existsSync(path.join(f.root, 'added.js')), false);
+});
+
+test('中途写入失败时回滚已写入的修改、删除和新增文件', (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.root, 'a-mod.js'), 'old a');
+  fs.writeFileSync(path.join(f.root, 'b-del.js'), 'old b');
+  fs.writeFileSync(path.join(f.root, 'd-fail.js'), 'old d');
+  const job = f.stage(['a-mod.js', 'b-del.js', 'c-add.js', 'd-fail.js']);
+  fs.writeFileSync(path.join(job.workspace, 'a-mod.js'), 'new a');
+  fs.rmSync(path.join(job.workspace, 'b-del.js'));
+  fs.writeFileSync(path.join(job.workspace, 'c-add.js'), 'new c');
+  fs.writeFileSync(path.join(job.workspace, 'd-fail.js'), 'new d');
+  const snapshot = f.files.snapshot(job);
+  assert.deepEqual(snapshot.changes.map((entry) => entry.name), ['a-mod.js', 'b-del.js', 'c-add.js', 'd-fail.js']);
+  const rename = fs.renameSync;
+  let injected = 0;
+  fs.renameSync = function (from, to) {
+    if (String(to).endsWith(`${path.sep}d-fail.js`)) {
+      injected += 1;
+      const error = new Error('injected rename failure');
+      error.code = 'EIO';
+      throw error;
+    }
+    return rename.call(this, from, to);
+  };
+  try {
+    assert.throws(() => f.files.apply(job, snapshot), /injected rename failure/);
+  } finally {
+    fs.renameSync = rename;
+  }
+  assert.equal(injected, 1);
+  assert.equal(fs.readFileSync(path.join(f.root, 'a-mod.js'), 'utf8'), 'old a');
+  assert.equal(fs.readFileSync(path.join(f.root, 'b-del.js'), 'utf8'), 'old b');
+  assert.equal(fs.existsSync(path.join(f.root, 'c-add.js')), false);
+  assert.equal(fs.readFileSync(path.join(f.root, 'd-fail.js'), 'utf8'), 'old d');
+  assert.deepEqual(fs.readdirSync(f.root).filter((name) => name.endsWith('.tmp')), []);
+  assert.equal(fs.readFileSync(path.join(job.workspace, 'a-mod.js'), 'utf8'), 'new a');
+});

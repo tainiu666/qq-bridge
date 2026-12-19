@@ -1,12 +1,42 @@
 #!/usr/bin/env python
-"""出图细节审核拼版：九宫格 + FACE + CROTCH + HAND 手部放大，共 13 块。
+"""出图细节审核拼版：九宫格、固定分区和按检测数量放大的 FACE / HAND。
 用法: python tools/audit_sheet.py <图片> [--out refs/pick/audit_x.jpg] [--face 0.02:0.20]
-每块都由原图 1:1 裁切后放大，用于人工核对多手、断指、脚趾、结构、皮肤细节。
-HAND 块是专门用来数指头的：--hands=x1,y1,x2,y2;... 传预筛的手框，不传就给左右两块固定区。
-2026-12-05 加：以前只有九宫格+FACE+CROTCH，六根手指看不出来。
+每块都保留原图比例，留边不拉伸，用于核对结构和局部细节。
+--hands=x1,y1,x2,y2;... 传预筛的手框。TOP / LOWER / SIDE 是固定分区，不代表检测结果。
 """
-import sys, os
-from PIL import Image, ImageDraw
+import sys, os, re
+from PIL import Image, ImageDraw, ImageOps
+from draw_metadata import png_positive_text
+
+
+def tile(im, box, cell=460):
+    # Stretching a portrait crop to a square changes the shape of eyes and fingers.
+    return ImageOps.pad(im.crop(box), (cell, cell), method=Image.LANCZOS, color=(32, 32, 32))
+
+
+def padded_box(box, width, height):
+    x1, y1, x2, y2 = box
+    dx, dy = (x2 - x1) * .25, (y2 - y1) * .25
+    return (max(0, int(x1 - dx)), max(0, int(y1 - dy)),
+            min(width, int(x2 + dx)), min(height, int(y2 + dy)))
+
+
+def detected_boxes(record, key, width, height):
+    boxes = []
+    for box in record.get(key) or []:
+        if (isinstance(box, list) and len(box) == 4 and all(isinstance(v, (int, float)) for v in box)
+                and 0 <= box[0] < box[2] <= width and 0 <= box[1] < box[3] <= height):
+            boxes.append(box)
+    return boxes[:4]
+
+
+def full_body_boxes(width, height):
+    """Fixed panels, with overlap at the centre. These are not detections."""
+    return [
+        ("HIPS", (int(.23 * width), int(.31 * height), int(.77 * width), int(.70 * height))),
+        ("FEET-L", (0, int(.66 * height), int(.56 * width), height)),
+        ("FEET-R", (int(.44 * width), int(.66 * height), width, height)),
+    ]
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
@@ -20,6 +50,11 @@ def main():
         if a.startswith('--face='):
             v = a.split('=',1)[1].split(':')
             face = (float(v[0]), float(v[1]))
+    from qa import read_record, file_sha256, hand_box_conflict
+    sha = file_sha256(src)
+    record = read_record(sha) or {}
+    if record.get('sha256') != sha:
+        record = {}
     im = Image.open(src).convert('RGB')
     W, H = im.size
     cell = 460
@@ -28,15 +63,24 @@ def main():
     for ry in range(3):
         for rx in range(3):
             box = (int(W*rx/3), int(H*ry/3), int(W*(rx+1)/3), int(H*(ry+1)/3))
-            t = im.crop(box).resize((cell, cell), Image.LANCZOS)
+            t = tile(im, box, cell)
             tiles.append(('g%d%d' % (rx, ry), t))
     # 脸部
     fh = min(1.0, face[1])
     fb = (int(W*0.18), int(H*face[0]), int(W*0.82), int(H*fh))
-    tiles.append(('FACE', im.crop(fb).resize((cell, cell), Image.LANCZOS)))
+    faces = detected_boxes(record, 'faceBoxes', W, H)
+    for a in sys.argv[1:]:
+        if a.startswith('--face-boxes='):
+            raw = [[float(v) for v in b.split(',')] for b in a.split('=', 1)[1].split(';')]
+            faces = detected_boxes({'faces': raw}, 'faces', W, H)
+    if faces and not any(a.startswith('--face=') for a in sys.argv[1:]):
+        for n, box in enumerate(faces, 1):
+            tiles.append(('FACE%d' % n, tile(im, padded_box(box, W, H), cell)))
+    else:
+        tiles.append(('TOP', tile(im, fb, cell)))
     # 裆部（画面中下方）
     cb = (int(W*0.28), int(H*0.55), int(W*0.72), int(H*0.92))
-    tiles.append(('CROTCH', im.crop(cb).resize((cell, cell), Image.LANCZOS)))
+    tiles.append(('LOWER', tile(im, cb, cell)))
     # 手部放大（2026-12-05 加）：指头几根机器数不了，必须给能数的图。
     # 优先用预筛给的真实手框 --hands=x1,y1,x2,y2;... ；没给就补左右两块固定区。
     hands = []
@@ -47,26 +91,39 @@ def main():
                 if len(v) == 4:
                     hands.append(tuple(v))
     if not hands:
+        hands = detected_boxes(record, 'handBoxes', W, H)
+    # Two side crops can split an exchange right through the object when hands overlap.
+    # This is context only, never an extra detection or a change to the QA verdict.
+    if '--center' in sys.argv or record.get('handoff') or (len(faces) >= 2 and len(hands) < 2):
+        tiles.append(('CENTER', tile(im, (int(W*.26), int(H*.26), int(W*.74), int(H*.76)), cell)))
+    hand_label = 'HAND' if hands else 'SIDE'
+    if not hands:
         hands = [(int(W*0.02), int(H*0.36), int(W*0.42), int(H*0.84)),
                  (int(W*0.58), int(H*0.36), int(W*0.98), int(H*0.84))]
-    for n, (x1, y1, x2, y2) in enumerate(hands[:4], 1):
-        bw, bh = x2 - x1, y2 - y1
-        # 四周留 25% 余量，避免手指被框边切掉
-        hb = (max(0, int(x1 - bw*0.25)), max(0, int(y1 - bh*0.25)),
-              min(W, int(x2 + bw*0.25)), min(H, int(y2 + bh*0.25)))
-        tiles.append(('HAND%d' % n, im.crop(hb).resize((cell, cell), Image.LANCZOS)))
+    scene = png_positive_text(src, scene_only=True)
+    for n, box in enumerate(hands[:4], 1):
+        candidate = hand_label == 'HAND' and hand_box_conflict(scene, (W, H), [box])
+        label = hand_label + str(n) + (' ? FOOT' if candidate else '')
+        tiles.append((label, tile(im, padded_box(box, W, H), cell)))
+    # LOWER starts below the hips of many seated figures and ends above the toes.
+    if re.search(r"\b(?:full[-_ ](?:body|length)|head[-_ ]to[-_ ]toe|feet in frame)\b|全身|从头到脚", scene, re.I):
+        for label, box in full_body_boxes(W, H):
+            tiles.append((label, tile(im, box, cell)))
     cols = 4
     rows = (len(tiles) + cols - 1) // cols
-    sh = Image.new('RGB', (cols*cell, rows*cell), (16,16,16))
+    sh = Image.new('RGB', (cols*cell, rows*(cell+22)), (16,16,16))
     d = ImageDraw.Draw(sh)
     for n, (lab, t) in enumerate(tiles):
-        x, y = (n % cols)*cell, (n // cols)*cell
-        sh.paste(t, (x, y))
+        x, y = (n % cols)*cell, (n // cols)*(cell+22)
+        sh.paste(t, (x, y+22))
         d.rectangle([x, y, x+82, y+20], fill=(0,0,0))
         d.text((x+4, y+5), lab, fill=(255,255,0))
     os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
     sh.save(out, quality=93)
     print('AUDIT=%s SIZE=%s TILES=%d' % (os.path.abspath(out), sh.size, len(tiles)))
+    print('LABELS=' + ','.join(label for label, _ in tiles))
+    print('九宫格按原比例展示，左上 g00、右下 g22。灰边和标签属于拼版。')
     return 0
 
-sys.exit(main())
+if __name__ == '__main__':
+    sys.exit(main())

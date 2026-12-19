@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderConsole } from './build-console.mjs';
 // 独立发语音工具在仓库上一级（不在本仓库里）：位置解析与"不在时怎么跳过"走共享口径。
 import { hasVoiceTool, skipVoiceTool, voiceToolPath } from './voice-tool-locator.mjs';
 
@@ -14,6 +15,7 @@ const ok = (cond, name, extra = '') => {
   else { bad++; console.log(`  FAIL ${name}${extra ? ' — ' + extra : ''}`); }
 };
 
+ok(html.replace(/\r\n/g, '\n') === await renderConsole(), '控制台源码与单文件产物一致（npm run build:console）');
 console.log('## 元素 ID');
 const ids = [...html.matchAll(/\sid="([A-Za-z0-9_-]+)"/g)].map((m) => m[1]);
 const dups = [...new Set(ids.filter((v, i) => ids.indexOf(v) !== i))];

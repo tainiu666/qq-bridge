@@ -19,12 +19,13 @@
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  collectDshToolNames, dshPackagesDir, DANGER_TOOL_RE, SAFE_MODEL_TOOLS, TOOL_NAME_RE,
+  collectDshToolNames, compareDshToolNames,
 } from './dsh-tool-names.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const { names, packages } = collectDshToolNames();
+const inventory = collectDshToolNames();
+const { names, packages, source, version } = inventory;
 const guardPath = path.join(ROOT, 'plugins', 'qq-agent-presets', 'qq-tool-restrict.mjs');
 const guard = await import(pathToFileURL(guardPath).href);
 const guarded = new Set(guard.RESTRICTED_TOOL_NAMES);
@@ -35,32 +36,20 @@ const optional = new Set(guard.OPTIONAL_BUNDLE_TOOL_NAMES ?? []);
 const sorted = [...names.keys()].sort();
 const onlyFlag = process.argv.includes('--missing');
 
-console.log(`DSH 包目录：${dshPackagesDir()}`);
-console.log(`扫描包数：${packages.length}；抽到工具名候选：${sorted.length}\n`);
-
-// 【2026-11-11 修·P1】扫到 0 个包时必须**明确失败**，不能继续把 60 个真名判成「假名」。
-// 本机 DSH 本体在 Program Files 的 app.asar 里，不在 profile/node_modules/@deepseek-ai，
-// 所以这里固定扫 0 个包；原来照样跑完并输出「悬空（假名）60 个」，结论毫无意义还误导人。
-if (!packages.length) {
-  console.error('❌ 没扫到任何 DSH 工具包（DSH 可能在 app.asar 里）。');
-  console.error('   请把 DSH_TOOL_PACKAGES 指向解包后的目录，或先解包 app.asar 再跑。');
-  console.error('   这一轮不做对账，直接退出（exit 2），避免输出一堆假阳性。');
+console.log('DSH 来源', source, version || '版本未知');
+console.log('扫描包数', packages.length, '工具名候选', sorted.length);
+if (!['read', 'ops_read_files', 'pwsh'].some(name => names.has(name))) {
+  console.error('无法确认 DSH 核心工具，请将 DSH_TOOL_PACKAGES 指向完整的 @deepseek-ai 目录或 app.asar。');
   process.exit(2);
 }
 
-/** ① 守卫名单里的名字必须真实存在，否则 restrict 抛错被吞、限制静默失效。 */
-const fabricated = [...guarded]
-  .filter((n) => TOOL_NAME_RE.test(n) && !n.startsWith('dev_') && !optional.has(n) && !names.has(n));
-console.log('=== ① 守卫名单里、但安装包中找不到的名字（restrict 会抛错并静默失效） ===');
-console.log(fabricated.length ? fabricated.map((n) => `  ${n}`).join('\n') : '  (无)');
-if (optional.size) {
-  console.log(`  （另：${[...optional].join(', ')} 属于按需安装的可选组合包，默认扫不到但仍在名单里）`);
-}
-
-/** ② 安装包里有、守卫没覆盖的危险语义名字（可能是新版本新增的能力）。 */
-const missing = sorted.filter((n) => DANGER_TOOL_RE.test(n) && !guarded.has(n) && !SAFE_MODEL_TOOLS.has(n));
-console.log('\n=== ② 安装包里有、守卫名单里没有的「危险语义」名字（可能漏隐藏） ===');
-console.log(missing.length ? missing.map((n) => `  ${n}  ← ${[...names.get(n)].join(', ')}`).join('\n') : '  (无)');
+const { compatibility, unverified, wrongSources, missing } = compareDshToolNames(inventory, guard);
+console.log('跨版本保留', compatibility.length, compatibility.join(', '));
+console.log('可选包', [...optional].join(', '));
+console.log('待核实名称', unverified.length, unverified.join(', '));
+console.log('登记来源不符', wrongSources.length, wrongSources.join(', '));
+console.log('待核实的新增工具', missing.length);
+for (const name of missing) console.log(' ', name, '←', [...names.get(name)].join(', '));
 
 if (!onlyFlag) {
   console.log('\n=== ③ 全部候选名字（含来源包） ===');
@@ -69,5 +58,5 @@ if (!onlyFlag) {
   }
 }
 
-console.log(`\n守卫名单 ${guarded.size} 个名字；其中悬空（假名）${fabricated.length} 个；候选里未覆盖的危险名 ${missing.length} 个。`);
-process.exitCode = (fabricated.length === 0 && missing.length === 0) ? 0 : 1;
+console.log('守卫清单共', guarded.size, '项');
+process.exitCode = unverified.length || wrongSources.length || missing.length ? 1 : 0;

@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { runMediaProcess } from './ffmpeg-async.js';
 import { fileURLToPath } from 'node:url';
 
 const VIDEO_RE = /\.(mp4|mkv|webm|flv|m4v)$/i;
@@ -144,6 +145,22 @@ export function hasAudioStream(file, { ffmpegDir = '', platform = process.platfo
     { encoding: 'utf8', timeout: 30000, windowsHide: true });
     if (!r || r.status !== 0) return null;
     return /audio/i.test(String(r.stdout || ''));
+  } catch { return null; }
+}
+
+/** Async form for request paths. A failed or unavailable probe remains unknown. */
+export async function hasAudioStreamAsync(file, {
+  ffmpegDir = '', platform = process.platform, run = runMediaProcess
+} = {}) {
+  if (!ffmpegDir) return null;
+  const probe = path.join(ffmpegDir, ffprobeName(platform));
+  try { if (!fs.existsSync(probe)) return null; } catch { return null; }
+  try {
+    const result = await run(probe, ['-v', 'error', '-select_streams', 'a',
+      '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', String(file)],
+    { timeoutMs: 30_000, stage: 'audio-probe' });
+    if (!result || result.status !== 0) return null;
+    return /audio/i.test(String(result.stdout || ''));
   } catch { return null; }
 }
 

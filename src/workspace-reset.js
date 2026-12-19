@@ -1,20 +1,18 @@
 import path from 'node:path';
 
-/**
- * 清空 QQ 聊天工作区的流程。
- *
- * 所有外部动作通过依赖注入提供，模块本身不读取全局配置，也不直接修改桥接状态。
- * 这让失败回滚和部分成功结果可以在没有 DSH 或 QQ 的情况下稳定验证。
- */
-export function isWorkspaceStatePath(cwd, stateDir, { pathApi = path, platform = process.platform } = {}) {
-  if (cwd == null || String(cwd).trim() === '') return false;
-  const normalizedState = pathApi.resolve(stateDir);
-  const normalizedCwd = pathApi.resolve(pathApi.normalize(String(cwd).replace(/\//g, pathApi.sep)));
-  const relative = pathApi.relative(normalizedState, normalizedCwd);
-  if (!relative || relative === '..' || relative.startsWith('..' + pathApi.sep) || pathApi.isAbsolute(relative)) return false;
-  return platform !== 'win32' || relative.toLowerCase() !== '..';
+/** DSH 的 cwd 必须是 state 目录的严格子目录。会话目录可能已被删除，只比较路径。 */
+export function isWorkspaceStatePath(cwd, stateDir, {
+  platform = process.platform,
+  pathApi = platform === 'win32' ? path.win32 : path.posix
+} = {}) {
+  if (typeof cwd !== 'string' || !pathApi.isAbsolute(cwd)) return false;
+  // relative 会解析 . 和 ..，Windows 下同时处理大小写、两种分隔符和不同盘符。
+  const relative = pathApi.relative(stateDir, cwd);
+  return relative !== '' && relative !== '..'
+    && !relative.startsWith('..' + pathApi.sep) && !pathApi.isAbsolute(relative);
 }
 
+/** 先备份，再列出根会话，逐个停止并归档。部分失败时保留本地状态供重试。 */
 export async function runWorkspaceReset({
   api,
   unwrap,

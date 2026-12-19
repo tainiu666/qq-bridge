@@ -11,6 +11,9 @@
  * 跑法：node scripts/test-functional-recovery.mjs
  */
 import { createVoiceOutboxStore, voiceJobAuthorized } from '../src/voice-persistence.js';
+import { isWorkspaceStatePath, runWorkspaceReset } from '../src/workspace-reset.js';
+import { makeRestartAttempt, restartLaunchView } from '../src/restart-state.js';
+import { bridgeHarness } from './audit-bridge-harness.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -89,11 +92,9 @@ const bridgeSource = fs.readFileSync(path.join(ROOT, 'src', 'bridge.js'), 'utf8'
 const consoleSource = fs.readFileSync(path.join(ROOT, 'public', 'console.html'), 'utf8');
 
 // ═══ A. 清空工作区：失败要准确、本地不推进、归档过 unwrap 才计数 ═══════════
-console.log('## A 清空工作区（bridge.runWorkspaceReset 真函数）');
+console.log('## A 清空工作区（共享流程与控制台入口）');
 {
-  const runWorkspaceReset = loadFrom(bridgeSource, 'runWorkspaceReset');
-  const stateDir = path.join(ROOT, 'state');
-  const isUnderState = (cwd) => String(cwd || '').startsWith(stateDir + path.sep);
+  const stateDir = path.join(TMP_ROOT, 'state');
   const makeUnwrap = (raw) => (value, label) => {
     if (!value || typeof value !== 'object' || value.ok === false) throw new Error(label + ' 失败');
     return value.value !== undefined ? value.value : value;
@@ -104,7 +105,7 @@ console.log('## A 清空工作区（bridge.runWorkspaceReset 真函数）');
       timeoutMs: 1000,
       withTimeout: (p, ms, label) => Promise.resolve(p),
       unwrap: makeUnwrap(),
-      isUnderState,
+      isUnderState: cwd => isWorkspaceStatePath(cwd, stateDir),
       backup: () => { calls.backup += 1; },
       clearLocal: () => { calls.clearLocal += 1; },
       bumpEpoch: () => { calls.bumpEpoch += 1; },
@@ -175,13 +176,76 @@ console.log('## A 清空工作区（bridge.runWorkspaceReset 真函数）');
     const r = await runWorkspaceReset(deps);
     eq([r.ok, r.code], [false, 'partial_failure'], '缺 sessionId 也算失败（不能静默跳过）');
   }
+
+  // 在非 Windows 主机上也按 Windows 的盘符、大小写和分隔符规则验证。
+  const windows = { pathApi: path.win32, platform: 'win32' };
+  const root = path.win32.normalize('E:/qq-bridge/state');
+  ok(isWorkspaceStatePath('e:/QQ-BRIDGE/State/qq-chat/a', root, windows), 'R01 Windows 混合大小写和正斜杠');
+  ok(!isWorkspaceStatePath('D:/qq-bridge/state/chat', root, windows), 'R02 其他盘符排除在外');
+
+  // 只在 VM 中调用实际请求处理器。listen 是空实现，DSH 与所有状态文件由夹具隔离。
+  const http = { createServer: handle => ({ handle, listen() {}, on() {}, address: () => null }) };
+  const h = await bridgeHarness({
+    globals: { http },
+    savedState: { sessions: { 'group:456': 'existing' }, workspaceEpoch: 7 },
+    files: { 'state/social-v2.json': { conversations: {} } }
+  });
+  try {
+    const { handle } = h.startConsoleServer();
+    const dir = path.join(h.temp, 'state');
+    const valid = path.join(dir, 'qq-chat', 'a');
+    const reset = async items => {
+      h.api.sessions.list = async () => ({ result: { ok: true, value: { items } } });
+      const stopped = h.calls.cancelled.length;
+      const archived = h.calls.archived.length;
+      const req = {
+        method: 'POST', url: '/api/workspace/reset',
+        headers: { host: '127.0.0.1:0', 'content-type': 'application/json', 'x-console-token': h.cfg.consoleToken }
+      };
+      let status, body;
+      await handle(req, {
+        writeHead(code) { status = code; },
+        end(data) { body = JSON.parse(data); }
+      });
+      return { status, body, stop: h.calls.cancelled.slice(stopped), archive: h.calls.archived.slice(archived) };
+    };
+
+    const before = fs.readFileSync(path.join(dir, 'social-v2.json'), 'utf8');
+    const partial = await reset([session('first', valid), { cwd: valid }]);
+    eq([partial.status, partial.stop, partial.archive], [500, ['first'], ['first']], '入口部分失败保留已完成的归档');
+    eq([h.state.workspaceEpoch, h.state.sessions['group:456']], [7, 'existing'], '入口部分失败保留本地代际和会话映射');
+    const backup = fs.readdirSync(dir).find(name => name.startsWith('social-v2.json.bak-'));
+    ok(backup && fs.readFileSync(path.join(dir, backup), 'utf8') === before, '入口已备份清理前的状态');
+
+    const mixed = process.platform === 'win32' ? valid.toUpperCase().replaceAll('\\', '/') : valid;
+    const cases = [
+      ['R01 入口识别工作区内的会话', [session('mixed', mixed)], 'mixed'],
+      ['R02 入口按规范化后的严格子目录筛选', [
+        session('outside', dir + path.sep + '..' + path.sep + 'other'),
+        session('sibling', dir + '-other' + path.sep + 'chat'),
+        session('root', dir + path.sep),
+        session('inside', valid + path.sep + '..' + path.sep + 'b')
+      ], 'inside'],
+      ['R03 入口跳过缺失或异常 cwd 后继续处理', [
+        { sessionId: 'missing' }, session('null', null), session('blank', ' '),
+        session('malformed', [valid]), session('last', valid)
+      ], 'last']
+    ];
+    for (const [label, items, expected] of cases) {
+      const { status, body, stop, archive } = await reset(items);
+      eq([status, body.ok, body.stoppedCount, body.archivedCount, stop, archive],
+        [200, true, 1, 1, [expected], [expected]], label);
+    }
+    eq([h.state.workspaceEpoch, h.state.sessions], [10, {}], '成功重置每次只推进一次代际并清除映射');
+  } finally {
+    await h.close();
+  }
 }
 
 // ═══ B. 3100 安全重启：本次 attempt 归因 + 下发失败 ═══════════════════════
 console.log('## B 安全重启归因');
 {
-  const makeRestartAttempt = loadFrom(bridgeSource, 'makeRestartAttempt');
-  const restartLaunchView = loadFrom(bridgeSource, 'restartLaunchView');
+  const restartSource = fs.readFileSync(path.join(ROOT, 'src', 'console', 'restart.js'), 'utf8');
   const restartAttemptMatches = loadFrom(consoleSource, 'restartAttemptMatches');
   const a1 = makeRestartAttempt(1700000000000, () => 0.123456);
   const a2 = makeRestartAttempt(1700000000001, () => 0.987654);
@@ -202,8 +266,8 @@ console.log('## B 安全重启归因');
 
   ok(/apiRead\('\/api\/services\/restart-all\/status', \{ timeoutMs: 5000 \}\)/.test(consoleSource), '状态轮询走有界超时');
   ok(/launch\.ok === false/.test(consoleSource), '页面识别「下发失败」');
-  ok(/attempt: \(report && typeof report\.attempt === 'string'\)/.test(bridgeSource), '状态接口回传本次 attempt');
-  ok(/restartLaunchView\(readJsonBoundedFile\(RESTART_LAUNCH_FILE/.test(bridgeSource), '状态接口回传下发结果');
+  ok(/attempt: \(report && typeof report\.attempt === 'string'\)/.test(restartSource), '状态接口回传本次 attempt');
+  ok(/restartLaunchView\(readJsonBoundedFile\(RESTART_LAUNCH_FILE/.test(restartSource), '状态接口回传下发结果');
   const request = new Function('fetch', 'localStorage', 'readConsoleToken', 'return (' + extractFunction(consoleSource, 'api') + ')')(
     async () => Response.json({ ok: false, code: 'partial_failure', stoppedCount: 2, archivedCount: 1, error: '归档失败' }, { status: 502 }),
     { getItem() {} },

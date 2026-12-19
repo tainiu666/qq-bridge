@@ -209,6 +209,18 @@ test('transport adapters share the conversation queue for SDK and OneBot sends',
   assert.deepEqual(order, ['first', 'second']);
 });
 
+test('出站台账按最近发送顺序淘汰旧会话，重复回执刷新保留顺序', () => {
+  const ledger = createOutboundMessageLedger({ maxConversations: 2 });
+  ledger.record('group:1', 42);
+  ledger.record('group:2', 42);
+  assert.equal(ledger.record('group:1', 42), false);
+  ledger.record('private:2', 42);
+  assert.equal(ledger.size, 2);
+  assert.equal(ledger.recent('group:1').length, 1);
+  assert.equal(ledger.recent('group:2').length, 0);
+  assert.equal(ledger.recent('private:2').length, 1);
+});
+
 test('出站 ID 台账按规范会话有界且对重复 message_id 幂等', () => {
   const ledger = createOutboundMessageLedger({ canonicalKey: key => String(key).replace(/\.guest$/, ''), limit: 2 });
   assert.equal(ledger.record('group:1', { status: 'sent' }), false);

@@ -26,7 +26,11 @@ const ROOT = path.resolve(HERE, '..');
 let pass = 0;
 const fails = [];
 function ok(name, cond, extra) {
-  if (cond) { pass++; return; }
+  if (cond) {
+    pass++;
+    if (/^R[0-9]{2}[ /]/.test(name)) console.log('PASS ' + name);
+    return;
+  }
   fails.push(name + (extra ? ' → ' + extra : ''));
 }
 function eq(name, got, want) { ok(name, got === want, 'got=' + JSON.stringify(got) + ' want=' + JSON.stringify(want)); }
@@ -135,7 +139,7 @@ try {
   const minimum = { ...baseOpts, width: 256, fps: 6, maxSeconds: 3, maxBytes: 65536 };
   const timedOut = { ok: false, stderr: '', error: 'ffmpeg 超时（90s）' };
   const single = await videoToGif(inputFile, { ...minimum, run: async () => timedOut });
-  eq('R26 唯一档超时应报告 timeout', single.stage, 'timeout');
+  eq('R23 唯一档超时应报告 timeout', single.stage, 'timeout');
   for (const stage of ['timeout', 'bad-output']) {
     let attempts = 0;
     const result = await videoToGif(inputFile, {
@@ -149,7 +153,8 @@ try {
       },
     });
     eq('R26 首档超限后尝试最小档 ' + stage, attempts, 2);
-    eq('R26 首档超限、末档 ' + stage + ' 时保留末档原因', result.stage, stage);
+    const defect = stage === 'timeout' ? 'R23/R26' : 'R26';
+    eq(defect + ' 首档超限、末档 ' + stage + ' 时保留末档原因', result.stage, stage);
   }
 
   const budgets = [];
@@ -247,7 +252,7 @@ try {
   }
   const linked = crowded.albumByNote(scope, '99');
   const retry = linked ? hashes.filter(hash => crowded.albumWanted(scope, linked, hash)) : [];
-  eq('逐图状态超过旧 48 项上限后，已发与未确认图片仍不得重新进入候选',
+  eq('R07 逐图状态超过旧 48 项上限后，已发与未确认图片仍不得重新进入候选',
     retry.filter(hash => hashes.slice(0, 2).includes(hash)).length, 0);
   eq('明确失败的当前回合仍可补发', retry.includes(hashes[2]), true);
 
@@ -259,7 +264,7 @@ try {
   for (let i = 0; i < 24; i += 1) diskRows.albums.push({ k: 'group:999|' + i, at: Date.now(), total: 1, items: [] });
   fs.writeFileSync(diskCrowded, JSON.stringify(diskRows));
   const reloadedCrowded = createVideoDeliveryTracker({ file: diskCrowded, write });
-  eq('淘汰的说明消息在账本重载后也不能映射到旧图集', reloadedCrowded.albumByNote(scope, '100'), '');
+  eq('R07 淘汰的说明消息在账本重载后也不能映射到旧图集', reloadedCrowded.albumByNote(scope, '100'), '');
 
   const t1 = createVideoDeliveryTracker({ file: ledgerFile, write });
   t1.albumBegin(scope, album, { total: photos.length });
@@ -360,21 +365,27 @@ try {
   ok('封面过小（<2KB）不算成功', th5 === '' && !fs.existsSync(thumbOut));
   // ── ⑦ 源码不变量 ──────────────────────────────────────────────────────
   const bridge = fs.readFileSync(path.join(ROOT, 'src/bridge.js'), 'utf8');
+  const gallery = fs.readFileSync(path.join(ROOT, 'src/console/gallery.js'), 'utf8');
+  const fileSend = fs.readFileSync(path.join(ROOT, 'src/media/file-send-route.js'), 'utf8');
+  const videoSender = fs.readFileSync(path.join(ROOT, 'src/media/video-sender.js'), 'utf8');
+  const outbox = fs.readFileSync(path.join(ROOT, 'src/media/video-outbox.js'), 'utf8');
+  const workers = fs.readFileSync(path.join(ROOT, 'src/media/video-workers.js'), 'utf8');
+  const incoming = fs.readFileSync(path.join(ROOT, 'src/group-incoming.js'), 'utf8');
   const mcp = fs.readFileSync(path.join(ROOT, 'src/mcp-snowluma-safe.js'), 'utf8');
   const gifSrc = fs.readFileSync(path.join(ROOT, 'src/video-gif.js'), 'utf8');
   const deliverySrc = fs.readFileSync(path.join(ROOT, 'src/video-delivery.js'), 'utf8');
 
-  ok('显式 GIF 有独立发送出口', /async function sendGifToQQ\(/.test(bridge));
-  ok('sendVideoToQQ 接受 asGif', /async function sendVideoToQQ\(key, filePath, \{ urls = \[\], own, asGif = false/.test(bridge));
-  ok('GIF 转换失败不回退成视频', /转 GIF 失败（明确要求 GIF，不改发视频）/.test(bridge));
-  ok('失败对外只给固定阶段文案', /gifFailureText\(gif\.stage\)/.test(bridge));
-  ok('不再把原始 gif.error 拼进对外文本', !/转 GIF 失败：' \+ String\(gif\.error/.test(bridge));
+  ok('显式 GIF 有独立发送出口', /async function sendGifToQQ\(/.test(videoSender));
+  ok('sendVideoToQQ 接受 asGif', /async function sendVideoToQQ\(key, filePath, \{ urls = \[\], own, asGif = false/.test(videoSender));
+  ok('GIF 转换失败不回退成视频', /转 GIF 失败（明确要求 GIF，不改发视频）/.test(videoSender));
+  ok('失败对外只给固定阶段文案', /gifFailureText\(gif\.stage\)/.test(videoSender));
+  ok('不再把原始 gif.error 拼进对外文本', !/转 GIF 失败：' \+ String\(gif\.error/.test(videoSender));
   ok('多平台队列也带 GIF 意图', /downloads\.start\(key, 'dyx', url, senderId, opts\.asGif === true\)/.test(bridge));
-  ok('意图随落盘待发恢复', /asGif: it\.asGif === true/.test(bridge));
-  ok('下载完成把意图挂在待发项上', /r\.asGif = asGif/.test(bridge));
-  ok('补发时按意图发 GIF', /asGif = item\.asGif === true/.test(bridge));
-  ok('回执未确认不换格式补发', /回执未确认，保持原格式不补发/.test(bridge));
-  ok('图集续发挂在入站路径且用本条文字（commandText）', /claimXAlbumContinueV2\(key, commandText/.test(bridge));
+  ok('意图随落盘待发恢复', /asGif: it\.asGif === true/.test(outbox));
+  ok('下载完成把意图挂在待发项上', /r\.asGif = asGif/.test(workers));
+  ok('补发时按意图发 GIF', /asGif = item\.asGif === true/.test(outbox));
+  ok('回执未确认不换格式补发', /回执未确认，保持原格式不补发/.test(outbox));
+  ok('图集续发挂在入站路径且用本条文字（commandText）', /claimXAlbumContinueV2\(key, commandText/.test(incoming));
   ok('封面交给可测的 makeVideoThumb', /await makeVideoThumb\(videoPath, \{/.test(bridge));
   {
     const scope = 'group:456';
@@ -445,17 +456,17 @@ try {
     eq('旧指纹与新指纹只计一张', ledger.albumSummary(other, albumId).attempted, 2);
     eq('迟到的下载失败不计入可重发数', result.remaining, 0);
   }
-  ok('MCP 图集跳过已发并提示核对', /albumSkipped/.test(bridge) && /回执未确认，先核对群消息/.test(mcp));
+  ok('MCP 图集跳过已发并提示核对', /albumSkipped/.test(gallery) && /回执未确认，先核对群消息/.test(mcp));
   // 【2026-12-07 复核】gallery 的 ok 必须把「只有图片回执未确认」算成有结果，
   // 否则 MCP 会走整段失败文案，用户以为没发出去，再发一遍就是双份。
-  const okExpr = /ok: (gSent \+ videoSkipped \+ videoUnconfirmed \+ albumSkipped \+ albumUnconfirmed > 0)/.exec(bridge);
+  const okExpr = /ok: (gSent \+ videoSkipped \+ videoUnconfirmed \+ albumSkipped \+ albumUnconfirmed > 0)/.exec(gallery);
   const okWhenOnlyUnconfirmed = okExpr
     ? new Function('gSent', 'videoSkipped', 'videoUnconfirmed', 'albumSkipped', 'albumUnconfirmed', 'return ' + okExpr[1])(0, 0, 0, 0, 2)
     : null;
   eq('全是未确认时 gallery 仍算有结果（保留「先核对」提示）', okWhenOnlyUnconfirmed, true);
-  ok('响应里带着 albumUnconfirmed 供 MCP 提示', /albumUnconfirmed, albumId: gAlbumId/.test(bridge));
-  ok('视频不交图片通道（按文件头认）', /looksLikeVideoBuffer\(headBytes\)/.test(bridge) && /如果它其实是视频，请用视频通道/.test(bridge));
-  ok('图集按格式分发（视频走视频通道）', /looksLikeVideoBuffer\(buffer\)/.test(bridge));
+  ok('响应里带着 albumUnconfirmed 供 MCP 提示', /albumUnconfirmed, albumId: gAlbumId/.test(gallery));
+  ok('视频不交图片通道（按文件头认）', /looksLikeVideoBuffer\(headBytes\)/.test(fileSend) && /如果它其实是视频，请用视频通道/.test(fileSend));
+  ok('图集按格式分发（视频走视频通道）', /looksLikeVideoBuffer\(buffer\)/.test(gallery));
   ok('MCP 暴露 fps/startSec', /fps: z\.number\(\)\.int\(\)\.min\(1\)\.max\(30\)/.test(mcp) && /startSec: z\.number\(\)\.min\(0\)/.test(mcp));
   ok('MCP 把 fps/startSec 传给桥接', /fps,[\s\S]{0,24}startSec,/.test(mcp));
   // 【2026-12-07 修】qq_send_local_image 必须自己接住「200 + ok:false」：
@@ -474,14 +485,14 @@ try {
   ok('输出路径带随机后缀（并发唯一）', /Math\.random\(\)/.test(gifSrc));
   ok('图集指纹只对 twimg 去查询串', /TWIMG_HOST_RE/.test(deliverySrc));
   ok('图集说明按会话+ID 复合键去重', /albumNotes\.filter\(\(x\) => !\(x\.id === id && x\.k\.startsWith\(scopePrefix\)\)\)/.test(deliverySrc));
-  ok('本地图与网图都按回执判未确认（ok 不再是常量 true）', (bridge.match(/ok: rc\.confirmed/g) || []).length >= 2);
-  ok('GIF 原样也查回执', /result\.sendStatus === 'sent' \|\| result\.sendStatus === 'fallback'/.test(bridge));
+  ok('本地图与网图都按回执判未确认（ok 不再是常量 true）', (fileSend.match(/ok: rc\.confirmed/g) || []).length >= 2);
+  ok('GIF 原样也查回执', /result\.sendStatus === 'sent' \|\| result\.sendStatus === 'fallback'/.test(fileSend));
   ok('AVIF/HEIF 品牌不当视频', /FTYP_IMAGE_BRANDS/.test(bridge) && /'avif'/.test(bridge) && /'heic'/.test(bridge));
-  ok('AVIF 报错说清楚先转 PNG', /QQ 图片通道只收 PNG\/JPEG\/GIF\/WebP/.test(bridge));
-  ok('报错写实际工具名（qq_send_local_image）', /qq_send_local_image 传视频路径/.test(bridge) && !/qq_send_video/.test(bridge));
+  ok('AVIF 报错说清楚先转 PNG', /QQ 图片通道只收 PNG\/JPEG\/GIF\/WebP/.test(fileSend));
+  ok('报错写实际工具名（qq_send_local_image）', /qq_send_local_image 传视频路径/.test(fileSend) && !/qq_send_video/.test(fileSend));
   ok('MCP 回执未确认不报成功', /不算发送成功/.test(mcp));
   ok('MCP 的 seconds 允许小数', /seconds: z\.number\(\)\.min\(1\)\.max\(30\)/.test(mcp));
-  ok('autoXAlbumImages=false 的自动发图闸还在（两处）', (bridge.match(/autoXAlbumImages === false/g) || []).length >= 2);
+  ok('autoXAlbumImages=false 的自动发图闸还在（两处）', (workers.match(/autoXAlbumImages === false/g) || []).length >= 2);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
@@ -507,6 +518,8 @@ try {
           if (started.length === 1) await first;
           return { ok: false, stage: 'probe', error: 'fixture' };
         },
+        downloadWithYtDlp: async () => ({ ok: false, stage: 'probe', error: 'fixture' }),
+        fetchVideoViaEgo: async () => ({ ok: false, error: 'fixture' }),
         cleanupBiliCache: () => {},
       },
     });

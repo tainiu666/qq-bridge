@@ -24,8 +24,8 @@ const DOMAINS = {
   A: ['qq_send_group_message','qq_reply','qq_send_private_message','qq_send_burst','qq_send_message','qq_recall_message','qq_send_poke','qq_send_local_image','qq_send_sticker','qq_send_voice','qq_video_to_gif','qq_gallery_fetch'],
   B: ['qq_status','qq_selfcheck','qq_get_prompt','qq_get_unread_messages','qq_get_recent_messages','qq_social_state','qq_mark_read','qq_set_wake_config','qq_wait_for_messages','qq_report_feedback','qq_get_my_recent_messages','qq_get_message_detail','qq_get_active_members','qq_get_group_members','qq_get_forward_msg','qq_get_message_images','qq_listen_voice','snowluma_status'],
   C: ['qq_memory_append','qq_memory_query','qq_memory_remove','qq_memory_clear','qq_slang_query','qq_slang_submit','qq_meme_search','qq_meme_add','qq_alias_remember','qq_list_stickers','qq_get_sticker_image','qq_collect_sticker','qq_sticker_note','qq_set_sticker_remark','qq_get_self_image','qq_list_voices'],
-  D: ['qq_read_page','qq_browse','qq_watch_video','qq_save_message_image','qq_save_media_url','qq_image_lookup','qq_x_search','qq_list_loras','qq_download_status','qq_voice_profiles','qq_voice_switch','qq_asmr_search','qq_asmr_tracks','qq_asmr_styles','qq_voice_learn','qq_sing_song','qq_download_model','qq_asmr_learn'],
-  E: ['comfy_catalog','comfy_nodes','comfy_tags','comfy_check','comfy_audit','comfy_prescreen','comfy_compare','comfy_draw','comfy_graph','comfy_upscale','refs_search','refs_info','refs_pick','web_search','web_fetch','image_search','image_view','image_lookup','character_lookup','moegirl_page','hot_list'],
+  D: ['qq_read_page','qq_browse','qq_watch_video','qq_save_message_image','qq_save_media_url','qq_list_loras','qq_download_status','qq_voice_profiles','qq_voice_switch','qq_asmr_search','qq_asmr_tracks','qq_asmr_styles','qq_voice_learn','qq_sing_song','qq_download_model','qq_asmr_learn'],
+  E: ['comfy_catalog','comfy_nodes','comfy_tags','comfy_check','comfy_audit','comfy_prescreen','comfy_compare','comfy_draw','comfy_graph','comfy_upscale','refs_search','refs_info','refs_pick','web_search','web_fetch','image_search','image_view','character_lookup','moegirl_page','hot_list'],
 };
 
 // 参数模板：按属性名给安全值
@@ -93,8 +93,6 @@ const CASES = {
   qq_watch_video: { args: { url: 'https://www.bilibili.com/video/BV1GJ411x7h7', frames: 6, maxSeconds: 30, token: DEFAULTS.token } },
   qq_save_message_image: { args: { key: KEY, token: DEFAULTS.token, messageId: '1' } },
   qq_save_media_url: { args: { key: KEY, token: DEFAULTS.token, url: 'https://upload.wikimedia.org/wikipedia/commons/thumb/4/47/PNG_transparency_demonstration_1.png/280px-PNG_transparency_demonstration_1.png', kind: 'image' } },
-  qq_image_lookup: { args: { key: KEY, token: DEFAULTS.token, url: 'https://upload.wikimedia.org/wikipedia/commons/thumb/4/47/PNG_transparency_demonstration_1.png/280px-PNG_transparency_demonstration_1.png' } },
-  qq_x_search: { args: { key: KEY, token: DEFAULTS.token, q: 'cosplay', media: true } },
   qq_list_loras: { args: { key: KEY, token: DEFAULTS.token } },
   qq_download_status: { args: { key: KEY, token: DEFAULTS.token } },
   qq_voice_profiles: { args: { key: KEY, token: DEFAULTS.token } },
@@ -123,7 +121,6 @@ const CASES = {
   web_fetch: { args: { url: 'https://example.com' } },
   image_search: { args: { query: '初音未来' } },
   image_view: { args: { url: 'https://picsum.photos/seed/audit/300/300' } },
-  image_lookup: { args: { filePath: 'refs/out/dawan_zhou_00001_.png' } },
   character_lookup: { args: { name: '初音未来' } },
   moegirl_page: { args: { title: '初音未来' } },
   hot_list: { args: {} },

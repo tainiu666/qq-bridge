@@ -18,7 +18,7 @@
 import path from 'node:path';
 import { safeFetch } from './safe-fetch.js';
 import { webSearch } from './web-search.js';
-import { characterLookup, hotList, imageLookup, moegirlPage } from './lookup.js';
+import { characterLookup, hotList, moegirlPage } from './lookup.js';
 import { imageSearch, imageView } from './image-view.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -104,7 +104,7 @@ const server = new McpServer({ name: 'web-search-safe', version: '0.2.1-r1' });
 server.registerTool(
   'web_search',
   {
-    description: '只读联网搜索（中文优先）：DeepSeek 联网搜索可用就用它，否则自动改用搜狗+百度（这两家对中文多词查询明显比 Bing 准），最后才兜底 Bing。返回标题/URL/摘要。查人名/角色名/热梗时优先用 character_lookup / hot_list，查图里的角色用 image_lookup，本工具负责兜底的事实性问题。',
+    description: '只读联网搜索（中文优先）：DeepSeek 联网搜索可用就用它，否则自动改用搜狗+百度（这两家对中文多词查询明显比 Bing 准），最后才兜底 Bing。返回标题/URL/摘要。查人名/角色名/热梗时优先用 character_lookup / hot_list，本工具负责兜底的事实性问题。',
     inputSchema: z.object({ query: z.string().describe('要搜索确认的网络用语/黑话/梗/事实性问题') }).strict()
   },
   async ({ query }) => {
@@ -191,23 +191,6 @@ server.tool(
       };
     } catch (error) {
       return { content: [{ type: 'text', text: '看图失败：' + (errorText(error, '未知错误')) }], isError: true };
-    }
-  }
-);
-
-server.tool(
-  'image_lookup',
-  '反查图片出处：从动画截图、插画和网页来源查找候选。status=matched 表示找到匹配出处，动画结果给作品、集数、时间点；clues 只是候选；no_match 表示没有可靠匹配。作品名不能当角色名。',
-  {
-    filePath: z.string().optional().describe('本地图片绝对路径（先用 qq_save_message_image 把群友发的图存下来，再传这个）'),
-    url: z.string().optional().describe('图片直链（http/https）；有本地路径时优先用 filePath')
-  },
-  async ({ filePath, url }) => {
-    try {
-      const result = await imageLookup({ filePath, url });
-      return { content: [{ type: 'text', text: untrustedData(result) }] };
-    } catch (error) {
-      return { content: [{ type: 'text', text: '以图搜图失败：' + (errorText(error, '未知错误')) }], isError: true };
     }
   }
 );

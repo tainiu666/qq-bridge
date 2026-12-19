@@ -493,6 +493,37 @@ test('短句补热：没有运行中的语音服务就停止，不申请租约�
   }), /跳过补热/);
 });
 
+test('连续语音：预热完成后重复使用已监听的 TTS，不换音色，不抢占唱歌', async (context) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-voice-reuse-'));
+  context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'src'));
+  const target = path.join(dir, 'src', 'voice-ensure.mjs');
+  fs.copyFileSync(path.join(ROOT, 'src', 'voice-ensure.js'), target);
+  const voice = await import(pathToFileURL(target).href);
+  context.after(() => voice.cancelVoiceIdleStop());
+  let running = false;
+  let starts = 0;
+  const opts = {
+    isOpen: async () => running,
+    comfyIdle: async () => true,
+    spawn: () => { starts++; running = true; },
+  };
+  const tc = { cloneUrl: 'http://127.0.0.1:15999/tts' };
+  await voice.ensureCloneService(tc, opts);
+  const lease = voice.readGpuLease();
+  assert.equal(lease.note, 'woke');
+  await voice.ensureCloneService(tc, opts);
+  await voice.ensureCloneService(tc, { ...opts, onlyIfRunning: true });
+  assert.equal(starts, 1);
+  assert.deepEqual(voice.readGpuLease(), lease);
+  assert.equal(voice.claimTtsLease('starting'), false);
+  await assert.rejects(voice.ensureCloneService(tc, {
+    ...opts,
+    isOpen: async () => { assert.equal(voice.writeGpuLease('sing', 'singSong'), true); return true; },
+  }), /显存租约/);
+  assert.equal(voice.readGpuLease().holder, 'sing');
+});
+
 test('磁盘租约：启动中不允许唱转覆盖，服务就绪后正常交接', async (context) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-voice-boot-'));
   context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -501,6 +532,7 @@ test('磁盘租约：启动中不允许唱转覆盖，服务就绪后正常交�
   fs.copyFileSync(path.join(ROOT, 'src', 'voice-ensure.js'), target);
   const voice = await import(pathToFileURL(target).href);
   assert.equal(voice.claimTtsLease('starting'), true);
+  assert.equal(voice.claimTtsLease('starting'), false, '启动尚未结束，不能重复拉起');
   assert.equal(voice.writeGpuLease('sing', 'singSong'), false);
   const pending = voice.claimSingingLease();
   assert.equal(voice.clearReclaimableLease('watchdog').kept, true);

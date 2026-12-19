@@ -1,0 +1,127 @@
+.primary:hover {
+  background:var(--accent-hover);
+  border-color:var(--accent-hover);
+  color:#fff
+}
+[data-theme="dark"] {
+  --bg:#0d1016;
+  --surface:#161b24;
+  --surface-subtle:#191f29;
+  --surface-sunken:#12161e;
+  --surface-hover:#1e2532;
+  --surface-chip:#1c222d;
+  --surface-chip-strong:#242b39;
+  --surface-open:#1a2029;
+  --card:#161b24;
+  --topbar-bg:rgba(17,22,30,.9);
+  --save-bar-bg:rgba(23,29,42,.92);
+  --overlay:#04070ccc;
+  --card-border:#252d3c;
+  --border:#2a3342;
+  --border-input:#2e3748;
+  --border-chip:#282f3e;
+  --border-strong:#3b465c;
+  --border-dashed:#2c3444;
+  --border-subtle:#212836;
+  --text:#e7ebf3;
+  --text-strong:#f3f6fb;
+  --text-input:#e3e8f2;
+  --text-secondary:#aeb8ca;
+  --label:#9ca7ba;
+  --muted:#8d98ac;
+  --muted-soft:#97a3b6;
+  --placeholder:#8b97ab;
+  --icon:#95a1b6;
+  --eyebrow:#94a2bb;
+  --code-fg:#9fb2da;
+  --code-fg-strong:#adc0e8;
+  --pre-fg:#9ca8bd;
+  --accent:#6b86ff;
+  --accent-hover:#8098ff;
+  --accent-border:#6b86ff;
+  --accent-soft-bg:#1b2440;
+  --accent-soft-bg-active:#212b4c;
+  --accent-soft-fg:#aabaff;
+  --accent-soft-fg-muted:#8b9bd4;
+  --accent-border-soft:#35426e;
+  --accent-border-soft-hover:#3d4b7d;
+  --accent-border-active:#5468c9;
+  --accent-border-hover:#6274d6;
+  --accent-border-focus:#6b86ff;
+  --accent-ring:#6b86ff1f;
+  --danger:#2b1a1c;
+  --danger-border:#4b2b2e;
+  --danger-hover-bg:#3a2120;
+  --err:#ff8f84;
+  --ok:#4fd1a5;
+  --pill-blue-bg:#1b2440;
+  --pill-blue-fg:#aabaff;
+  --pill-green-bg:#12291f;
+  --pill-green-fg:#5fd8ad;
+  --pill-red-bg:#2c1a1a;
+  --pill-red-fg:#ff9a91;
+  --warn-bg:#2a2113;
+  --warn-border:#4d3c1c;
+  --warn-fg:#e9b96c;
+  --warn-fg-strong:#f2c67a;
+  --dot-idle:#4c5a57;
+  --dot-offline:#4b5466;
+  --focus-ring:#5f7cff;
+  --focus-ring-modal:#8098ff;
+  --toast-bg:#e9edf6;
+  --toast-fg:#111623;
+  --shadow-card:0 1px 2px #0006,0 14px 34px #00000047;
+  --shadow-md:0 4px 18px #00000059;
+  --shadow-pop:0 18px 50px #00000073;
+  --shadow-modal:0 28px 90px #000000a6;
+  --shadow-log:0 8px 34px #0000006b;
+  --decor-a:#4d6bfe33;
+  --decor-b:#7c5cff29;
+  color-scheme:dark
+}
+
+/* ================= 背景动效（纯装饰，不参与布局） ================= */
+.bg-decor {
+  position:fixed;
+  inset:0;
+  z-index:0;
+  overflow:hidden;
+  pointer-events:none
+}
+.bg-decor::before,
+.bg-decor::after {
+  content:"";
+  position:absolute;
+  border-radius:50%
+}
+.bg-decor::before {
+  width:58vmax;
+  height:58vmax;
+  left:-16vmax;
+  top:-20vmax;
+  background:radial-gradient(circle at 50% 50%,var(--decor-a),transparent 68%);
+  animation:decorDriftA 46s ease-in-out infinite alternate
+}
+.bg-decor::after {
+  width:50vmax;
+  height:50vmax;
+  right:-18vmax;
+  top:-10vmax;
+  background:radial-gradient(circle at 50% 50%,var(--decor-b),transparent 70%);
+  animation:decorDriftB 62s ease-in-out infinite alternate
+}
+@keyframes decorDriftA {
+  from { transform:translate3d(0,0,0) scale(1) }
+  50% { transform:translate3d(3%,4%,0) scale(1.08) }
+  to { transform:translate3d(-2%,7%,0) scale(1.03) }
+}
+@keyframes decorDriftB {
+  from { transform:translate3d(0,0,0) scale(1.04) }
+  50% { transform:translate3d(-4%,3%,0) scale(1) }
+  to { transform:translate3d(2%,-3%,0) scale(1.09) }
+}
+/* 内容层必须浮在装饰层之上 */
+.workspace {
+  position:relative;
+  z-index:1
+}

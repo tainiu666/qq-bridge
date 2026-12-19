@@ -19,6 +19,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { dshModulesDir } from './dsh-modules.mjs';
+import { scanDshArchive } from './dsh-tool-archive.mjs';
 
 /** 名字形态：小写字母开头，允许下划线与连字符，长度合理。 */
 export const TOOL_NAME_RE = /^[a-z][a-z0-9_-]{1,40}$/;
@@ -26,6 +27,22 @@ export const TOOL_NAME_RE = /^[a-z][a-z0-9_-]{1,40}$/;
 /** DSH 自带包所在目录（`<node_modules>/@deepseek-ai`）。 */
 export function dshPackagesDir() {
   return process.env.DSH_TOOL_PACKAGES || path.join(dshModulesDir(), '@deepseek-ai');
+}
+
+// 桌面版的 profile 可能只装了几个插件。显式指定位置时只读指定的安装。
+function defaultSource() {
+  const env = process.env;
+  if (env.DSH_TOOL_PACKAGES || env.DSH_INSTALL_MODULES || env.DSH_MODULES
+      || env.DSH_HOME || env.DSH_PROFILE || process.platform !== 'win32') return dshPackagesDir();
+  let profile;
+  try { profile = dshPackagesDir(); }
+  catch (error) { if (error.code !== 'DSH_MODULES_NOT_FOUND') throw error; }
+  if (profile && fs.existsSync(path.join(profile, 'dsh-tool-fs'))) return profile;
+  const roots = [env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs'), env.ProgramFiles];
+  const archives = roots.filter(Boolean).map(root => path.join(root, 'DeepSeek Harness', 'resources', 'app.asar'))
+    .filter(file => fs.existsSync(file));
+  if (archives.length > 1) throw new Error('检测到多个 DSH 安装，请设置 DSH_TOOL_PACKAGES 指定本次核对的目录或 app.asar');
+  return archives[0] ?? profile ?? dshPackagesDir();
 }
 
 /** 用户安装的第三方插件目录（也会注册工具：plugin-guard / 超级注入器等）。 */
@@ -70,9 +87,9 @@ function extractFromPatch(text, source, add) {
 /**
  * 抽取已安装 DSH（及其插件）里出现的全部工具名。
  *
- * @param options.packagesDir - `@deepseek-ai` 目录；缺省按 {@link dshPackagesDir} 解析。
+ * @param options.packagesDir - @deepseek-ai 目录或桌面版 app.asar。
  * @param options.pluginDirs - 第三方插件目录列表；缺省按 {@link dshPluginDirs} 解析。
- * @returns `{ names: Map<name, Set<source>>, packages: string[] }`。
+ * @returns {{ names: Map<string, Set<string>>, packages: string[], source: string, version: string }}
  *          `packages` 是实际扫过的包/插件名，便于诊断「一个都没扫到」。
  */
 export function collectDshToolNames({ packagesDir, pluginDirs } = {}) {
@@ -84,9 +101,23 @@ export function collectDshToolNames({ packagesDir, pluginDirs } = {}) {
     names.get(name).add(source);
   };
 
+  const visitFile = (name, pkg, read) => {
+    if (/\.(js|mjs|cjs)$/.test(name) || name.endsWith('.d.ts')) extractFromSource(read(), pkg, add);
+    else if (/\.patch\.ya?ml$/.test(name)) extractFromPatch(read(), pkg, add);
+  };
   const roots = [];
-  const pkgRoot = packagesDir ?? dshPackagesDir();
-  if (fs.existsSync(pkgRoot)) roots.push({ dir: pkgRoot, filter: /^dsh-/ });
+  const source = packagesDir ?? defaultSource();
+  let version = '';
+  if (/\.asar$/i.test(source)) {
+    version = scanDshArchive(source, name => packages.push(name), visitFile);
+  } else if (fs.existsSync(source)) {
+    const manifest = path.join(source, 'dsh-brand', 'package.json');
+    if (fs.existsSync(manifest)) {
+      const brand = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+      if (brand.name === '@deepseek-ai/dsh-brand') version = brand.version || '';
+    }
+    roots.push({ dir: source, filter: /^dsh-/ });
+  }
   for (const dir of pluginDirs ?? dshPluginDirs()) {
     // 用户的插件目录里全是插件包（含 .bak-* 备份，也一起扫：备份里的旧名字
     // 仍然说明这个名字曾经真实存在）。
@@ -102,14 +133,11 @@ export function collectDshToolNames({ packagesDir, pluginDirs } = {}) {
       const pkgDir = path.join(dir, e.name);
       packages.push(e.name);
       for (const f of walkFiles(pkgDir)) {
-        let text = '';
-        try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
-        if (/\.(js|mjs|cjs)$/.test(f) || f.endsWith('.d.ts')) extractFromSource(text, e.name, add);
-        else if (/\.patch\.ya?ml$/.test(f)) extractFromPatch(text, e.name, add);
+        visitFile(f, e.name, () => fs.readFileSync(f, 'utf8'));
       }
     }
   }
-  return { names, packages };
+  return { names, packages, source, version };
 }
 
 /** 便利包装：只要名字集合。 */
@@ -128,3 +156,57 @@ export const DANGER_TOOL_RE = /(pwsh|bash|shell|exec|spawn|process|terminal|pty|
 
 /** 明确无害、允许出现在仿真会话 schema 里的模型侧工具。 */
 export const SAFE_MODEL_TOOLS = new Set(['ask_user_question', 'todo_write']);
+
+// 2026-12-16 从桌面包各自的 lib/index.js 中核对 defineTool 的登记点。
+// 与运行期守卫分开维护，避免守卫改错名字后对账也跟着通过。
+export const DESKTOP_TOOL_SOURCES = {
+  'dsh-tool-fs': ['apply_patch'],
+  'dsh-tool-cordis': ['cordis_inspect'],
+  'dsh-tool-exec-host': ['list_host'],
+  'dsh-experimental-tool-worktree': ['enter_worktree', 'exit_worktree'],
+  'dsh-terminal-panel': ['user_terminal_list', 'user_terminal_read'],
+  'dsh-tool-schedule': ['schedule_view', 'schedule_edit'],
+  'dsh-tool-session-control': ['session_send_message'],
+  'dsh-timeline': ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply'],
+  'dsh-tool-document': ['document_render', 'document_convert', 'document_recalculate'],
+  'dsh-tool-web': ['web_search', 'web_fetch'],
+};
+
+// 仅用于已核验的包版本。保留所有历史条目的注册与执行策略测试。
+const legacyNames = new Set([
+  // 0.1.7 的 cordis、plugin-guard 及旧 Windows 实测，见 lean7 中的来源记录。
+  'win_bash', 'cordis_inspect_list', 'cordis_inspect_query', 'dsh_snapshot', 'dsh_rollback', 'incident_resolved',
+  // docs/guides/DSH_020_ADAPTATION.md、DSH_021_ADAPTATION.md。
+  'spawn_teammate', 'schedule_update', 'schedule_delete', 'working_directory', 'create_worktree',
+]);
+
+export function compareDshToolNames({ names, version }, guard) {
+  const guarded = new Set(guard.RESTRICTED_TOOL_NAMES);
+  const optional = new Set(guard.OPTIONAL_BUNDLE_TOOL_NAMES);
+  // 0.3.0-rc.2 之后工具包继续沿用同一套兼容登记。按完整 rc 系列识别，
+  // 避免升级到 rc.3/rc.4 后把历史兼容名误报成守卫中的假名。
+  const desktop = version === '0.3.0-rc.2' || /^0\.3\.0-rc\.[4-9]\d*$/.test(version);
+  const desktopNames = new Set(Object.values(DESKTOP_TOOL_SOURCES).flat());
+  const oldRelease = version === '0.2.0-rc.2' || version === '0.2.1-rc.2';
+  const compatibility = [];
+  const unverified = [];
+  for (const name of guarded) {
+    if (names.has(name) || name.startsWith('dev_') || optional.has(name)) continue;
+    if ((desktop && legacyNames.has(name)) || (oldRelease && desktopNames.has(name))) {
+      compatibility.push(name);
+    } else {
+      unverified.push(name);
+    }
+  }
+  const wrongSources = [];
+  if (desktop) {
+    for (const [pkg, tools] of Object.entries(DESKTOP_TOOL_SOURCES)) {
+      for (const name of tools) {
+        if (!names.get(name)?.has(pkg)) wrongSources.push(name + ' ← ' + pkg);
+      }
+    }
+  }
+  const missing = [...names.keys()].filter(name => !guarded.has(name) && !SAFE_MODEL_TOOLS.has(name)
+    && (DANGER_TOOL_RE.test(name) || desktopNames.has(name) || legacyNames.has(name))).sort();
+  return { compatibility, unverified, wrongSources, missing };
+}

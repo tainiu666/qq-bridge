@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import { groupToolNames } from '../src/console/group-access.js';
 import path from 'node:path';
-import { normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
+import { isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS, VOICE_OUTPUT_TOOLS } from '../src/social-tool-flags.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 // 独立发语音工具在仓库上一级（不在本仓库里）：位置解析与"不在时怎么跳过"走共享口径。
 import { hasVoiceTool, skipVoiceTool, voiceToolDir, voiceToolPath } from './voice-tool-locator.mjs';
@@ -127,21 +127,23 @@ console.log('## 各入口 import 的符号都真实存在');
 console.log('## qq-bridge 语音系统：路由与开关');
 {
   const bridge = read('src/bridge.js');
+  const actions = read('src/console/voice-actions.js');
   for (const route of ["'/api/voice/send'", "'/api/send/voice'", "'/api/socialV2/send-voice'", "'/api/voice/list'", "'/api/socialV2/voices'"]) {
-    ok(bridge.includes(route), `路由 ${route}`);
+    ok(actions.includes(route), `路由 ${route}`);
   }
-  ok(/v2ToolEnabled\('sendVoice'\)/.test(bridge), 'AI 路由受 tools.sendVoice 开关控制');
+  ok(/v2ToolEnabled\('sendVoice'\)/.test(actions), 'AI 路由受 tools.sendVoice 开关控制');
   ok(/voiceBudgetCheck/.test(bridge) && /voiceBudgetCommit/.test(bridge), '语音额度：检查与记账分离');
   ok(/assertOutboundAuditOk/.test(bridge), '语音文件名审计存在');
-  ok(/verifyVoiceMessageSent/.test(bridge), '发送后回读校验存在');
-  ok(/shouldBlockSilentReply\(key\)/.test(bridge), 'AI 语音尊重静默模式');
+  ok(/verifyVoiceMessageSent/.test(actions), '发送后回读校验存在');
+  ok(/shouldBlockSilentReply\(key\)/.test(actions), 'AI 语音尊重静默模式');
   ok(/allowAbsolutePath/.test(bridge), 'AI 绝对路径受配置约束');
   // 操作者通道不应被 AI 开关挡住（否则默认关闭时你自己也发不了）
-  const opSection = bridge.slice(bridge.indexOf("url.pathname === '/api/voice/send' || url.pathname === '/api/send/voice'"), bridge.indexOf("'/api/socialV2/send-voice'"));
+  const opStart = actions.indexOf('async function handleOperatorVoiceSend(');
+  const agentStart = actions.indexOf('async function handleAiVoiceSend(');
+  const opSection = actions.slice(opStart, agentStart);
+  ok(opStart > 0 && agentStart > opStart, '操作者与 AI 语音路由分开');
   ok(!/if \(!voice\.enabled\)/.test(opSection), '操作者通道不被 voice.enabled 挡住（默认关闭时仍可手动试发）');
-  const agentStart = bridge.indexOf("url.pathname === '/api/socialV2/send-voice'");
-  // 搜索后续路由，避免更早出现的媒体路径白名单让切片变成空字符串。
-  const agentSection = bridge.slice(agentStart, bridge.indexOf("url.pathname === '/api/socialV2/send-sticker'", agentStart));
+  const agentSection = actions.slice(agentStart, actions.indexOf('async function handleVoicesList(', agentStart));
   ok(/if \(!voice\.enabled\)/.test(agentSection), 'AI 通道受 voice.enabled 挡住');
 }
 
@@ -150,9 +152,9 @@ console.log('## qq-bridge 语音系统：MCP 工具与开关映射');
   const mcp = read('src/mcp-snowluma-safe.js');
   ok(mcp.includes("'qq_send_voice'"), '注册 qq_send_voice');
   ok(mcp.includes("'qq_list_voices'"), '注册 qq_list_voices');
-  ok(/qq_send_voice: 'sendVoice'/.test(mcp) && /qq_list_voices: 'sendVoice'/.test(mcp), '两个工具都受 sendVoice 开关控制');
-  ok(/voice\?\.enabled !== false/.test(mcp), '注册期也检查 voice.enabled（关闭时不注册，省 token）');
-  ok(groupToolNames.sendVoice === 'qq_send_voice / qq_list_voices', 'qq_get_prompt 的工具映射含语音工具');
+  ok(!isVoiceOutputEnabled() && !isVoiceOutputEnabled({ enabled: false }), '缺省和显式关闭时禁用语音输出');
+  ok(!isVoiceOutputEnabled({ enabled: 'false' }) && isVoiceOutputEnabled({ enabled: 'true' }), '兼容旧版语音输出布尔字符串');
+  ok(groupToolNames.sendVoice === VOICE_OUTPUT_TOOLS.join(' / '), 'qq_get_prompt 与 MCP 共用语音输出工具清单');
   ok(SOCIAL_TOOL_DEFAULTS.sendVoice === false && normalizeSocialToolFlags({ sendVoice: true }).sendVoice === true, '共享语音开关默认关闭且可显式启用');
   const ex = JSON.parse(read('config.example.json'));
   // 这一段查的是**「出厂默认就该是关的」**这类契约 —— 权威声明是随仓库发布的

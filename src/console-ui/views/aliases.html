@@ -1,0 +1,42 @@
+    <section id="section-member-aliases" data-page="member-aliases" class="card span-all">
+      <h2>群友外号对照表</h2>
+      <div class="meta">她每轮唤醒都读这张表。改完点「保存」立刻生效，不用重启。</div>
+      <div class="row" style="margin-top:10px;flex-wrap:wrap;gap:8px;align-items:center">
+        <input type="text" id="maGroupId" placeholder="群号（留空＝全局）" style="width:250px">
+        <button class="small" id="maFetchMembers" type="button">拉群成员</button>
+        <button class="small" id="maClearMembers" type="button">清除本机成员缓存</button>
+        <button class="small" id="maReload" type="button" title="重新读一遍外号表（她在群里改过之后用这个，或等 20 秒自动刷）">刷新</button>
+        <input type="text" id="maSearch" placeholder="搜索名字 / 外号 / 备注" style="flex:1;min-width:170px">
+        <select id="maScope" style="width:132px" title="按作用域筛选显示">
+          <option value="all">全部作用域</option>
+          <option value="global">只看全局</option>
+          <option value="group">只看本群</option>
+        </select>
+        <select id="maSort" style="width:132px">
+          <option value="recent">按更新时间</option>
+          <option value="name">按名字</option>
+        </select>
+        <button class="small" id="maAdd" type="button">新增一条</button>
+        <button class="small" id="maCopy" type="button">复制 JSON</button>
+        <button class="small" id="maDownload" type="button">下载 JSON</button>
+        <button class="small" id="maImportBtn" type="button">导入 JSON</button>
+        <input type="file" id="maImportFile" accept="application/json,.json" hidden>
+        <span class="meta" id="maStat"></span>
+      </div>
+      <datalist id="maMemberList"></datalist>
+      <div class="meta" id="maMsg"></div>
+      <div class="ma-scroll">
+        <table class="ma-table">
+          <thead><tr>
+            <th style="width:56px">头像</th>
+            <th style="width:170px">名字（群名片/昵称）</th>
+            <th style="width:92px">QQ</th>
+            <th style="width:190px">外号</th>
+            <th>备注</th>
+            <th style="width:132px">更新时间</th>
+            <th style="width:112px">操作</th>
+          </tr></thead>
+          <tbody id="maBody"><tr><td colspan="7" class="meta">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </section>

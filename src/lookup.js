@@ -9,13 +9,6 @@
 //
 // 安全边界：只发 HTTPS 请求到固定公开端点；读取本地文件只用于把图片字节上传到
 // trace.moe，且只接受图片扩展名 + 体积上限。
-import fs from 'node:fs';
-import path from 'node:path';
-import { lookupImage } from './image-lookup.js';
-
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-
 function stripTags(html) {
   return String(html ?? '')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -279,16 +272,4 @@ export async function hotList({ platforms = ['douyin', 'bilibili', 'baidu', 'wei
     })
   );
   return { at: new Date().toISOString(), platforms: out };
-}
-
-/** Web MCP and bridge use the same reverse lookup for local files and remote images. */
-export async function imageLookup({ url, filePath, buffer, ...opts } = {}) {
-  if (filePath) {
-    const ext = path.extname(String(filePath)).toLowerCase();
-    if (!IMAGE_EXTS.has(ext)) throw new Error('只接受 PNG、JPEG、GIF 或 WebP 图片');
-    const stat = await fs.promises.stat(filePath);
-    if (!stat.isFile() || stat.size > MAX_UPLOAD_BYTES) throw new Error('需要 10 MB 以内的图片文件');
-    buffer = await fs.promises.readFile(filePath);
-  }
-  return lookupImage(filePath ? '' : url, { ...opts, imageBuffer: buffer });
 }

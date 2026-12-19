@@ -100,3 +100,47 @@ export function relevantGroupUpdate(target, m, previous) {
   return /^人家是/u.test(text) && previous?.seq > target.seq && !previous.recalled
     && /偷懒|弄错|搞错|做错|不对/u.test(previous.plain || previous.text);
 }
+
+// 高置信度的「未点名续话」推断，只给模型当收件人提示，不改变唤醒/回复策略。
+// 场景：甲刚 @/引用 乙，乙连续回应，甲紧接着发了一句没有 @/引用的追问（如「你用的6.3持续模式吗」）。
+// 这时「你」几乎一定是乙而不是小鲸鱼；模型看到 isOwner:true 容易误以为主人在问自己。
+export function inferLikelyAddressee(recent, current, { now = Date.now(), maxGapMs = 30 * 60 * 1000 } = {}) {
+  if (!Array.isArray(recent) || !current || current.isSelf) return null;
+  if (current.address || current.replyToSeq || current.threadSeq || current.previousAddress) return null;
+  if (!current.userId || !current.seq) return null;
+  const curTime = Number(current.time || now);
+  // 保留 isSelf 条目，用来判断小鲸鱼有没有在中间插过话；找上一条发送者时用 userId 区分。
+  const list = recent.filter(m => m && m.seq !== current.seq);
+  let prevIdx = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (String(list[i].userId) === String(current.userId)) { prevIdx = i; break; }
+  }
+  if (prevIdx < 0) return null;
+  const prev = list[prevIdx];
+  if (!prev?.seq || prev.recalled) return null;
+  // 上一条必须是明确对别人说的（@ 别人、引用别人或 targetsOwner），否则不能推断。
+  if (!(prev.address === 'other' || prev.replyToSeq || prev.targetsOwner)) return null;
+  const prevTime = Number(prev.time || 0);
+  if (!prevTime || curTime - prevTime > maxGapMs) return null;
+  const between = list.slice(prevIdx + 1);
+  if (!between.length) return null;
+  // 中间只要小鲸鱼已经插过话，话题归属就可能变了，不猜。
+  if (between.some(m => m.isSelf)) return null;
+  const targetId = String(between[0].userId || '');
+  if (!targetId || targetId === String(current.userId)) return null;
+  // 中间只能有一个群友在接话，且必须是对方先回应、发送者接着追问。
+  if (!between.every(m => String(m.userId) === targetId && !m.recalled)) return null;
+  const last = between[between.length - 1];
+  const targetName = String(last.sender || last.nickname || '').trim();
+  if (!targetName) return null;
+  const prevText = String(prev.plain || prev.text || '');
+  // QQ 渲染的 @ 有时是昵称、有时是 QQ 号（取决于事件里的 at 段），两种都算。
+  const atTarget = prevText.includes('@' + targetName) || prevText.includes('@' + targetId);
+  let quotedTarget = false;
+  if (prev.replyToSeq) {
+    const quoted = recent.find(m => m && m.seq === prev.replyToSeq);
+    if (quoted && String(quoted.userId) === targetId) quotedTarget = true;
+  }
+  if (!atTarget && !quotedTarget) return null;
+  return { name: targetName, userId: targetId, viaSeq: prev.seq, replies: between.length };
+}

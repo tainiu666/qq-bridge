@@ -32,7 +32,7 @@ export function restoreActiveVideoLinks(active, { now = Date.now(), ttlMs, prote
     const ids = Array.isArray(item.ids) ? item.ids.filter((id) => typeof id === 'string') : [];
     if (ids.some((id) => protectedSources.has(key + '|' + id))) continue;
     seen.add(jobKey);
-    restored.push({ key, lane, url, senderId: item.senderId, asGif: item.asGif === true, at, ids });
+    restored.push({ key, lane, url, senderId: item.senderId, asGif: item.asGif === true, at, ids, completed: item.completed });
   }
   return restored;
 }
@@ -51,7 +51,7 @@ export function extractMultiPlatformVideoUrls(text, segments, sanitize, onSaniti
       if (!urls.includes(url)) urls.push(url);
     }
   }
-  return urls.slice(0, 8);
+  return urls;
 }
 
 /** Report a rejected download through the same audience-facing path as its bridge job. */

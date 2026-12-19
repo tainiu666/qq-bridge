@@ -36,6 +36,18 @@ export const SOCIAL_TOOL_DEFAULTS = Object.freeze({
   sendVoice: false
 });
 
+// 语音输出由 voice.enabled 控制，听语音和素材工具只随 sendVoice 工具组开关。
+export const VOICE_OUTPUT_TOOLS = Object.freeze([
+  'qq_send_voice', 'qq_list_voices', 'qq_voice_profiles', 'qq_voice_switch', 'qq_voice_learn', 'qq_sing_song'
+]);
+export const VOICE_INPUT_TOOLS = Object.freeze([
+  'qq_listen_voice', 'qq_asmr_search', 'qq_asmr_tracks', 'qq_asmr_learn', 'qq_asmr_styles'
+]);
+
+export function isVoiceOutputEnabled(voice) {
+  return voice?.enabled === true || voice?.enabled === 'true';
+}
+
 export function normalizeSocialToolFlags(raw) {
   const flags = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
   for (const [key, fallback] of Object.entries(SOCIAL_TOOL_DEFAULTS)) {

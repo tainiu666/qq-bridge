@@ -98,11 +98,9 @@ export function canonicalKeyOf(value) {
 // 2026-11-01 之前这两份清单漂了 —— 7 个公开读取工具 schema 里都带 key，豁免集却
 // 只当成「它们没有 key 参数」来处理，于是回归测试一直红着（等于这道闸没在守）。
 export const QQ_PUBLIC_READ_TOOLS = new Set([
-  // 纯公开网页/媒体读取：读的是站上的公开内容，不碰任何 QQ 会话数据，也不返回
-  // 别的群的正文，所以**省略 key 也放行**（不传 key 也能刷）。
-  // 但一旦模型确实传了 key，仍然要走通用比对：传别人的 key 一样判「该会话不可用」。
-  'qq_browse', 'qq_read_page', 'qq_watch_video', 'qq_x_search',
-  'qq_asmr_search', 'qq_asmr_tracks', 'qq_asmr_styles'
+  // 公开 ASMR 索引读取：不碰 QQ 会话数据，也不返回别的群正文，所以省略 key
+  // 也放行。传入 key 时仍走通用比对，避免借参数探测绑定会话。
+  'qq_asmr_search', 'qq_asmr_tracks', 'qq_asmr_learn', 'qq_asmr_styles'
 ]);
 // 无 key 字段的全局工具兼容旧调用。学习笔记现在携带当前会话 key 和 token。
 const QQ_LOCAL_STORE_TOOLS = new Set(['qq_meme_add']);

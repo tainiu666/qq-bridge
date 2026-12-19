@@ -1,4 +1,19 @@
 import { groupToolNames } from './group-access.js';
+import { VOICE_INPUT_TOOLS } from '../social-tool-flags.js';
+
+function voiceSummary(voice, toolsEnabled, voiceLibrary) {
+  if (!voice.enabled) return { enabled: false };
+  const files = toolsEnabled ? voiceLibrary() : [];
+  return {
+    enabled: true,
+    total: files.length,
+    names: files.slice(0, 12).map(file => file.name),
+    maxSeconds: voice.maxSeconds,
+    hint: toolsEnabled
+      ? '可用 qq_list_voices 查看语音库，再用 qq_send_voice 把其中一个当语音发出去'
+      : '语音用 [voice:要说的话]，唱歌用 [sing:歌名或链接]。'
+  };
+}
 
 export function registerGroupPromptRoutes(on, deps) {
   const {
@@ -21,12 +36,15 @@ export function registerGroupPromptRoutes(on, deps) {
     }
     const roleState = readRoleState();
     const tools = normalizeSocialToolFlags(cfg.socialV2?.tools);
-    if (voiceCfg().enabled === false) tools.sendVoice = false;
+    const voice = voiceCfg();
     const stickerToolFlags = new Set(['listStickers', 'getStickerImage', 'sendSticker', 'setStickerRemark', 'stickerNote', 'collectSticker']);
     const enabledTools = [];
     for (const [flag, name] of Object.entries(groupToolNames)) {
-      if (tools[flag] !== false && !(stickerToolFlags.has(flag) && !stickerEnabled())) enabledTools.push(name);
+      if (!tools[flag] || (stickerToolFlags.has(flag) && !stickerEnabled())) continue;
+      if (flag === 'sendVoice' && !voice.enabled) continue;
+      enabledTools.push(name);
     }
+    if (tools.sendVoice) enabledTools.push(VOICE_INPUT_TOOLS.join(' / '));
     sendJson({
       ok: true,
       key,
@@ -67,14 +85,7 @@ export function registerGroupPromptRoutes(on, deps) {
         strategy: cfg.socialV2?.sticker?.includeInPrompt !== false ? buildStickerStrategyHint() : '',
         nekowhale: cfg.socialV2?.sticker?.includeInPrompt !== false ? stickerPromptHint() : ''
       },
-      // 语音库摘要：让 AI 一开始就知道有哪些语音可发（真发之前用 qq_list_voices 看详情）。
-      voices: cfg.socialV2?.voice?.enabled === false ? { enabled: false } : {
-        enabled: true,
-        total: voiceLibrary().length,
-        names: voiceLibrary().slice(0, 12).map((v) => v.name),
-        maxSeconds: voiceCfg().maxSeconds,
-        hint: '可用 qq_list_voices 查看语音库，再用 qq_send_voice 把其中一个当语音发出去'
-      }
+      voices: voiceSummary(voice, tools.sendVoice, voiceLibrary)
     });
   });
 

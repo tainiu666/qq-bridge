@@ -11,9 +11,10 @@
 // 不访问网络；ffmpeg 缺失时只跑纯函数部分并明确打印 SKIP。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { resolveFfmpeg } from '../src/voice-core.js';
 import {
   MEDIA_DEFAULTS,
   describeImage,
@@ -48,11 +49,6 @@ const FAKE_GATEWAY_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+k3ioAAAAASUVORK5CYII=',
   'base64'
 );
-
-const hasFfmpeg = (() => {
-  try { return spawnSync('ffmpeg', ['-v', 'error', '-version'], { stdio: 'ignore' }).status === 0; }
-  catch { return false; }
-})();
 
 // ── 1. 格式/帧数探测（纯函数） ─────────────────────────────────────────────
 await test('sniffImage 认出 PNG 并读取尺寸/透明通道', async () => {
@@ -157,15 +153,24 @@ await test('normalizeImageForModel：压不动的垃圾字节 ⇒ ok:false 且�
 });
 
 // ── 4. 真实 ffmpeg：抽帧拼图 / 降采样（没装 ffmpeg 就跳过） ─────────────────
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qqb-media-test-'));
-const ff = (args) => spawnSync('ffmpeg', ['-v', 'error', '-y', ...args], { stdio: 'ignore' });
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const tmpRoot = path.join(repoRoot, '.tmp');
+fs.mkdirSync(tmpRoot, { recursive: true });
+const tmp = fs.mkdtempSync(path.join(tmpRoot, 'qqb-media-test-'));
+const ffmpeg = resolveFfmpeg();
+function makeMediaFixture(args) {
+  const result = spawnSync(ffmpeg, ['-nostdin', '-v', 'error', '-y', ...args], {
+    encoding: 'utf8', windowsHide: true, timeout: 15000
+  });
+  if (result.error?.code === 'ENOENT') throw skip('本机没有 ffmpeg');
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, 'ffmpeg 生成夹具失败 ' + result.stderr);
+}
 
 await test('真实动图 → 抽帧拼图（单张 JPEG + 帧数说明）', async () => {
-  if (!hasFfmpeg) throw skip('本机没有 ffmpeg');
   const gif = path.join(tmp, 'anim.gif');
-  const made = ff(['-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=10:duration=1', '-vf',
+  makeMediaFixture(['-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=10:duration=1', '-vf',
     'split[a][b];[a]palettegen[p];[b][p]paletteuse', gif]);
-  if (made.status !== 0) throw skip('ffmpeg 生成夹具失败');
   const src = fs.readFileSync(gif);
   const info = sniffImage(src);
   assert.ok(info.frames >= 8, `应当识别出多帧，实际 ${info.frames}`);
@@ -182,10 +187,8 @@ await test('真实动图 → 抽帧拼图（单张 JPEG + 帧数说明）', asyn
 });
 
 await test('真实大图（3000×2000）→ 降采样到长边上限以内', async () => {
-  if (!hasFfmpeg) throw skip('本机没有 ffmpeg');
   const jpg = path.join(tmp, 'big.jpg');
-  const made = ff(['-f', 'lavfi', '-i', 'testsrc2=size=3000x2000:rate=1:duration=1', '-frames:v', '1', '-q:v', '2', jpg]);
-  if (made.status !== 0) throw skip('ffmpeg 生成夹具失败');
+  makeMediaFixture(['-f', 'lavfi', '-i', 'testsrc2=size=3000x2000:rate=1:duration=1', '-frames:v', '1', '-q:v', '2', jpg]);
   const src = fs.readFileSync(jpg);
   assert.ok(src.length > 200 * 1024, `夹具应当够大（${src.length}）`);
 

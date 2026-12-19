@@ -7,7 +7,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 from PIL.PngImagePlugin import PngInfo
 
-from fish_check import evaluate
+from fish_check import evaluate, exposure_points, side_hues, edge_samples
+from draw_policy import retry_adjustment
 
 
 class FishCheckTest(unittest.TestCase):
@@ -27,12 +28,53 @@ class FishCheckTest(unittest.TestCase):
         image.save(self.path)
         return evaluate(self.path, style)
 
+    def test_side_hues_ignore_neutrals_occlusion_and_scarce_samples(self):
+        for color in ("gray", "white", "#180001"):
+            self.assertIsNone(side_hues(Image.new("RGB", (200, 200), color)))
+        self.assertIsNone(side_hues(Image.new("RGB", (32, 32), "gold")))
+        sample = Image.new("RGB", (200, 200), "red")
+        draw = ImageDraw.Draw(sample)
+        draw.rectangle((40, 0, 159, 199), fill="blue")
+        self.assertEqual(side_hues(sample), [0, 0])
+        draw.rectangle((0, 40, 33, 199), fill="green")
+        self.assertIsNone(side_hues(sample))
+        self.assertIsNone(self.grade(sample, "monochrome")["sideHues"])
+
+    def test_curtain_samples_need_two_matching_edges_and_one_wide_anchor(self):
+        shot = Image.new("RGB", (400, 480), "#ffa523")
+        brush = ImageDraw.Draw(shot)
+        brush.rectangle((0, 0, 25, 479), fill="red")
+        brush.rectangle((330, 0, 399, 479), fill="red")
+        self.assertEqual(edge_samples(shot), (None, [0, 0]))
+        self.assertIsNone(self.grade(shot, "monochrome")["curtainHues"])
+        brush.rectangle((0, 0, 25, 479), fill="blue")
+        self.assertEqual(edge_samples(shot), (None, None))
+        brush.rectangle((0, 0, 25, 479), fill="red")
+        brush.rectangle((330, 0, 374, 479), fill="#ffa523")
+        self.assertEqual(edge_samples(shot), (None, None))
+
+    def test_exposure_tapers_at_the_threshold_without_rescuing_extremes(self):
+        for floor in (60, 20, 12):
+            self.assertEqual(exposure_points(floor, floor), 20)
+            self.assertAlmostEqual(exposure_points(floor - .1, floor), 19.8)
+            self.assertEqual(exposure_points(floor - 10, floor), 0)
+            self.assertEqual(exposure_points(235, floor), 20)
+            self.assertAlmostEqual(exposure_points(235.1, floor), 19.8)
+            self.assertEqual(exposure_points(245, floor), 0)
+        for light in (0, 8, 248, 255):
+            result = self.grade(Image.new("RGB", (512, 512), (light,)*3))
+            self.assertEqual(result["verdict"], "RETRY")
+
     def test_blur_and_deliberate_softness(self):
-        self.assertEqual(self.grade(self.image)["verdict"], "PASS")
+        sharp = self.grade(self.image)
+        self.assertEqual(sharp["verdict"], "PASS")
+        self.assertFalse(retry_adjustment("teapot", "illustrious", "standard", sharp))
         blurred = self.image.filter(ImageFilter.GaussianBlur(2.65))
         retry = self.grade(blurred)
         self.assertEqual(retry["verdict"], "RETRY")
         self.assertTrue(any(d["code"] == "blur" and d["severity"] == "high" for d in retry["diagnostics"]))
+        self.assertEqual(retry_adjustment("teapot", "illustrious", "standard", retry)["issue"], "focus")
+        self.assertFalse(retry_adjustment("teapot", "illustrious", "soft", retry))
         self.assertEqual(self.grade(blurred, "soft")["verdict"], "PASS")
         too_blurred = self.image.filter(ImageFilter.GaussianBlur(5))
         self.assertEqual(self.grade(too_blurred, "soft")["verdict"], "RETRY")
@@ -70,6 +112,9 @@ class FishCheckTest(unittest.TestCase):
         ImageOps.grayscale(self.image).save(self.path, pnginfo=metadata)
         self.assertEqual(evaluate(self.path)["style"], "monochrome")
         self.assertEqual(evaluate(self.path, "standard")["style"], "standard")
+        normal = evaluate(self.path, "standard")
+        self.assertLess(normal["score"], 85)
+        self.assertIn("low_saturation", [d.get("issue") for d in normal["diagnostics"]])
 
     def test_transparent_and_blank_images(self):
         for image in [

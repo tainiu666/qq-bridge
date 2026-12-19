@@ -1,16 +1,15 @@
 // 音量调节自检：
 //   1) 参数解析与范围校验（倍数/智能响度档位/非法值）
-//   2) **真的调音量**：用 ffmpeg 生成已知电平的正弦波 → 处理后用 volumedetect 量回来，
+//   2) **真的调音量**：用 ffmpeg 生成已知电平的正弦波 → 处理后读取 WAV 并计算 RMS，
 //      验证增益确实按倍数生效（这是"功能真的有用"的证据，不是只跑通参数）
 //   3) 原样（volume=1）不产生新文件；临时文件能清理
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   LOUDNESS_TARGETS, VOLUME_MAX, VOLUME_MIN,
-  cleanupTemp, processAudioVolume, resolveAudioProcessing
+  cleanupTemp, processAudioVolume, resolveAudioProcessing, resolveFfmpeg
 } from '../src/voice-core.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -32,8 +31,8 @@ function run(bin, args, timeoutMs = 60000) {
     child.on('close', (code) => { clearTimeout(timer); resolve({ code }); });
   });
 }
-const ffmpeg = (args, t) => run(process.env.FFMPEG_PATH || 'ffmpeg', args, t);
-const ffprobe = (args, t) => run(process.env.FFPROBE_PATH || 'ffprobe', args, t);
+const ffmpegPath = resolveFfmpeg();
+const ffmpeg = (args, t) => run(ffmpegPath, args, t);
 
 /**
  * 自己算 WAV 的 RMS 电平（dBFS）——不依赖 ffmpeg 的统计输出。
@@ -113,10 +112,6 @@ function wavRms(file) {
   }
 }
 
-/** 用 volumedetect/astats 之类的滤镜跑一遍（统计默认写 stderr，这里只关心能否解码） */async function measure(file) {
-  return ffmpeg(['-hide_banner', '-i', file, '-af', 'volumedetect', '-f', 'null', os.devNull], 30000);
-}
-
 console.log('## 参数解析');
 {
   ok(resolveAudioProcessing({ volume: 1 }).volume === 1, 'volume=1 → 原样');
@@ -142,13 +137,18 @@ console.log('## 参数解析');
   ok(resolveAudioProcessing({ normalize: true, volume: 3 }).loudness !== null, 'normalize 优先于 volume（互斥）');
 }
 
-console.log('## 原样不加处理');
-{
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vol-src-'));
+// Windows 受限环境中 FFmpeg 可能无法写入系统临时目录。
+const tmpRoot = path.join(ROOT, '.tmp');
+fs.mkdirSync(tmpRoot, { recursive: true });
+const tmp = fs.mkdtempSync(path.join(tmpRoot, 'vol-src-'));
+try {
+  console.log('## 原样不加处理');
   const src = path.join(tmp, 'tone.wav');
   const r = await ffmpeg(['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-ac', '1', '-ar', '24000', src]);
-  if (r.code !== 0) {
-    console.log(`  ⏭  跳过：本环境无法运行 ffmpeg（${r.error ?? r.code}）`);
+  if (r.error === 'ENOENT') {
+    console.log('  ⏭  跳过：本机没有 ffmpeg');
+  } else if (r.code !== 0) {
+    ok(false, 'ffmpeg 生成测试音频失败', r.error ?? String(r.code));
   } else {
     const same = await processAudioVolume(src, { volume: 1 });
     ok(same.converted === false && same.path === src, 'volume=1 直接复用原文件（不转码）');
@@ -182,7 +182,7 @@ console.log('## 原样不加处理');
     const up = wavRms(louder.path);
     const down = wavRms(quieter.path);
     if (base === null || up === null || down === null) {
-      console.log(`  ⏭  跳过：拿不到 PCM（base=${base} up=${up} down=${down}）`);
+      ok(false, '读取测试音频 PCM 失败', `base=${base} up=${up} down=${down}`);
     } else {
       // 3 倍 ≈ +9.54 dB；0.3 倍 ≈ -10.46 dB。给 ±2.5dB 容差覆盖重采样/量化误差。
       const upDelta = up - base;
@@ -193,9 +193,8 @@ console.log('## 原样不加处理');
       // 2 倍与 3 倍之间的相对关系也要对（防止"其实没按倍数走"）
       const two = await processAudioVolume(src, { volume: 2, tmpDir: tmp });
       const twoRms = wavRms(two.path);
-      if (twoRms !== null) {
-        ok(Math.abs((twoRms - base) - 6.02) < 2, `2 倍 ≈ +6.0 dB（实测 ${(twoRms - base).toFixed(2)} dB）`);
-      }
+      ok(twoRms !== null && Math.abs((twoRms - base) - 6.02) < 2, '2 倍 ≈ +6.0 dB',
+        twoRms === null ? '无法读取 PCM' : `实测 ${(twoRms - base).toFixed(2)} dB`);
       cleanupTemp(two.path, two.converted);
     }
 
@@ -209,20 +208,14 @@ console.log('## 原样不加处理');
     // 原件不能被误删
     cleanupTemp(src, false);
     ok(fs.existsSync(src), 'cleanupTemp(非临时) 不动原文件');
-    fs.rmSync(tmp, { recursive: true, force: true });
+    console.log('## 源文件异常');
+    const junk = path.join(tmp, 'junk.mp3');
+    fs.writeFileSync(junk, Buffer.alloc(2048, 7));
+    let error;
+    try { await processAudioVolume(junk, { volume: 2, tmpDir: tmp }); } catch (e) { error = e; }
+    ok(Boolean(error?.message), '损坏音频被拒（给出可读错误）', error?.message?.slice(0, 60));
   }
-}
-
-console.log('## 源文件异常');
-{
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vol-bad-'));
-  const junk = path.join(tmp, 'junk.mp3');
-  fs.writeFileSync(junk, Buffer.alloc(2048, 7));
-  let threw = false;
-  let msg = '';
-  try { await processAudioVolume(junk, { volume: 2, tmpDir: tmp }); } catch (e) { threw = true; msg = e.message; }
-  if (/ffmpeg/.test(msg) || threw) ok(threw, '损坏音频被拒（给出可读错误）', msg.slice(0, 60));
-  else ok(false, '损坏音频被拒', '竟然成功了？');
+} finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 

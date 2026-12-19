@@ -4,6 +4,8 @@
 用法: python tools/fish_check.py <图片...> [--style monochrome|soft|low_key] [--json]
 """
 import argparse
+from draw_metadata import png_positive_text
+from draw_policy import anime_intent
 import sys
 import os
 import json
@@ -23,7 +25,7 @@ HINTS = {
     "noise": "比较底图和成片。成片才出现彩噪时，可减少细节 LoRA 或换超分模型。",
     "matte": "检查参考图补边和画布比例。已有硬边时可用裁掉硬边的原图重绘。",
     "palette": "核对提示词中的配色与风格 LoRA。明确要求黑白时可用 monochrome 自检。",
-    "size": "构图合格后可单独超分，保持原来的动作和身份。",
+    "size": "按原要求核对裁切和细节，尺寸本身不扣分。",
     "sharp": "主体偏软偏糊：提高二次采样步数/hires、或换更清晰的 LoRA；别只靠超分锐化。",
     "detail": "画面偏平：写清材质/光影，减少磨皮类负面，必要时加细节。",
     "banding": "出现色阶断层：降低磨皮/降噪强度，或提高采样步数。",
@@ -38,66 +40,9 @@ def png_params(path):
         from PIL import Image as _I
         with _I.open(path) as im:
             txt = getattr(im, "text", None) or {}
-        return {k: v for k, v in txt.items() if str(k).startswith("dsh_")}
+        return {k: v for k, v in txt.items() if str(k).startswith("dsh_") and k != "dsh_parent_positive"}
     except Exception:
         return {}
-
-
-def _node_text(graph, nid, depth=0):
-    if depth > 4:
-        return ""
-    node = graph.get(str(nid)) or graph.get(nid)
-    if not isinstance(node, dict):
-        return ""
-    inp = node.get("inputs") or {}
-    t = inp.get("text")
-    if isinstance(t, str):
-        return t
-    if isinstance(t, list) and t:
-        return _node_text(graph, t[0], depth + 1)
-    for k in ("prompt", "value", "string"):
-        v = inp.get(k)
-        if isinstance(v, str):
-            return v
-    return ""
-
-
-def png_positive_text(path):
-    """挖出真正的正向提示词。顺着采样器的 positive 连线找，负面词不会被带进来。
-    千问用的是 TextEncodeQwenImage21，不是 CLIPTextEncode，靠类名白名单会漏。"""
-    try:
-        from PIL import Image as _I
-        with _I.open(path) as im:
-            raw = (getattr(im, "text", None) or {}).get("prompt") or ""
-        if not raw:
-            return ""
-        graph = json.loads(raw)
-        if not isinstance(graph, dict):
-            return ""
-        for node in graph.values():
-            if not isinstance(node, dict):
-                continue
-            inp = node.get("inputs") or {}
-            pos = inp.get("positive")
-            if isinstance(pos, list) and pos:
-                txt = _node_text(graph, pos[0])
-                if txt.strip():
-                    return txt.lower()
-        parts = []
-        for node in graph.values():
-            if isinstance(node, dict) and "TextEncode" in str(node.get("class_type") or ""):
-                t = (node.get("inputs") or {}).get("text")
-                if isinstance(t, str) and t.strip():
-                    parts.append(t)
-        return "\n".join(parts).lower()
-    except Exception:
-        return ""
-
-
-ANIME_MARKS = ("anime", "2d", "cel shading", "cel-shading", "illustration", "danbooru",
-               "manga", "pixiv", "chibi", "flat color", "lineart")
-REAL_MARKS = ("photorealistic", "photograph", "raw photo", "dslr", "film grain",
-              "realistic", "35mm", "bokeh", "ultra realistic")
 
 
 def png_family(path):
@@ -111,13 +56,7 @@ def png_family(path):
     if "qwen" not in blob:
         return "anime"
     # 千问也能画二次元：看正向提示词（负面词里往往写着 anime，不能混进来）
-    pos = png_positive_text(path)
-    if pos:
-        _a = sum(1 for _k in ANIME_MARKS if _k in pos)
-        _r = sum(1 for _k in REAL_MARKS if _k in pos)
-        if _a > _r:
-            return "anime"
-    return "real"
+    return "anime" if anime_intent(png_positive_text(path, scene_only=True)) else "real"
 
 
 def load_work(path):
@@ -204,6 +143,95 @@ def matte_pct(pixels):
         return sum(sizes) / height
 
     return (1 - (1 - opposite(pixels)) * (1 - opposite(pixels.T))) * 100
+
+
+def review_cells(light, gradient):
+    """Locate conspicuous areas for visual review only, using audit_sheet's gXY labels."""
+    h, w = light.shape
+    if min(h, w) < 30:
+        return {}
+    cells = []
+    for y in range(3):
+        for x in range(3):
+            region = np.s_[max(1, h*y//3):min(h-1, h*(y+1)//3),
+                           max(1, w*x//3):min(w-1, w*(x+1)//3)]
+            cells.append(("g%d%d" % (x, y), float(light[region].mean()),
+                          float(gradient[region].mean())))
+    # An off-centre subject, framing foliage or a bright window may be intentional.
+    # Only call attention to large differences. These never contribute to the score.
+    result = {}
+    for key, idx, delta in (("light", 1, 45), ("edges", 2, 6)):
+        peak = max(cells, key=lambda c: c[idx])
+        median = sorted(c[idx] for c in cells)[4]
+        if peak[idx] >= median + delta and (idx == 1 or peak[idx] >= median * 1.8):
+            result[key] = peak[0]
+    return result
+
+
+def _band_hue(area):
+    hsv = np.asarray(area.convert("HSV"))
+    valid = (hsv[:, :, 1] >= 64) & (hsv[:, :, 2] >= 32)
+    if valid.mean() < 0.45:
+        return None
+    # Subtract about the most common hue so red wraps across 0/360.
+    degrees = hsv[:, :, 0][valid].astype(np.float32) * (360 / 255)
+    peak = np.bincount(((degrees + 7.5) // 15).astype(int) % 24).argmax() * 15
+    delta = (degrees - peak + 180) % 360 - 180
+    near = np.abs(delta) <= 25
+    if near.mean() < 0.90:
+        return None
+    return round(float(peak + delta[near].mean())) % 360
+
+
+def edge_samples(im):
+    """Two upper-edge samples in degrees, plus a curtain-only fallback."""
+    w, h = im.size
+    if min(w, h) < 96:
+        return None, None
+
+    def pair(inset, width):
+        return [_band_hue(im.crop((x, h // 12, x + width, h * 5 // 11)))
+                for x in (inset, w - inset - width)]
+
+    wide = pair(w // 40, w // 8)
+    if None not in wide:
+        return wide, None
+    # A curtain can be narrower than the sample. Require one independent
+    # wide-band match as well, to avoid treating a thin border as the scene.
+    if wide.count(None) == 1:
+        narrow = pair(w // 80, w // 25)
+        anchor = next(hue for hue in wide if hue is not None)
+        if None not in narrow and all(abs((v - anchor + 180) % 360 - 180) <= 20 for v in narrow):
+            return None, narrow
+    return None, None
+
+
+def side_hues(im):
+    return edge_samples(im)[0]
+
+
+def portrait_top_edge(im):
+    """Sample a uniform backdrop and flag a contrasting shape crossing its top edge."""
+    w, h = im.size
+    if min(w, h) < 96:
+        return None
+    strip = np.asarray(im.crop((0, 0, w, max(2, h // 400))).convert("RGB"), dtype=np.int16)
+    corners = np.concatenate((strip[:, :w // 12], strip[:, -w // 12:]), axis=1)
+    color = np.median(corners, axis=(0, 1))
+    if np.percentile(np.abs(corners - color), 95) > 15:
+        return None
+    contrast = np.max(np.abs(strip[:, w // 8:7 * w // 8] - color), axis=2)
+    hit = np.all(contrast > 38, axis=0)
+    return {"rgb": [int(v) for v in color], "touch": bool(hit.sum() >= w * .025)}
+
+
+
+def exposure_points(mean, floor):
+    # Score the distance outside the accepted interval. The old distance to 140
+    # instantly removed all 20 points at 59.99 or 235.01. Keep deep shadows and
+    # clipped highlights at zero, taper only over ten levels at either edge.
+    outside = max(floor - mean, mean - 235, 0.0)
+    return max(0.0, 20.0 - 2.0 * outside)
 
 
 def evaluate(path, style=None, ignore_size=False, profile="auto"):
@@ -369,11 +397,12 @@ def evaluate(path, style=None, ignore_size=False, profile="auto"):
         diagnostics.append({"code": "low_key", "severity": "review",
                             "message": "按暗调画面评分（自动识别：平均亮度 %.0f、暗区 %.0f%%）" % (mean, dark),
                             "hint": ""})
-    if paper_white or (12 if auto_dark else 20 if low_key else 60) <= mean <= 235:
-        score += 20
-    else:
-        score += max(0, 20 - abs(mean - 140) * 0.25)
+    exposure = 20 if paper_white else exposure_points(mean, 12 if auto_dark else 20 if low_key else 60)
+    score += exposure
+    if exposure < 20:
         flag("exposure", "整体偏暗或偏亮，平均亮度 %.0f" % mean)
+        diagnostics[-1]["borderline"] = exposure > 0
+        diagnostics[-1]["hint"] = "对照原要求检查脸与道具的暗部细节、亮部纹理和光源方向。"
 
     contrast_floor = 15 if auto_dark else 20 if low_key else 28 if soft else 40
     if std >= contrast_floor:
@@ -446,6 +475,7 @@ def evaluate(path, style=None, ignore_size=False, profile="auto"):
     if not mono and mean_sat < sat_floor:
         score -= min(25.0, (sat_floor - mean_sat) * 1.2)
         flag("palette", "饱和度 %.1f，检查是否符合所需配色" % mean_sat)
+        diagnostics[-1]["issue"] = "low_saturation"
     elif not mono and colors < 800:
         flag("palette", "缩略图颜色数 %d，核对是否为预期的少色画风" % colors)
 
@@ -507,6 +537,7 @@ def evaluate(path, style=None, ignore_size=False, profile="auto"):
         score = min(score, 69.0)
 
     score = round(min(100, max(0, score)), 1)
+    side_colors, curtain_colors = edge_samples(im) if style != "monochrome" and visible >= 99 else (None, None)
     return {
         "file": os.path.basename(path),
         "size": [full[0], full[1]],
@@ -534,6 +565,10 @@ def evaluate(path, style=None, ignore_size=False, profile="auto"):
         "rmsContrast": round(rms_contrast, 2),
         "params": params or None,
         "visiblePct": round(visible, 1),
+        "reviewCells": review_cells(L, grad),
+        "sideHues": side_colors,
+        "curtainHues": curtain_colors,
+        "portraitTop": portrait_top_edge(im),
         "diagnostics": diagnostics,
         "issues": [item["message"] for item in diagnostics],
     }

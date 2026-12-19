@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 
-const RECENT_MS = 10 * 60 * 1000;
+export const VIDEO_DEDUPE_MS = 10 * 60 * 1000;
 const ACTIVE_MS = 30 * 60 * 1000;
 const FILE_MS = 24 * 60 * 60 * 1000;
 const MAX_HISTORY = 512;
@@ -198,6 +198,8 @@ function mediaTypeOf(value) {
 
 export function createVideoDeliveryTracker({ file, write, now = Date.now, log = () => {} } = {}) {
   let records = [];
+  // 成品队列的恢复窗口更长。只为已提交的任务保留凭据，避免延长同源视频的去重时间。
+  let recoveryReceipts = [];
   let sources = [];
   let events = [];
   // 图集续发账本：albums 存「哪组图发过哪几张」，albumNotes 存「哪条说明消息属于哪组图」。
@@ -206,9 +208,28 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
   let albumNotes = [];
   let loaded = false;
   const keys = (values) => [...new Set(values.filter((value) => typeof value === 'string' && value))];
+  function keepRecoveryReceipt(row) {
+    const at = Number(row?.at);
+    if (!FINAL.has(row?.status) || typeof row.key !== 'string' || !/^(?:group|private):\d{1,20}(?:\.guest)?$/.test(row.key)
+        || !Array.isArray(row.ids) || !Number.isFinite(at)) return;
+    const ids = keys(row.ids).filter(id => id.startsWith('queued-video:') && id.length <= 160).slice(0, 8);
+    if (!ids.length) return;
+    const existing = recoveryReceipts.findIndex(item => item.key === row.key
+      && item.ids.some(id => ids.includes(id)));
+    const receipt = { key: row.key, ids, status: row.status, at };
+    if (existing >= 0) recoveryReceipts[existing] = receipt;
+    else recoveryReceipts.push(receipt);
+  }
   function prune() {
     const at = now();
-    records = records.filter((row) => at - row.at < (FINAL.has(row.status) ? RECENT_MS : ACTIVE_MS));
+    records = records.filter(row => {
+      const age = at - row.at;
+      if (!(age < ACTIVE_MS)) return false;
+      if (!FINAL.has(row.status) || age < VIDEO_DEDUPE_MS) return true;
+      keepRecoveryReceipt(row);
+      return false;
+    });
+    recoveryReceipts = recoveryReceipts.filter(row => at >= row.at && at - row.at < ACTIVE_MS).slice(-MAX_HISTORY);
     sources = sources.filter((row) => at - row.at < FILE_MS).slice(-MAX_HISTORY);
     events = events.filter((row) => at - row.at < EVENT_MS).slice(-MAX_EVENTS);
     albums = albums.filter((row) => row && typeof row.k === 'string' && at - Number(row.at || 0) < ALBUM_MS);
@@ -234,6 +255,9 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     if (!file) return;
     try {
       const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (Array.isArray(saved.recoveryReceipts)) {
+        for (const row of saved.recoveryReceipts) keepRecoveryReceipt(row);
+      }
       records = (Array.isArray(saved.records) ? saved.records : []).filter((row) => row && Array.isArray(row.ids))
         .map((row) => row.status === 'sending'
           ? { ...row, ids: keys([...row.ids, ...(row.lockIds || [])]), lockIds: [], status: 'unconfirmed' }
@@ -275,9 +299,12 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
   function save() {
     if (!file || !write) return;
     prune();
-    try { write(file, { records: records.filter((row) => FINAL.has(row.status) || row.status === 'sending'
-      || row.variantId === 'clip-intent'
-      || (Array.isArray(row.ids) && row.ids.some((id) => String(id).startsWith('clip-intent:')))).slice(-MAX_HISTORY), sources, events, albums, albumNotes }); }
+    try {
+      const persisted = records.filter(row => FINAL.has(row.status) || row.status === 'sending'
+        || row.variantId === 'clip-intent'
+        || row.ids.some(id => String(id).startsWith('clip-intent:'))).slice(-MAX_HISTORY);
+      write(file, { records: persisted, recoveryReceipts, sources, events, albums, albumNotes });
+    }
     catch (error) { log('[video] 保存发送记录失败：' + (error.code || error.message)); }
   }
   function lookup(key, ids, own, { format, gifVariant, acceptLegacyGif = false } = {}) {

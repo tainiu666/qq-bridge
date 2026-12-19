@@ -152,24 +152,21 @@ const GUARD_021_NAMES = [
 ];
 const guardMod = await import(pathToFileURL(canonicalGuardPath).href);
 const guardNames = new Set(guardMod.RESTRICTED_TOOL_NAMES ?? []);
-const optionalNames = new Set(guardMod.OPTIONAL_BUNDLE_TOOL_NAMES ?? []);
 const missingFromGuard = GUARD_020_NAMES.filter((n) => !guardNames.has(n));
 check('守卫已覆盖 0.2.0 新增的危险工具名', missingFromGuard.length === 0, missingFromGuard.join(', ') || `${guardNames.size} 个名字`);
 const missingFromGuard021 = GUARD_021_NAMES.filter((n) => !guardNames.has(n));
 check('守卫已覆盖 0.2.1 新增的危险工具名', missingFromGuard021.length === 0, missingFromGuard021.join(', ') || `${GUARD_021_NAMES.length} 个名字`);
 
-// 守卫名单里的每个名字都必须是 DSH 真实注册的工具：`tools.restrict()` 对未知名字会抛错，
-// 而守卫逐个 try/catch 只打日志 ⇒ 拼错的名字 = 静默 no-op。
-// 扫描器（scripts/scan-dsh-tool-names.mjs）与 test-preset-local-tools.mjs 共用
-// scripts/dsh-tool-names.mjs 这一份抽取实现，所以这里直接复用，不会出现两套口径。
-const { collectDshToolNames } = await import(pathToFileURL(path.join(ROOT, 'scripts/dsh-tool-names.mjs')).href);
+// 工具清单与扫描器按同一版本及来源核对。历史版本断言见上方。
+const { collectDshToolNames, compareDshToolNames } = await import('./dsh-tool-names.mjs');
 const scanned = collectDshToolNames();
 if (scanned.names.size === 0) {
   skip('守卫名单与 DSH 真实工具名对账', '未扫到任何 DSH 包（DSH 未安装？）');
 } else {
-  const fabricated = [...guardNames]
-    .filter((n) => !n.startsWith('dev_') && !optionalNames.has(n) && !scanned.names.has(n));
-  check('守卫名单无拼错的假名（restrict 不会静默失效）', fabricated.length === 0, fabricated.join(', ') || `扫过 ${scanned.packages.length} 个包`);
+  const diff = compareDshToolNames(scanned, guardMod);
+  const errors = [...diff.unverified, ...diff.wrongSources, ...diff.missing];
+  check('守卫名单与 DSH 登记来源一致', errors.length === 0,
+    errors.join(', ') || '兼容旧名称 ' + diff.compatibility.length + ' 项');
 }
 
 const patch = fs.readFileSync(path.join(DSH_HOME, 'profiles/web/cordis.patch.yml'), 'utf8');

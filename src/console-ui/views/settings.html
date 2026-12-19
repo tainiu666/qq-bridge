@@ -1,0 +1,42 @@
+    <section id="section-raw-config" data-page="raw-config" class="card span-all">
+      <h2>全部设置 · config.json</h2>
+      <p class="hint">这是磁盘上那份配置的<strong>全部内容</strong>，包括没有专门界面的字段（超时阈值、媒体上限、定价、主动机会、唤醒参数、语音克隆参数等）。保存会原子写回 config.json 并原地同步到运行时；哪些字段还需要重启桥接才生效，以保存后返回的列表为准。</p>
+      <div class="row" style="margin-bottom:10px">
+        <button id="rawConfigReload">重新读取</button>
+        <button id="rawConfigSave">保存</button>
+        <button id="rawConfigPreview" class="small" type="button">查看变更</button>
+        <label class="hint" style="margin-left:8px"><input type="checkbox" id="rawConfigMask" checked> 脱敏（默认隐藏令牌；取消勾选可查看并编辑真实值）</label>
+        <span id="rawConfigStatus" class="hint" style="margin-left:8px"></span>
+      </div>
+      <div id="rawConfigDiff" class="meta" hidden style="margin-bottom:8px;line-height:1.7"></div>
+      <div class="raw-config-editor">
+        <textarea id="rawConfigText" class="code-area" spellcheck="false" readonly style="min-height:64vh"></textarea>
+        <div id="rawConfigDocsPanel" class="raw-config-docs-panel">
+          <div class="raw-config-docs-head">
+            <input id="rawConfigFilter" type="search" placeholder="搜索参数名或说明，例如 超时 / 概率 / tts" aria-label="搜索参数名或说明">
+            <span id="rawConfigDocsStatus" class="hint" role="status" aria-live="polite">说明加载中…</span>
+            <button id="rawConfigDocsRetry" class="small" type="button" hidden>重新加载说明</button>
+          </div>
+          <div class="hint" style="font-size:11px">点击参数说明，可跳到编辑器中的对应键（Tab 选中后按 Enter 或空格；带 * 的模板会列出当前配置里的具体会话）</div>
+          <div id="rawConfigJumpStatus" class="hint" role="status" aria-live="polite" style="font-size:11px;min-height:1.4em"></div>
+          <div id="rawConfigDocs" style="max-height:56vh;overflow:auto;border:1px solid rgba(127,127,127,.35);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.55;margin-top:6px"></div>
+        </div>
+      </div>
+    </section>
+<section id="section-reference" data-page="reference" class="card span-all">
+      <h2>DSH 侧 MCP 工具</h2>
+      <div class="meta">由 qq-bridge 的 MCP server 提供给 DSH agent；修改后需重启 DSH 才会刷新工具 schema。</div>
+      <table>
+        <tr><th>工具</th><th>说明</th></tr>
+        <tr><td>qq_status</td><td>登录状态（只读）</td></tr>
+        <tr><td>qq_list_groups</td><td>群列表（只返回白名单群）</td></tr>
+        <tr><td>qq_get_group_members</td><td>群成员（只读，群号必须白名单）</td></tr>
+        <tr><td>qq_get_group_history</td><td>群历史（只读，含 message_id，可作引用目标）</td></tr>
+        <tr><td>qq_send_group_message</td><td>发群消息；可选 <code>replyToMessageId</code> 引用/回复</td></tr>
+        <tr><td>qq_reply</td><td>专用“引用/回复”：在群里引用某条消息并发送文本</td></tr>
+        <tr><td>qq_send_private_message</td><td>发私聊；可选 <code>replyToMessageId</code> 引用/回复</td></tr>
+        <tr><td>qq_slang_query</td><td>查询已确认黑话/梗/网络表达（只读）</td></tr>
+        <tr><td>qq_slang_submit</td><td>AI 提交陌生词/黑话给管理员筛选</td></tr>
+      </table>
+      <div class="meta" style="margin-top:10px">二代仿真模式工具：qq_get_prompt / qq_get_unread_messages / qq_get_recent_messages / qq_social_state / qq_send_burst / qq_send_message / qq_wait_for_messages / qq_set_wake_config / qq_mark_read / qq_memory_* / qq_slang_query / qq_slang_submit 等。</div>
+    </section>

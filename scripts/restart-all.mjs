@@ -16,7 +16,7 @@
  *
  * 用法：
  *   node scripts/restart-all.mjs                  # 真重启
- *   node scripts/restart-all.mjs --dry-run        # 只列将要停的目标，不动任何进程
+ *   node scripts/restart-all.mjs --dry-run        # 只列目标，报告写入 state/restart-all.dry-run.json
  *   node scripts/restart-all.mjs --json           # 只输出 JSON 报告（给上层解析）
  *   node scripts/restart-all.mjs --trigger=bridge # 记录是谁发起的
  * 退出码：0 全绿 / 1 有关键服务失败 / 2 降级（非关键服务没起来）/ 3 已在重启中
@@ -26,9 +26,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync, execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { shouldPrewarmGsv, START_PORTS } from './start-lifecycle.mjs';
 import { isBridgeProcess, parseLockPid, windowsProcess } from './stop-bridge-instance.mjs';
+import {
+  LOCK_STALE_MS, lockIsBusy, createRestartControl, readReportFile,
+} from './restart-control.mjs';
 
-export { parseLockPid };
+// 兼容旧导入面：常量/判定/报告读取由 restart-control.mjs 提供，restart-all 继续转出。
+export { parseLockPid, LOCK_STALE_MS, lockIsBusy, readReportFile };
+
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -54,15 +60,17 @@ const PS_EXE = (() => {
 // 代码页（中文 Windows = 936/GBK），node 按 utf8 解码会把中文读成乱码，含中文的路径/命令行尤其明显。
 const PS_PRELUDE = '[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ';
 const STATE_DIR = path.join(ROOT, 'state');
-const REPORT_PATH = path.join(STATE_DIR, 'restart-all.json');
-const LOG_PATH = path.join(STATE_DIR, 'restart-all.log');
-const LOCK_PATH = path.join(STATE_DIR, 'restart-all.lock');
 const STOP_SCRIPT = path.join(HERE, 'stop-all.ps1');
 const START_SCRIPT = path.join(HERE, 'start-all.mjs');
 
 const argv = process.argv.slice(2);
 const DRY_RUN = argv.includes('--dry-run');
 const JSON_ONLY = argv.includes('--json');
+// 两个控制台都用正式锁和报告显示重启进度。预演独立保存，避免占用正在执行的重启。
+const stateStem = DRY_RUN ? 'restart-all.dry-run' : 'restart-all';
+const REPORT_PATH = path.join(STATE_DIR, stateStem + '.json');
+const LOG_PATH = path.join(STATE_DIR, stateStem + '.log');
+const LOCK_PATH = path.join(STATE_DIR, stateStem + '.lock');
 // 2026-11-17：DSH 是 AI 宿主本体，重启它 = 杀掉当前 AI 会话（正在跟你说话的这个）。
 // 所以默认不碰它：routine 重启只重画图/桥接那套，要连 DSH 一起重启必须显式 --with-dsh。
 const WITH_DSH = argv.includes('--with-dsh');
@@ -153,7 +161,9 @@ function readLaunchFile(filePath = LAUNCH_PATH) {
   }
 }
 
-const TRIGGER = resolveTrigger((argv.find((a) => a.startsWith('--trigger=')) || '--trigger=cli').slice('--trigger='.length) || 'cli');
+const cliTrigger = argv.find((a) => a.startsWith('--trigger='))?.slice('--trigger='.length) || 'cli';
+// 预演即使指定 --trigger=task 也要为正式计划任务保留来源和 attempt。
+const TRIGGER = DRY_RUN ? cliTrigger : resolveTrigger(cliTrigger);
 
 // ── 时间参数 ────────────────────────────────────────────────────────────────────
 // 停止脚本自身最多跑这么久（它内部连杀 3 轮、每轮 sleep 0.9s，正常 10 秒内结束）
@@ -163,8 +173,7 @@ export const RELEASE_WAIT_MS = 45_000;
 const RELEASE_STEP_MS = 700;
 // 强杀兜底后再等的时长
 const FORCE_WAIT_MS = 10_000;
-// 锁超过这么久还没有进程活着就认为持有者已经崩了，允许接手
-export const LOCK_STALE_MS = 15 * 60 * 1000;
+// 锁超过这么久还没有进程活着就认为持有者已经崩了，允许接手（定义在 restart-control.mjs，这里保持导出）
 
 // ── 本次流程真正负责的端口（与 stop-all.ps1 的 $ports 对齐）────────────────────
 const bridgePort = (() => {
@@ -175,7 +184,7 @@ const bridgePort = (() => {
   } catch {}
   return 3100;
 })();
-export const STOP_PORTS = [...new Set([bridgePort, 15080, 9880, 9881, 3000, 3001, 5099, 8188])];
+export const STOP_PORTS = [...new Set([bridgePort, START_PORTS.gsv, 9880, 9881, 3000, 3001, 5099, 8188])];
 
 // 明确声明"不归本流程管"的端口，写进报告里，省得以后看着不全绿以为漏了
 export const NOT_MANAGED = [
@@ -197,7 +206,7 @@ export const SERVICES = [
   { key: 'onebotHttp', label: '小肥鱼 HTTP', probe: 'port', port: 3000, timeoutMs: 200_000, severity: 'degraded', slowAfterMs: 150_000 },
   { key: 'onebotWs', label: '小肥鱼 WS', probe: 'port', port: 3001, timeoutMs: 200_000, severity: 'degraded', slowAfterMs: 150_000 },
   { key: 'bridge', label: '桥接 HTTP', probe: 'port', port: bridgePort, timeoutMs: 90_000, severity: 'required', slowAfterMs: 60_000 },
-  { key: 'tts', label: '语音克隆 GSV', probe: 'port', port: 15080, timeoutMs: 150_000, severity: 'degraded', slowAfterMs: 60_000 },
+  { key: 'tts', label: '语音克隆 GSV', probe: 'port', port: START_PORTS.gsv, timeoutMs: 150_000, severity: 'degraded', slowAfterMs: 60_000 },
   { key: 'guard', label: '看门狗', probe: 'proc', pattern: 'guard\\.mjs', timeoutMs: 30_000, severity: 'required', slowAfterMs: 15_000 },
   { key: 'hider', label: '藏黑框', probe: 'proc', pattern: 'hide-console-watch\\.ps1', timeoutMs: 20_000, severity: 'info', slowAfterMs: 12_000 },
   // 2026-11-17 新增：本地画图引擎。只影响出图，不影响聊天，所以 degraded。
@@ -275,71 +284,32 @@ function runFile(file, args, timeout) {
   });
 }
 
-function pidAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isFinite(n) || n <= 0) return false;
-  try { process.kill(n, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
-}
+// 本地重启锁的原子读写与生命周期策略在 restart-control.mjs（独占创建、陈旧锁清理、
+// 降级放行、只释放本进程的锁）；这里只绑定本编排器的路径、PID、触发来源与日志。
+const control = createRestartControl({
+  stateDir: STATE_DIR,
+  reportPath: REPORT_PATH,
+  lockPath: LOCK_PATH,
+  pid: process.pid,
+  trigger: TRIGGER,
+  log,
+});
 
+/** 读取本编排器的重启锁（保持旧导出：无参，读 state/restart-all.lock）。 */
 export function readLock() {
-  try {
-    const raw = fs.readFileSync(LOCK_PATH, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch { return null; }
+  return control.readLock();
 }
 
-/** 锁还在有效期内、且持有进程活着 → 忙。崩溃残留的锁（pid 没了或超龄）直接当没有。 */
-export function lockIsBusy(lock, now = Date.now(), alive = pidAlive) {
-  if (!lock || !Number.isFinite(Number(lock.pid))) return false;
-  const age = now - Number(lock.startedAt || 0);
-  if (!Number.isFinite(age) || age < 0 || age > LOCK_STALE_MS) return false;
-  return Boolean(alive(lock.pid));
-}
-
-/**
- * 取锁。
- *
- * 【2026-11-18 修·P1】原来是「先 readLock 判忙 → 再 writeFileSync 覆盖写」两步，中间有窗口：
- * 连点两次重启，两个进程可以同时读到「没锁」再各写一遍自己的 PID，第二个把第一个覆盖掉，
- * 于是两套流程并行往下跑（SnowLuma 双开抢 3000/3001 就是这么来的）。
- * 现在第一步就是 flag:'wx' 的独占创建（CREATE_NEW）：谁先建成谁持锁，另一方必然收到 EEXIST；
- * 只有确认锁是陈旧的（进程已死 / 超龄 / 内容非法）才删掉重建，删完再抢一次独占创建。
- */
+/** 取锁：协议与降级/陈旧锁清理策略由 restart-control 统一实现。 */
 function acquireLock() {
-  const payload = () => JSON.stringify({ pid: process.pid, startedAt: Date.now(), trigger: TRIGGER });
-  try { fs.mkdirSync(STATE_DIR, { recursive: true }); } catch { /* 目录建不出来下面会报 EEXIST/ENOENT */ }
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      fs.writeFileSync(LOCK_PATH, payload(), { encoding: 'utf8', flag: 'wx' });
-      return { ok: true };
-    } catch (error) {
-      if (error?.code !== 'EEXIST') {
-        // 锁文件写不进去（权限/只读盘等）不致命：最坏情况退化成并发一次，但要留痕
-        log(`取锁失败（${error?.code ?? error?.message ?? error}），继续执行（并发保护降级）`);
-        return { ok: true, degraded: true };
-      }
-    }
-    const existing = readLock();
-    if (lockIsBusy(existing)) return { ok: false, holder: existing };
-    // 陈旧锁：持有进程已死 / 超龄 / 内容非法 → 清掉再抢一次独占创建
-    try {
-      fs.rmSync(LOCK_PATH, { force: true });
-    } catch (error) {
-      // 删不掉就绝不硬闯：两个流程同时往下走比直接放弃危险得多
-      return { ok: false, holder: existing, reason: `陈旧锁删不掉（${error?.code ?? '未知'}）` };
-    }
-    log(`清掉陈旧锁${existing?.pid ? ` pid=${existing.pid}` : ''}，重新抢锁`);
-  }
-  return { ok: false, holder: readLock(), reason: '抢锁时被其它进程抢先' };
+  return control.acquireLock();
 }
 
+/** 释放锁：只删除仍属于本进程的锁，策略由 restart-control 统一实现。 */
 function releaseLock() {
-  const held = readLock();
-  if (held && Number(held.pid) === process.pid) {
-    try { fs.unlinkSync(LOCK_PATH); } catch { /* 已经被别人清掉也无所谓 */ }
-  }
+  return control.releaseLock();
 }
+
 
 // ── 报告 ────────────────────────────────────────────────────────────────────────
 const report = {
@@ -366,12 +336,8 @@ const report = {
 };
 
 function writeReport() {
-  try {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
-    const tmp = REPORT_PATH + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(report, null, 2), 'utf8');
-    fs.renameSync(tmp, REPORT_PATH);
-  } catch (e) { log(`写重启报告失败：${e?.message ?? e}`); }
+  // 原子写（.tmp + rename）和失败日志都在 restart-control.mjs；report JSON 形状不变。
+  control.writeReport(report);
 }
 
 function setPhase(phase, extra = {}) {
@@ -406,6 +372,33 @@ export function formatServiceLine(svc) {
   return parts.join(' · ');
 }
 
+function serviceReady(svc) {
+  return svc.probe === 'port' ? isOpen(svc.port) : psCount(svc.pattern, true) > 0;
+}
+
+export async function verifyServiceStart(svc, {
+  env = process.env, probe = serviceReady, now = Date.now, wait = sleep,
+} = {}) {
+  // 停机时仍要确认旧实例已经释放端口。只有启动后的预热检查可以跳过。
+  if (svc.key === 'tts' && !shouldPrewarmGsv(env)) {
+    return { start: 'skipped', readyInMs: null, detail: '按需唤醒，跳过预热检查' };
+  }
+  const began = now();
+  while (now() - began < svc.timeoutMs) {
+    if (await probe(svc)) {
+      const readyInMs = now() - began;
+      const slow = Number.isFinite(svc.slowAfterMs) && readyInMs > svc.slowAfterMs;
+      return {
+        start: slow ? 'slow' : 'ready', readyInMs,
+        detail: slow ? `就绪偏慢（>${(svc.slowAfterMs / 1000).toFixed(0)}s）` : '',
+      };
+    }
+    await wait(svc.probe === 'port' ? 900 : 1500);
+  }
+  const reason = svc.probe === 'port' ? `没监听 ${svc.port}` : '没看到进程';
+  return { start: 'failed', readyInMs: now() - began, detail: `${(svc.timeoutMs / 1000).toFixed(0)}s 内${reason}` };
+}
+
 function emit(payload) {
   if (JSON_ONLY) console.log(JSON.stringify(payload, null, 2));
 }
@@ -420,7 +413,7 @@ async function run() {
     report.finishedAt = new Date().toISOString();
     report.durationMs = 0;
     report.warnings.push(`已有重启流程在跑（pid ${holder.pid ?? '?'}，${holder.startedAt ? new Date(Number(holder.startedAt)).toLocaleString('sv-SE') : '时间未知'}），本次不下手${lock.reason ? `（${lock.reason}）` : ''}。`);
-    writeReport();
+    // 只有锁持有者能更新进度。并发调用通过退出码和 --json 获知 busy。
     log(`跳过：${report.warnings[0]}`);
     emit(report);
     return exitCodeFor('busy');
@@ -544,37 +537,15 @@ async function run() {
 
     // G) 探活：并行、独立超时、独立记分。任何一个超时都不影响其它人的判定。
     setPhase('verifying');
-    const probes = await Promise.allSettled(activeServices().map(async (svc) => {
-      const t0 = Date.now();
-      while (Date.now() - t0 < svc.timeoutMs) {
-        const ready = svc.probe === 'port' ? await isOpen(svc.port) : psCount(svc.pattern, true) > 0;
-        if (ready) return { key: svc.key, ready: true, ms: Date.now() - t0 };
-        await sleep(svc.probe === 'port' ? 900 : 1500);
-      }
-      return { key: svc.key, ready: false, ms: Date.now() - t0 };
-    }));
-
-    report.services = report.services.map((entry) => {
-      const svc = SERVICES.find((s) => s.key === entry.key);
-      const settled = probes.find((p) => p.status === 'fulfilled' && p.value.key === entry.key);
-      if (!settled) {
+    const probes = await Promise.allSettled(report.services.map((entry) =>
+      verifyServiceStart(SERVICES.find((svc) => svc.key === entry.key))
+    ));
+    report.services = report.services.map((entry, index) => {
+      const probe = probes[index];
+      if (probe.status === 'rejected') {
         return { ...entry, start: 'failed', readyInMs: null, detail: '探针异常' };
       }
-      const { ready, ms, detail } = settled.value;
-      if (!ready) {
-        return {
-          ...entry,
-          start: 'failed', readyInMs: ms,
-          detail: detail || (svc.probe === 'port' ? `${(svc.timeoutMs / 1000).toFixed(0)}s 内没监听 ${svc.port}` : `${(svc.timeoutMs / 1000).toFixed(0)}s 内没看到进程`)
-        };
-      }
-      const slow = Number.isFinite(svc.slowAfterMs) && ms > svc.slowAfterMs;
-      return {
-        ...entry,
-        start: slow ? 'slow' : 'ready',
-        readyInMs: ms,
-        detail: slow ? `就绪偏慢（>${(svc.slowAfterMs / 1000).toFixed(0)}s）` : ''
-      };
+      return { ...entry, ...probe.value };
     });
 
     // H) 收尾

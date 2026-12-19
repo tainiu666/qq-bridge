@@ -64,7 +64,7 @@ test('智能体自己观察后才允许收尾，且只能确认它已查看的�
 });
 
 test('等待基线使用实际展示过的水位，日志记录当前未展示消息', () => {
-  const source = fs.readFileSync(new URL('../src/bridge.js', import.meta.url), 'utf8');
+  const source = fs.readFileSync(new URL('../src/console/group-wait.js', import.meta.url), 'utf8');
   assert.match(source, /const shownSeq = readThroughSeqV2\(st\);[\s\S]{0,600}?const baseline = Math\.min\(requestSeq, /);
   assert.ok(source.includes('开始时还有') && source.includes('条未展示消息'));
   assert.match(source, /seen=\$\{baseline\} latest=\$\{st\.lastUnreadSeq/);

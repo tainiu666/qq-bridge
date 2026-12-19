@@ -32,8 +32,6 @@ const CASES = [
   { tool: 'qq_download_status', method: 'GET', path: '/api/download/status', q: { key: KEY }, expect: 'tasks|status' },
   { tool: 'qq_asmr_styles', method: 'GET', path: '/api/asmr/styles', q: {}, expect: 'styles' },
   { tool: 'qq_asmr_search', method: 'POST', path: '/api/asmr/search', body: { q: 'ASMR', limit: 3 }, expect: 'works|hits' },
-  { tool: 'qq_image_lookup', method: 'POST', path: '/api/image/lookup', body: { filePath: 'refs/out/dawan_zhou_00001_.png' }, expect: 'ok|status|clues' },
-  { tool: 'qq_x_search', method: 'POST', path: '/api/x/search', body: { q: '测试' }, expect: 'posts|ok' },
   { tool: 'qq_get_message_images', method: 'GET', path: '/api/images/message', q: { key: KEY, messageId: '1' }, agentOnly: true },
   { tool: 'qq_listen_voice', method: 'POST', path: '/api/voice/listen', body: { key: KEY, messageId: '1' }, agentOnly: true },
 ];

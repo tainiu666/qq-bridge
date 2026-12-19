@@ -154,10 +154,12 @@ export function createAlbumDelivery({
     const ids = new Set(links.map(statusIdFromLink).filter(Boolean));
     const quotedAlbum = quotedRef ? videoDelivery.albumByNote(scope, String(quotedRef)) : '';
     // 已识别的续发指令被拦截时，也要阻止同一链接回落到普通分享入口。
-    if (ids.size > 1 || (quotedAlbum && ids.size && !ids.has(quotedAlbum))) return { skipped: true };
+    // 多个新链接 +「都发」走普通批处理。引用和定向限制仍然生效。
+    if (ids.size > 1) return quotedRef || opts.mentionsOther ? { skipped: true, reason: 'multiple-links' } : null;
+    if (quotedAlbum && ids.size && !ids.has(quotedAlbum)) return { skipped: true, reason: 'quoted-mismatch', quotedAlbum };
     const albumId = quotedAlbum || [...ids][0];
     if (!albumId) return null;
-    if (opts.mentionsOther || (quotedRef && !quotedAlbum)) return { skipped: true };
+    if (opts.mentionsOther || (quotedRef && !quotedAlbum)) return { skipped: true, reason: opts.mentionsOther ? 'mentions-other' : 'quoted-not-album' };
     const sum = videoDelivery.albumSummary(scope, albumId);
     if (!quotedAlbum && !sum.attempted) return null;
     const gate = downloads.videoSenderCheck(key, senderId, 'dyx');

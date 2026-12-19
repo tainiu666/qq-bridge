@@ -203,7 +203,7 @@ export async function videoToFrameGrid(buffer, opts = {}) {
   const failures = []
   let lastError = ''
   let duration = null
-  for (const base of frameTempBases(o).slice(0, 3)) {
+  for (const base of frameTempBases(o)) {
     let dir = null
     try {
       fs.mkdirSync(base, { recursive: true })

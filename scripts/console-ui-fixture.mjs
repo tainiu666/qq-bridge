@@ -351,7 +351,7 @@ export function makeFixtureState() {
       'qq-chat': '你是 QQ 群里的仿真群友（一代）。\n\n【一代仿真模式 —— 安全规则】\n1. 你没有本地工具。\n\n【一代仿真模式 —— 工具协议】\n1. 回复会自动转发到 QQ。',
     },
     roleInjectMax: 8000,
-    dshEffort: 'max',
+    dshEffort: 'max', dshModel: 'deepseek-flash',
     rawConfig: {
       consolePort: 3100, consoleToken: 'demo-console-token-for-offline-preview',
       dsh: { baseUrl: 'http://127.0.0.1:4444' },
@@ -406,7 +406,7 @@ export function makeFixtureState() {
 }
 
 /** Bind only to loopback. Mutations affect this server's disposable in-memory state. */
-export async function startConsoleFixture({ port = 0, original = false, htmlPath, logWrites = false } = {}) {
+export async function startConsoleFixture({ port = 0, original = false, htmlPath, logWrites = false, testRun } = {}) {
   const file = htmlPath || resolve(projectRoot, original ? 'scripts/fixtures/console.before.html' : 'public/console.html');
   await readFile(file); // Fail early rather than displaying a broken preview.
   const state = makeFixtureState();
@@ -416,11 +416,19 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
   state.payloadOverrides = {};
   // 慢响应注入：delays[path] = 毫秒。用来复现「响应比轮询还慢」的真实场景。
   state.delays = {};
+  // 请求到达后先确定本次故障码，再允许测试挂起响应。
+  state.gates = {};
   const requests = [];
   state.readCounts = {};
   state.memes = [];
   const unknownRequests = [];
   const server = http.createServer(async (req, res) => {
+    // 本机其它服务可能向临时端口发出探测。浏览器回归只收本轮请求，手动预览按原方式访问。
+    if (testRun && req.headers['x-qqb-test-run'] !== testRun) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     const url = new URL(req.url, 'http://127.0.0.1');
     const path = url.pathname;
     const method = req.method || 'GET';
@@ -454,6 +462,8 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
       const injectedDelay = Number(state.delays?.[path] || 0);
       if (injectedDelay > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, injectedDelay));
       const injectedStatus = Number(state.failures?.[path] || 0);
+      const gate = state.gates[path];
+      if (gate) await gate({ method, status: injectedStatus || 200 });
       if (injectedStatus) return json({ ok: false, error: '示例故障：' + path + ' 暂不可用' }, injectedStatus);
       if (Object.hasOwn(state.payloadOverrides || {}, path)) return json(state.payloadOverrides[path]);
       if (method === 'GET') {
@@ -526,7 +536,8 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           }
           case '/api/dsh/model': return json({
             provider: 'deepseek-official',
-            model: 'deepseek-flash',
+            model: state.dshModel,
+            groups: [{ id: 'deepseek-official', models: [{ id: 'deepseek-flash' }, { id: 'route/next' }] }],
             reasoningEffort: state.dshEffort,
             options: ['low', 'high', 'max'],
             labels: { low: { name: 'Low', description: 'routine' }, high: { name: 'High', description: 'default balance' }, max: { name: 'Max', description: 'hardest tasks' } },
@@ -541,6 +552,11 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           case '/api/sessions': return json({ sessions: state.sessions });
           case '/api/pending': return json({ pending: [{ key: 'group:123456789', kind: 'approval', toolName: '演示工具', reason: '等待管理员确认（离线示例）', createdAt: state.pendingCreatedAt }] });
           case '/api/selfcheck': return json({
+            draws: [
+              { channel: 'local', total: 4, ok: 3, timed: 4, meanMs: 70000, p95Ms: 112000,
+                failures: { '低饱和': 1 }, needsReview: 1, lastFailure: Date.parse(timestamp) },
+              { channel: 'cloud', total: 0, ok: 0, timed: 0, failures: {} },
+            ],
             healthy: false,
             at: Date.parse(timestamp),
             summary: '2/4 项不通：语音克隆端口、state 目录权限',
@@ -716,6 +732,9 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
             const preset = body.preset === 'qq-chat' ? 'qq-chat' : 'qq-chat-v2';
             return json({ ok: true, restoredFrom: `${preset}.agent.cordis.yml.fixture`, requiresRestart: true });
           }
+          case '/api/dsh/model':
+            state.dshModel = body.model;
+            return json({ ok: true, provider: body.provider, model: body.model });
           case '/api/dsh/effort': state.dshEffort = body.reasoningEffort; return json({ ok: true, reasoningEffort: body.reasoningEffort });
           case '/api/role-mode': state.roleMode = body.mode; return json({ ok: true });
           case '/api/whitelist': state.whitelist = body; return json({ ok: true });

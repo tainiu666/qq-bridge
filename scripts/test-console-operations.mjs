@@ -548,7 +548,7 @@ function pageFunctionSource(name) {
   throw new Error('函数未闭合：' + name);
 }
 
-const LOCATOR_FUNCTIONS = ['rawConfigKeyLineOf', 'rawConfigScanKeys', 'rawConfigFindKey', 'rawConfigPathLabel', 'rawConfigValueAt', 'rawConfigSegmentOptions', 'rawConfigExpandDocPath'];
+const LOCATOR_FUNCTIONS = ['rawConfigScanKeys', 'rawConfigFindKey', 'rawConfigPathLabel', 'rawConfigValueAt', 'rawConfigSegmentOptions', 'rawConfigExpandDocPath'];
 const locator = new Function('return (function(){' + LOCATOR_FUNCTIONS.map(pageFunctionSource).join('\n') + '\nreturn { ' + LOCATOR_FUNCTIONS.join(', ') + ' }; })()')();
 
 check('原文定位：allow/deny 同名键按完整路径区分，不再取末段 indexOf', () => {
@@ -688,7 +688,9 @@ check('原文定位：单行草稿偏移与行号仍正确', () => {
   assertEqual(hit.matches[0].start, text.lastIndexOf('"b"'), '不能停在第一个同名键');
   assertEqual(text.slice(hit.matches[0].start, hit.matches[0].end), '"b"', '选区应是键 token');
   assertEqual(hit.matches[0].line, 1, '单行草稿行号是 1');
-  assertEqual(locator.rawConfigKeyLineOf(text, text.lastIndexOf('"b"')), 1, '行号函数与单行一致');
+  const multi = JSON.stringify(JSON.parse(text), null, 2);
+  const located = locator.rawConfigFindKey(multi, ['c', 'b']);
+  assertEqual(located.matches[0].line, 6, '跨行时返回目标键在原文中的行号');
 });
 
 check('静态：说明区搜索与定位接入完整路径、真实行高，并保留旧 ID', () => {

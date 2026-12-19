@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Real-browser tests against an isolated fixture. Never starts qq-bridge or sends real messages. */
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -32,7 +33,9 @@ const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || [
   join(process.env.PROGRAMFILES || '', 'Google/Chrome/Application/chrome.exe'),
   join(process.env['PROGRAMFILES(X86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
 ].find(x => existsSync(x));
-const fixture = await startConsoleFixture({ original });
+const testRun = randomUUID();
+const fixture = await startConsoleFixture({ original, testRun });
+const extraHTTPHeaders = { 'x-qqb-test-run': testRun };
 // 记录我们主动注入过故障的路径：只有这些路径的 Chrome "Failed to load resource"
 // 才算预期噪音；真实页面异常（以及其它路径的资源错误）仍然判失败。
 const expectedFailurePaths = new Set();
@@ -55,9 +58,8 @@ async function test(name, fn) {
   catch (error) { results.push({ name, ok: false, error: error.message, durationMs: Date.now() - start }); console.error(`FAIL ${name}: ${error.message}`); }
 }
 
-try {
-  browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
-  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1, serviceWorkers: 'block' });
+async function fixtureContext(options = {}) {
+  const context = await browser.newContext({ extraHTTPHeaders, viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block', ...options });
   // Even if a future console accidentally references an external endpoint, tests cannot reach it.
   await context.route('**/*', async route => {
     const requested = new URL(route.request().url());
@@ -65,6 +67,12 @@ try {
     blockedRequests.push(route.request().url());
     return route.abort('blockedbyclient');
   });
+  return context;
+}
+
+try {
+  browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
+  const context = await fixtureContext();
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
   page.on('pageerror', error => errors.push(error.message));
@@ -838,8 +846,7 @@ try {
   });
 
   if (!original) await test('Console follows the system preference when no theme was chosen', async () => {
-    const systemDark = await browser.newContext({ viewport: { width: 1440, height: 1000 }, colorScheme: 'dark', serviceWorkers: 'block' });
-    await systemDark.route('**/*', route => new URL(route.request().url()).origin === fixture.url ? route.continue() : route.abort('blockedbyclient'));
+    const systemDark = await fixtureContext({ colorScheme: 'dark' });
     const systemPage = await systemDark.newPage();
     systemPage.on('pageerror', error => errors.push(error.message));
     await systemPage.goto(fixture.url);
@@ -849,8 +856,7 @@ try {
   });
 
   if (!original) await test('Reduced-motion preference disables decorative motion', async () => {
-    const calm = await browser.newContext({ viewport: { width: 1440, height: 1000 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
-    await calm.route('**/*', route => new URL(route.request().url()).origin === fixture.url ? route.continue() : route.abort('blockedbyclient'));
+    const calm = await fixtureContext({ reducedMotion: 'reduce' });
     const calmPage = await calm.newPage();
     calmPage.on('pageerror', error => errors.push(error.message));
     await calmPage.goto(fixture.url);
@@ -961,6 +967,25 @@ try {
     await page.waitForFunction(() => document.getElementById('roleInjectMaxMsg').textContent.includes('6000'));
   });
 
+  if (!original) await test('模型目录失败后可刷新，切换后保留成功提示', async () => {
+    await navigate('overview');
+    fixture.state.failures['/api/dsh/model'] = 503;
+    try {
+      await page.click('#dshModelRefresh');
+      await page.waitForFunction(() => document.querySelector('#dshModelNote').textContent.includes('503'));
+      assert.ok(await page.isDisabled('#dshModelSave'));
+    } finally {
+      delete fixture.state.failures['/api/dsh/model'];
+    }
+    await page.click('#dshModelRefresh');
+    for (const model of ['route/next', 'deepseek-flash']) {
+      await page.selectOption('#dshModelSelect', 'deepseek-official|||' + model);
+      await page.click('#dshModelSave');
+      await page.waitForFunction(id => document.querySelector('#dshModelText').textContent === id, model);
+      assert.match(await page.textContent('#dshModelMsg'), /已切到/);
+    }
+  });
+
   if (!original) await test('思考强度：档位来自 DSH、默认 max、可切换且只作用于 QQ 会话', async () => {
     await navigate('overview');
     await page.waitForFunction(() => document.getElementById('dshEffortSelect').options.length > 0);
@@ -988,20 +1013,64 @@ try {
   if (!original) await test('状态 503：保留最后成功数据、标记过期、可重试并在恢复后清除', async () => {
     await navigate('overview');
     await page.waitForFunction(() => /状态同步于/.test(document.getElementById('lastUpdated').textContent));
-    const syncedAt = await page.locator('#lastUpdated').textContent();
-    const modeText = await page.locator('#metricMode').textContent();
-    const dshText = await page.locator('#metricDsh').textContent();
-    fixture.state.failures['/api/status'] = 503;
-    await page.waitForFunction(() => /过期/.test(document.getElementById('statusText').textContent), null, { timeout: 15000 });
-    assert.equal(await page.locator('#lastUpdated').textContent(), syncedAt, '失败时不得更新总览时间');
-    assert.equal(await page.locator('#metricMode').textContent(), modeText, '失败时不得更新运行模式');
-    assert.equal(await page.locator('#metricDsh').textContent(), dshText, '失败时应保留上次 DSH 结论，而不是抹成连接中断');
-    assert.ok(await page.locator('#connectionAlert').isVisible(), '过期时必须显示提示条');
-    assert.match(await page.locator('#connectionAlert').textContent(), /最后成功数据/);
-    assert.ok(await page.locator('#connectionAlert button.retry').count(), '提示条要有重试按钮');
-    delete fixture.state.failures['/api/status'];
-    await page.waitForFunction(() => document.getElementById('connectionAlert').hidden === true, null, { timeout: 15000 });
-    assert.match(await page.locator('#statusText').textContent(), /DSH 已连接/, '恢复后应回到正常状态');
+    const route = '/api/status';
+    const arrived = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const snapshot = () => page.evaluate(() => ({
+      at: consoleRead.status.at,
+      updated: document.getElementById('lastUpdated').textContent,
+      mode: document.getElementById('metricMode').textContent,
+      dsh: document.getElementById('metricDsh').textContent,
+    }));
+    let timeout;
+    try {
+      // 走页面的后台标签页分支暂停自动轮询，避免它抢在点击重试之前恢复状态。
+      await page.evaluate(async () => {
+        Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+        await consoleRead.status.inflight;
+      });
+      fixture.state.gates[route] = ({ status }) => {
+        delete fixture.state.gates[route];
+        arrived.resolve(status);
+        return release.promise;
+      };
+      timeout = setTimeout(() => arrived.reject(new Error('等待状态请求到达夹具超时')), 8000);
+      const first = page.evaluate(() => refresh());
+      assert.equal(await Promise.race([arrived.promise, first]), 200);
+      clearTimeout(timeout);
+      const reads = fixture.state.readCounts[route];
+      fixture.state.failures[route] = 503;
+      const shared = await page.evaluate(() => {
+        const pending = consoleRead.status.inflight;
+        void refresh();
+        return !!pending && pending === consoleRead.status.inflight;
+      });
+      assert.ok(shared, '并发刷新应共用在途请求');
+      release.resolve();
+      assert.equal((await first).ok, true);
+      await page.waitForFunction(() => !consoleRead.status.inflight);
+      assert.equal(fixture.state.readCounts[route], reads);
+      const lastGood = await snapshot();
+      const failed = await page.evaluate(async () => (await refresh()).ok);
+      assert.equal(failed, false);
+      assert.match(await page.textContent('#statusText'), /状态已过期 · 上次/);
+      assert.deepEqual(await snapshot(), lastGood, '503 时保留上次成功时间、模式和 DSH 结论');
+      const alert = page.locator('#connectionAlert');
+      assert.ok(await alert.isVisible());
+      assert.match(await alert.textContent(), /HTTP 503.*最后成功数据/);
+      const retry = alert.locator('button.retry');
+      assert.ok(await retry.isEnabled());
+      delete fixture.state.failures[route];
+      await retry.click();
+      await alert.waitFor({ state: 'hidden' });
+      assert.match(await page.textContent('#statusText'), /DSH 已连接/);
+    } finally {
+      clearTimeout(timeout);
+      delete fixture.state.gates[route];
+      delete fixture.state.failures[route];
+      release.resolve();
+      await page.evaluate(() => { delete document.hidden; });
+    }
   });
 
   if (!original) await test('会话 503：不清空既有表格，过期标记带最后成功时间', async () => {
@@ -1272,6 +1341,12 @@ try {
     assert.match(text, /建议：/);
     assert.match(text, /未启用/, 'standby 项应显示为未启用');
     assert.match(await page.locator('#selfcheckSummary').textContent(), /检查时间/);
+    const sources = await page.locator('#imageSourceHealth').textContent();
+    assert.match(sources, /X 公开帖子索引.*限流.*冷却 23 秒/);
+    assert.match(sources, /命中 3\/5.*跳过 2.*1\.52 秒/);
+    const draws = await page.locator('#drawHealth').textContent();
+    assert.match(draws, /本地 ComfyUI.*成功 3\/4.*75%.*平均 70\.0 秒.*P95 112\.0 秒.*待复核 1.*低饱和 1/);
+    assert.match(draws, /云端.*暂无记录/);
     fixture.state.failures['/api/selfcheck'] = 503;
     await page.locator('#selfcheckRun').click();
     await page.waitForFunction(() => /本次自检失败/.test(document.getElementById('selfcheckMsg').textContent), null, { timeout: 10000 });
@@ -1414,6 +1489,81 @@ try {
       await page.locator('#themeToggle').click();
     }
   }
+  if (!original) await test('直接打开外号、LoRA 和用量页面时各加载一次', async () => {
+    const direct = await context.newPage();
+    direct.setDefaultTimeout(8000);
+    direct.on('pageerror', error => errors.push(error.message));
+    const paths = [];
+    direct.on('request', req => paths.push(new URL(req.url()).pathname));
+    try {
+      await direct.goto(fixture.url + '/#member-aliases');
+      await direct.locator('#maBody tr[data-idx]').first().waitFor();
+      await direct.goto('about:blank');
+      await direct.goto(fixture.url + '/#lora-roles');
+      await direct.locator('#loraRolesCards [data-lora-file]').first().waitFor();
+      await direct.goto('about:blank');
+      await direct.goto(fixture.url + '/#usage');
+      await direct.locator('#usageMsg.ok').waitFor();
+      for (const path of ['/api/socialV2/alias', '/api/loras/list', '/api/tokens/summary', '/api/tokens/series', '/api/tokens/recent']) {
+        assert.equal(paths.filter(p => p === path).length, 1, path);
+      }
+    } finally {
+      await direct.close();
+    }
+  });
+  if (!original) await test('搜索发图时改用图片筛选，自动刷新只在第 5 秒触发', async () => {
+    const isolated = await fixtureContext();
+    try {
+      const probe = await isolated.newPage();
+      probe.setDefaultTimeout(8000);
+      probe.on('pageerror', error => errors.push(error.message));
+      const start = new Date('2026-01-01T00:00:00Z');
+      await probe.clock.install({ time: start });
+      await probe.clock.pauseAt(new Date(start.getTime() + 60000));
+      const queries = [];
+      probe.on('request', req => {
+        const url = new URL(req.url());
+        if (url.pathname === '/api/operations/media-deliveries') queries.push(url.search);
+      });
+      await probe.goto(fixture.url + '/#operations');
+      await probe.locator('#videoDeliveriesMsg.ok').waitFor();
+      await probe.selectOption('#mediaFilterType', 'gif');
+      await probe.clock.runFor(1);
+      await probe.locator('#videoDeliveriesList tbody tr').filter({ hasText: 'GIF' }).first().waitFor();
+      await probe.fill('#consoleSearch', '发图');
+      await probe.locator('#searchResults button').filter({ hasText: '图片发送记录' }).click();
+      await probe.locator('#videoDeliveriesList .media-type').filter({ hasText: '图片' }).nth(1).waitFor();
+      assert.deepEqual(queries, ['', '?mediaType=gif', '?mediaType=image']);
+
+      const imageUrl = fixture.url + '/api/operations/media-deliveries?mediaType=image';
+      await Promise.all([probe.waitForResponse(imageUrl), probe.check('#videoDeliveriesAuto')]);
+      await probe.waitForLoadState('networkidle');
+      const count = queries.length;
+      await Promise.all([probe.waitForResponse(fixture.url + '/api/status'), probe.clock.runFor(3000)]);
+      assert.equal(queries.length, count, '第 3 秒只应刷新总览');
+      await Promise.all([probe.waitForResponse(imageUrl), probe.clock.runFor(2000)]);
+      assert.equal(queries.length, count + 1);
+    } finally {
+      await isolated.close();
+    }
+  });
+  if (!original) await test('待处理快捷操作带入会话标识，黑话滑块同步更新说明', async () => {
+    await navigate('sessions');
+    const pending = page.locator('#pendingList [data-goto-session]').first();
+    await pending.waitFor();
+    const key = await pending.getAttribute('data-goto-session');
+    assert.ok(key);
+    await pending.click();
+    assert.equal(await page.locator('#sessionSearch').inputValue(), key);
+    await page.locator('#pendingList [data-view-delivery]').first().click();
+    assert.equal(new URL(page.url()).hash, '#operations');
+    assert.equal(await page.locator('#mediaFilterScope').inputValue(), key);
+    const slider = await reveal('#v2SlangLevel');
+    await slider.press('Home');
+    assert.match(await page.locator('#v2SlangLevelVal').innerText(), /^0 \/ 100/);
+    await slider.press('End');
+    assert.match(await page.locator('#v2SlangLevelVal').innerText(), /^100 \/ 100/);
+  });
   await test('No JavaScript errors, unknown API routes or external requests', async () => {
     assert.deepEqual(errors, []);
     // 故意注入 503 时 Chrome 会打 Failed to load resource；只放行这些已知路径。

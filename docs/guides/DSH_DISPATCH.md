@@ -19,16 +19,37 @@ node scripts/dsh-dispatch.mjs status <任务ID>
 
 `watch` 只读取派工会话，显示执行进度、待审批项、排队补充和结果。派发或补充时加 `--watch` 可接着监看。退出监看后 DSH 继续执行。用同一个 ID 可以重新查看，也可用 `--after-seq` 从上次游标接续。
 
+## 自动路由与任务模板
+
+需要让路由层决定由主会话处理还是派到 DSH 时，先写一个任务规格。规格只描述目标和范围，不直接修改工作区。
+
+```json
+{
+  "title": "修复批处理重试",
+  "goal": "修复重试逻辑并补离线回归",
+  "files": ["src/retry.mjs", "scripts/test-retry.mjs"],
+  "support": ["src/store.mjs", "package.json"],
+  "tests": ["scripts/test-retry.mjs"],
+  "acceptance": ["测试通过", "只修改 files 中的文件"],
+  "parallel": true
+}
+```
+
+运行 `node scripts/dsh-auto-route.mjs --spec task.json` 可先查看计划。简单的单文件、紧密串行任务会返回 `direct`。明确要求分发、多文件、并行、长时间运行或高风险任务会生成 DSH 的 `start` 参数。确认要实际派发时再加 `--execute`。路由器不会使用 Codex 内部 GPT 子代理。
+
+自动生成的 DSH 任务仍按本指南的验收链执行。主会话必须核对已完成回合、快照摘要、允许修改文件、只读依赖、测试清单和摘要对应关系，全部通过后才允许 `apply`。
+
 ## 补充、暂停和断线恢复
 
 ```powershell
 node scripts/dsh-dispatch.mjs followup <任务ID> --task '补一条旧数据回归' --watch
+node scripts/dsh-dispatch.mjs steer <任务ID> --task '优先核对阻塞回归并继续当前任务' --watch
 node scripts/dsh-dispatch.mjs pause <任务ID>
 node scripts/dsh-dispatch.mjs resume <任务ID> --task '继续检查旧数据'
 node scripts/dsh-dispatch.mjs recover <任务ID>
 ```
 
-`followup` 把补充要求排在该派工会话的下一轮，当前回合继续执行。多条 `--task` 合并成一条排队消息、一次 RPC。旧的 `steer` 命令也会排队。只有显式调用 `pause` 才会暂停本单，它会暂存脚本发出的待办；暂停期间可用 `--defer` 暂存草稿，`resume` 时一次合并发出。`resume` 在原会话继续。
+`followup` 把补充要求排在该派工会话的下一轮，当前回合继续执行。多条 `--task` 合并成一条排队消息、一次 RPC。`steer` 直接向该派工的原会话发送 Harness `mode: steer`，用于优先催促当前回合，回执丢失后会用同一请求 ID 和模式重投。`steer` 需要已建立且未暂停的会话，不能带 `--defer`，也不能绕过本地待合并草稿。只有显式调用 `pause` 才会暂停本单，它会暂存脚本发出的待办；暂停期间可用 `--defer` 暂存草稿，`resume` 时一次合并发出。`resume` 在原会话继续。
 
 监看遇到本机端口变化会重新发现已登录的 Harness，并按原会话 ID 接回。如果中断发生在建会话或等待接单回执时，`recover` 会沿用已保存的会话 ID 和请求 ID。Harness 按请求 ID 去重。`--base` 可提供一个本机端口作为探测起点。
 
@@ -44,6 +65,8 @@ node scripts/dsh-dispatch.mjs apply <任务ID> --digest <同一摘要>
 ```
 
 `review` 给出变更文件、补丁路径和内容摘要。先审查补丁，再选择离线用例。`verify` 在独立副本上测试这一版文件，生成与摘要和 DSH 回合绑定的验收记录。`apply` 只接受这版测试通过的内容，并检查主工作区的对应文件是否还与派工时一致。并行修改同一文件时需要人工审查合并。测试或比较时只采用派工清单里的文件。
+
+模型线路校验优先读取 `session/modelCatalog`。旧版 Harness 若明确返回该接口不存在（HTTP 404），派工会回退读取 `settings/describe` 中的 `agent-default-model`；设置缺失或线路不匹配时仍拒绝提交。超时、鉴权失败等其他 RPC 错误继续报错，不会被当成接口缺失。
 
 任务记录、原始文件副本和审查补丁保存在 `state/dsh-dispatch/<任务ID>/`。任务子目录和会话 ID 可以从同目录的 `job.json` 查到，共享工作区绑定保存在 `state/dsh-dispatch/workspace.json`。旧派工会话继续使用原来的工作区绑定。
 

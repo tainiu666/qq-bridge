@@ -7,6 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { bridgeHarness, startFixtureQqTurn } from './audit-bridge-harness.mjs';
 import { normalizeSocialToolFlags } from '../src/social-tool-flags.js';
+import { listAudioFiles } from '../src/send-voice-lib.js';
 
 const KEY = 'group:456';
 const CONSOLE_TOKEN = 'fixture-console-token';
@@ -156,6 +157,107 @@ test('GIF 预览接受合法 ID 0，标记语音缺回执时释放成功额度',
   }
 });
 
+test('合并探测异常时回落分项检查，源片或转码音轨未确认时拦截并清理转码文件', async t => {
+  let originalAudio = false;
+  let converted;
+  let attempted = 0;
+  const h = await bridgeHarness({ globals: {
+    hasAudioStreamAsync: async file => file === converted ? null : originalAudio,
+    runMediaProcess: async (_command, args, { stage, timeoutMs }) => {
+      if (stage === 'video-upload-probe') return { status: 0, stdout: '{' };
+      if (stage === 'video-codec-probe') return { status: 0, stdout: 'hevc\r\n' };
+      assert.equal(stage, 'video-transcode');
+      assert.equal(timeoutMs, 300_000);
+      converted = args.at(-1);
+      await fs.writeFile(converted, Buffer.alloc(9000));
+      return { status: 0 };
+    },
+    fetch: async () => { attempted++; return response({ status: 'failed', retcode: 100 }); }
+  } });
+  t.after(() => h.close());
+  h.setMode('chat');
+  const file = path.join(h.temp, 'source.mp4');
+  await fs.writeFile(file, Buffer.alloc(9000));
+  const upload = () => h.uploadVideoToQQ(KEY, file, { requireAudio: true });
+  const silent = await upload();
+  assert.equal(silent.status, 'failed');
+  assert.match(silent.error, /没有音轨/);
+  originalAudio = null;
+  assert.match((await upload()).error, /无法确认/);
+  assert.equal(converted, undefined);
+  originalAudio = true;
+  const result = await upload();
+  assert.equal(result.status, 'failed');
+  assert.match(result.error, /转码后音轨/);
+  assert.ok(converted);
+  await assert.rejects(fs.stat(converted), { code: 'ENOENT' });
+  assert.equal((await fs.stat(file)).size, 9000);
+  assert.equal(attempted, 0);
+});
+
+test('视频上传合并为一次探测，跨群文字可先收到回执，同群文字排在视频之后', { timeout: 10000 }, async t => {
+  const probing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const calls = [];
+  const probes = [];
+  let segment;
+  const h = await bridgeHarness({
+    config: { allow: { groups: ['456', '457'] }, socialV2: { qqPacing: { enabled: false } } },
+    globals: {
+      hasAudioStreamAsync: async () => { probes.push('audio'); return null; },
+      runMediaProcess: async (_command, args, { stage }) => {
+        probes.push(args);
+        if (stage === 'video-upload-probe') {
+          probing.resolve();
+          await release.promise;
+          return { status: 0, stdout: JSON.stringify({
+            streams: [{ codec_type: 'video', codec_name: 'h264', width: 320, height: 180 }, { codec_type: 'audio' }],
+            format: { duration: '1.9' },
+          }) };
+        }
+        throw new Error(`意外的媒体操作 ${stage}`);
+      },
+      makeVideoThumb: async (_file, { out }) => out,
+      fetch: async (_url, options) => {
+        const { group_id, message } = JSON.parse(options.body);
+        segment = message[0];
+        calls.push(`video:${group_id}`);
+        return response({ status: 'ok', retcode: 0, data: { message_id: 42 } });
+      }
+    }
+  });
+  t.after(() => { release.resolve(); return h.close(); });
+  h.setMode('chat');
+  h.bot.sendGroupMessage = async group => {
+    calls.push(`text:${group}`);
+    return { message_id: group };
+  };
+  const file = path.join(h.temp, 'fixture.mp4');
+  const video = h.uploadVideoToQQ(KEY, file, { requireAudio: true });
+  await Promise.race([probing.promise, video.then(() => assert.fail('探测前已结束'))]);
+  const same = h.sendToQQ(KEY, '同群文字');
+  try {
+    assert.equal((await h.sendToQQ('group:457', '跨群文字')).sent, 1);
+    assert.deepEqual(calls, ['text:457']);
+  } finally { release.resolve(); }
+  assert.equal((await video).status, 'sent');
+  assert.equal((await same).sent, 1);
+  assert.deepEqual(calls, ['text:457', 'video:456', 'text:456']);
+  assert.equal(probes.length, 1);
+  const [args] = probes;
+  assert.equal(args.at(-1), file);
+  assert.equal(args.includes('-select_streams'), false);
+  assert.equal(args[args.indexOf('-of') + 1], 'json');
+  const entries = args[args.indexOf('-show_entries') + 1];
+  for (const field of ['codec_type', 'codec_name', 'width', 'height', 'format=duration']) {
+    assert.ok(entries.includes(field), field);
+  }
+  assert.equal(segment.type, 'video');
+  assert.equal(segment.data.file, file);
+  assert.match(segment.data.thumb, /\.thumb\.jpg$/);
+  assert.deepEqual([segment.data.width, segment.data.height, segment.data.duration], [320, 180, 2]);
+});
+
 test('视频仅在连接建立前重试一次，响应超时停止，明确拒绝时降级 GIF', { timeout: 10000 }, async t => {
   let attempts = 0;
   let previews = 0;
@@ -183,7 +285,7 @@ test('视频仅在连接建立前重试一次，响应超时停止，明确拒�
   h.setMode('chat');
   const file = path.join(h.temp, 'test.mp4');
   scenario = 'connect';
-  assert.equal((await h.uploadVideoToQQ(KEY, file)).status, 'sent');
+  assert.equal((await h.uploadVideoToQQ(KEY, file, { requireAudio: true })).status, 'sent');
   assert.equal(attempts, 2);
   assert.equal(h.recentOutboundMessageIds(KEY)[0].messageId, '-32');
   scenario = 'headers';
@@ -218,6 +320,68 @@ test('旧配置的布尔字符串按原意恢复，未配置的敏感开关保�
     }
   });
 });
+
+// 语音标记只需打开语音功能。发语音、音色和唱歌工具还需打开工具组。
+const speechTools = ['qq_send_voice', 'qq_list_voices', 'qq_voice_profiles', 'qq_voice_switch', 'qq_voice_learn', 'qq_sing_song'];
+const listeningTools = ['qq_listen_voice', 'qq_asmr_search', 'qq_asmr_tracks', 'qq_asmr_learn', 'qq_asmr_styles'];
+for (const [enabled, sendVoice] of [
+  [true, undefined], [true, false], [true, true], [false, false], [false, true], [undefined, true],
+  ['false', 'true'], ['true', 'false'], ['true', 'true']
+]) {
+  const flags = 'voice.enabled=' + JSON.stringify(enabled) + ' sendVoice=' + JSON.stringify(sendVoice);
+  test('R24/R30 语音提示、MCP 注册和列语音接口一致，' + flags, async t => {
+    const socialV2 = { voice: { enabled }, tools: { sendVoice }, sticker: { enabled: false } };
+    let scans = 0;
+    const h = await bridgeHarness({
+      config: { socialV2 }, files: { 'audio/sample.wav': 'fixture' },
+      globals: { listAudioFiles(dir) { scans++; return listAudioFiles(dir); } }
+    });
+    h.setMode('reserved2');
+    const server = h.startConsoleServer();
+    t.after(async () => {
+      await new Promise(resolve => server.close(resolve));
+      await h.close();
+    });
+    if (!server.listening) await once(server, 'listening');
+    const port = server.address().port;
+    const token = h.getSocialV2State(KEY).agentToken;
+    const outputOn = enabled === true || enabled === 'true';
+    const toolsOn = sendVoice === true || sendVoice === 'true';
+    const allowSpeech = outputOn && toolsOn;
+    const response = await fetch('http://127.0.0.1:' + port + '/api/socialV2/voices?key=' + encodeURIComponent(KEY) + '&probe=0', {
+      headers: { 'x-console-token': CONSOLE_TOKEN, 'x-agent-token': token, 'x-agent-call': '1' }
+    });
+    assert.equal(response.status, allowSpeech ? 200 : 403);
+    const data = await response.json();
+    if (!allowSpeech) assert.match(data.error, outputOn ? /工具未启用/ : /语音功能已关闭/);
+    await withMcp({ consolePort: port, consoleToken: CONSOLE_TOKEN, socialV2 }, async client => {
+      const names = new Set((await client.listTools()).tools.map(tool => tool.name));
+      const invoke = (name, args = {}) => client.callTool({ name, arguments: { key: KEY, token, ...args } });
+      const before = scans;
+      const result = await invoke('qq_get_prompt');
+      assert.ok(!result.isError);
+      assert.equal(scans - before, allowSpeech ? 1 : 0, '提示中只按需读取一次语音库');
+      const { enabledTools, voices } = JSON.parse(result.content[0].text);
+      const advertised = new Set(enabledTools.flatMap(item => item.split(' / ')));
+      for (const name of [...speechTools, ...listeningTools]) {
+        assert.equal(names.has(name), speechTools.includes(name) ? allowSpeech : toolsOn, name);
+        assert.equal(advertised.has(name), names.has(name), name + ' 提示与注册');
+      }
+      if (allowSpeech) {
+        const library = await invoke('qq_list_voices', { probe: false });
+        assert.ok(!library.isError);
+        assert.deepEqual(voices.names, ['sample.wav']);
+        assert.equal(JSON.parse(library.content[0].text).count, voices.total);
+        assert.match(voices.hint, /qq_list_voices/);
+      } else if (outputOn) {
+        assert.deepEqual(voices.names, []);
+        assert.doesNotMatch(voices.hint, /qq_\w+/);
+        assert.match(voices.hint, /\[voice:/);
+        assert.match(voices.hint, /\[sing:/);
+      } else assert.deepEqual(voices, { enabled: false });
+    });
+  });
+}
 
 test('控制台拒绝非布尔开关，关闭媒体后桥接直接拦截智能体', async () => {
   const h = await bridgeHarness();

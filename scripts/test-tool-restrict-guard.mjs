@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test, { mock } from 'node:test';
+import test from 'node:test';
+import { DESKTOP_TOOL_SOURCES } from './dsh-tool-names.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-tool-restrict-'));
-const entry = new URL('../plugins/qq-agent-presets/qq-tool-restrict-lean5.mjs', import.meta.url);
+const entry = new URL('../plugins/qq-agent-presets/qq-tool-restrict-lean7.mjs', import.meta.url);
 
 async function load(name) {
   const log = path.join(tmp, name + '.log');
@@ -74,6 +75,20 @@ test('无法探测清单时保留允许项；逐名隐藏失败有诊断并会�
   t.mock.timers.tick(3000);
   assert.deepEqual([...r.hidden], ['dev_inject_plugin']);
   assert.match(fs.readFileSync(log, 'utf8'), /延迟重试 ok=1/);
+});
+
+test('桌面版工具在正常和逐名隐藏两种路径均按精干版策略处理', async t => {
+  const { plugin } = await load('desktop');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const kept = ['read', 'pwsh', 'mcp__web-search-safe__web_search'];
+  const excluded = Object.values(DESKTOP_TOOL_SOURCES).flat();
+  for (const canProbe of [true, false]) {
+    const tools = registry([...kept, ...excluded], { canProbe });
+    plugin.apply(tools.ctx);
+    assert.deepEqual(tools.hidden, new Set(excluded));
+    for (const name of kept) assert.equal(tools.guard({ name }), undefined, name);
+    for (const name of excluded) assert.match(tools.guard({ name }), /拒绝|不在/, name);
+  }
 });
 
 test('执行期保留当前精干版清单与会话绑定，未知与管理工具继续被拒绝', async () => {

@@ -70,7 +70,10 @@ export function createMediaDelivery({
 
   async function prepareVideoDelivery(key, filePath, urls, own) {
     const scope = canonicalV2Key(key);
-    const ids = await videoIdsForFile(scope, filePath, urls);
+    // 旧版保存首项时把整帖 URL 绑定到了文件。批量发送时整帖由父任务持有。
+    const active = own && getActiveItem(scope);
+    const parent = active?.delivery === own && active?.parentSource;
+    const ids = (await videoIdsForFile(scope, filePath, urls)).filter(id => !parent || id !== parent);
     const pending = videoDelivery.pendingFor(scope, ids, own);
     if (pending) return { duplicate: videoDeliveryResult(pending, true) };
     const fileLinkedIds = own?.variantId
@@ -115,6 +118,7 @@ export function createMediaDelivery({
     function beforeSubmit() {
       if (!pending || pending.status === 'sending') return;
       if (!autoMediaAllowed(scope, pending.lane) || hasClipIntent(scope, record.ids)
+          || (pending.parentSource && hasClipIntent(scope, [pending.parentSource]))
           || !videoDelivery.claim(scope, ids, 'sending', record, mediaType, policy).record) {
         throw new Error('视频发送前已暂停、取消或已有投递记录');
       }

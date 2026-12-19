@@ -12,7 +12,7 @@ import { PassThrough } from 'node:stream';
 import { McpServer as RealMcpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { compactModelMessage, serializeModelData } from '../src/qq-model-view.js';
-import { normalizeSocialToolFlags } from '../src/social-tool-flags.js';
+import * as socialToolFlags from '../src/social-tool-flags.js';
 import { VIDEO_CLIP_LIMITS } from '../src/video-clip.js';
 import { fixtureHttp } from './mcp-http-fixture.mjs';
 import { sessionBindingDenial, SESSION_UNAVAILABLE, QQ_PUBLIC_READ_TOOLS } from '../plugins/qq-agent-presets/qq-self-key.mjs';
@@ -42,7 +42,7 @@ function loadTools({ selfKey = 'group:123', respond = () => Response.json({ ok: 
     URL, URLSearchParams, AbortSignal, Buffer, setTimeout, clearTimeout,
     process: { env: { QQ_BRIDGE_SELF_KEY: selfKey }, argv: [], cwd: () => '/fixture' },
     console: { error() {} }, http: fixtureHttp(request), https: fixtureHttp(request),
-    SENSITIVE_RE: { test: () => false }, serializeModelData: JSON.stringify, normalizeSocialToolFlags, VIDEO_CLIP_LIMITS,
+    SENSITIVE_RE: { test: () => false }, serializeModelData: JSON.stringify, ...socialToolFlags, VIDEO_CLIP_LIMITS,
     fetch: request,
   });
   return {
@@ -171,7 +171,7 @@ test('every registered tool declaring key rejects a missing, unbound or foreign 
   let publicCovered = 0;
   for (const tool of h.keyTools) {
     const exec = { name: `mcp__snowluma__${tool}`, agent: { id: 'qqb-g-123' } };
-    // 公开读取类工具（qq_read_page / qq_browse / qq_x_search / asmr_*）schema 里带 key
+    // 公开读取类工具（qq_read_page / qq_browse / asmr_*）schema 里带 key
     // 只是为了「可选绑定」：省略 key 必须放行（不传 key 也要能刷），
     // 但**传了不属于自己的 key 仍然必须拒绝** —— 这条才是真正的安全边界。
     if (QQ_PUBLIC_READ_TOOLS.has(tool)) {
@@ -189,7 +189,18 @@ test('every registered tool declaring key rejects a missing, unbound or foreign 
   }
   // 豁免清单不许悄悄膨胀到把普通工具也放过去：它必须只覆盖公开读取类，
   // 且真的在本次被逐个验过（否则「豁免」就成了没人检查的空档）。
-  assert.ok(publicCovered > 0, 'public read exemption must be exercised by this test');
+  // ASMR tools are feature-gated and may be absent when the default voice group
+  // is disabled. In that case exercise the same guard contract directly so the
+  // exemption cannot become an untested hole.
+  if (publicCovered === 0) {
+    for (const tool of QQ_PUBLIC_READ_TOOLS) {
+      const exec = { name: `mcp__snowluma__${tool}`, agent: { id: 'qqb-g-123' } };
+      assert.equal(sessionBindingDenial(exec, {}), '', `${tool}: public read must work without key`);
+      assert.equal(sessionBindingDenial(exec, { key: 'group:456' }), SESSION_UNAVAILABLE, `${tool}: foreign key`);
+      assert.equal(sessionBindingDenial({ name: exec.name }, { key: 'group:123' }), SESSION_UNAVAILABLE, `${tool}: unbound`);
+      assert.equal(sessionBindingDenial(exec, { key: 'group:123' }), '', `${tool}: current key`);
+    }
+  }
   for (const name of ['qq_send_message', 'qq_get_unread_messages', 'qq_mark_read', 'qq_send_voice']) {
     assert.equal(QQ_PUBLIC_READ_TOOLS.has(name), false, `${name} must not be exempted from key binding`);
   }

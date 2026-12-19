@@ -23,7 +23,11 @@ const ROOT = path.resolve(HERE, '..');
 let pass = 0;
 const fails = [];
 function ok(name, cond, extra) {
-  if (cond) { pass++; return; }
+  if (cond) {
+    pass++;
+    if (/^R[0-9]{2}[ /]/.test(name)) console.log('PASS ' + name);
+    return;
+  }
   fails.push(name + (extra ? ' → ' + extra : ''));
 }
 function eq(name, got, want) { ok(name, got === want, 'got=' + JSON.stringify(got) + ' want=' + JSON.stringify(want)); }
@@ -111,7 +115,7 @@ function loadForOfflineRequests(relative, io) {
     globalThis.fetch = async () => Response.json({ tweet: { media: { all: variantsOnly, videos: variantsOnly } } });
     for (const [i, item] of variantsOnly.entries()) {
       const picked = await getXVideoViaFx(root + '/video/' + (i + 1));
-      eq('X 只有 variants、没有主 URL 时保留媒体位次 ' + (i + 1), picked.url, item.variants[0].url);
+      eq('R14 X 只有 variants、没有主 URL 时保留媒体位次 ' + (i + 1), picked.url, item.variants[0].url);
     }
     const photo = { type: 'photo', url: 'https://pbs.twimg.com/media/p.jpg' };
     const movie = { type: 'video', url: 'https://video.twimg.com/ext_tw_video/12/1080x1080/b.mp4' };
@@ -242,6 +246,9 @@ eq('QQ 回执未知的活动任务不会再次恢复执行', restoreActiveVideoL
 
 // ── ③ 源码不变量：防止以后又把修好的坑改回去 ────────────────────────────────
 const bridge = fs.readFileSync(path.join(ROOT, 'src/bridge.js'), 'utf8');
+const fileSend = fs.readFileSync(path.join(ROOT, 'src/media/file-send-route.js'), 'utf8');
+const outbox = fs.readFileSync(path.join(ROOT, 'src/media/video-outbox.js'), 'utf8');
+const workers = fs.readFileSync(path.join(ROOT, 'src/media/video-workers.js'), 'utf8');
 ok('旧的先记账后干活函数已移除', !/function biliSenderAllowed/.test(bridge));
 // 用模拟时钟走真实的认领、排队、失败回滚和限频定时器。
 {
@@ -302,39 +309,56 @@ ok('旧的先记账后干活函数已移除', !/function biliSenderAllowed/.test
     mock.timers.reset();
   }
 }
-ok('待发队列落盘', /function savePendingVideoV2/.test(bridge) && /function loadPendingVideoV2/.test(bridge));
-ok('B站下载完成标记发送前必须确认音轨（GIF 除外）', /r\.requireAudio = !asGif/.test(bridge) && /requireAudio: !asGif/.test(bridge));
-ok('旧版 B 站待发队列根据来源指纹或文件名补上音轨校验（GIF 除外）', /ids\.some\(\(id\) => String\(id\)\.startsWith\('bili:'\)\)[\s\S]{0,320}requireAudio: biliSource \? !it\.asGif : it\.requireAudio === true/.test(bridge));
-ok('本地 B 站缓存文件发视频段前也确认音轨', /const isBiliCache = \/\^b23_\/i\.test\(path\.basename\(abs\)\) \|\| \/\^BV/.test(bridge)
-  && /sendVideoToQQ\(key, abs, \{ urls: sourceUrl \? \[sourceUrl\] : \[\], requireAudio: isBiliCache \}\)/.test(bridge));
-ok('入队即落盘', /biliPending\.set\(key, list\);\s*savePendingVideoV2\(\)/.test(bridge));
+ok('待发队列落盘', /function savePendingVideoV2/.test(outbox) && /function loadPendingVideoV2/.test(outbox));
+ok('B站下载完成标记发送前必须确认音轨（GIF 除外）', /r\.requireAudio = !asGif/.test(workers) && /requireAudio: !asGif/.test(workers));
+ok('旧版 B 站待发队列根据来源指纹或文件名补上音轨校验（GIF 除外）', /ids\.some\(\(id\) => String\(id\)\.startsWith\('bili:'\)\)[\s\S]{0,320}requireAudio: biliSource \? !it\.asGif : it\.requireAudio === true/.test(outbox));
+ok('本地 B 站缓存文件发视频段前也确认音轨', /const isBiliCache = \/\^b23_\/i\.test\(path\.basename\(abs\)\) \|\| \/\^BV/.test(fileSend)
+  && /sendVideoToQQ\(key, abs, \{ urls: sourceUrl \? \[sourceUrl\] : \[\], requireAudio: isBiliCache \}\)/.test(fileSend));
+ok('入队即落盘', /biliPending\.set\(key, list\);\s*savePendingVideoV2\(\)/.test(outbox));
 ok('冷启动与重连不依赖群内新消息', /restoreVoiceOutboxWhenReady\(\);\s*resumeVideoWorkV2\(\)/.test(bridge));
-ok('潜水下载后立即进入发送流程', ['bili','dyx'].every(lane => bridge.includes("await sendReadyVideo(key, '" + lane + "', r, delivery)")));
-ok('过期队列会丢弃且留下日志', /待发视频过期丢弃/.test(bridge));
+ok('潜水下载后立即进入发送流程', ['bili','dyx'].every(lane => workers.includes("await sendReadyVideo(key, '" + lane + "', r, delivery)")));
+ok('过期队列会丢弃且留下日志', /待发视频过期丢弃/.test(outbox));
 ok('两个下载入口接入同一调度器', ['bili', 'dyx'].every(lane => bridge.includes("downloads.start(key, '" + lane + "'")));
-ok('成品交接与下载快照共用 v3 文件', bridge.includes('downloads.detach(key, lane)')
-  && bridge.includes('downloads.snapshot()') && bridge.includes('version: 3, items, links, active'));
+ok('成品交接与下载快照共用 v3 文件', outbox.includes('downloads.detach(key, lane)')
+  && outbox.includes('downloads.snapshot()') && outbox.includes('version: 3, items, links, active'));
 ok('重启恢复只重新排队活动下载，QQ 已发送或未确认记录会阻止恢复',
-  /restoreActiveVideoLinks\(data\?\.active/.test(bridge)
-  && /\['sending', 'sent', 'fallback', 'unconfirmed'\]\.includes\(row\?\.status\)/.test(bridge)
+  /restoreActiveVideoLinks\(data\?\.active/.test(outbox)
+  && /\['sending', 'sent', 'fallback', 'unconfirmed'\]\.includes\(row\?\.status\)/.test(outbox)
   && /!\['queued', 'processing'\]\.includes\(item\.status\)/.test(fs.readFileSync(path.join(ROOT, 'src/video-link-batch.js'), 'utf8'))
-  && /已恢复重启中断的视频下载任务/.test(bridge));
+  && /已恢复重启中断的视频下载任务/.test(outbox));
 const mediaDelivery = fs.readFileSync(path.join(ROOT, 'src/media-delivery.js'), 'utf8');
 ok('QQ 提交前标记成品正在发送', /pending\.status = 'sending';\s*savePending\(\)/.test(mediaDelivery)
   && /savePending: savePendingVideoV2/.test(bridge));
-ok('视频 QQ 回执未确认时提示群友核对且不自动重发', /QQ 没给回执。请先核对群消息，确认没收到后再发链接，我不会自动重发/.test(bridge));
+{
+  let clock = 1_700_000_000_000;
+  const ledger = createVideoDeliveryTracker({ now: () => clock });
+  const ids = ['bili:fixture:1'];
+  const { record } = ledger.claim('group:1', ids, 'sending');
+  clock += 30000;
+  ledger.finish(record, { status: 'unconfirmed', format: 'video' });
+  clock += 10 * 60000 - 1;
+  eq('从回执未确认时起，10 分钟内仍阻止换 GIF 重试', ledger.lookup('group:1', ids, null, { format: 'gif' })?.status, 'unconfirmed');
+  clock++;
+  ok('10 分钟后允许用户重新提交相同视频', !!ledger.claim('group:1', ids, 'processing').record);
+  const queuedIds = ['queued-video:retention-fixture', 'bili:fixture:2'];
+  const queued = ledger.claim('group:1', queuedIds, 'sending').record;
+  ledger.finish(queued, { status: 'unconfirmed', format: 'video' });
+  clock += 10 * 60000;
+  eq('过期的恢复凭据不再阻止用户主动重发', ledger.lookup('group:1', queuedIds), undefined);
+  ok('恢复凭据过期后仍可正常领取', !!ledger.claim('group:1', queuedIds, 'processing').record);
+}
 ok('B站及多平台入站入口批量启动提取的全部链接',
   /dispatchVideoLinkBatch\(urls, \(url\) => startBiliVideoJob/.test(bridge)
   && /dispatchVideoLinkBatch\(urls, \(url\) => startDyxVideoJob/.test(bridge));
 ok('下载处理抛异常时用户可见失败反馈，抖音拒绝不会只留日志',
-  /B站视频处理时出了问题/.test(bridge)
+  /B站视频处理时出了问题/.test(workers)
   && /抖音视频处理时出了问题/.test(fs.readFileSync(path.join(ROOT, 'src/video-link-batch.js'), 'utf8'))
-  && /reportVideoJobFailure\(\{[\s\S]{0,500}?isDouyin: isDouyinUrl\(url\)/.test(bridge)
-  && /handoff: \(failedUrl, failedPlatform, reason\) => handoffMediaToAgentV2\(key, failedUrl, failedPlatform, reason\)/.test(bridge));
-ok('抖音明确下载失败也沿用 QQ 可见反馈路径', /if \(!got\.ok\) \{[\s\S]{0,700}?reportVideoJobFailure\(\{[\s\S]{0,300}?isDouyin: isDouyinUrl\(url\)/.test(bridge));
-ok('抖音直取异常保留可读原因', bridge.includes('抖音接口出错，未取得指定作品'));
+  && /reportVideoJobFailure\(\{[\s\S]{0,500}?isDouyin: isDouyinUrl\(url\)/.test(workers)
+  && /handoff: \(failedUrl, failedPlatform, reason\) => handoffMediaToAgentV2\(key, failedUrl, failedPlatform, reason\)/.test(workers));
+ok('抖音明确下载失败也沿用 QQ 可见反馈路径', /if \(!got\.ok\) \{[\s\S]{0,700}?reportVideoJobFailure\(\{[\s\S]{0,300}?isDouyin: isDouyinUrl\(url\)/.test(workers));
+ok('抖音直取异常保留可读原因', workers.includes('抖音接口出错，未取得指定作品'));
 eq('抖音全部直链失败返回错误而非未定义变量异常', /uniq\.length/.test(fs.readFileSync(path.join(ROOT, 'src/douyin.js'), 'utf8')), false);
-ok('不再依赖聊天唤醒窗口', !/biliIsAwake|biliAwakeUntil|awakeWindowMin/.test(bridge));
+ok('不再依赖聊天唤醒窗口', !/biliIsAwake|biliAwakeUntil|awakeWindowMin/.test(bridge + workers + outbox));
 
 const dyx = fs.readFileSync(path.join(ROOT, 'src/dyx-video.js'), 'utf8');
 ok('输入框改轮询等待', /function waitInputReady/.test(dyx));
@@ -353,9 +377,11 @@ eq('yt-dlp 不认小红书', ytdlpPlatform('https://www.xiaohongshu.com/x'), '')
 eq('抖音图文判定 note', douyinPostKind('https://www.douyin.com/note/1'), 'note');
 eq('抖音图文判定 slides', douyinPostKind('https://www.douyin.com/slides/1'), 'slides');
 eq('抖音视频判定 video', douyinPostKind('https://www.douyin.com/video/1'), 'video');
-ok('yt-dlp 调用排在第三方站之前', bridge.indexOf('downloadWithYtDlp(url') > -1 && bridge.indexOf('downloadWithYtDlp(url') < bridge.indexOf('fetchVideoViaDyx(url'));
-ok('抖音分支识别图文并取图', bridge.includes('douyinPostKind(finalUrl)') && bridge.includes('downloadDouyinImages'));
-ok('抖音真视频走 finalUrl', bridge.includes('downloadDouyinVideo(finalUrl'));
+const multiPlatform = workers.slice(workers.indexOf('async function runDyxDownload('));
+const directDownload = multiPlatform.indexOf('downloadWithYtDlp(url');
+ok('yt-dlp 调用排在第三方站之前', directDownload >= 0 && directDownload < multiPlatform.indexOf('fetchVideoViaDyx(url'));
+ok('抖音分支识别图文并取图', multiPlatform.includes('douyinPostKind(finalUrl)') && multiPlatform.includes('downloadDouyinImages(finalUrl'));
+ok('抖音真视频走 finalUrl', multiPlatform.includes('downloadDouyinVideo(finalUrl'));
 ok('cookie 别名含 x.txt', bridge.includes("['x.com', ['x.txt']]"));
 
 // ── ⑤ 发送状态与恢复 ───────────────────────────────────────────────────────
@@ -434,7 +460,7 @@ try {
   fs.rmdirSync(tmp);
 }
 
-const handoffPrompt = fs.readFileSync(path.join(ROOT, 'src/bridge.js'), 'utf8');
+const handoffPrompt = fs.readFileSync(path.join(ROOT, 'src/group-wake-prompt.js'), 'utf8');
 const safeTools = fs.readFileSync(path.join(ROOT, 'src/mcp-snowluma-safe.js'), 'utf8');
 ok('未确认自动回传先核对会话，单独保存不触发发送', handoffPrompt.includes('避免再次手动发送') && handoffPrompt.includes('回执未确认先核对本会话消息') && handoffPrompt.includes('qq_save_media_url 只保存'));
 ok('X tweet_video MP4 被明确标为动图素材并转 GIF', /video\.twimg\.com\/tweet_video\/\*\.mp4 是动图素材/.test(handoffPrompt)

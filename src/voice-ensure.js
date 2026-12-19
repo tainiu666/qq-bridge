@@ -363,26 +363,22 @@ export function releaseGpuLease(expectedHolder, note = '', deps = {}) {
  * 「等待 — 超时 — 拉起」链路上只要走到写租约，就把 sing 就地改写成了 tts，
  * 之后所有基于租约的判定都会误以为卡是 TTS 的。现在这条路径一律走 claim。
  *
- * @returns {boolean} 是否真的写成 tts（锁不可用也算没写成；租约只是协调用）。
+ * @returns {boolean} 是否成功登记，或在确认端口已监听后复用了现有 TTS 租约。
  */
 export function claimTtsLease(note = 'tts', deps = {}) {
   const read = typeof deps.readLease === 'function' ? deps.readLease : readGpuLease;
   const write = typeof deps.writeLease === 'function' ? deps.writeLease : null;
-  const current = safeReadLease(read);
-  if (isActiveSingLease(current) || (current?.holder === 'tts' && current.note !== 'starting')) return false;
-  if (write) {
-    const latest = safeReadLease(read);
-    if (isActiveSingLease(latest) || (latest?.holder === 'tts' && latest.note !== 'starting')) return false;
-    write('tts', note);
-    return true;
+  if (isActiveSingLease(safeReadLease(read))) return false;
+  function claim(latest, save) {
+    if (isActiveSingLease(latest)) return false;
+    // 预热和连续合成共用同一服务。复用只刷新心跳，不能覆盖其他启动者或唱歌的租约。
+    if (latest?.holder === 'tts' && latest.note !== 'starting') return note === 'already-up';
+    if (note === 'starting' && isStartingTtsLease(latest)) return false;
+    return save('tts', note) !== false;
   }
+  if (write) return claim(safeReadLease(read), write);
   try {
-    const r = withLeaseLock(() => {
-      const latest = readGpuLease();
-      if (isActiveSingLease(latest) || (latest?.holder === 'tts' && latest.note !== 'starting')) return false;
-      storeGpuLease('tts', note);
-      return true;
-    });
+    const r = withLeaseLock(() => claim(readGpuLease(), storeGpuLease));
     return r.ok === true && r.value === true;
   } catch { return false; }
 }

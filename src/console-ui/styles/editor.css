@@ -1,0 +1,262 @@
+/* ================= 人格与提示词编辑 ================= */
+.layer-note {
+  border:1px solid var(--accent-border-soft);
+  background:var(--accent-soft-bg);
+  border-radius:12px;
+  padding:14px 18px;
+  margin:14px 0 6px;
+  font-size:12px;
+  color:var(--text-secondary);
+  line-height:1.9
+}
+.layer-note strong {
+  display:block;
+  color:var(--text-strong);
+  font-size:13px;
+  margin-bottom:4px
+}
+.layer-note ol {
+  margin:0;
+  padding-left:20px
+}
+.layer-note b {
+  color:var(--accent-soft-fg)
+}
+.layer-note code {
+  background:var(--surface);
+  border:1px solid var(--border-chip);
+  border-radius:6px;
+  padding:1px 6px
+}
+.persona-list {
+  display:grid;
+  grid-template-columns:repeat(auto-fill,minmax(min(230px,100%),1fr));
+  gap:10px;
+  margin:10px 0 4px
+}
+.persona-item {
+  display:flex;
+  flex-direction:column;
+  gap:5px;
+  align-items:flex-start;
+  text-align:left;
+  padding:13px 15px;
+  border-radius:10px;
+  border:1px solid var(--border-chip);
+  background:var(--surface-subtle)
+}
+.persona-item:hover {
+  border-color:var(--accent-border-hover);
+  background:var(--surface-hover)
+}
+.persona-item.active {
+  border-color:var(--accent-border-active);
+  background:var(--accent-soft-bg)
+}
+.persona-item-head {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  flex-wrap:wrap
+}
+.persona-item-head strong {
+  font-size:13px;
+  color:var(--text-strong);
+  font-weight:600
+}
+.persona-item small {
+  font-size:11px;
+  color:var(--muted-soft);
+  overflow-wrap:anywhere
+}
+.persona-badge {
+  font-size:10px;
+  line-height:1.6;
+  padding:0 7px;
+  border-radius:20px;
+  background:var(--pill-green-bg);
+  color:var(--pill-green-fg)
+}
+.persona-badge.warn {
+  background:var(--warn-bg);
+  color:var(--warn-fg)
+}
+.layer-heading {
+  display:flex;
+  align-items:baseline;
+  gap:10px;
+  flex-wrap:wrap;
+  margin:30px 0 6px
+}
+.role-editor {
+  min-height:320px;
+  font-family:Consolas,"Microsoft YaHei",monospace;
+  font-size:12.5px
+}
+.code-area {
+  width:100%;
+  min-height:280px;
+  max-height:520px;
+  overflow:auto;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  font-family:Consolas,"Microsoft YaHei",monospace;
+  font-size:12px;
+  line-height:1.75;
+  background:var(--surface-sunken);
+  color:var(--pre-fg);
+  border:1px solid var(--border-subtle);
+  border-radius:10px;
+  padding:14px 16px;
+  margin-top:10px;
+  resize:vertical
+}
+.code-area.editing {
+  background:var(--surface);
+  color:var(--text-input);
+  border-color:var(--accent-border-focus)
+}
+#section-silent {
+  grid-column:1/-1
+}
+
+/* ================= 主题切换控件 ================= */
+#themeToggle {
+  font-size:16px
+}
+#themeToggle[aria-pressed="true"] {
+  background:var(--accent-soft-bg);
+  border-color:var(--accent-border-soft);
+  color:var(--accent-soft-fg)
+}
+
+/* ================= 对比度与层次 ================= */
+.card {
+  box-shadow:var(--shadow-card)
+}
+.sidebar {
+  border-right-color:var(--card-border)
+}
+.metric {
+  transition:background .18s ease,box-shadow .18s ease
+}
+.metric-link:hover {
+  background:var(--surface-hover)
+}
+.metric strong {
+  letter-spacing:-.6px
+}
+.nav-item.active {
+  box-shadow:inset 3px 0 0 var(--accent)
+}
+.settings-group {
+  overflow:hidden
+}
+.settings-group summary {
+  position:relative;
+  transition:background .18s ease,color .18s ease;
+  padding-right:42px
+}
+.settings-group summary::after {
+  content:"";
+  position:absolute;
+  right:20px;
+  top:50%;
+  width:7px;
+  height:7px;
+  margin-top:-5px;
+  border-right:1.6px solid var(--muted-soft);
+  border-bottom:1.6px solid var(--muted-soft);
+  transform:rotate(45deg);
+  transition:transform .22s ease
+}
+.settings-group[open] summary::after {
+  transform:rotate(-135deg)
+}
+.settings-group[open] summary {
+  background:var(--surface-open)
+}
+.v2-tool-item {
+  transition:background .18s ease,border-color .18s ease
+}
+.v2-tool-item:hover {
+  background:var(--surface-hover)
+}
+
+/* ================= 动效 ================= */
+button,
+.nav-item,
+.tag,
+summary,
+input,
+textarea,
+select,
+.metric-link,
+.brand {
+  transition:background .18s ease,border-color .18s ease,color .18s ease,box-shadow .18s ease,transform .18s ease
+}
+button:not(.nav-item):hover:not(:disabled) {
+  transform:translateY(-1px)
+}
+button:active:not(:disabled) {
+  transform:translateY(0)
+}
+.tag:hover {
+  transform:translateY(-1px)
+}
+.card:hover {
+  border-color:var(--border)
+}
+[data-page]:not([hidden]) {
+  animation:pageIn .26s ease both
+}
+@keyframes pageIn {
+  from { opacity:0; transform:translateY(7px) }
+  to { opacity:1; transform:none }
+}
+.overview-summary,
+.page-heading {
+  animation:pageIn .3s ease both
+}
+.toast {
+  animation:toastIn .3s cubic-bezier(.22,1,.36,1) both
+}
+@keyframes toastIn {
+  from { opacity:0; transform:translate(-50%,14px) }
+  to { opacity:1; transform:translate(-50%,0) }
+}
+.modal {
+  animation:modalIn .24s cubic-bezier(.22,1,.36,1) both
+}
+@keyframes modalIn {
+  from { opacity:0; transform:translateY(12px) scale(.985) }
+  to { opacity:1; transform:none }
+}
+.search-results:not([hidden]) {
+  animation:pageIn .18s ease both
+}
+.status-badge:before {
+  transition:background .25s ease,box-shadow .25s ease
+}
+.status-badge.online:before {
+  box-shadow:0 0 0 3px var(--pill-green-bg)
+}
+.status-badge.offline:before {
+  box-shadow:0 0 0 3px var(--pill-red-bg)
+}
+@media(prefers-reduced-motion:reduce) {
+  .bg-decor::before,
+  .bg-decor::after,
+  [data-page]:not([hidden]),
+  .overview-summary,
+  .page-heading,
+  .toast,
+  .modal,
+  .search-results:not([hidden]) {
+    animation:none
+  }
+  button:not(.nav-item):hover:not(:disabled),
+  .tag:hover {
+    transform:none
+  }
+}

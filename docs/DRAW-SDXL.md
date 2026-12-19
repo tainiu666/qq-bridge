@@ -48,7 +48,47 @@ $PY tools/draw_hq2.py --prompt "deepseekchan, 1girl, ..." \
 
 ## 二次元提示词骨架（照这个填，别每次现编）
 
-`角色锚点或 LoRA 触发词, 人数与左右, 表情视线, 服装 3 个细节, 动作, 景别与机位, 光线 1–2 个, 画质词`
+### 成年角色插画
+
+光辉平涂需要加细节时可用 hq2 的平涂档，见下文「画质增强 LoRA 实测」。从头顶裁到大腿中段可以写 `from head to mid thighs`，不再写全身。前臂交叉时核对肘部和手腕的遮挡关系，不根据低置信度检测结果推断手指数量。
+
+成人向插画限明确成年的非写实角色。先写人物身份、朝向、关键衣装和背景实物，再写主光方向与受光材质。衣领形状、袖口或幕布有明确要求时，把它们和颜色写在一起。用布料的反光宽度区别绸缎与金属。只改局部时保留原画光向、画法和遮挡关系。
+
+光辉的正向或 `spatial.shared_style` 明确指定赛璐璐或平涂时，hq2 与 flow 从默认负面词移除 `cel shading`、`flat color`、`plain shading`。局部纯色背景不触发。保留 `flat lighting` 和用户手写的画风负面词。正负词有冲突时，先核对意图。
+
+工具参数表有 `adult_illustration` 时传 `true`。标记只开启预检与强制复核，不替用户决定衣着或动作，也不追加特写 LoRA。评级本身无法证明年龄。正向或分区带评级时也会要求复核。只查文字用 `preview_prompt=true`。未提供预检参数的旧工具只自行审词。
+
+预检分别看正向和人物分区中的年龄线索、画风、主光与反光材质。单独写评级或人物性别无法确认年龄。出现冲突时回到角色设定核实，不用成年标签覆盖原设定。轮廓光只说明边缘受光，写清主光方向。绸缎与金属同框时，把反光分别写到对应材质上。
+
+对照原要求查脸部光影、衣领与遮挡、背景实物及颜色。拼版上的 FACE 和 HAND 来自检测框，TOP、SIDE、LOWER 是固定裁切，数量随检测结果而变。未检到手时先确认是否出框。复核状态按文件内容记录，修手后重新核对。
+
+遇到串色，先对照衣装、背景和发色。可把基础色和物体组成短词，如 `green robe`、`purple curtains`，材质、褶皱和光向另外写。只要干净线稿可用 `clean lineart`。需要墨迹或水墨质感时保留原意。纠偏后重看脸型、发型、耳饰和色光，固定种子也可能改变外观。预检只建议修改，不重排或覆盖原文。
+
+`qa.py` 从正向中找明确指定的背景色。两侧上部有足够有色像素、各自颜色集中且相互接近，同时都明显偏离目标色时，才提示核对。指定幕布或窗帘颜色时，若一侧混入灯光、另一侧颜色集中，还会对照左右两条窄边带。只有两条窄带都接近可信一侧时才采用。先排除遮挡和彩光影响。黑白、明显渐变或多色背景不作单色比对。提示不参与评分、放行或自动重画。单独的 `solo` 标签按一人复核，`solo focus` 不指定人数。
+
+2026-12-18 本地光辉试稿，固定种子 528418、896×1216、20 步。A 和 B 只交换背景描述的位置，技术分 98.8 和 100，两张都把紫色幕布画成红色。第三张同时调整颜色与物体的对应、线稿写法和光色，幕布和袍子恢复目标色，发型与耳饰发生变化。该次结果不能分开归因，也不能据此给所有人物套用固定颜色、权重或角色。
+
+### 成功画法复用
+
+一张图通过质量闸并确认画面合意后，可以在 `comfy_draw` 传 `save_recipe="简短名称"` 保存。需要继续同一角色、画风或采样手感时，先调用 `comfy_recipes(action="list")`，再把对应的 `recipe_id` 传给 `comfy_draw`。省略 `prompt` 会复用原提示词，传入新的 `prompt` 会覆盖提示词，未显式传入的底模、LoRA、画幅和采样参数才从配方继承。新动作、构图、改图保留项必须重新写清楚。
+
+配方只接受质量判定为 PASS 或 WARN 的本地图。NEED_EYES 要先完成结构复核，FAIL、未检查和云端结果不进入配方。配方不保存图片路径，图片需要重新指定参考图。
+
+先写出画面的关键动作，再决定哪些细节值得入镜。比如“车站里两人交接蓝伞”，可以写成
+
+`2people, waist up, facing each other, one folded blue umbrella between them, traveler on the left offering it with the right hand gripping the shaft, traveler on the right receiving it with the left hand on the curved handle, both looking at the handle, outdoor station platform, muted background`
+
+交接图先写双方和共享物件，地点用能辨认的环境特征交代。人数标签写一组就够，例如已有 `1woman, 1man` 就不再加 `two adults`。左右手、物件边缘和光向不代表人物站位。用户指定全身时仍按全身取景。
+
+明确多人递物且能从正向词辨认的图会进入 `NEED_EYES`，已有硬失败仍为 `FAIL`。先看场景和递接方向，再看拼版 `CENTER` 与 `HAND`，沿双方手腕核对是否接触同一件物品。两只手可能在不同位置，手框数量无法证明交接成功。只有原要求和局部结构都满足才能确认。多人缺少手框时也会补中央格，增加的格子不计入检测数。
+
+先检查伞归谁、谁伸手、两人看向哪里。涉及手持、捧、递、接时，按人物自身左右分配动作，并写清手指或掌心接触的部位，如花茎、杯柄或伞柄。画全身时保留头顶和脚下空间，画特写时删去画外细节。画角色先查目录，只使用实际触发词，空值就靠可见特征定位。单人示例的发色和服装仅用于示例角色。
+
+复杂构图或反复失败时，工具参数表中有 `preview_prompt` 才可传 `true` 做文字预检。它不访问模型、不出图，也不验证素材。普通出图会在回执中附上发现的问题，无需额外跑一轮。建议只供核对，显式权重和有意的反差由创作者决定。
+
+`角色锚点或 LoRA 触发词, 人数与左右, 表情视线, 服装 3 个细节, 动作与左右手接触点, 景别与机位, 主体与背景层次, 光线 1–2 个, 画质词`
+
+人物和复杂环境同时出现时，明确谁是焦点。花店、花海、货架、霓虹等密集元素可以留在两侧，但应写“背景低对比 / 远景柔和 / 主体轮廓更清晰”一类层次约束，避免背景细节盖过脸、手和关键道具。人物是主体时，环境不要同时写成全画面焦点。
 
 - 例：`deepseekchan, 1girl, small smile, looking at viewer, white lace maid apron, deep blue pleated skirt, standing, upper body, soft rim light, golden hour, best quality`
 - 渐变发写 `blue gradient hair`，别写 `blue and light blue hair`（后者容易画成分块染）
@@ -58,6 +98,19 @@ $PY tools/draw_hq2.py --prompt "deepseekchan, 1girl, ..." \
 ---
 
 ## 角色 LoRA（2026-11-15 起直接挂，不再有角色工作流）
+
+### 角色身份与服装分开
+
+角色定稿用下方参数速查表的 hq2 定稿档。关掉二次采样的全身图仅作试稿，标出用途。未指定画风时，用主光方向、暗面的环境反光、发束高光和柔和渐变描述体积。指定平涂时保留色块边界。先并排看相同显示尺寸的全图，再放大眼睛、发丝和手脚。技术分不衡量笔触和体积感。只测一个因素时固定其他条件，画法和采样一起改须标明是组合对照。
+
+核实明确成年、非写实且用户明确要求全裸的单人角色文生图，出现原服装残留才考虑 `remove_outfit`（CLI 为 `--remove-outfit`）。只对目录中有 `outfit_tags` 的角色生效，保留正向指定的服饰，禁止用于参考图、混龄卡、多人和分区。先核对手写负词，先前没有残留时不默认为改善。全身复核拼版的 HIPS、FEET-L 和 FEET-R 是固定区域，需对照实际落脚位置。
+
+光辉单人文生图先查角色卡。目录 `triggers` 是实际触发词，`identity_tags` 是不带原服装的外观提示。先核对角色与对应形态，年龄不明、未成年形象和混龄卡不用于成人向。只有运行期已核实为明确成年、非写实插画才用成人向流程。不要用模型标签替代年龄核对。
+
+- hq2 和光辉 flow 可传 `--character-identity`。MCP 的 `character_identity` 开启时，单人单卡按实际文件名补缺失的身份词，保留已有发色、瞳色和发型修改。普通画图默认关闭，成人向插画默认打开。逐字复现时默认只保留旧的角色词注入。显式选择优先。图生图、分区和千问不自动补。
+- 旧版工具没有外观补全时，从目录挑未写的身份词。没有独立角色词时核对原设定，不把衣物或首个外观标签当角色名。回执的“已补身份”列出实际添加项。多个角色分开写，勿用一组全局发色覆盖两人。
+- 同种子比较时固定角色卡和权重，先关闭通用细节滑块。先查身份，再查背景、头顶和遮挡。雷电将军与八重神子在没有角色词时都曾变成棕发绿眼。恢复身份后背景变暗，精简提示并前移背景有帮助，头饰仍可能裁切。卡芙卡用作者角色词后已有辨识度，补外观使马尾更明显。仅为单种子观察。
+- 全局技术分不确认身份。单人角色卡的均匀底色上缘若有明显异色轮廓，复核发饰是否贴边。存在指定背景但边带过暗时再看整图。两项仅提示，不改分数、不自动重试。
 
 **没有 `角色-XXX` 工作流了**。角色就是一条 LoRA 文件：
 
@@ -217,10 +270,10 @@ $PY tools/fidelity_check.py --src refs/1769.png --gen refs/out/xxx.png --denoise
 |---|---|---|
 | `PASS` | 技术 ≥85 且结构预筛没抓到硬缺陷 | 能 |
 | `WARN` | 技术 ≥85，只有提示项（漏检/手少/构图） | 能，回执带提醒 |
-| `NEED_EYES` | 技术过关但必须过 13 块拼版（露骨图 / 结构存疑 / 检测器不可用） | **不能**，除非复核确认 |
+| `NEED_EYES` | 技术过关但必须过分区拼版（露骨图 / 结构存疑 / 检测器不可用） | **不能**，除非复核确认 |
 | `FAIL` | 技术分不够、多脸多手、参数关缩水、文件不可读 | 永远不能 |
 
-- **NEED_EYES 的复核是两步**：`comfy_audit(path)` 先把 13 块拼版（含 HAND 手部放大）真的返回给你看（并记「看过」），逐块确认后再 `comfy_audit(path, confirm=true)` 记账。**只出拼版不算确认，口头说看过不算**；换掉文件内容（sha 变了）旧确认立即失效；FAIL 的图确认也救不回来。
+- **NEED_EYES 的复核是两步**。先用 `comfy_audit(path)` 实际查看拼版，逐块确认后再用 `comfy_audit(path, confirm=true)` 记账。只生成拼版不算确认。文件内容变更后旧确认失效。FAIL 不可确认。
 - **FAIL 不给可发路径**：失败回执里是 `REJECTED=<路径>（诊断用）` + 预览，不再有标准 `PATH=`，别照抄去发。
 - **检测器不可用**（没 torch/ultralytics 或预筛跑挂）→ 自动降成 `NEED_EYES`，不拿「技术分高」冒充「结构看过了」。
 - **覆盖所有会落到 `refs/out` 的入口**：`comfy_draw`、`comfy_graph`、`comfy_upscale` 都跑同一份判定并记账。
@@ -250,6 +303,39 @@ $PY tools/fidelity_check.py --src refs/1769.png --gen refs/out/xxx.png --denoise
 - 0.88 档会把参考图的画框、碎字、海报边自己画出来，negative 里已加 `border, frame, panel borders, comic panel, speech bubble` 压制，但仍以 0.55/0.75 为主。
 
 ---
+
+## 双人站位与共享道具
+
+光辉 `flow` 支持 `spatial`。同一底图上保留全局正向条件，叠加左右两个带柔化边缘的区域，可选中央道具区。左、右按画面分，手按人物自身分。主词只写一次人数、景别、地点与互动。两区分别写人物特征和动作，保持画风、光向、视线目标一致。区域词会增加采样计算量，普通单人图无需开启。
+
+```json
+{
+  "prompt": "1woman, 1man, waist up, train platform under a canopy, platform edge, side view, both looking down at the box, both holding the same yellow gift box",
+  "spatial": {
+    "shared_style": "anime screencap, clean fine outlines, cel shading, soft daylight",
+    "left_identity": "adult woman, chestnut brown bob haircut, red coat",
+    "right_identity": "adult man, short black hair, navy blue jacket",
+    "left": "facing right, looking down at the box, right hand supporting the left edge",
+    "right": "facing left, looking down at the box, left palm under the right edge",
+    "center": "one yellow gift box with a red ribbon between two open palms",
+    "pose": "handoff_box"
+  }
+}
+```
+
+命令行把上面 `spatial` 对象本身作为 `--spatial` 的 JSON 字符串传入。左右分界 `split` 为画面宽度的 0.3–0.7，默认 0.5。区域权重 `strength` 为 0.1–2，默认 1.2。中央区以分界为中心，覆盖画幅高度约 39%–71%。内置 `handoff_box` 只用于正中侧身递盒，使用自动生成的双人姿势线稿与 Canny 0.5，分界固定居中。全身、其他物品或姿势请省略 `pose`，需要时改传外部深度图或线稿。内置姿势不叠加外部参考，不支持千问。替换配方主词时不会继承旧区域内容。
+
+`shared_style` 同时进入全图与各区。发型、脸部特征和衣色写入各自的身份字段，只进入对应一侧。换动作时，已保存的光辉双人配方可以配合 `reuse_identity=true`、新主词和左右动作，只沿用两侧身份描述与共用画风。LoRA 和采样参数要另传。它不能保证跨图脸型完全相同。待复核结果不会自动保存为配方。
+
+试稿可选 `region_end=0.65`，允许范围 0.4–1，默认 1。该值控制分区条件的结束进度，全图和姿势仍按原计划采样。提前停止能减少计算，也可能丢失局部特征，定稿或出现漂移时保留全程。地点重要时把雨棚、站台边缘等标志写在主词前部，别只写铁轨。需要两人低头看盒子时，在两侧分别写视线落点。
+
+验收看整体站位、取景、视线、色彩和站台等场景特征，再放大两侧手腕、中央物品接触点和区域交界。模板约束轮廓，无法保证手指、人物身份或视线精确。递盒图须过待复核流程。
+
+### 手部局部修复
+
+仅手指细节有问题且腕部与道具位置正确时，可用 `comfy_repair_hands(path=原图, side="both", prompt="cel shading, thumbs on the front, fingers curled under the box")`。先核对手框和遮挡。全身抬手、双手搭膝或叉腰图若 HAND 框落在底部，拼版标注 `? FOOT`，先对照 FEET 排除脚部误检，局部工具拒绝重画此框。工具只接收已检测、未失败且保留原始生成记录的本地光辉 PNG。默认修所有可靠手框，限一至两个。两个独立手框可按**画面**左右单选 `left` 或 `right`。手框可能包含部分盒面或袖口，腕部错位、握空或手框压脸时不要靠修手补构图。
+
+复用原底模、LoRA 与种子，只采样手部附近，再用羽化蒙版合回独立新图。框外 RGB 必须逐像素一致，框内必须有变化。修手计一次出图和一次纠偏，不对修过的图再修。新图独立质检，先看整图、HAND 和接触点再单独确认，原图的确认不沿用。
 
 ## 锁姿势用线稿（ControlNet canny）
 
@@ -350,6 +436,8 @@ $PY tools/comfy_flow.py draw --controlnet depth  --cn-image refs/depth/X.png --c
 
 ### 文生图（`draw_hq2.py`，二次元 / LoRA 角色）
 
+QQ 的 hq2 两段采样最多等 670 秒，子进程上限 695 秒，预设上限 725 秒。直接调用 hq2 默认等 655 秒，单段和 flow 默认 600 秒。技术重画共用剩余时间，按上一次耗时估算是否来得及。超时先按回执的 prompt_id 查队列与历史，确认原任务结果后再决定是否重画。
+
 底模 + LoRA 直出就能用，**参数只是决定尺寸和有没有锯齿**，不是靠堆模块提质量。三档：
 
 | 档 | 命令参数 | 实测 |
@@ -366,15 +454,25 @@ $PY tools/comfy_flow.py draw --controlnet depth  --cn-image refs/depth/X.png --c
 | hires denoise | **0.55（已锁死为默认）**，别低于 0.45 | 实测 0.35 判糊（69 分）、0.45→92.4、0.55→93.3 |
 | `--face` | **默认就是关的，不用加任何 flag** | 实测开关同分、脸无差别；只在脸占比大又糊时手动加 `--face`。**MCP 传 face=true 现在真的会落 `--face`**（以前只走 `--no-face` 分支，等于开了也不修） |
 | `--upscale` | **不加** | 默认关；超分把画面磨平。**MCP 传 `upscale=true` 现在真的会落 `--upscale`**，数字（如 1536）会同时落 `--upscale --long-side 1536`（以前只改长边、根本没超分） |
-| `--check` | 加 | 及格 85，不过换 seed 重画 3 次 |
+| `--check` | 加 | 及格 85，未指定种子默认含首张共尝试至多 3 次 |
 | 元数据 | 自动写 | PNG 带 `dsh_hires/dsh_steps/dsh_engine`，自检据此判缩水 |
+
+### 自动自检与重画
+
+- 两条出图路线默认使用 `--check-style auto`。正向提示里单独写整图风格标签，如 `黑白摄影`、`monochrome`、`柔焦摄影`、`soft focus`、`暗调`、`low key lighting`。局部配色、柔光和负面词不触发。复杂表述可显式传 `standard`、`monochrome`、`soft` 或 `low_key`。复检沿用实际档位。
+- `--retry N` 包含首张，MCP 对应 `max_attempts`（1–3）。固定非负 seed 默认只画一次，经同意才用 `--retry-on-quality-failure` 或 MCP 的 `retry_on_quality_failure=true`。只在技术分不足时换种子，评分缺失、保真或结构失败不自动换种子。
+- 普通文生图技术分未达标时，按检测结果优先处理亮部纹理丢失、主体失焦或失色，一次只加一项修正。如果修正后分数下降且仍有重试次数，退回原词。参考图编辑、ControlNet、非标准评分档以及检测到刻意柔焦、暗调、少色等意图时不追加。逐字复现用 `--preserve-prompt`，MCP 对应 `preserve_prompt=true`。回执给出返回候选实际追加的词，`scores` 依次列出各次技术分。
+- 缩小看第一眼的焦点，再核对具体物体、姿势和光影。九宫格里 `g00` 在左上、`g20` 在右上、`g02` 在左下。最亮或线条密集的区域只用来定位，例如亮窗本身是主角时就保留。拼版保持各格原比例，按检测框放大脸和手，没有框时取默认范围。
+- 整图合意就停。确有可见偏差时只主动修正一次，例如将“递伞”改成“左侧旅客握伞身，右侧旅客手指搭上弯柄”。同一张图在 QQ 中合计最多三次，工具内尝试也计入，按回执核对剩余次数。复核后保留符合要求的一张。
+- `queueMs` 从提交到执行开始，`executionMs` 包括加载与执行，`checkMs` 为初检，前三项按尝试累加，缺少时间戳时省略相应指标。`qaMs` 是最终总检，`totalMs` 是工具总耗时。控制台的调用耗时还包含工具通信。
+- 本地优先，云端仅兜底。云端明确临时不可用时按运行期规则换通道一次，结果未知先核对。桥接按生图、改图分别提示避开故障通道 2 分钟，成功即解除，普通 400 不触发。提示由大肥鱼执行，未强制拦截外部插件。
 
 ### 总检（一条命令）
 
 | 命令 | 作用 |
 |---|---|
 | `qa.py <图>` | 技术分 + 参数关 + YOLO 结构（脸/手数量），三项全过才 PASS |
-| `qa.py <图> --sheet` | 再出 13 块结构拼版（九宫格+FACE+CROTCH+HAND），供人眼过指头/裆部/多耳 |
+| `qa.py <图> --sheet` | 输出九宫格、固定分区和检测到的脸手放大块，供逐块复核 |
 | `qa.py <图> --faces 2` | 双人图 |
 | `qa.py <图> --no-prescreen` | 跳过 YOLO（没装 torch 时） |
 | `qa.py <图> --ignore-size` | 2026-12-03 起**已无实际作用**（尺寸本来就不计分了），参数保留兼容 |
@@ -384,7 +482,7 @@ $PY tools/comfy_flow.py draw --controlnet depth  --cn-image refs/depth/X.png --c
 | 结果 | 含义 | 该做什么 |
 |---|---|---|
 | `PASS` | 技术关全过且不是露骨图 | 可以发 |
-| `NEED_EYES` | 技术过关，但**必须人眼过 13 块拼版** | 跑 `audit_sheet.py` 逐块看裆部/四肢/手指，看完再决定 |
+| `NEED_EYES` | 技术过关，但**必须人眼过分区拼版** | 跑 `audit_sheet.py` 逐块看裆部/四肢/手指，看完再决定 |
 | `FAIL` | 不许发 | 换 seed 或换构图重画 |
 
 露骨图（正向里出现 nude / pussy / nipple / spread legs 等）**永远不会给自动 PASS**，脚本会强制转 `NEED_EYES` 并自动出 `refs/pick/audit_*.jpg`；退出码 0/2/1 对应三态，自动化流程要把 2 当「未完成」。
@@ -403,6 +501,8 @@ $PY tools/comfy_flow.py draw --controlnet depth  --cn-image refs/depth/X.png --c
 | 素材 | 参数 | 备注 |
 |---|---|---|
 | 人偶线稿（1439 张） | `--controlnet canny --cn-strength 0.5` | 只喂线稿，喂照片会压成扁平填色 |
+| 双人侧身递盒 | `spatial.pose=handoff_box` | 内置线稿，自动 Canny 0.5。试稿 896×1216、20 步、无 hires、无超分和局部细化 |
+| 光辉局部修手 | `comfy_repair_hands` | 局部 20 步、CFG 5、denoise 默认 0.5（0.1–0.6），采样长边至多 1024，保持整图原尺寸 |
 | 深度图（1320 张） | `--controlnet depth --cn-strength 0.6 --cn-end 0.65` | 0.8 或 end 1.0 会把头锁成无五官的蛋 |
 | 双挂 | `--controlnet2 ... --cn-strength2 0.25~0.35` | 第二个超过 0.4 会把人体锁成塑料 |
 | 骨架 | 无法用 | 本机无骨架素材、无预处理器节点 |
@@ -479,4 +579,6 @@ $PY tools/comfy_flow.py draw --controlnet depth  --cn-image refs/depth/X.png --c
 | AQM Best Quality [illus] v1 | 0.7 | 5.00 | 1.42 | 与基线持平 |
 | Eye detail (eye_focus, illus) | 0.5 | 4.99 | 1.41 | 与基线持平，特写眼睛再试 |
 
-**结论**：光辉底模 + 角色 LoRA + hires 1.68 本身细节已经够，命令行和 MCP 默认不叠加画质 LoRA。需要加强细节时，CLI 用 `--quality on` 或 MCP 用 `quality: true`，会加 `非角色\风格画质\add_detail_slider_illustrious_v1.2.safetensors`，权重 0.9。已手动挂这条时保留手动权重。**风格与画质类 LoRA 没有触发词。**
+**选择权重**　默认不叠加画质 LoRA。光辉 hq2 的 `--quality on` / `quality: true` 用 0.9，`--quality cel` / `quality: "cel"` 用 0.55。两档都只加 `add_detail_slider_illustrious_v1.2.safetensors`，已手填同款时以手填为准。旧版工具没有平涂档或使用光辉 flow 时，直接在 `loras` 传模型和权重。目录用 `baseKind` 与混挂检查对齐，保留原始 `base`，文件头未知时可能按文件名推断。
+
+**平涂人像补测**　同一成年原创角色、紫幕、光辉 v170、种子 528418、896×1216、20 步、无二次采样。关 / 0.55 / 0.9 的全图高频细节依次为 3.21 / 3.52 / 3.21。0.55 保留了内幕褶皱，0.9 的中央背景接近纯色，眼形也有变化。只测了一个种子。背景需要保留层次时先试平涂档，仍须按原设定复核脸、饰品与遮挡。

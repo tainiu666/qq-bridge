@@ -79,7 +79,7 @@ const KEEP_LOCAL = new Set([
   // 【2026-11-27 复核】这里原先放行 subagent / skill / present / goal 等 15 个名字，
   // 但对应插件并没有挂进群聊预设（挂 tool-subagent 时缺 $.provider，直接让 preset 装配失败）。
   // 结果就是「白名单放了、工具根本不存在」：看着像放开，工具面一个字没变，还误导过一次排查。
-  // 只保留 working_directory —— 它由 dsh-base 全局层自带、真实存在于每个会话，放行有用无害。
+  // 兼容 0.2.1 全局层的 working_directory。0.3.0-rc.2 的桌面包已改用上下文提供目录。
   'working_directory',
 ])
 
@@ -245,7 +245,7 @@ const LOCAL_EXECUTION_TOOLS = [
   'workflow', 'ralph',
   // 出图插件（dsh-image-gen）的四个工具都不再进隐藏名单：三个生成工具和灵感库
   // 2026-12-12 起都在 SAFE_EXACT 放行（见该名单上方注释）。这里不再列 image-gen 的名字。
-  // 插件/cordis 运行期检查：能读宿主状态（0.1.7 起只有这两个名字）
+  // 旧版插件/cordis 运行期检查
   'cordis_inspect_list', 'cordis_inspect_query',
   // 本机文件 + 进程：plugin-guard 会改写配置并 spawn pnpm
   'dsh_snapshot', 'dsh_rollback', 'incident_resolved',
@@ -274,6 +274,14 @@ const LOCAL_EXECUTION_TOOLS = [
   'plugin_market', 'create_worktree',
   //   ⑤ team 家族同族补齐
   'wait_agent',
+  // 桌面版 0.3.0-rc.2 的登记名。工具全集不可读时，逐名隐藏与正常路径保持一致。
+  // 详见 scripts/dsh-tool-names.mjs 中按来源包核对的清单。旧名称仍供旧版本使用。
+  'apply_patch', 'cordis_inspect', 'list_host',
+  'enter_worktree', 'exit_worktree', 'user_terminal_list', 'user_terminal_read',
+  'schedule_view', 'schedule_edit', 'session_send_message',
+  'timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply',
+  'document_render', 'document_convert', 'document_recalculate',
+  'web_search', 'web_fetch',
   // 已装但当前未进 bundles 的插件（一旦加回就是新口子）
   'dev_mode_set', 'dev_mode_status', 'dev_mode_subagent',
 ]
@@ -331,6 +339,9 @@ const SAFE_PREFIXES = [
   'mcp__snowluma__',
   'mcp__snowluma-host__',
   'mcp__web-search-safe__',
+  // 本地 ComfyUI 出图与配方工具。注册期由 KEEP_PREFIXES 保留，执行期也必须明确放行，
+  // 否则会出现「工具看得见，调用却被 QQ 精干版名单拒绝」。
+  'mcp__comfy__',
 ]
 
 // 无害模型侧工具：ask_user_question 用于把问题转给管理员/用户，

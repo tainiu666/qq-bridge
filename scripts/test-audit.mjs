@@ -29,6 +29,8 @@ const tests = [
   'test-restart-all.mjs', 'test-guard-lock.mjs',
   'test-token-economy.mjs', 'test-qq-model-view.mjs', 'test-qq-preset-contract.mjs',
   'test-reply-wait.mjs', 'test-preset-prompt.mjs', 'test-installed-preset-sync.mjs', 'test-role-card.mjs',
+  // 真实角色卡路由：群聊固定小鲸鱼，主人私聊才读取 current-role 的专属卡，防止肉便器串入群聊。
+  'test-real-role-routing.mjs',
   // 角色卡注入节奏：首次/换卡/新会话必须全量，其余只给一行提醒（#118）。
   'test-role-injection-cadence.mjs',
   // 体检修复回归：无令牌智能体调用面、send-burst 失败回滚、唤醒限频重试、
@@ -68,11 +70,8 @@ const tests = [
   'test-encoding.mjs',
   // 控制台乱码机制（UTF-8 字节被按 GBK 解码）+ chcp 修复
   'test-console-encoding.mjs',
-  // 🔴 铁律 L7（仿真会话不得拥有本地执行能力）：注册期断言——
-  //    preset 挂了守卫、守卫的 restrict 名单覆盖全部已知本地工具、且执行期一律拒绝。
-  //    这是唯一挡住"绕过桥接直连 OneBot HTTP"的东西（见 QSH_PLAN.md §0.1/§5.2），
-  //    所以必须在每次回归里跑，而不是一次性验收。
-  'test-preset-local-tools.mjs',
+  // 用离线安装包夹具验证工具登记来源。群聊预设同时验证允许项和隐藏项。
+  'test-dsh-tool-names.mjs', 'test-preset-local-tools.mjs',
   // qq-mode-console 的 settings 契约：0.2.0 删除了 ctx.settings.register()，
   // 命名空间改为由 loader entry id + 导出的 Config 推导。断言三点前提都在，
   // 并且那条已删除的 API 不会被照旧注释加回来。

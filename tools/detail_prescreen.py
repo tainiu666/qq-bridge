@@ -8,13 +8,12 @@
   F:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/.venv/Scripts/python.exe
 """
 import argparse, json, os, sys
-from PIL import Image, ImageDraw
-from ultralytics import YOLO
 
 BBOX = 'F:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/models/ultralytics/bbox'
 
 
 def det(model, img_path, conf):
+    from ultralytics import YOLO  # 延迟导入：离线单测只 import 纯判定函数时不碰 torch
     m = YOLO(os.path.join(BBOX, model))
     res = m.predict(img_path, conf=conf, verbose=False)
     out = []
@@ -57,6 +56,58 @@ def cell_of(box, W, H):
     return '%d%d' % (min(2, int(cx * 3)), min(2, int(cy * 3)))
 
 
+def hand_policy(want_faces=None, want_hands=0):
+    """返回 (手数上限, 是否明确多人)。
+
+    显式 --hands 优先；否则明确多人用 人数×2，未知人数/单人保持 2。
+    未知人数时绝不能用检测到的脸数来放宽上限。
+    """
+    try:
+        explicit = int(want_hands or 0)
+    except (TypeError, ValueError):
+        explicit = 0
+    multi = isinstance(want_faces, int) and not isinstance(want_faces, bool) and want_faces > 1
+    if explicit > 0:
+        return explicit, multi
+    return (want_faces * 2 if multi else 2), multi
+
+
+def build_flags(faces_count, hands_count, weak, hand_conf, want_faces=None, want_hands=0):
+    """按与总检相同的人数/手数约定生成提示，不再越权写「重画」结论。"""
+    flags = []
+    if faces_count == 0:
+        flags.append('未检测到脸：可能糊脸/背面/被裁，也可能是二次元脸 YOLO 认不出（模型偏真实人脸）')
+    if faces_count >= 2:
+        if want_faces is None:
+            flags.append('检测到 %d 张脸：提示词没说人数，先确认是双人/合照还是多脸（不据此硬判多脸）' % faces_count)
+        elif want_faces == 0:
+            flags.append('检测到 %d 张脸：未设人数上限，仅提示，由人眼确认' % faces_count)
+        elif faces_count > want_faces:
+            flags.append('检测到 %d 张脸，多于约定人数 %d：疑似多脸（裁切/特写构图按总检只提示核实）'
+                         % (faces_count, want_faces))
+    hand_limit, multi_people = hand_policy(want_faces, want_hands)
+    if hands_count == 0:
+        flags.append('未检测到手：被遮挡/出框属正常；若该有手则可能糊成一块')
+    if hands_count >= 3:
+        base = '检测到 %d 只手（置信度≥%.2f 且已去重）' % (hands_count, hand_conf)
+        if hands_count > hand_limit:
+            flags.append(base + '：超过上限 %d，疑似多手' % hand_limit)
+        elif multi_people and hands_count > 2:
+            flags.append(base + '：超过 2 只但未超上限 %d，明确多人需人眼核实每只手归属' % hand_limit)
+        else:
+            flags.append(base + '：未超过约定上限 %d，仍需人眼核实归属/指头' % hand_limit)
+    weak_confs = []
+    for w in weak or []:
+        try:
+            weak_confs.append(float(w.get('conf') if isinstance(w, dict) else w))
+        except (TypeError, ValueError):
+            continue
+    if weak_confs:
+        flags.append('另有 %d 个低置信度疑似手框（%s）已忽略：这类多半是手臂/膝盖/交叠误检，'
+                     '不据此判多手' % (len(weak_confs), '、'.join('%.2f' % v for v in weak_confs)))
+    return flags
+
+
 def main():
     for s in (sys.stdout, sys.stderr):
         try: s.reconfigure(encoding='utf-8')
@@ -68,9 +119,14 @@ def main():
     ap.add_argument('--hand-conf', type=float, default=0.5,
                     help='手部专用置信度门槛。手模型在手臂/膝盖/交叠处会出 0.3-0.5 的假框，'
                          '低于此值只当作误检忽略，不据此判多手（2026-12-05 放宽）')
+    ap.add_argument('--faces', type=int, default=None,
+                    help='总检传入的明确人数：不填=未知（不按检测到的脸放宽手数上限）；0=不检查人数')
+    ap.add_argument('--hands', type=int, default=0,
+                    help='显式手数上限，优先于人数×2默认值；0=未指定')
     ap.add_argument('--json', action='store_true')
     a = ap.parse_args()
 
+    from PIL import Image, ImageDraw
     im = Image.open(a.image).convert('RGB')
     W, H = im.size
     faces = dedupe(det('face_yolov8m.pt', a.image, a.conf))
@@ -78,19 +134,8 @@ def main():
     hands = dedupe([h for h in raw_hands if h['conf'] >= a.hand_conf])
     weak = [h for h in raw_hands if h['conf'] < a.hand_conf]
 
-    flags = []
-    if len(faces) == 0:
-        flags.append('未检测到脸：可能糊脸/背面/被裁，也可能是二次元脸 YOLO 认不出（模型偏真实人脸）')
-    if len(faces) >= 2:
-        flags.append('检测到 %d 张脸：确认是否多人，单人图出现多脸=重画' % len(faces))
-    if len(hands) == 0:
-        flags.append('未检测到手：被遮挡/出框属正常；若该有手则可能糊成一块')
-    if len(hands) >= 3:
-        flags.append('检测到 %d 只手（置信度≥%.2f 且已去重）：疑似多手，重画'
-                     % (len(hands), a.hand_conf))
-    if weak:
-        flags.append('另有 %d 个低置信度疑似手框（%s）已忽略：这类多半是手臂/膝盖/交叠误检，'
-                     '不据此判多手' % (len(weak), '、'.join('%.2f' % w['conf'] for w in weak)))
+    flags = build_flags(len(faces), len(hands), weak, a.hand_conf,
+                        want_faces=a.faces, want_hands=a.hands)
 
     report = {'image': a.image, 'size': [W, H],
               'faces': [{**f, 'cell': cell_of(f['box'], W, H)} for f in faces],

@@ -1,7 +1,7 @@
-import { videoSourceId } from './video-delivery.js';
+import { VIDEO_DEDUPE_MS, videoSourceId } from './video-delivery.js';
 
-const DEDUPE_MS = 10 * 60 * 1000;
 const VIDEO_FAIL_COOLDOWN_MS = 60 * 1000;
+const MAX_WAITING_LINKS = 16;
 
 // 每个会话按下载通道串行运行。成品交接后不再参与下载恢复，但仍占用通道直到任务退出。
 export function createVideoDownloadScheduler({
@@ -20,7 +20,7 @@ export function createVideoDownloadScheduler({
     function serialize(queueKey, item) {
       const [key, lane] = queueKey.split('|');
       const { url, senderId, asGif, at, delivery } = item;
-      return { key, lane, url, senderId, asGif, at, ids: delivery.ids };
+      return { key, lane, url, senderId, asGif, at, ids: delivery.ids, completed: item.completed };
     }
     const links = [];
     for (const [queueKey, list] of videoLinkPending) {
@@ -147,6 +147,9 @@ export function createVideoDownloadScheduler({
       return false;
     });
     if (valid.length !== list.length) {
+      const [key] = k.split('|');
+      log('[video] ' + k + ' 链接排队过期 ' + (list.length - valid.length) + ' 条');
+      notifyVideoGate(key, '有 ' + (list.length - valid.length) + ' 条链接等待超时，未能处理，请重新发送。');
       if (valid.length) videoLinkPending.set(k, valid);
       else videoLinkPending.delete(k);
       savePendingVideoV2();
@@ -163,10 +166,10 @@ export function createVideoDownloadScheduler({
     if (!record) return;
     const list = liveVideoLinks(k);
     if (list.some(item => item.delivery === record)) return true;
-    if (list.length >= 8) {
+    if (list.length >= MAX_WAITING_LINKS) {
       videoDelivery.release(record);
       log('[video] ' + k + ' 链接排队已满，未加入本条');
-      notifyVideoGate(key, '视频链接排队已满（8 条），这条没有加入队列，请稍后重新发送。');
+      notifyVideoGate(key, '视频链接排队已满（' + MAX_WAITING_LINKS + ' 条），超出的链接没有加入队列，请稍后重新发送。');
       return false;
     }
     list.push(queuedItem || { url, senderId, asGif: asGif === true, at: Date.now(), delivery: record });
@@ -189,6 +192,10 @@ export function createVideoDownloadScheduler({
       return false;
     });
     if (index < 0) {
+      if (!videoLinkDrainTimers.has(k)) {
+        const minutes = Math.max(1, Math.ceil(delay / 60000));
+        notifyVideoGate(key, '排队的链接已达到发送者频率上限，约 ' + minutes + ' 分钟后继续检查队列。');
+      }
       scheduleVideoLinkDrain(key, lane, delay);
       return null;
     }
@@ -222,16 +229,29 @@ export function createVideoDownloadScheduler({
     const existing = videoDelivery.lookup(key, [source], queuedDelivery, gifPolicy);
     if (existing) {
       videoDelivery.recordDedupe(existing, [source], lane + '-job');
+      if (!queuedItem) {
+        const status = String(existing.status || '');
+        const note = status === 'unconfirmed' ? '上一条的回执还没确认，可能已经发出，请先核对记录；我不会自动重发。'
+          : status === 'sent' || status === 'fallback' ? `这条链接最近已发过，${VIDEO_DEDUPE_MS / 60000} 分钟内不重复下载。`
+          : status === 'failed' ? `这条链接最近处理失败，${VIDEO_DEDUPE_MS / 60000} 分钟内不重复处理；确认要重试请稍后再发。`
+          : '这条链接正在处理中，请稍候。';
+        notifyVideoGate(key, note);
+      }
       return false;
     }
     const now = Date.now();
     const cache = recent[lane];
-    if (now - cache.get(jobId) < DEDUPE_MS) {
-      log('[video] ' + key + ' 同一链接 10 分钟内已处理，跳过：' + url.slice(0, 90));
+    if (now - cache.get(jobId) < VIDEO_DEDUPE_MS) {
+      log(`[video] ${key} 同一链接 ${VIDEO_DEDUPE_MS / 60000} 分钟内已处理，跳过：` + url.slice(0, 90));
+      if (!queuedItem) notifyVideoGate(key, `同一链接 ${VIDEO_DEDUPE_MS / 60000} 分钟内已处理过，先不重复下载；确认没收到请稍后再发。`);
       return false;
     }
     if (now - videoFailCooldown.get(jobId) < VIDEO_FAIL_COOLDOWN_MS) {
       log('[video] ' + key + ' 链接在失败冷却中，跳过：' + url.slice(0, 90));
+      if (!queuedItem) {
+        const left = Math.max(1, Math.ceil((VIDEO_FAIL_COOLDOWN_MS - (now - videoFailCooldown.get(jobId))) / 1000));
+        notifyVideoGate(key, `刚才这条链接处理失败，${left} 秒后可重试。`);
+      }
       return false;
     }
     if (hasClipIntent(key, [source])) return false;
@@ -252,7 +272,7 @@ export function createVideoDownloadScheduler({
     const rollbackQuota = videoSenderCommit(key, senderId, lane);
     cache.set(jobId, now);
     if (cache.size > 200) {
-      for (const [id, at] of cache) if (now - at >= DEDUPE_MS) cache.delete(id);
+      for (const [id, at] of cache) if (now - at >= VIDEO_DEDUPE_MS) cache.delete(id);
     }
     function fail() {
       rollbackQuota();
@@ -272,7 +292,7 @@ export function createVideoDownloadScheduler({
       rollbackQuota();
       return false;
     }
-    const item = { url, senderId, asGif, at: queuedItem?.at ?? now, delivery, status: 'processing' };
+    const item = { url, senderId, asGif, at: queuedItem?.at ?? now, delivery, status: 'processing', completed: queuedItem?.completed };
     busy.add(queueKey);
     videoLinkActive.set(queueKey, item);
     savePendingVideoV2();

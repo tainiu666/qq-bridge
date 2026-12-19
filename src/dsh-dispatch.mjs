@@ -1,8 +1,46 @@
 import path from 'node:path';
-import { blocksToText, isLoopbackBase, NodeApiClient } from './dsh-client.js';
-import { discoverDshBaseUrl, normalizeDshBaseUrl, probeDshBaseUrl } from './dsh-endpoint.js';
 
 export const DISPATCH_PRESET = 'ops-ptc';
+
+// Keep the pure projection helpers self-contained: a dispatched workspace only
+// receives the files listed in its manifest, so the transport adapters may not
+// be present there. The same helpers live in dsh-client.js/dsh-endpoint.js and
+// must stay behavior-compatible with them.
+function blocksToText(content) {
+  return (content ?? [])
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('');
+}
+
+function normalizeDshBaseUrl(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+    if (url.username || url.password) return '';
+    url.search = '';
+    url.hash = '';
+    url.pathname = url.pathname.replace(/\/+$/, '');
+    return url.toString().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function isLoopbackBase(baseUrl) {
+  try {
+    const url = new URL(String(baseUrl));
+    const host = url.hostname.toLowerCase();
+    if (host === 'localhost' || host.endsWith('.localhost')) return true;
+    if (host === '::1' || host === '[::1]') return true;
+    // 127.0.0.0/8 整个网段都是回环
+    return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  } catch {
+    return false;
+  }
+}
 
 export class DshDispatchError extends Error {
   constructor(method, error) {
@@ -11,18 +49,28 @@ export class DshDispatchError extends Error {
   }
 }
 
-export function createDispatchApi({ base, discover = discoverDshBaseUrl, probe = probeDshBaseUrl,
-  createClient = (url) => new NodeApiClient(url, 8000, {}) } = {}) {
+export function createDispatchApi({ base, discover, probe, createClient } = {}) {
   let current = normalizeDshBaseUrl(base);
   if (base && (!current || !isLoopbackBase(current))) throw new Error('DSH 地址必须是本机 HTTP 地址');
   let client;
+  let endpointModule;
 
   async function connect() {
     if (client) return client;
-    const found = current && await probe(current) ? current : await discover({ current });
+    // Load the network adapters only when they are actually needed. Pure
+    // projection/validation and injected test transports must not require the
+    // transport modules to exist in an isolated dispatch workspace.
+    const loadEndpoint = async () => (endpointModule ??= await import('./dsh-endpoint.js'));
+    const probeBase = probe ?? (await loadEndpoint()).probeDshBaseUrl;
+    const found = current && await probeBase(current) ? current : await (discover ?? (await loadEndpoint()).discoverDshBaseUrl)({ current });
     if (!found || !isLoopbackBase(found)) throw new Error('找不到已登录的本机 DeepSeek Harness');
     current = found;
-    client = createClient(current);
+    if (createClient) {
+      client = createClient(current);
+    } else {
+      const { NodeApiClient } = await import('./dsh-client.js');
+      client = new NodeApiClient(current, 8000, {});
+    }
     return client;
   }
 
@@ -137,15 +185,21 @@ export function projectDispatch(events, state, job) {
   // request reached its session queue.
   else if (!job.sessionReady) status = 'ready';
   else if (state?.running) status = activeTool?.kind ?? 'running';
-  else if (state?.queue?.length || job.messages.some((message) => !message.accepted)) status = 'queued';
+  // Only the live session queue proves a request is waiting in Harness. A
+  // locally recorded message without an admission receipt stays "ready" until
+  // the queue shows it or recover replays it with the same requestId.
+  else if (state?.queue?.length) status = 'queued';
+  else if (job.messages.some((message) => !message.accepted)) status = 'ready';
   else if (terminal?.reason === 'completed') status = 'completed';
   else if (['aborted', 'canceled', 'cancelled'].includes(terminal?.reason)) status = 'paused';
   else if (terminal) status = 'failed';
   else if (turnStarted && state?.active === false) status = 'paused';
   else status = job.sessionReady ? 'queued' : 'ready';
   const queue = state?.queue ?? [];
+  // Script-sent inputs always carry this job's requestId as rpcId. Queue items
+  // without one (or with a foreign one) are native DSH input and must stay visible.
   const pendingUserInputs = queue
-    .filter((item) => item.rpcId && !sentIds.has(item.rpcId))
+    .filter((item) => !item.rpcId || !sentIds.has(item.rpcId))
     .map((item) => ({ messageId: item.id ?? item.rpcId, text: blocksToText(item.content).trim() }))
     .filter((item) => item.text);
   // queued counts every item still waiting in the session queue, including the ones this
@@ -162,10 +216,29 @@ async function assertDispatchRoute(api, job) {
     const projection = await api.read('session/projections', { sessionId: job.sessionId });
     selection = projection?.values?.modelSelection?.next;
   }
-  selection ??= (await api.read('session/modelCatalog')).default;
+  if (!selection) selection = await defaultModelSelection(api);
   if (selection?.provider !== job.provider || selection?.model !== job.model) {
     throw new Error(`DSH 当前模型 ${selection?.provider || '?'}/${selection?.model || '?'} 与本任务 ${job.provider}/${job.model} 不一致`);
   }
+}
+
+async function defaultModelSelection(api) {
+  try {
+    const catalog = await api.read('session/modelCatalog');
+    if (catalog?.default) return catalog.default;
+    throw new Error('DSH 模型目录未返回默认模型，无法确认派工线路');
+  } catch (error) {
+    // Older Harness builds do not expose this endpoint. Keep other failures visible
+    // so an outage or authentication problem cannot silently select another model.
+    const unsupported = error?.code === 'session/modelCatalog/not-found'
+      || error?.code === 'rpc/method-not-found'
+      || /\/api\/session\/modelCatalog: HTTP 404\b/i.test(String(error?.message ?? error));
+    if (!unsupported) throw error;
+  }
+
+  const settings = await api.read('settings/describe');
+  const modelSetting = settings?.namespaces?.find((namespace) => namespace.ns === 'agent-default-model');
+  return modelSetting?.value;
 }
 
 export async function deliverDispatch(api, job, save) {
@@ -203,12 +276,13 @@ export async function deliverDispatch(api, job, save) {
   // durable ID intact, including a crash between admission and the local receipt.
   for (const message of job.messages.filter((item) => !item.accepted)) {
     const receipt = await api.write('session/prompt', {
-      // Legacy jobs may still have an unsent steer message. Queue it so recovery
-      // cannot interrupt an in-progress turn, while retaining its request ID.
-      sessionId: job.sessionId, requestId: message.id, mode: 'queue',
+      // Keep the delivery mode with the durable request so recovery preserves
+      // whether this message was queued or meant to steer the active turn.
+      sessionId: job.sessionId, requestId: message.id,
+      mode: message.mode === 'steer' ? 'steer' : 'queue',
       content: [{ type: 'text', text: message.text }]
     });
-    if (!receipt.accepted) throw new Error('DSH 未确认接单');
+    if (!receipt?.accepted) throw new Error('DSH 未确认接单');
     message.accepted = true;
     job.base = api.base;
     save(job);

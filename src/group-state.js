@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { sanitizeForwardId } from './forward.js';
 import { unreadMessagesV2 } from './group-history.js';
+import { sendHistoryLimit } from './group-send-policy.js';
 import { emptyMemoryBucket, normalizeMemoryState as normalizeMemoryStateV2, memoryBucketSnapshot } from './group-memory.js';
 import * as groupWakePolicy from './group-wake.js';
 
@@ -290,6 +291,7 @@ export function createGroupState({
     if (!socialV2Writable) return;
     try {
       const obj = { paused: socialV2.paused, conversations: Object.create(null) };
+      const sendLimit = sendHistoryLimit(cfg.socialV2?.send);
       for (const [key, st] of socialV2.conversations) {
         obj.conversations[key] = {
           wakeConfig: st.wakeConfig,
@@ -304,7 +306,7 @@ export function createGroupState({
           bootstrapSent: st.bootstrapSent,
           ...(st.needsSessionBootstrap ? { needsSessionBootstrap: true } : {}),
           wakeTimes: st.wakeTimes.slice(-200),
-          sendTimes: st.sendTimes.slice(-500),
+          sendTimes: st.sendTimes.slice(-sendLimit),
           stickerCollectTimes: Array.isArray(st.stickerCollectTimes) ? st.stickerCollectTimes.slice(-500) : [],
           lastIncomingAt: st.lastIncomingAt || 0,
           preSleepWaitSatisfiedAt: st.preSleepWaitSatisfiedAt || 0,
@@ -343,6 +345,7 @@ export function createGroupState({
       lastSocialV2Snapshot = snapshot;
     } catch (error) {
       log('保存 socialV2 状态失败:', error?.message ?? error);
+      return false;
     }
   }
 
