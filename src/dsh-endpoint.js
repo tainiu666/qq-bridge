@@ -78,14 +78,23 @@ async function probeRpc(base, cookie, endpoint, signal) {
   }
 }
 
+function normalizeRequiredPresets(value) {
+  if (value == null) return [];
+  const raw = typeof value === 'string' ? [value] : value;
+  // 非法类型按配置错误处理（返回 null），调用方 fail-closed，不退化成「无要求」。
+  if (!Array.isArray(raw)) return null;
+  return [...new Set(raw.map((id) => String(id ?? '').trim()).filter(Boolean))];
+}
+
 export async function probeDshBaseUrl(baseUrl, { timeoutMs = PROBE_TIMEOUT_MS, requiredPresets = [] } = {}) {
   const base = normalizeDshBaseUrl(baseUrl);
   if (!base || !isLoopbackBase(base)) return false;
   // 没有签名密钥就没有离线铸造 Cookie；此时不探测（否则每个端口都会 401，白白扫一遍）。
   const cookie = discoverDshSessionCookie(base);
   if (!cookie) return false;
-  const required = [...new Set((Array.isArray(requiredPresets) ? requiredPresets : [])
-    .map((id) => String(id ?? '').trim()).filter(Boolean))];
+  const required = normalizeRequiredPresets(requiredPresets);
+  if (required === null) return false;
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -99,7 +108,7 @@ export async function probeDshBaseUrl(baseUrl, { timeoutMs = PROBE_TIMEOUT_MS, r
     if (presetsBody?.type !== 'server-response' || presetsBody?.result?.ok !== true) return false;
     const list = presetsBody.result.value?.presets;
     if (!Array.isArray(list)) return false;
-    const ids = new Set(list.map((p) => String(p?.id ?? '')));
+    const ids = new Set(list.map((p) => String(p?.id ?? '').trim()));
     return required.every((id) => ids.has(id));
   } catch {
     return false;
@@ -182,7 +191,8 @@ export async function discoverDshBaseUrl({ current, log = () => {}, requiredPres
     if (await probeDshBaseUrl(base, { requiredPresets })) return base;
   }
   if (candidates.length > 1) {
-    const suffix = requiredPresets?.length ? '（且提供所需 preset）' : '';
+    const requiredForLog = normalizeRequiredPresets(requiredPresets);
+    const suffix = requiredForLog === null || requiredForLog.length ? '（且提供所需 preset）' : '';
     log(`DSH 端点自愈：试过 ${candidates.length} 个候选地址，没有一个响应 settings/describe${suffix}`);
   }
   return null;

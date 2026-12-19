@@ -98,6 +98,33 @@ test('preset-aware probes accept an instance that exposes the required preset', 
   assert.equal(await probeDshBaseUrl('http://127.0.0.1:3080', { requiredPresets: ['qq-chat-v2'] }), true);
 });
 
+test('preset-aware probes fail closed for invalid requirement types', async (t) => {
+  mockCredentials(t);
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    return Response.json({ type: 'server-response', result: { ok: true, value: {} } });
+  });
+  assert.equal(await probeDshBaseUrl('http://127.0.0.1:3080', { requiredPresets: 42 }), false);
+  assert.equal(calls, 0, '非法 requiredPresets 不应发探活请求');
+});
+
+test('preset-aware probes accept a single preset string and trim ids', async (t) => {
+  mockCredentials(t);
+  t.mock.method(globalThis, 'fetch', async (input) => {
+    const path = new URL(input).pathname;
+    if (path === '/api/settings/describe') {
+      return Response.json({ type: 'server-response', result: { ok: true, value: {} } });
+    }
+    if (path === '/api/agentPresets/list') {
+      return Response.json({ type: 'server-response', result: { ok: true, value: { presets: [{ id: ' qq-chat-v2 ' }, { id: 'standard' }] } } });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+  assert.equal(await probeDshBaseUrl('http://127.0.0.1:3080', { requiredPresets: [" qq-chat-v2 "] }), true);
+  assert.equal(await probeDshBaseUrl('http://127.0.0.1:3080', { requiredPresets: 'qq-chat-v2' }), true);
+});
+
 test('authenticated RPC rejects redirect following even if requested by the caller', async (t) => {
   const api = new NodeApiClient('http://127.0.0.1:3080', 1000, { token: 'fixture-token' });
   api.cookie = 'fixture=cookie';
