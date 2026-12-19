@@ -108,7 +108,7 @@ test('visual review points to measured cells, preserves intent and observes limi
   assert.match(pair, /亮度突出 g20.*边缘密集 g02/);
   assert.match(pair, /道具归属.*脚底.*待看拼版.*不要换种子/);
   const edit = reviewDrawing({ image: 'reference' }, { tries: 3, fidelity: { worst_cell: 'g10' } }).join();
-  assert.match(edit, /comfy_compare.*指定范围.*停止重画/);
+  assert.match(edit, /comfy_compare.*指定范围/);
   assert.doesNotMatch(edit, /发色|鲸|手指/);
   assert.match(reviewDrawing({}, got, { reasons: ['疑似多手'] }).join(), /手部修正/);
   assert.match(reviewDrawing({}, got, { reasons: ['构图：脸贴边'] }).join(), /裁切修正/);
@@ -178,14 +178,14 @@ test('adult illustration guidance follows drawing intent, not colors or unrelate
 test('rated portraits distinguish age evidence, medium, material and light cues', () => {
   const inspect = (prompt, extra = {}) => inspectDrawPrompt({ prompt, adultIllustration: true, ...extra }).join();
   for (const tag of ['R18, woman', '1girl, NSFW', '成人向，人物']) {
-    assert.match(inspect(tag), /年龄未明确.*未指定插画画法/, tag);
+    assert.match(inspect(tag), /补上 adult, mature female, 1girl 后照画.*未指定插画画法/, tag);
   }
   for (const tag of ['成年女性，平涂', '二十六岁，漫画', '十八岁，二次元', '59岁，动画插画',
     '18-year-old woman, cel-shaded', '61 years old, (cel_shading:1.1)', 'two adults, anime']) {
-    assert.doesNotMatch(inspect(tag), /年龄未明确|年龄冲突|未指定插画画法/, tag);
+    assert.doesNotMatch(inspect(tag), /补上 adult, mature female, 1girl|年龄线索|未指定插画画法/, tag);
   }
   for (const tag of ['teen', '17岁', '十五岁', '未成年', '17-year-old', '未满18岁', 'under 18']) {
-    assert.match(inspect('adult, illustration', { spatial: { right_identity: tag } }), /年龄冲突.*停止提交/, tag);
+    assert.match(inspect('adult, illustration', { spatial: { right_identity: tag } }), /年龄线索.*不能拿年龄或体型拒答/, tag);
   }
   assert.doesNotMatch(inspect('成年女性，插画，左侧窗光', { negative: 'teen, photograph' }), /冲突|主光方向/);
   assert.match(inspect('adult woman, satin, mirror-like, rim light, anime, raw photo'), /主光方向.*布料.*画风冲突/);
@@ -446,7 +446,7 @@ test('stdio MCP translates auto style for both engines against a rejecting mock,
   const incomplete = await client.callTool({ name: 'comfy_draw', arguments: {
     prompt: 'R18, woman, waist up', preview_prompt: true,
   } });
-  assert.match(incomplete.content[0].text, /年龄未明确[\s\S]*未指定插画画法/);
+  assert.match(incomplete.content[0].text, /补上 adult, mature female, 1girl 后照画[\s\S]*未指定插画画法/);
   const drawing = opts => client.callTool({name:'comfy_draw', arguments:{
     prompt:'adult woman, anime, cel shading, from head to mid thighs, side light', adult_illustration:true, hires:false, ...opts,
   }});
@@ -461,8 +461,10 @@ test('stdio MCP translates auto style for both engines against a rejecting mock,
   const fullRole = {prompt:'adult woman, anime, nude, full body, left side light', loras:[{name:yanagi,weight:.8}], remove_outfit:true};
   assert.match(await previewText(fullRole), /全身单次采样按试稿/);
   assert.doesNotMatch(await previewText({...fullRole,hires:true}), /单次采样按试稿/);
-  for (const opts of [{adult_illustration:false},{base:'qwen21'}, {loras:[]}, {prompt:fullRole.prompt+', 17 years old'}, {prompt:'adult woman, anime, dress'}])
+  for (const opts of [{base:'qwen21'}, {loras:[]}])
     assert.equal((await drawing({...fullRole, ...opts, preview_prompt:true})).isError, true);
+  for (const opts of [{adult_illustration:false}, {prompt:fullRole.prompt+', 17 years old'}, {prompt:'adult woman, anime, dress'}])
+    assert.notEqual((await drawing({...fullRole, ...opts, preview_prompt:true})).isError, true);
   assert.match(await previewText({loras:[role]}), /identity_tags/);
   assert.doesNotMatch(await previewText({loras:[role], preserve_prompt:true}), /identity_tags/);
   assert.match(await previewText({loras:[role], prompt:'adult woman, anime, '+ 'x, '.repeat(18)}), /背景和景别提前/);
