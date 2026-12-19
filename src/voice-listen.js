@@ -13,7 +13,7 @@
 // 4. 只认 SnowLuma 给的 url，不去猜内网路径。
 
 import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { resolveFfmpeg } from './ffmpeg-path.js';
 // 【2026-11-11 修·P0】语音下载原来用裸 fetch：任意 http(s) 地址、无内网拦截、arrayBuffer 无上限。
 // 配合 /api/voice/listen 免会话令牌，群里的注入文本就能让桥接 GET 本机服务并把几百 MB 读进内存。
 // 这里统一走 safe-fetch：逐跳校验、拒内网/本机、端口白名单、边收边限长。
@@ -24,7 +24,7 @@ import { execFile } from 'node:child_process';
 import { transcribeFile, stopAsr, warmupAsr } from './asmr.js';
 import { runFfmpeg as runFfmpegProcess } from './ffmpeg-run.js';
 
-const FFMPEG = process.env.FFMPEG_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe');
+const FFMPEG = resolveFfmpeg();
 // QQ 语音条本体是 SILK v3（文件名叫 xxx.amr，但内容是 #!SILK_V3），
 // ffmpeg 根本不认这格式 —— 必须先用 silk_v3_decoder 解成裸 pcm 再转 wav。
 const SILK_DEC = process.env.SILK_DECODER_PATH || 'E:/qq-bridge/tools/silk_v3_decoder.exe';

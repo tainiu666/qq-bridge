@@ -3,14 +3,14 @@
 // 不需要重启桥接；「学嗓子」= 下载→选段→(可选)人声分离→转写→装进 state/voices/<名字>/。
 import fs from 'node:fs';
 import os from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { resolveFfmpeg } from './ffmpeg-path.js';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { resolveYtDlp, ytdlpArgv } from './voice-core.js';
 import { REF_ENCODE_FILTER, fitPromptToAudio, gradeReference, verifyReferenceBySynth } from './voice-quality.js';
 
 export const VOICES_DIR_REL = 'state/voices';
-const FFMPEG = process.env.FFMPEG_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe');
+const FFMPEG = resolveFfmpeg();
 const GSV_PY = process.env.VOICE_CLONE_PY || 'F:/tts/gsv/Scripts/python.exe';
 const YTDLP = resolveYtDlp(process.env.VOICE_YTDLP);
 // 2026-11-12：yt-dlp.exe 坏了改走 python -m yt_dlp，参数要加模块前缀

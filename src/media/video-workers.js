@@ -1,3 +1,5 @@
+import { resolveFfmpeg } from '../ffmpeg-path.js';
+
 export function createVideoWorkers(deps) {
   const {
     gifDeliveryPolicy,
@@ -17,7 +19,7 @@ export function createVideoWorkers(deps) {
     const { url, asGif, delivery } = item;
     const dir = path.join(STATE_DIR, 'bili');
     const python = biliPythonPath();
-    const ffmpegPath = process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe');
+    const ffmpegPath = resolveFfmpeg({ ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null });
     const cookieFile = defaultCookiesFileFor(url) || '';
     const requireAudio = !asGif;
     log('[video] ' + key + ' stage=download result=start platform=bilibili url=' + String(url).slice(0, 120));
@@ -378,7 +380,7 @@ export function createVideoWorkers(deps) {
               cookieFile: ytCk,
               maxBytes: BILI_LIMITS.maxBytes,
               maxDurationSec: BILI_LIMITS.maxDurationSec,
-              ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe')
+              ffmpegPath: resolveFfmpeg({ ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null })
             });
             if (yt.ok) {
               const audioRequired = ytdlpPlatform(url) === 'bilibili';

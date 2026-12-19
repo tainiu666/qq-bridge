@@ -1,3 +1,5 @@
+import { resolveFfmpeg } from '../ffmpeg-path.js';
+
 export function registerMediaSaveRoutes(on, deps) {
   const {
     normalizeConvKeyInput, isAgentCall, agentTokenOk, validateFetchUrl, MEDIA_FETCH_ALLOW_PORTS, path,
@@ -97,7 +99,7 @@ export function registerMediaSaveRoutes(on, deps) {
         }
         const isBili = ytdlpPlatform(rawUrl) === 'bilibili';
         const ckFile = ''; // 2026-11-21：X 账号被永久冻结，x.txt 已作废，不再带登录 cookie 请求
-        const saveFfmpeg = process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe');
+        const saveFfmpeg = resolveFfmpeg({ ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null });
         // 【2026-12-11 修·P1】B 站原来直接甩给 yt-dlp，失败才回落 dyx（第三方站）。
         // 实测 dyx 是抽奖：18:06 一次 22.5s 成功，20:59 一次 100s 超时且无产物、无日志。
         // downloadBiliVideo（官方直连）是 startBiliVideoJob 一直在用的稳定路径，这里补成主路，

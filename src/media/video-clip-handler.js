@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveFfmpeg } from '../ffmpeg-path.js';
 import { fileURLToPath } from 'node:url';
 import { videoFileId as realVideoFileId, videoSourceId as realVideoSourceId } from '../video-delivery.js';
 
@@ -42,7 +43,7 @@ export function createVideoClipHandler(deps = {}) {
     sendTrackedVideo,
     uploadVideoToQQ,
     log = () => {},
-    getFfmpegPath = () => process.env.FFMPEG_PATH || path.join(root, 'tools', 'ffmpeg', 'ffmpeg.exe'),
+    getFfmpegPath = () => resolveFfmpeg(),
     videoSourceId = realVideoSourceId,
     videoFileId = realVideoFileId,
     now = Date.now,

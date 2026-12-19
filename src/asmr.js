@@ -5,14 +5,14 @@
 // 只有 order/sort 生效。所以策略反过来——按下载量/发售日把作品元数据拉成本地索引，
 // 想搜什么就在本地筛（标题、声优、时长、标签、是否有日语版），一次建索引反复用。
 import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { resolveFfmpeg } from './ffmpeg-path.js';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { safeFetchRawBuffer } from './safe-fetch.js';
 
 export const ASMR_BASE = process.env.ASMR_BASE || 'https://api.asmr.one';
 export const ASMR_WEB = 'https://asmr.one';
-const FFMPEG = process.env.FFMPEG_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe');
+const FFMPEG = resolveFfmpeg();
 const GSV_PY = process.env.VOICE_CLONE_PY || 'F:/tts/gsv/Scripts/python.exe';
 // 常驻 ASR 的内存策略：默认 8 分钟没活就退场（以前 15 分钟，6GB 的 commit 太占）。
 const ASR_IDLE_MS = Number(process.env.QQB_ASR_IDLE_MS || 480000);

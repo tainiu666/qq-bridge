@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { resolveFfmpeg } from './ffmpeg-path.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -19,7 +19,7 @@ import { spawn } from 'node:child_process';
 // 全都不成才回退 B 站/YouTube 的 yt-dlp 路线（那一步还在 singing.js 里）。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
-const FFMPEG = process.env.FFMPEG_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe');
+const FFMPEG = resolveFfmpeg();
 
 // 这些词说明「不是原厂音源」：翻唱、伴奏、Live、各种改编版、切片
 // 【2026-11-11 修·P1】英文词必须带词边界。原来裸写 cover|live|demo|acoustic|remix|dj 是子串匹配，

@@ -13,7 +13,7 @@
 //   · 不碰 QQ 侧：这里只管本机媒体链路。
 
 import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { FFMPEG_PROJECT_EXE } from './ffmpeg-path.js';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { listProfiles } from './voice-clone.js';
@@ -22,7 +22,7 @@ import { svcPaths } from './singing.js';
 const DEFAULT_COMFY = 'http://127.0.0.1:8188';
 const DEFAULT_GSV_URL = 'http://127.0.0.1:15080/tts';
 const DEFAULT_GSV_PY = 'F:/tts/gsv/Scripts/python.exe';
-const DEFAULT_FFMPEG = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe');
+const DEFAULT_FFMPEG = FFMPEG_PROJECT_EXE;
 
 /** 带超时的 fetch：探针绝不能把整张报告拖住。 */
 async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {

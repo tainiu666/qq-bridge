@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { VOICE_MARK_PROFILES } from './voice-marks.js';
+import { resolveFfmpeg } from './ffmpeg-path.js';
 
 const VOICE_PROFILE_NUMERIC = ['speed_factor', 'temperature', 'top_k', 'top_p', 'repetition_penalty'];
 
@@ -148,7 +149,7 @@ export function createVoiceSynthesis(deps) {
         try {
           const tmp16 = path.join(path.dirname(file), 'review16k-' + path.basename(file, path.extname(file)) + '.wav');
           await new Promise((res, rej) => {
-            const p = spawn(voiceCfg().ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe'), ['-y', '-hide_banner', '-loglevel', 'error', '-i', file, '-ac', '1', '-ar', '16000', tmp16], { windowsHide: true });
+            const p = spawn(resolveFfmpeg({ ffmpegPath: voiceCfg().ffmpegPath ?? null }), ['-y', '-hide_banner', '-loglevel', 'error', '-i', file, '-ac', '1', '-ar', '16000', tmp16], { windowsHide: true });
             p.on('error', rej);
             p.on('close', (code) => (code === 0 ? res(null) : rej(new Error('ffmpeg 退出码 ' + code))));
           });

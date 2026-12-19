@@ -1,3 +1,5 @@
+import { resolveFfmpeg } from '../ffmpeg-path.js';
+
 export function createVideoSender(deps) {
   const {
     confirmedMessageId, sendImageToQQ, looksLikeUnknownSendError, ensurePendingVideoLoaded, canonicalV2Key,
@@ -147,7 +149,7 @@ export function createVideoSender(deps) {
       } catch (error) { log('[video] 转 GIF 异常：' + (error?.message ?? error)); }
       const framePaths = [];
       try {
-        const ffmpeg = process.env.FFMPEG_PATH || cfg.voice?.ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe');
+        const ffmpeg = resolveFfmpeg({ ffmpegPath: process.env.FFMPEG_PATH || cfg.voice?.ffmpegPath || null });
         const duration = Number(meta.duration) || 0;
         const stops = duration > 1 ? [0.15, 0.5, 0.85].map((p) => (duration * p).toFixed(2)) : ['0'];
         const dir = path.join(STATE_DIR, 'bili');

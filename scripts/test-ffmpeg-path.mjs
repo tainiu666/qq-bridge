@@ -48,6 +48,29 @@ console.log('## 常量与模块边界');
   ok(!/function\s+resolveFfmpeg\s*\(/.test(coreSrc), 'voice-core.js 不再保留 resolveFfmpeg 实现');
 }
 
+console.log('## 各消费模块统一复用 ffmpeg-path.js（防回归）');
+{
+  const migrated = [
+    'src/asmr.js',
+    'src/song-source.js',
+    'src/voice-clone.js',
+    'src/voice-listen.js',
+    'src/voice-synthesis.js',
+    'src/selfcheck.js',
+    'src/media/save-route.js',
+    'src/media/video-clip-handler.js',
+    'src/media/video-sender.js',
+    'src/media/video-workers.js',
+  ];
+  const importRe = /import\s*\{[^}]*\b(?:resolveFfmpeg|FFMPEG_PROJECT_EXE)\b[^}]*\}\s*from\s*['"](?:\.\.?\/)+ffmpeg-path\.js['"]/;
+  const hardcodedRe = /path\.(?:join|resolve)\([^\n]*['"]tools['"][^\n]*['"]ffmpeg['"]/;
+  for (const rel of migrated) {
+    const src = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+    ok(importRe.test(src), `${rel} 从 ffmpeg-path.js 引入统一解析/默认路径`);
+    ok(!hardcodedRe.test(src), `${rel} 不再内联 path.join(... 'tools', 'ffmpeg' ...) 硬编码`);
+  }
+}
+
 console.log('## 候选顺序与旧调用签名兼容');
 const tmpRoot = path.join(repoRoot, '.tmp');
 fs.mkdirSync(tmpRoot, { recursive: true });
