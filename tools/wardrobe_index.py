@@ -2,6 +2,8 @@
 """扫描 F:\\ai\\originals 服装/姿势参考库，生成索引 + 缩略图。"""
 import os, re, json, sys, time, colorsys
 from PIL import Image
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from refs_index_util import search_text
 
 SRC = r"F:\ai\originals"
 OUT = r"E:\qq-bridge\refs"
@@ -165,6 +167,9 @@ def main():
         done += 1
         if done % 300 == 0:
             print("...%d/%d  %.0fs" % (done, len(names), time.time() - t0), flush=True)
+
+    for entry in entries:
+        entry["srch"] = search_text(entry)
 
     data = {"src": SRC, "count": len(entries), "series": stats, "items": entries}
     with open(os.path.join(OUT, "wardrobe_index.json"), "w", encoding="utf-8") as fp:

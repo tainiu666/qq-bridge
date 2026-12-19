@@ -569,7 +569,7 @@ async function singSongCore(root, opts, started, onWorkDir) {
     // 下不动或跑挂就退回 htdemucs，不能让整首歌唱挂掉。
     const sepModels = ['htdemucs_ft', 'htdemucs'];
     let sep = '';
-    const gpuEnv = { ...process.env, CUDA_VISIBLE_DEVICES: '0', TORCH_HOME: process.env.TORCH_HOME || 'C:/Users/TaiNiu/.cache/torch' };
+    const gpuEnv = { ...process.env, CUDA_VISIBLE_DEVICES: '0', TORCH_HOME: process.env.TORCH_HOME || path.join(os.homedir(), '.cache', 'torch') };
     let sepOk = false;
     let usedModel = '';
     for (const model of sepModels) {

@@ -677,6 +677,17 @@ const server = http.createServer(async (req, res) => {
       }));
     }
     if (url.pathname === '/api/action' && req.method === 'POST') {
+      // 【2026-12-19】运维动作必须带控制台令牌（与 3100 共用 config.consoleToken / state/console-token）。
+      // 本机任意进程都能访问回环端口，仅靠 Host/Origin 检查挡不住本地调用方；读接口保持免令牌，只拦写动作。
+      const providedActionToken = String(req.headers['x-console-token'] || '');
+      const aTok = Buffer.from(providedActionToken, 'utf8');
+      const bTok = Buffer.from(String(consoleToken || ''), 'utf8');
+      if (!consoleToken) {
+        return send(503, JSON.stringify({ ok: false, error: '未配置控制台令牌：请先在 config.json 设置 consoleToken（16-128 位）或生成 state/console-token' }));
+      }
+      if (aTok.length !== bTok.length || !timingSafeEqual(aTok, bTok)) {
+        return send(401, JSON.stringify({ ok: false, error: '需要控制台令牌（x-console-token）' }));
+      }
       // 动作会让进程/端口大变，缓存必须立刻作废，否则面板会拿 8 秒前的旧数据
       clearStateCaches();
       if (!/^application\/json(?:;|$)/i.test(String(req.headers['content-type'] || ''))) {

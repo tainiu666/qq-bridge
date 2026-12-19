@@ -9,6 +9,8 @@
 """
 import os, sys, json, argparse, glob
 import re
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from refs_index_util import search_text
 
 try:  # Windows 终端默认 GBK，中文名里的「・」会炸，强制 UTF-8
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -49,7 +51,7 @@ def match(it, kind, color, bright, idx_from, idx_to, view, query=None):
     if view and it.get("v") != view:
         return False
     if query:
-        blob = it.get("srch") or ""
+        blob = search_text(it)
         ok = False
         for group in query.split("|"):
             words = [w for w in group.replace("＋", " ").split() if w]
@@ -294,7 +296,7 @@ def cmd_tags(a):
         got = tags_for(stem)
         if not got:
             ql = q.lower()
-            hits = [i for i in items if ql in (i.get("srch") or "").lower()]
+            hits = [i for i in items if ql in search_text(i)]
             if not hits:
                 print("[未命中] %s" % q)
                 continue
@@ -329,7 +331,7 @@ def cmd_poselock(a):
     else:
         ql = q.lower()
         hits = [it for it in poses
-                if ql in (it.get("srch") or "").lower()
+                if ql in search_text(it)
                 or q in (it.get("nm") or "")
                 or q in (it.get("cls") or "")
                 or ql in it["n"].lower()]

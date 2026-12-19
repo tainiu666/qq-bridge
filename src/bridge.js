@@ -2701,7 +2701,10 @@ async function main() {
       defaultVolume: Number(v.defaultVolume) > 0 ? Number(v.defaultVolume) : 1,
       loudness: v.loudness || 'normal',
       ffmpegPath: process.env.FFMPEG_PATH || v.ffmpegPath || null,
-      autoReadback: v.autoReadback !== false
+      autoReadback: v.autoReadback !== false,
+      // 情绪/风格档位表（socialV2.voice.tts.profiles）；synthesizeVoiceForV2 按它选 daily/sweet/spicy/explain，
+      // 之前这里漏了字段导致整张表在合成侧永远是 undefined。
+      profiles: (v.tts?.profiles && typeof v.tts.profiles === 'object' && !Array.isArray(v.tts.profiles)) ? v.tts.profiles : null
     };
   }
 
@@ -7791,7 +7794,7 @@ async function main() {
   const QA_PY_CANDIDATES = [
     process.env.QQB_QA_PYTHON,
     process.env.DSH_PYTHON,
-    'C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe',
+    path.join(os.homedir(), '.dsh', 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'python.exe'),
     'F:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/.venv/Scripts/python.exe',
     'python',
   ].filter(Boolean);

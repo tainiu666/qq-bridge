@@ -11,7 +11,11 @@ async function consoleRequest(route, options = {}, timeout = REQ_TIMEOUT_MS) {
     const text = await response.text();
     let data;
     try { data = JSON.parse(text); } catch {}
-    if (!response.ok) throw new Error((data && data.error) || ('HTTP ' + response.status));
+    if (!response.ok) {
+      const err = new Error((data && data.error) || ('HTTP ' + response.status));
+      err.status = response.status;
+      throw err;
+    }
     if (!data || typeof data !== 'object') throw new Error('控制台返回的数据格式无效');
     return data;
   } catch (e) {
@@ -140,6 +144,23 @@ function confirmAction(action, meta) {
   });
 }
 
+async function actionRequest(action) {
+  let token = '';
+  try { token = localStorage.getItem('consoleToken') || ''; } catch {}
+  const send = (t) => consoleRequest('/api/action', {
+    method: 'POST', headers: { 'content-type': 'application/json', ...(t ? { 'x-console-token': t } : {}) }, body: JSON.stringify({ action })
+  }, 23000);
+  try {
+    return await send(token);
+  } catch (e) {
+    if (e.status !== 401) throw e;
+    const entered = typeof prompt === 'function' ? prompt('请输入控制台访问令牌（config.json 的 consoleToken 或 state/console-token）：') : null;
+    if (!entered) throw e;
+    token = String(entered).trim();
+    try { localStorage.setItem('consoleToken', token); } catch {}
+    return send(token);
+  }
+}
 async function act(action) {
   if (busy || restartRunning || $('#confirmAct').open) return;
   const meta = ACT[action];
@@ -149,9 +170,7 @@ async function act(action) {
   syncActions();
   toast(meta.tip, 90000);
   try {
-    const d = await consoleRequest('/api/action', {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action })
-    }, 23000);
+  const d = await actionRequest(action);
     // 记住本次重启的 attempt：页面只显示与它对应的那一轮报告，不把上一轮历史报告当本次结果
     if (action === 'restart' && d.ok && d.attempt) {
       rememberRestartAttempt(d.attempt);

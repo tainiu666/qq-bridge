@@ -6,12 +6,12 @@
   "description": "Bridge between SnowLuma (OneBot v11 / QQ) and DeepSeek Harness Web API: QQ messages become DSH agent prompts, agent replies go back to QQ. Targets the DSH Cookie-auth / slash-RPC / remote.mux protocol generation, so it deliberately names no DSH version here.",
   "type": "module",
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22.15.0"
   },
   "scripts": {
     "start": "node src/bridge.js",
     "restart-all": "node scripts/restart-all.mjs",
-    "test": "node scripts/test-audit-regressions.mjs && node scripts/test-group-context.mjs && node scripts/test-qq-delivery-receipts.mjs && node scripts/test-reply-origin-restart.mjs && node scripts/test-hardening.mjs && node scripts/test-mux-reconnect.mjs && node scripts/test-mcp-servers-stdio.mjs && node scripts/test-token-economy.mjs && node scripts/test-reply-wait.mjs",
+    "test": "node scripts/test-voice-profiles.mjs && node scripts/test-ego-exit.mjs && node scripts/test-console-7799-auth.mjs && node scripts/test-audit-regressions.mjs && node scripts/test-group-context.mjs && node scripts/test-qq-delivery-receipts.mjs && node scripts/test-reply-origin-restart.mjs && node scripts/test-hardening.mjs && node scripts/test-mux-reconnect.mjs && node scripts/test-mcp-servers-stdio.mjs && node scripts/test-token-economy.mjs && node scripts/test-reply-wait.mjs",
     "test:audit": "node scripts/test-audit.mjs",
     "test:all": "node scripts/test-all.mjs",
     "audit:scripts": "node scripts/audit-scripts.mjs",

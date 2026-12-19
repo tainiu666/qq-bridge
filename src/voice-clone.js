@@ -2,6 +2,7 @@
 // 设计意图：桥接的 ttsCfg() 每轮都读内存里的 cfg，所以「切嗓子」= 改 cfg + 回写 config.json，
 // 不需要重启桥接；「学嗓子」= 下载→选段→(可选)人声分离→转写→装进 state/voices/<名字>/。
 import fs from 'node:fs';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -468,7 +469,7 @@ async function learnVoiceInto(root, { name, src, onLog, pipeTimeoutMs, separate 
       const w = windows[i];
       const sepc = path.join(work, 'sepc-' + i);
       const base = ['-m', 'demucs.separate', '--two-stems', 'vocals', '-n', 'htdemucs', '-j', '1', '-o', sepc];
-      const gpuEnv = { ...process.env, CUDA_VISIBLE_DEVICES: '0', TORCH_HOME: process.env.TORCH_HOME || 'C:/Users/TaiNiu/.cache/torch' };
+      const gpuEnv = { ...process.env, CUDA_VISIBLE_DEVICES: '0', TORCH_HOME: process.env.TORCH_HOME || path.join(os.homedir(), '.cache', 'torch') };
       let separated = null;
       onLog('[voice] 人声分离（demucs·cuda）：参考段 ' + (i + 1));
       try {

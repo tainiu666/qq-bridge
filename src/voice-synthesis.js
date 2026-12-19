@@ -1,10 +1,48 @@
 import { createHash } from 'node:crypto';
+import { VOICE_MARK_PROFILES } from './voice-marks.js';
+
+const VOICE_PROFILE_NUMERIC = ['speed_factor', 'temperature', 'top_k', 'top_p', 'repetition_penalty'];
+
+/**
+ * 把 socialV2.voice.profiles 里选中的情绪档应用到合成 plan。
+ * 纯函数：返回 { name, voice }（voice 只是候选嗓子名，是否换嗓子由调用方结合文件与语言决定）。
+ * 档位优先级：显式 [voice:<档位>:...] 标记 > 自动判断（情绪/语气/文本长度）> 缺省 daily。
+ */
+export function applyVoiceProfile(plan, profs, opts = {}, plain = '') {
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return null;
+  if (!plan.synth || typeof plan.synth !== 'object' || Array.isArray(plan.synth)) return null;
+  if (!profs || typeof profs !== 'object' || Array.isArray(profs)) return null;
+  const meta = plan.meta && typeof plan.meta === 'object' ? plan.meta : (plan.meta = {});
+  const moodStr = String(meta.mood || '');
+  const intentStr = String(meta.intent || '');
+  const text = String(plain || '');
+  const spicyHits = (text.match(/[啊嗯呀嘛啦哟呜…♡~～]/g) || []).length;
+  // [voice:sweet:...] 这类标记显式指定音色档时优先于自动判断（2026-12-08）。
+  const wantProfile = String(opts.profileOverride || '').trim();
+  const useForced = VOICE_MARK_PROFILES.includes(wantProfile);
+  let name = useForced ? wantProfile : 'daily';
+  if (!useForced) {
+    if (/soft|ja-soft|gentle|coquettish/.test(intentStr) || /sweet|love|affection/.test(moodStr)) name = 'sweet';
+    // 收紧：普通撒娇也会带一堆「啊呀嘛…」，不能都算骚话档（temp 1.22/cut0 用错地方会更假）。
+    if (/horny|lust/.test(moodStr) || (spicyHits >= 4 && text.length <= 30)) name = 'spicy';
+    if (name === 'daily' && text.length >= 60) name = 'explain';
+  }
+  const prof = Object.prototype.hasOwnProperty.call(profs, name) ? profs[name] : null;
+  if (!prof || typeof prof !== 'object' || Array.isArray(prof)) return null;
+  for (const k of VOICE_PROFILE_NUMERIC) {
+    const v = Number(prof[k]);
+    if (Number.isFinite(v) && v > 0) plan.synth[k] = v;
+  }
+  if (/^cut[0-5]$/.test(String(prof.text_split_method || ''))) plan.synth.text_split_method = String(prof.text_split_method);
+  meta.profile = name;
+  return { name, voice: typeof prof.voice === 'string' ? prof.voice.trim() : '' };
+}
 
 export function createVoiceSynthesis(deps) {
   const {
     ttsCfg, path, ROOT, voiceCfg, fs, detectSpeechLang, log, reviewVoiceAudio, ttsReviewCfg, spawn,
     process, transcribeFile, textCoverage, asciiRefPath, speakerSimilarityEres, speakerSimilarity,
-    mosScore, resolveReplyAudienceV2, emotionVoiceBiasV2, getStyle, resolveVoicePlan, VOICE_MARK_PROFILES,
+    mosScore, resolveReplyAudienceV2, emotionVoiceBiasV2, getStyle, resolveVoicePlan,
     COMMON_VOICE_PHRASES, probeReference, setVoiceIdleMinutes, ensureCloneService, fetch,
     touchVoiceService, trimVoiceSilence, applyVoicePost, appendActivity,
   } = deps;
@@ -259,43 +297,21 @@ export function createVoiceSynthesis(deps) {
     // 优先级：嗓子自带 ref.json.synth（在下面覆盖） > 情绪档 > 全局默认。
     try {
       const profs = voiceCfg().profiles || null;
-      if (profs && typeof profs === 'object') {
-        const moodStr = String(plan.meta.mood || '');
-        const intentStr = String(plan.meta.intent || '');
-        const spicyHits = (plain.match(/[啊嗯呀嘛啦哟呜…♡~～]/g) || []).length;
-        // [voice:sweet:...] 这类标记显式指定音色档时优先于自动判断（2026-12-08）。
-        const wantProfile = String(opts.profileOverride || '').trim();
-        const useForced = VOICE_MARK_PROFILES.includes(wantProfile);
-        let name = useForced ? wantProfile : 'daily';
-        if (!useForced) {
-          if (/soft|ja-soft|gentle|coquettish/.test(intentStr) || /sweet|love|affection/.test(moodStr)) name = 'sweet';
-          // 收紧：普通撒娇也会带一堆「啊呀嘛…」，不能都算骚话档（temp 1.22/cut0 用错地方会更假）。
-          if (/horny|lust/.test(moodStr) || (spicyHits >= 4 && plain.length <= 30)) name = 'spicy';
-          if (name === 'daily' && plain.length >= 60) name = 'explain';
-        }
-        const prof = profs[name];
-        if (prof && typeof prof === 'object') {
-          for (const k of ['speed_factor', 'temperature', 'top_k', 'top_p', 'repetition_penalty']) {
-            const v = Number(prof[k]);
-            if (v > 0) plan.synth[k] = v;
+      const applied = applyVoiceProfile(plan, profs, opts, plain);
+      if (applied) {
+        // 档位绑定嗓子：sweet 用 cute77-sweet、spicy 用 cute77-soft。
+        // 必须在下面读 ref.json 之前改 tc.cloneRef，这样语速对齐/promptLang/参考文本都按新嗓子走。
+        // 显式日语标记已经选定日语参考音，情绪档只能改采样参数，不能把它换回中文嗓子。
+        if (applied.voice && !(textLang === 'ja' && String(opts.langOverride || '').trim() === 'ja')) {
+          const vRel = 'state/voices/' + applied.voice + '/ref.wav';
+          const vAbs = path.resolve(ROOT, vRel);
+          if (fs.existsSync(vAbs) && path.resolve(ROOT, String(tc.cloneRef || '')) !== vAbs) {
+            log('[tts] 情绪档换嗓子：' + applied.voice);
+            tc.cloneRef = vRel;
+            tc.clonePrompt = '';
           }
-          if (/^cut[0-5]$/.test(String(prof.text_split_method || ''))) plan.synth.text_split_method = String(prof.text_split_method);
-          // 档位绑定嗓子：sweet 用 cute77-sweet、spicy 用 cute77-soft。
-          // 必须在下面读 ref.json 之前改 tc.cloneRef，这样语速对齐/promptLang/参考文本都按新嗓子走。
-          // 显式日语标记已经选定日语参考音，情绪档只能改采样参数，不能把它换回中文嗓子。
-          if (prof.voice && typeof prof.voice === 'string'
-            && !(textLang === 'ja' && String(opts.langOverride || '').trim() === 'ja')) {
-            const vRel = 'state/voices/' + prof.voice + '/ref.wav';
-            const vAbs = path.resolve(ROOT, vRel);
-            if (fs.existsSync(vAbs) && path.resolve(ROOT, String(tc.cloneRef || '')) !== vAbs) {
-              log('[tts] 情绪档换嗓子：' + prof.voice);
-              tc.cloneRef = vRel;
-              tc.clonePrompt = '';
-            }
-          }
-          plan.meta.profile = name;
-          log('[tts] 情绪档 ' + name + '（temp ' + plan.synth.temperature + ' topK ' + plan.synth.top_k + ' split ' + plan.synth.text_split_method + '）');
         }
+        log('[tts] 情绪档 ' + applied.name + '（temp ' + plan.synth.temperature + ' topK ' + plan.synth.top_k + ' split ' + plan.synth.text_split_method + '）');
       }
     } catch {}
     // 语速对齐：ref.json（学嗓子写入）记录了「参考音语速 / 合成语速」，按比例调 speed_factor，

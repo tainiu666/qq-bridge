@@ -12,7 +12,7 @@ import { findEgoExe } from './ego-executable.js';
 
 const VIDEO_HOST = /^https?:\/\/video\.twimg\.com\/(?:tweet_video|ext_tw_video|amplify_video)\//i;
 
-function runEgo(exe, script, timeoutMs) {
+export function runEgo(exe, script, timeoutMs) {
   return new Promise((resolve) => {
     let child;
     try { child = spawn(exe, ['nodejs'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }
@@ -23,7 +23,11 @@ function runEgo(exe, script, timeoutMs) {
     child.stdout.on('data', (c) => { out += c; if (out.length > 4000000) out = out.slice(-4000000); });
     child.stderr.on('data', (c) => { err += c; if (err.length > 4000000) err = err.slice(-4000000); });
     child.on('error', (e) => finish({ ok: false, out, err: String(e && e.message ? e.message : e) }));
-    child.on('close', () => finish({ ok: true, out, err }));
+    child.on('close', (code, signal) => {
+      const ok = code === 0;
+      const detail = ok ? '' : ('ego 异常退出（code=' + String(code) + (signal ? ' signal=' + signal : '') + '）' + (err.trim() ? '：' + err.trim().slice(-300) : ''));
+      finish({ ok, code, signal, out, err: ok ? err : (detail + (err ? '\n' + err : '')) });
+    });
     try { child.stdin.write(script); child.stdin.end(); } catch { /* */ }
   });
 }
