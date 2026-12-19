@@ -22,6 +22,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { transcribeFile, stopAsr, warmupAsr } from './asmr.js';
+import { runFfmpeg as runFfmpegProcess } from './ffmpeg-run.js';
 
 const FFMPEG = process.env.FFMPEG_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe');
 // QQ 语音条本体是 SILK v3（文件名叫 xxx.amr，但内容是 #!SILK_V3），
@@ -81,13 +82,32 @@ function dirOf(root) {
   return d;
 }
 
-function runFfmpeg(args, timeoutMs = 60000) {
-  return new Promise((resolve, reject) => {
-    execFile(FFMPEG, args, { timeout: timeoutMs, windowsHide: true }, (err, _stdout, stderr) => {
-      if (err) reject(new Error(`ffmpeg 失败：${String(stderr || err.message).slice(0, 200)}`));
-      else resolve(String(stderr || ''));
-    });
+// 旧实现用 execFile：失败/超时且 stderr 为空时，错误文案取自 Node 的
+// `Command failed: <cmd> <args>\n`，这里保持同样的对外文案。
+function ffmpegExecFailureMessage(args, stderr) {
+  const text = String(stderr || '');
+  if (text) return text;
+  return `Command failed: ${FFMPEG} ${args.join(' ')}\n`;
+}
+
+async function runFfmpeg(args, timeoutMs = 60000) {
+  // 进程与超时统一走 ffmpeg-run.js；这里保留本模块成功回 stderr、失败抛 Error 的契约。
+  const result = await runFfmpegProcess(FFMPEG, args, {
+    timeoutMs,
+    killSignal: 'SIGTERM',
+    stderrLimit: 1024 * 1024,
   });
+  if (result.timedOut) {
+    throw new Error(`ffmpeg 失败：${ffmpegExecFailureMessage(args, result.stderr).slice(0, 200)}`);
+  }
+  if (result.error) {
+    const message = String(result.error?.message ?? result.error);
+    throw new Error(`ffmpeg 失败：${String(result.stderr || message).slice(0, 200)}`);
+  }
+  if (result.status !== 0) {
+    throw new Error(`ffmpeg 失败：${ffmpegExecFailureMessage(args, result.stderr).slice(0, 200)}`);
+  }
+  return String(result.stderr || '');
 }
 
 export function isSilk(file) {

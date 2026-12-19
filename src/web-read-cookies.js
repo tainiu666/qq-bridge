@@ -4,8 +4,8 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
-import http from 'node:http';
 import { validateBrowserRequest } from './web-request-guard.js';
+import { waitDevtoolsTarget } from './devtools-probe.js';
 
 function pickPort() {
   return new Promise((resolve, reject) => {
@@ -88,30 +88,6 @@ export function writeCookiesFile(file, cookies, keepDomains) {
   } catch { return 0; }
 }
 
-function httpJson(url, timeoutMs) {
-  return new Promise((resolve) => {
-    const r = http.get(url, { timeout: timeoutMs || 3000 }, (res) => {
-      let body = '';
-      res.on('data', (c) => { body += c; });
-      res.on('end', () => { try { resolve(JSON.parse(body)); } catch { resolve(null); } });
-    });
-    r.on('error', () => resolve(null));
-    r.on('timeout', () => { r.destroy(); resolve(null); });
-  });
-}
-
-async function waitForDevtools(port, deadline) {
-  while (Date.now() < deadline) {
-    const list = await httpJson('http://127.0.0.1:' + port + '/json/list', 2500);
-    if (Array.isArray(list)) {
-      const page = list.find((t) => t && t.type === 'page' && t.webSocketDebuggerUrl);
-      if (page) return page.webSocketDebuggerUrl;
-    }
-    await new Promise((r) => setTimeout(r, 350));
-  }
-  return null;
-}
-
 export async function renderWithCookies(browserPath, url, opts = {}) {
   const timeoutMs = Number(opts.timeoutMs) || 35000;
   const cookies = opts.cookiesFile ? parseCookiesFile(opts.cookiesFile) : [];
@@ -146,7 +122,7 @@ export async function renderWithCookies(browserPath, url, opts = {}) {
   }
   const cleanup = () => { try { child.kill('SIGKILL'); } catch {} };
   try {
-    const wsUrl = await waitForDevtools(port, Date.now() + 15000);
+    const wsUrl = await waitDevtoolsTarget(port, Date.now() + 15000, { probeTimeoutMs: 2500, intervalMs: 350, emptyValue: null });
     if (!wsUrl) { cleanup(); return { ok: false, error: 'DevTools 未就绪' }; }
     const WS = globalThis.WebSocket;
     if (typeof WS !== 'function') { cleanup(); return { ok: false, error: '当前 Node 没有 WebSocket，无法走 CDP' }; }

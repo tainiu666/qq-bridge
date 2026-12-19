@@ -6,12 +6,13 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import http from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { cdpDriver, humanWheel, humanRead, humanMove } from './human-drive.js';
 import { parseCookiesFile, writeCookiesFile } from './web-read-cookies.js';
 import { createCaptchaSolver } from './web-captcha.js';
 import { validateBrowserRequest } from './web-request-guard.js';
+import { waitDevtoolsTarget } from './devtools-probe.js';
+import { stripTags } from './html-text.js';
 
 function pickPort() {
   return new Promise((resolve, reject) => {
@@ -23,30 +24,6 @@ function pickPort() {
       srv.close(() => resolve(port));
     });
   });
-}
-
-function httpJson(url, timeoutMs) {
-  return new Promise((resolve) => {
-    const req = http.get(url, { timeout: timeoutMs || 3000 }, (res) => {
-      let body = '';
-      res.on('data', (c) => { body += c; });
-      res.on('end', () => { try { resolve(JSON.parse(body)); } catch { resolve(null); } });
-    });
-    req.on('error', () => resolve(null));
-    req.on('timeout', () => { req.destroy(); resolve(null); });
-  });
-}
-
-async function waitForDevtools(port, deadline) {
-  while (Date.now() < deadline) {
-    const list = await httpJson('http://127.0.0.1:' + port + '/json/list', 1500);
-    if (Array.isArray(list)) {
-      const page = list.find((t) => t && t.type === 'page' && t.webSocketDebuggerUrl);
-      if (page) return page.webSocketDebuggerUrl;
-    }
-    await new Promise((r) => setTimeout(r, 250));
-  }
-  return '';
 }
 
 function cleanProfile(dir) {
@@ -288,7 +265,7 @@ export async function browseWithCookies(browserPath, url, opts = {}) {
   const apis = [];
   const shots = [];
   try {
-    const wsUrl = await waitForDevtools(port, Date.now() + 15000);
+    const wsUrl = await waitDevtoolsTarget(port, Date.now() + 15000, { probeTimeoutMs: 1500, intervalMs: 250, emptyValue: '' });
     if (!wsUrl) { cleanup(); return { ok: false, error: spawnError ? '浏览器启动失败：' + spawnError.message : 'DevTools 未就绪' }; }
     const WS = globalThis.WebSocket;
     if (typeof WS !== 'function') { cleanup(); return { ok: false, error: '当前 Node 没有 WebSocket' }; }
@@ -663,10 +640,6 @@ function platformOf(url) {
   if (/zhihu\.com/i.test(u)) return 'zhihu';
   if (/tieba\.baidu\.com/i.test(u)) return 'tieba';
   return '';
-}
-
-function stripTags(s) {
-  return String(s == null ? '' : s).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
 }
 
 /** B站：热门/排行 data.list[]、搜索 data.result[]、合集 data.archives[]。 */

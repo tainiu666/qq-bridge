@@ -5,9 +5,8 @@
 //   2) 抖音实测：window.SSR_RENDER_DATA 与 <script id="RENDER_DATA">(URL 编码 JSON) 只装 app 配置/功能开关，
 //      不含 aweme 详情；详情由页面 XHR /aweme/v1/web/aweme/detail/ 取回。所以 getDouyinStructured 走三段式：
 //      内联 -> page.fetch 详情接口（复用页面 cookie）-> <video> DOM 兜底。
-import { spawn as _spawn } from 'node:child_process';
-
 import { findEgoExe } from './ego-executable.js';
+import { runEgo, parseMarker } from './ego-run.js';
 export { findEgoExe as findEgoExeLocal };
 
 const DEFAULT_GLOBALS = [
@@ -21,32 +20,6 @@ const DEFAULT_GLOBALS = [
   '__playinfo__',
 ];
 const DEFAULT_SCRIPT_IDS = ['RENDER_DATA'];
-
-/** 把脚本喂给 ego-browser nodejs，合并 stdout+stderr 后找标记行（ego 的 console.log 有时走 stderr）。 */
-function runEgo(exe, script, timeoutMs) {
-  return new Promise((resolve) => {
-    let child;
-    try {
-      child = _spawn(exe, ['nodejs'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    } catch (e) {
-      resolve({ ok: false, out: '', err: '启动 ego-browser 失败：' + (e && e.message ? e.message : e), code: -1 });
-      return;
-    }
-    let out = '';
-    let err = '';
-    let settled = false;
-    const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch (e) {}
-      finish({ ok: false, out, err: 'ego 超时（' + timeoutMs + 'ms）', code: -2 });
-    }, timeoutMs);
-    child.stdout.on('data', (c) => { out += c; if (out.length > 4000000) out = out.slice(-4000000); });
-    child.stderr.on('data', (c) => { err += c; if (err.length > 2000000) err = err.slice(-2000000); });
-    child.on('error', (e) => finish({ ok: false, out, err: String(e && e.message ? e.message : e), code: -3 }));
-    child.on('close', (code) => finish({ ok: code === 0, out, err, code }));
-    try { child.stdin.write(script); child.stdin.end(); } catch (e) {}
-  });
-}
 
 /* ------------------------------------------------------------------ *
  * 页面内读取器：会被 String() 成源码塞进 page.evaluate，因此
@@ -280,7 +253,15 @@ async function runEgoScript(script, timeoutMs) {
   const exe = findEgoExe();
   if (!exe) return { ok: false, error: '找不到 ego-browser.exe（ego lite 未安装或安装路径变了）' };
   const marker = '__EGO_STRUCTURED__';
-  const r = await runEgo(exe, script, timeoutMs);
+  const r = await runEgo(exe, script, timeoutMs, {
+    outLimit: 4000000,
+    errLimit: 2000000,
+    timeoutMessage: 'ego 超时（' + timeoutMs + 'ms）',
+    spawnErrorCode: -1,
+    timeoutCode: -2,
+    errorEventCode: -3,
+    exitDetail: false,
+  });
   // 关键：ego 的 console.log 有时走 stderr，必须合并后再找标记行
   const merged = String(r.out || '') + '\n' + String(r.err || '');
   const line = merged.split('\n').reverse().find((l) => l.indexOf(marker) >= 0);
@@ -291,11 +272,9 @@ async function runEgoScript(script, timeoutMs) {
       rawTail: merged.slice(-600),
     };
   }
-  try {
-    return JSON.parse(line.slice(line.indexOf(marker) + marker.length));
-  } catch (e) {
-    return { ok: false, error: 'ego 输出解析失败：' + (e && e.message ? e.message : e) };
-  }
+  const parsed = parseMarker(r, marker);
+  if (!parsed) return { ok: false, error: 'ego 输出解析失败' };
+  return parsed;
 }
 
 function normOpts(opts) {

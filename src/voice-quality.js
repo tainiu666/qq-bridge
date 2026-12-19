@@ -16,10 +16,10 @@
 // 降级放行并留痕，不把整条学嗓子链路打死。
 
 import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { resolveFfmpeg } from './ffmpeg-path.js';
 import { reviewVoiceAudio, trimVoiceSilence } from './voice-review.js';
 
 export const REF_QUALITY_DEFAULTS = {
@@ -48,15 +48,6 @@ export const VERIFY_TEXTS = [
   '今天的风有点大，我把窗户关上了，你回来的时候记得带件外套。',
   '今天早上我起得特别早，因为想给你煮一锅粥。结果粥煮糊了，锅底黑得像碳一样。我刷了半个钟头才刷干净，手都酸了。你猜我最后怎么办。'
 ];
-
-function resolveFfmpeg(explicit) {
-  const candidates = [explicit, process.env.FFMPEG_PATH, path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe'), path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe'), 'ffmpeg'].filter(Boolean);
-  for (const c of candidates) {
-    if (String(c) === 'ffmpeg') return 'ffmpeg';
-    try { if (fs.statSync(String(c)).isFile()) return String(c); } catch {}
-  }
-  return 'ffmpeg';
-}
 
 function resolvePython(explicit) {
   const candidates = [explicit, process.env.VOICE_CLONE_PY, 'F:/tts/gsv/Scripts/python.exe', 'python'].filter(Boolean);
@@ -391,12 +382,12 @@ async function verifyOnce(root, { refPath, promptText, dir, text, reviewCfg, tts
   // 生产发送会先硬切首尾静音（bridge 的 trimVoiceSilence），验收必须走同一步：
   // 否则模型随机吐 10 秒开头空白时，验收判死而实际发送是好的（2026-11-27 实测）。
   try {
-    await trimVoiceSilence(out, { ffmpegPath: process.env.FFMPEG_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe'), keepHead: 0.15, keepTail: 0.3 });
+    await trimVoiceSilence(out, { ffmpegPath: resolveFfmpeg(), keepHead: 0.15, keepTail: 0.3 });
   } catch {}
   try {
     const review = await reviewVoiceAudio(out, {
       text, lang: 'zh',
-      ffmpegPath: process.env.FFMPEG_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe'),
+      ffmpegPath: resolveFfmpeg(),
       cfg: reviewCfg
     });
     if (!review.ok) return { ok: false, reason: '合成自检 ' + review.verdict + '：' + review.summary, review };

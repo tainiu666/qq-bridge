@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { videoCommandText } from './share-card.js';
+import { runFfmpeg as runFfmpegProcess } from './ffmpeg-run.js';
 
 export const VIDEO_CLIP_LIMITS = Object.freeze({
   maxSeconds: 120,
@@ -130,30 +130,17 @@ export function resolveAllowedVideoPath(source, roots, { realpath = fs.realpathS
   return inside ? { ok: true, path: actual } : { ok: false, error: 'path 只允许工作区或桥接 state 内的文件' };
 }
 
-function runFfmpeg(command, args, { timeoutMs = 300000 } = {}) {
-  return new Promise((resolve) => {
-    let child;
-    try { child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
-    catch (error) { resolve({ status: -1, error }); return; }
-    let stderr = '';
-    let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(result);
-    };
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch {}
-      finish({ status: -1, error: new Error('ffmpeg 执行超时') });
-    }, timeoutMs);
-    child.stderr?.on('data', (chunk) => {
-      stderr += chunk;
-      if (stderr.length > 4000) stderr = stderr.slice(-4000);
-    });
-    child.on('error', (error) => finish({ status: -1, error, stderr }));
-    child.on('close', (status) => finish({ status: status ?? -1, stderr }));
+async function runFfmpeg(command, args, { timeoutMs = 300000 } = {}) {
+  // 进程与超时统一走 ffmpeg-run.js；这里保留本模块 { status, error, stderr } 契约。
+  const result = await runFfmpegProcess(command, args, {
+    timeoutMs,
+    killSignal: 'SIGKILL',
+    stderrLimit: 4000,
   });
+  if (result.timedOut) return { status: -1, error: new Error('ffmpeg 执行超时') };
+  if (result.spawnThrew) return { status: -1, error: result.error };
+  if (result.error) return { status: -1, error: result.error, stderr: result.stderr };
+  return { status: result.status ?? -1, stderr: result.stderr };
 }
 
 /** Cut a local source accurately and encode a QQ-compatible MP4 with its audio track. */

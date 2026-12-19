@@ -28,6 +28,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveFfmpeg } from './voice-core.js';
 import { videoCommandText } from './share-card.js';
+import { runFfmpeg as runFfmpegProcess } from './ffmpeg-run.js';
 
 const STATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'state');
 
@@ -175,29 +176,32 @@ export function gifLadderPlan(opts = {}) {
   return steps;
 }
 
-function runFfmpeg(ffmpeg, args, timeoutMs) {
-  return new Promise((resolve) => {
-    let child;
-    try { child = spawn(ffmpeg, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); }
-    catch (error) {
-      resolve({ ok: false, stderr: '', spawnFailed: true, error: 'ffmpeg 启动失败：' + (error?.message ?? error) });
-      return;
-    }
-    let stderr = '';
-    let settled = false;
-    const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch {}
-      finish({ ok: false, stderr, error: 'ffmpeg 超时（' + Math.round(timeoutMs / 1000) + 's）' });
-    }, timeoutMs);
-    child.stderr.on('data', (c) => { stderr += c; if (stderr.length > 200000) stderr = stderr.slice(-200000); });
-    child.on('error', (e) => finish({
-      ok: false, stderr,
-      spawnFailed: /ENOENT|EACCES|EPERM/i.test(String(e?.code || '')),
-      error: String(e?.message ?? e)
-    }));
-    child.on('close', (code) => finish({ ok: code === 0, code, stderr, error: code === 0 ? '' : 'ffmpeg 退出码 ' + code }));
+async function runFfmpeg(ffmpeg, args, timeoutMs) {
+  // 进程与超时统一走 ffmpeg-run.js；这里保留本模块 { ok, code, stderr, error, spawnFailed } 契约。
+  const result = await runFfmpegProcess(ffmpeg, args, {
+    timeoutMs,
+    killSignal: 'SIGKILL',
+    stderrLimit: 200000,
   });
+  if (result.timedOut) {
+    return { ok: false, stderr: result.stderr, error: 'ffmpeg 超时（' + Math.round(timeoutMs / 1000) + 's）' };
+  }
+  if (result.spawnThrew) {
+    return { ok: false, stderr: '', spawnFailed: true, error: 'ffmpeg 启动失败：' + (result.error?.message ?? result.error) };
+  }
+  if (result.error) {
+    return {
+      ok: false, stderr: result.stderr,
+      spawnFailed: /ENOENT|EACCES|EPERM/i.test(String(result.code || '')),
+      error: String(result.error?.message ?? result.error)
+    };
+  }
+  return {
+    ok: result.status === 0,
+    code: result.status,
+    stderr: result.stderr,
+    error: result.status === 0 ? '' : 'ffmpeg 退出码 ' + result.status
+  };
 }
 
 /** 从 ffmpeg stderr 里取 Duration: HH:MM:SS.xx。 */

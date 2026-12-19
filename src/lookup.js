@@ -9,21 +9,7 @@
 //
 // 安全边界：只发 HTTPS 请求到固定公开端点；读取本地文件只用于把图片字节上传到
 // trace.moe，且只接受图片扩展名 + 体积上限。
-function stripTags(html) {
-  return String(html ?? '')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+import { stripTags } from './html-text.js';
 
 async function getJson(url, options = {}) {
   const ctrl = new AbortController();

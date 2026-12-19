@@ -20,9 +20,8 @@
 //   · 不判断像不像她、不判断语气，那部分仍靠人耳。
 
 import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { resolveFfmpeg } from './ffmpeg-path.js';
 
 /** 审核默认参数。config.json 的 socialV2.voice.tts.review 可以逐项覆盖。 */
 export const REVIEW_DEFAULTS = {
@@ -46,15 +45,6 @@ export const REVIEW_DEFAULTS = {
   minGapSec: 0.7,
   timeoutMs: 90000
 };
-
-function resolveFfmpeg(explicit) {
-  const candidates = [explicit, process.env.FFMPEG_PATH, path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg', 'ffmpeg.exe'), 'E:/ffmpeg/ffmpeg.exe', 'ffmpeg'].filter(Boolean);
-  for (const c of candidates) {
-    if (String(c) === 'ffmpeg') return 'ffmpeg';
-    try { if (fs.statSync(String(c)).isFile()) return String(c); } catch {}
-  }
-  return 'ffmpeg';
-}
 
 /** 只数「念得出来」的字符：汉字、假名、字母、数字；标点/空白/emoji 不算音节。 */
 export function speakableChars(text) {

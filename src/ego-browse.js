@@ -4,8 +4,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { humanLevel } from './human-drive.js';
+import { runEgo, parseMarker } from './ego-run.js';
 import { validateBrowserNavigation, validateBrowserRequest } from './web-request-guard.js';
 
 import { findEgoExe } from './ego-executable.js';
@@ -68,22 +68,6 @@ function requestGuardLines(requestGuardModuleUrl) {
     '    }',
     '  })().catch(() => { if (guardActive) blockedNavigations += 1; guardActive = false; });',
   ];
-}
-
-function runEgo(exe, script, timeoutMs) {
-  return new Promise((resolve) => {
-    let child;
-    try { child = spawn(exe, ['nodejs'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }
-    catch (e) { resolve({ ok: false, out: '', err: '启动 ego-browser 失败：' + (e && e.message ? e.message : e) }); return; }
-    let out = '', err = '', settled = false;
-    const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
-    const timer = setTimeout(() => { try { child.kill(); } catch (e) {} finish({ ok: false, out, err: 'ego 超时' }); }, timeoutMs);
-    child.stdout.on('data', (c) => { out += c; if (out.length > 2000000) out = out.slice(-2000000); });
-    child.stderr.on('data', (c) => { err += c; if (err.length > 200000) err = err.slice(-200000); });
-    child.on('error', (e) => finish({ ok: false, out, err: String(e && e.message ? e.message : e) }));
-    child.on('close', (code) => finish({ ok: code === 0, out, err, code }));
-    try { child.stdin.write(script); child.stdin.end(); } catch (e) {}
-  });
 }
 
 // —— 拟人层（2026-11-21）：同站最小间隔 + 随机停顿/滚动/鼠标轨迹，降低"机器刷页"特征 ——
@@ -189,13 +173,13 @@ export async function browseViaEgo(url, opts) {
     '}',
   ].join('\n');
 
-  const r = await runEgo(exe, script, timeoutMs + 25000);
+  const r = await runEgo(exe, script, timeoutMs + 25000, { outLimit: 2000000, errLimit: 200000, exitDetail: false });
   const removeShot = () => { try { fs.unlinkSync(shotPath); } catch {} };
   const combined = (String(r.out || '') + '\n' + String(r.err || '')) + '\n' + String(r.err || '');
   const line = combined.split('\n').reverse().find((l) => l.indexOf(marker) >= 0);
   if (!line) { removeShot(); return { ok: false, error: 'ego 无输出（' + String((r.err || r.out) || '').slice(-200) + '）', apis: [], shots: [] }; }
-  let payload = null;
-  try { payload = JSON.parse(line.slice(line.indexOf(marker) + marker.length)); } catch (e) { removeShot(); return { ok: false, error: 'ego 输出解析失败', apis: [], shots: [] }; }
+  const payload = parseMarker(r, marker);
+  if (!payload) { removeShot(); return { ok: false, error: 'ego 输出解析失败', apis: [], shots: [] }; }
   if (payload.fatal) { removeShot(); return { ok: false, error: 'ego 异常：' + String(payload.fatal).slice(0, 200), apis: [], shots: [] }; }
   if (payload.blockedNavigations > 0 || payload.gotoErr === '浏览导航被安全策略阻止') {
     removeShot();
@@ -289,10 +273,11 @@ export async function getVideoDirect(url, opts) {
     '  await task.finish({ keep: [] });',
     '} catch(e){ guardActive = false; await guardLoop.catch(() => {}); try { await task?.finish({ keep: [] }); } catch (cleanupError) {} console.log(' + JSON.stringify(marker) + ' + JSON.stringify({ fatal: e&&e.message?e.message:String(e) })); }',
   ].join('\n');
-  const r = await runEgo(exe, script, timeoutMs + 25000);
+  const r = await runEgo(exe, script, timeoutMs + 25000, { outLimit: 2000000, errLimit: 200000, exitDetail: false });
   const line = (String(r.out || '') + '\n' + String(r.err || '')).split('\n').reverse().find((l) => l.indexOf(marker) >= 0);
   if (!line) return { ok: false, error: 'ego 无输出（' + String(r.err || '').slice(-240) + '）' };
-  let p = null; try { p = JSON.parse(line.slice(line.indexOf(marker) + marker.length)); } catch(e){ return { ok: false, error: 'ego 输出解析失败' }; }
+  const p = parseMarker(r, marker);
+  if (!p) return { ok: false, error: 'ego 输出解析失败' };
   if (p.fatal) return { ok: false, error: String(p.fatal).slice(0, 200) };
   if (p.blockedNavigations > 0 || p.ge === '浏览导航被安全策略阻止') return { ok: false, error: 'ego 的导航或重定向目标被安全策略阻止' };
   const info = p.info || {};

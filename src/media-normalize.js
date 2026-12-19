@@ -33,9 +33,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveFfmpeg } from './voice-core.js';
+import { runFfmpeg as runFfmpegProcess } from './ffmpeg-run.js';
 
 /** 默认值集中一处，bridge.js 只做 config 覆盖（见 modelMediaLimits）。 */
 export const MEDIA_DEFAULTS = Object.freeze({
@@ -282,50 +282,32 @@ export function planAnimation(info, limits = {}) {
  * 为什么不用管道：受限沙箱里 `spawn` + stdio:'pipe' 会直接 EPERM（voice-core.js 开头有同样记录）。
  * 代价是拿不到 ffmpeg 的 stderr —— 所以调用方只报「退出码 + 动作名」，不假装能诊断具体原因。
  */
-function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs, errFile = null } = {}) {
-  return new Promise((resolve) => {
-    let child;
-    let errFd = null;
-    try {
-      if (errFile) {
-        try { errFd = fs.openSync(errFile, 'w'); } catch { errFd = null; }
-      }
-      child = spawn(ffmpeg, args, { windowsHide: true, stdio: ['ignore', 'ignore', errFd === null ? 'ignore' : errFd] });
-    } catch (error) {
-      if (errFd !== null) { try { fs.closeSync(errFd); } catch {} }
-      resolve({ ok: false, error: `ffmpeg 启动失败：${error?.message ?? error}` });
-      return;
-    }
-    if (errFd !== null) { try { fs.closeSync(errFd); } catch {} }
-    let settled = false;
-    const settle = (outcome) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(outcome);
-    };
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch {}
-      settle({ ok: false, error: `ffmpeg 超时（${Math.round(timeoutMs / 1000)}s）` });
-    }, timeoutMs);
-    child.on('error', (error) => settle({
-      ok: false,
-      error: error?.code === 'ENOENT'
-        ? '找不到 ffmpeg（设置 FFMPEG_PATH 或 config.json 的 socialV2.voice.ffmpegPath）'
-        : `ffmpeg 不可用：${error?.message ?? error}`
-    }));
-    child.on('close', (code) => {
-      if (code === 0) { settle({ ok: true }); return; }
-      let tail = '';
-      if (errFile) {
-        try {
-          const text = fs.readFileSync(errFile, 'utf8').replace(/\s+/g, ' ').trim();
-          if (text) tail = `：${text.slice(-240)}`;
-        } catch {}
-      }
-      settle({ ok: false, error: `ffmpeg 退出码 ${code}${tail}` });
-    });
+async function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs, errFile = null } = {}) {
+  // 进程与超时统一走 ffmpeg-run.js；这里保留本模块对外 { ok, error } 契约与文案。
+  const result = await runFfmpegProcess(ffmpeg, args, {
+    timeoutMs,
+    killSignal: 'SIGTERM',
+    stdoutLimit: 0,
+    stderrFile: errFile || null,
+    stderrLimit: 200000,
   });
+  if (result.timedOut) return { ok: false, error: `ffmpeg 超时（${Math.round(timeoutMs / 1000)}s）` };
+  if (result.spawnThrew) return { ok: false, error: `ffmpeg 启动失败：${result.error?.message ?? result.error}` };
+  if (result.error) {
+    return {
+      ok: false,
+      error: result.code === 'ENOENT'
+        ? '找不到 ffmpeg（设置 FFMPEG_PATH 或 config.json 的 socialV2.voice.ffmpegPath）'
+        : `ffmpeg 不可用：${result.error?.message ?? result.error}`,
+    };
+  }
+  if (result.status === 0) return { ok: true };
+  let tail = '';
+  if (errFile) {
+    const text = String(result.stderr || '').replace(/\s+/g, ' ').trim();
+    if (text) tail = `：${text.slice(-240)}`;
+  }
+  return { ok: false, error: `ffmpeg 退出码 ${result.status}${tail}` };
 }
 
 // 默认临时区：**不用系统 Temp**。实测这台机器上 ffmpeg 往 C:\...\Temp 写输出会被拒

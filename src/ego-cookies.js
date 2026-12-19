@@ -6,35 +6,11 @@
 // ego 这边用 CDP Network.getAllCookies 直接拿明文，写一份 Netscape 文件最省事。
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 
 import { findEgoExe } from './ego-executable.js';
+import { runEgo, parseMarker } from './ego-run.js';
 
 export { findEgoExe };
-
-// 脚本走 stdin，stdout/stderr 两路都收（ego 的 console.log 有时落到 stderr）。
-function runEgo(exe, script, timeoutMs) {
-  return new Promise((resolve) => {
-    let child;
-    try { child = spawn(exe, ['nodejs'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }
-    catch (e) { resolve({ ok: false, out: '', err: '启动 ego-browser 失败：' + (e && e.message ? e.message : e) }); return; }
-    let out = ''; let err = ''; let settled = false;
-    const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
-    const timer = setTimeout(() => { try { child.kill(); } catch { /* */ } finish({ ok: false, out, err: 'ego 超时' }); }, timeoutMs);
-    child.stdout.on('data', (c) => { out += c; if (out.length > 6000000) out = out.slice(-6000000); });
-    child.stderr.on('data', (c) => { err += c; if (err.length > 8000000) err = err.slice(-8000000); });
-    child.on('error', (e) => finish({ ok: false, out, err: String(e && e.message ? e.message : e) }));
-    child.on('close', (code) => finish({ ok: code === 0, out, err, code }));
-    try { child.stdin.write(script); child.stdin.end(); } catch { /* */ }
-  });
-}
-
-function parseMarker(r, marker) {
-  const combined = String(r.out || '') + '\n' + String(r.err || '');
-  const line = combined.split('\n').reverse().find((l) => l.indexOf(marker) >= 0);
-  if (!line) return null;
-  try { return JSON.parse(line.slice(line.indexOf(marker) + marker.length)); } catch { return null; }
-}
 
 const normDomain = (d) => {
   let s = String(d || '').trim().toLowerCase();
@@ -85,7 +61,7 @@ export async function dumpEgoCookiesNetscape(domains, outFile, opts = {}) {
     '  await task.finish({ keep: [] });',
     '} catch (e) { console.log(' + JSON.stringify(marker) + ' + JSON.stringify({ fatal: e && e.message ? e.message : String(e) })); }'
   ].join('\n');
-  const r = await runEgo(exe, script, timeoutMs);
+  const r = await runEgo(exe, script, timeoutMs, { outLimit: 6000000, errLimit: 8000000, exitDetail: false });
   const p = parseMarker(r, marker);
   if (!p) return { ok: false, error: 'ego 无输出或解析失败' };
   if (p.fatal) return { ok: false, error: String(p.fatal).slice(0, 160) };

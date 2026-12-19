@@ -6,37 +6,14 @@
 // 所以这里补一条「打开页面 → 抽直链」的路，由 bridge 的图集接口在 gallery-dl 失败时回落。
 //
 // 驱动方式与 x-api-ego.js 一致：把一段 ESM 脚本塞进 ego-browser 的 stdin，结尾 task.finish。
-import { spawn } from 'node:child_process';
-
 import { findEgoExe } from './ego-executable.js';
+import { runEgo as runEgoShared, parseMarker } from './ego-run.js';
 
 const VIDEO_HOST = /^https?:\/\/video\.twimg\.com\/(?:tweet_video|ext_tw_video|amplify_video)\//i;
 
-export function runEgo(exe, script, timeoutMs) {
-  return new Promise((resolve) => {
-    let child;
-    try { child = spawn(exe, ['nodejs'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }
-    catch (e) { resolve({ ok: false, out: '', err: '启动 ego-browser 失败：' + (e && e.message ? e.message : e) }); return; }
-    let out = ''; let err = ''; let settled = false;
-    const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
-    const timer = setTimeout(() => { try { child.kill(); } catch { /* */ } finish({ ok: false, out, err: 'ego 超时' }); }, timeoutMs);
-    child.stdout.on('data', (c) => { out += c; if (out.length > 4000000) out = out.slice(-4000000); });
-    child.stderr.on('data', (c) => { err += c; if (err.length > 4000000) err = err.slice(-4000000); });
-    child.on('error', (e) => finish({ ok: false, out, err: String(e && e.message ? e.message : e) }));
-    child.on('close', (code, signal) => {
-      const ok = code === 0;
-      const detail = ok ? '' : ('ego 异常退出（code=' + String(code) + (signal ? ' signal=' + signal : '') + '）' + (err.trim() ? '：' + err.trim().slice(-300) : ''));
-      finish({ ok, code, signal, out, err: ok ? err : (detail + (err ? '\n' + err : '')) });
-    });
-    try { child.stdin.write(script); child.stdin.end(); } catch { /* */ }
-  });
-}
-
-function parseMarker(r, marker) {
-  const combined = String(r.out || '') + '\n' + String(r.err || '');
-  const line = combined.split('\n').reverse().find((l) => l.indexOf(marker) >= 0);
-  if (!line) return null;
-  try { return JSON.parse(line.slice(line.indexOf(marker) + marker.length)); } catch { return null; }
+// 保持导出与既有行为：4MB/4MB 上限、默认补充非零退出详情（统一实现见 ego-run.js）。
+export function runEgo(exe, script, timeoutMs, options = {}) {
+  return runEgoShared(exe, script, timeoutMs, { outLimit: 4000000, errLimit: 4000000, ...(options || {}) });
 }
 
 // 页面内抽取：只认「这条推文自己」的媒体，别把推荐流里的东西一起捞走。

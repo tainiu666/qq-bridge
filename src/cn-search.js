@@ -8,25 +8,8 @@
 //
 // 安全边界与 web-search.js 一致：只发 GET 到公开 https 端点，响应体限量，结果只当候选。
 import { safeFetch } from './safe-fetch.js';
+import { decodeEntities, stripTags } from './html-text.js';
 
-
-function decodeEntities(text) {
-  return String(text ?? '')
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&amp;/g, '&');
-}
-
-function stripTags(html) {
-  return decodeEntities(String(html ?? '').replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<[^>]+>/g, ' '))
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 /** 从搜索结果页里按 <h3> 标题块提取 {title,url,snippet}。 */
 export function parseH3Results(html, { base, maxResults = 8, snippetRe } = {}) {

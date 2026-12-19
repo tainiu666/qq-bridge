@@ -19,6 +19,7 @@ import net from 'node:net';
 import http from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { safeFetchRawToFile } from './safe-fetch.js';
+import { waitDevtoolsTarget } from './devtools-probe.js';
 
 export const DYX_SITE = 'https://dyxhsdownloader.com/';
 
@@ -83,30 +84,6 @@ function pickPort() {
   });
 }
 
-function httpJson(url, timeoutMs) {
-  return new Promise((resolve) => {
-    const req = http.get(url, { timeout: timeoutMs || 3000 }, (res) => {
-      let body = '';
-      res.on('data', (c) => { body += c; });
-      res.on('end', () => { try { resolve(JSON.parse(body)); } catch { resolve(null); } });
-    });
-    req.on('error', () => resolve(null));
-    req.on('timeout', () => { req.destroy(); resolve(null); });
-  });
-}
-
-async function waitDevtools(port, deadline) {
-  while (Date.now() < deadline) {
-    const list = await httpJson('http://127.0.0.1:' + port + '/json/list', 1500);
-    if (Array.isArray(list)) {
-      const page = list.find((t) => t && t.type === 'page' && t.webSocketDebuggerUrl);
-      if (page) return page.webSocketDebuggerUrl;
-    }
-    await sleep(250);
-  }
-  return '';
-}
-
 /** 起有头 Chrome（屏幕外）并连 CDP，把 send/evaluate/事件交给回调。 */
 async function withBrowser(opts, fn) {
   const chromePath = String(opts.browserPath || '').trim() || findChrome();
@@ -143,7 +120,7 @@ async function withBrowser(opts, fn) {
   };
   try {
     child = spawn(chromePath, args, { windowsHide: false, stdio: ['ignore', 'ignore', 'ignore'] });
-    const wsUrl = await waitDevtools(port, Date.now() + 25000);
+    const wsUrl = await waitDevtoolsTarget(port, Date.now() + 25000, { probeTimeoutMs: 1500, intervalMs: 250, emptyValue: '' });
     if (!wsUrl) return { ok: false, error: 'DevTools 未就绪（Chrome 起不来）' };
     const WS = globalThis.WebSocket;
     if (typeof WS !== 'function') return { ok: false, error: '当前 Node 没有 WebSocket' };

@@ -11,14 +11,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
+import { resolveFfmpeg, FFMPEG_PROJECT_DIR, FFMPEG_PROJECT_EXE, FFPROBE_PROJECT_EXE } from './ffmpeg-path.js';
 
-// 项目自带的 ffmpeg/ffprobe（2026-12-07 主人要求把两个工具收进项目里，别散在 E: 根目录）。
-// 位置：<项目根>/tools/ffmpeg/{ffmpeg,ffprobe}.exe
-export const FFMPEG_PROJECT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'ffmpeg');
-export const FFMPEG_PROJECT_EXE = path.join(FFMPEG_PROJECT_DIR, 'ffmpeg.exe');
-export const FFPROBE_PROJECT_EXE = path.join(FFMPEG_PROJECT_DIR, 'ffprobe.exe');
+// 项目自带的 ffmpeg/ffprobe 路径常量与 ffmpeg 定位统一在 ffmpeg-path.js；
+// 这里继续 re-export，保持既有 import 方（send-voice-lib 薄转发、独立工具等）不变。
+export { FFMPEG_PROJECT_DIR, FFMPEG_PROJECT_EXE, FFPROBE_PROJECT_EXE, resolveFfmpeg };
 
 /** 网关能直接吃进去的音频扩展名（SnowLuma 会自动转 SILK）。 */
 export const AUDIO_EXTS = [
@@ -170,7 +168,7 @@ export function safeJoinLibrary(voiceDir, relPath) {
 /**
  * 退路：没有 ffprobe 时用 ffmpeg 自己读时长。
  *
- * 2026-11-01 实测：这台机器 E:/ffmpeg 里只有 ffmpeg.exe，没有 ffprobe.exe，于是
+ * 2026-11-01 实测：这台机器旧目录里只有 ffmpeg.exe，没有 ffprobe.exe，于是
  * inspectAudio 每次发语音都带一条「无法探测时长（ffprobe 不可用）」的 warning，
  * 而 maxSeconds 上限**静默失效**（探测不到就当没超限）。用 ffmpeg -i 的 stderr
  * 解析 Duration / 采样率，代价是启动一次 ffmpeg（几百毫秒），只在 ffprobe 缺位时走。
@@ -220,7 +218,7 @@ async function probeViaFfmpeg(file, { ffmpegPath = null, timeoutMs = 10000 } = {
 /**
  * 找 ffprobe：显式配置 → 环境变量 → 与 ffmpeg 同目录 → PATH。
  *
- * 2026-11-01：这台机器上只有 E:/ffmpeg/ffmpeg.exe，ffprobe 从来不在 PATH 里，
+ * 2026-11-01：这台机器旧目录里只有 ffmpeg.exe，ffprobe 从来不在 PATH 里，
  * 于是每次发语音都"探测不到时长"。补装了 ffprobe.exe 之后仍然不会自动找到它 ——
  * 因为默认值写的是裸命令名 'ffprobe'。这里加一步「ffmpeg 旁边就有」的推断：
  * 打包/便携版 ffmpeg 一向是 ffprobe 与 ffmpeg 同目录分发，这是最可能的位置。
@@ -472,27 +470,8 @@ export function resolveAudioProcessing({ volume = 1, normalize = false, loudness
   return { volume: v, loudness: null, loudnessKey: null };
 }
 
-/**
- * 定位 ffmpeg：显式参数 → 环境变量 → PATH。
- *
- * 优先级按**实现**写文档：config.json 的 socialV2.voice.ffmpegPath 是"这台机器上 ffmpeg 在哪"的
- * 显式配置，比环境变量更具体，所以参数优先（旧注释写成"环境变量 → 参数"，与代码相反，
- * 照着注释去改代码就会把用户的显式配置降级成环境变量兜底）。
- *
- * 只返回**确实存在**的文件路径。两个候选都没 stat 成功时返回裸命令名 'ffmpeg'，交给 spawn 按 PATH
- * 解析；旧实现在这种情况下返回 `candidates[0]`，哪怕那个路径根本不存在 —— 调用方于是拿到一句
- * 无信息量的"启动失败"，而不是 ENOENT 分支里那句"请设置 FFMPEG_PATH 或在 config.json 里指定"。
- */
-export function resolveFfmpeg({ ffmpegPath = null, envVar = 'FFMPEG_PATH' } = {}) {
-  const candidates = [ffmpegPath, process.env[envVar], FFMPEG_PROJECT_EXE, 'E:/ffmpeg/ffmpeg.exe'].filter(Boolean);
-  for (const c of candidates) {
-    try {
-      if (fs.statSync(c).isFile()) return c;
-    } catch {}
-  }
-  // PATH 里找（不真正执行，交给 spawn 时再报错）；绝不再回退到不存在的候选路径。
-  return 'ffmpeg';
-}
+// resolveFfmpeg 的实现在 ./ffmpeg-path.js（显式 → 环境变量 → 项目 tools/ffmpeg → PATH），
+// 上面已 import 并 re-export，既有调用方（含 send-voice-lib 的 export *）继续可用。
 
 /**
  * 用 ffmpeg 调整音量/响度，产出**新文件**。
