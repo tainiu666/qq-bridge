@@ -154,6 +154,7 @@ const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本�
   "../src/message-prompt-queue.js",
   "../src/group-wake-prompt.js",
   "../src/media/video-clip-handler.js",
+  "../src/media/video-clip-route.js",
   "../src/group-reply-context.js",
   "../src/message-outbound-policy.js",
   "../src/console/restart.js",

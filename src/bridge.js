@@ -52,6 +52,7 @@ import { createConsoleRouter } from './console/router.js';
 import { registerDownloadRoutes } from './media/download-routes.js';
 import { registerVideoGifRoutes } from './media/video-gif-route.js';
 import { registerVideoFramesRoutes } from './media/video-frames-route.js';
+import { registerVideoClipRoutes } from './media/video-clip-route.js';
 import { registerStatusRoutes } from './console/status.js';
 import { registerRolesRoutes } from './console/roles.js';
 import { registerPresetsRoutes } from './console/presets.js';
@@ -5718,6 +5719,12 @@ async function main() {
       get voiceListenActive() { return voiceListenActive; },
       set voiceListenActive(count) { voiceListenActive = count; },
     });
+    registerVideoClipRoutes(routes.on, {
+      isAgentCall, unifiedAgentToken, agentTokenOk, v2SessionAllowed, v2SessionInterjectionError, v2ToolEnabled,
+      get handleVideoClipRequest() { return handleVideoClipRequest; },
+      get socialV2() { return socialV2; },
+      get cfg() { return cfg; },
+    });
     const server = http.createServer(async (req, res) => {
       let url;
       try { url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`); }
@@ -5997,24 +6004,6 @@ async function main() {
             || url.pathname === '/api/selfcheck'
             || url.pathname === '/api/media/save'
             || url.pathname === '/api/media/video-clip';
-          if (url.pathname === '/api/media/video-clip' && isAgentCall(req)) {
-            const body = await readBody();
-            const key = String(body?.key ?? '').trim();
-            const tokenInfo = unifiedAgentToken(req, body);
-            if (tokenInfo.error) { sendJson({ ok: false, error: tokenInfo.error }, 403); return; }
-            const token = tokenInfo.token;
-            if (!key || !token || !agentTokenOk(key, token)) { sendJson({ ok: false, error: '会话令牌无效' }, 403); return; }
-            if (!v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
-            const originError = v2SessionInterjectionError(req, key, body);
-            if (originError) {
-              sendJson({ ok: false, error: originError }, 403);
-              return;
-            }
-            if (socialV2.paused || cfg.socialV2?.enabled === false) { sendJson({ ok: false, error: 'AI 已暂停或二代模式已关闭' }, 403); return; }
-            if (!v2ToolEnabled('videoClip')) { sendJson({ ok: false, error: '工具未启用：qq_video_clip' }, 403); return; }
-            await handleVideoClipRequest(body, sendJson);
-            return;
-          }
           if (!agentAllowed) {
             sendJson({ ok: false, error: '该接口仅控制台可用' }, 403);
             return;
