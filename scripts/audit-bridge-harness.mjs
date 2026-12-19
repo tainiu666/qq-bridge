@@ -134,6 +134,8 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 // 刻意排除两个由夹具显式桩住的名字：guard.mjs（guardAlreadyRunning）与 dsh-endpoint.js
 // （discoverDshBaseUrl）—— 真实实现会去扫本机端口，测试不该做那件事。
 const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本地模块
+  "../src/config-store.js",
+  "../src/role-store.js",
   "../src/console/router.js",
   "../src/group-delivery.js",
   "../src/console/text-delivery.js",
