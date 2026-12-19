@@ -552,6 +552,10 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           case '/api/sessions': return json({ sessions: state.sessions });
           case '/api/pending': return json({ pending: [{ key: 'group:123456789', kind: 'approval', toolName: '演示工具', reason: '等待管理员确认（离线示例）', createdAt: state.pendingCreatedAt }] });
           case '/api/selfcheck': return json({
+            imageSources: [
+              { label: 'X 公开帖子索引', status: 'rate_limited', retrySec: 23, hits: 3, total: 5,
+                failures: 1, skipped: 2, p95ms: 1520, lastAt: Date.parse(timestamp) },
+            ],
             draws: [
               { channel: 'local', total: 4, ok: 3, timed: 4, meanMs: 70000, p95Ms: 112000,
                 failures: { '低饱和': 1 }, needsReview: 1, lastFailure: Date.parse(timestamp) },

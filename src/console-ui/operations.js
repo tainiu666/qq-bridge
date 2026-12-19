@@ -322,6 +322,68 @@ document.getElementById('aiNotifySend').addEventListener('click', async () => {
     const list = document.getElementById('selfcheckList');
     const summary = document.getElementById('selfcheckSummary');
     if (!list || !summary) return;
+    // 图片来源健康：按这次自检报告里的来源统计渲染，失败请求不重绘，保留上次结果。
+    const sourceBox = document.getElementById('imageSourceHealth');
+    if (sourceBox) {
+      const statusNames = { match: '有结果', no_match: '未命中', timeout: '超时', rate_limited: '限流',
+        blocked: '受限', unavailable: '不可用', error: '请求异常' };
+      const sourceRows = Array.isArray(report.imageSources) ? report.imageSources.slice()
+        : Array.isArray(report.imageSourceHealth) ? report.imageSourceHealth.slice() : [];
+      sourceRows.sort((a, b) => (Number(b && b.retrySec) || 0) - (Number(a && a.retrySec) || 0)
+        || (Number(b && b.lastAt) || 0) - (Number(a && a.lastAt) || 0));
+      sourceBox.innerHTML = sourceRows.map((row) => {
+        if (!row || typeof row !== 'object') return '';
+        const retrySec = Number(row.retrySec) || 0;
+        const slow = retrySec > 0;
+        const pill = slow ? 'r' : row.streak ? 'b' : 'g';
+        const state = (statusNames[row.status] || (slow ? '限流' : '未知')) + (slow ? ' · 冷却 ' + retrySec + ' 秒' : '');
+        const p95 = Number(row.p95ms);
+        const p95Text = Number.isFinite(p95) ? (p95 / 1000).toFixed(2) + ' 秒' : '—';
+        const detail = '命中 ' + (Number(row.hits) || 0) + '/' + (Number(row.total) || 0)
+          + ' · 异常 ' + (Number(row.failures) || 0) + ' · 跳过 ' + (Number(row.skipped) || 0)
+          + ' · 近期 P95 ' + p95Text + ' · 最近请求 ' + when(row.lastAt);
+        return '<div class="check-row"><div class="check-head"><b>' + esc(String(row.label || row.id || '未知来源'))
+          + '</b><span class="pill ' + pill + '">' + esc(state) + '</span></div>' + esc(detail) + '</div>';
+      }).join('') || '暂无查询记录。';
+    }
+    // 画图表现：本地 ComfyUI 与云端两条通道，缺记录的通道明确写「暂无记录」。
+    const drawBox = document.getElementById('drawHealth');
+    if (drawBox) {
+      const channelNames = { local: '本地 ComfyUI', cloud: '云端' };
+      const drawRows = Array.isArray(report.draws) ? report.draws
+        : report.draws && typeof report.draws === 'object'
+          ? Object.entries(report.draws).map(([channel, row]) => ({ channel, ...(row && typeof row === 'object' ? row : {}) }))
+          : [];
+      const byChannel = new Map();
+      for (const row of drawRows) {
+        if (!row || typeof row !== 'object' || !row.channel) continue;
+        const channel = String(row.channel);
+        if (!byChannel.has(channel)) byChannel.set(channel, row);
+      }
+      const channels = ['local', 'cloud'].concat(Array.from(byChannel.keys()).filter((channel) => channel !== 'local' && channel !== 'cloud'));
+      drawBox.innerHTML = channels.map((channel) => {
+        const label = channelNames[channel] || channel;
+        const row = byChannel.get(channel);
+        const total = Number(row && row.total) || 0;
+        if (!row || total <= 0) {
+          return '<div class="check-row"><div class="check-head"><b>' + esc(label) + '</b></div><div class="meta">暂无记录。</div></div>';
+        }
+        const ok = Math.max(0, Math.min(total, Number(row.ok) || 0));
+        const percent = Math.round((ok / total) * 100);
+        const mean = Number(row.meanMs);
+        const p95 = Number(row.p95Ms);
+        const meanText = Number.isFinite(mean) ? (mean / 1000).toFixed(1) + ' 秒' : '—';
+        const p95Text = Number.isFinite(p95) ? (p95 / 1000).toFixed(1) + ' 秒' : '—';
+        const failures = row.failures && typeof row.failures === 'object' && !Array.isArray(row.failures)
+          ? Object.entries(row.failures) : [];
+        const failureText = failures.length
+          ? ' · 失败：' + failures.map(([name, count]) => String(name) + ' ' + (Number(count) || 0)).join('、') : '';
+        const lastText = row.lastFailure ? ' · 最近失败 ' + when(row.lastFailure) : '';
+        const detail = '成功 ' + ok + '/' + total + '（' + percent + '%） · 平均 ' + meanText
+          + ' · P95 ' + p95Text + ' · 待复核 ' + (Number(row.needsReview) || 0) + failureText + lastText;
+        return '<div class="check-row"><div class="check-head"><b>' + esc(label) + '</b></div><div class="meta">' + esc(detail) + '</div></div>';
+      }).join('');
+    }
     // 异常项优先：第一眼先看到要去处理的那几条，正常的沉到后面。
     const checks = Array.isArray(report.checks) ? report.checks.slice() : [];
     checks.sort((a, b) => (a.standby ? 1 : a.ok ? 2 : 0) - (b.standby ? 1 : b.ok ? 2 : 0));

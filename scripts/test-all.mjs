@@ -28,6 +28,8 @@ const LIVE_TESTS = new Set([
   'test-console.mjs',            // 直接调用本机 3100，会操作真实配置/角色会话
   'test-video-frames.mjs',       // 无参数时读取真实 state/social-v2.json 并下载真实视频、写 state/test-video-grid.jpg
   'test-dsh-session-retire.mjs', // 真实 DSH 会话端到端，需要正在运行的 DSH
+  'test-dsh-v2-wait.mjs',        // 真实 DSH 端到端：建 qq-chat-v2 会话并向 DSH 提问，需要运行中的 DSH 和 qq-chat-v2 预设
+  'test-mcp-exec.mjs',           // 读取真实 config.json 并以 write 模式启动 @snowluma/mcp，调用真实 SnowLuma query_action
 ]);
 const ONLINE_TESTS = new Set([
   'test-ego-structured.mjs',     // 真浏览器访问 douyin/bilibili 页面
