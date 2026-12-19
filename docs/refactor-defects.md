@@ -326,3 +326,13 @@ Harness 对 `0bfbf6d9`、`598fca80`、`da4ad309`、`f68f7d21`、`46b0c59e`、`a8
 - 13:06 和 14:05 开始的两次 DSH 断连均自动恢复。离线复测发现断连后热榜定时器未释放。现仅在 DSH 就绪且处于二代模式时保留一个刷新定时器，断连或切换到其他模式时清理。回归覆盖连续四轮断开重连与控制台切换模式。断连原因仍未确定。
 - 13:49 一次微博视频下载失败产生了两条解析失败日志，实际只交接一次。离线模拟通知回执丢失和交接抛错时，旧实现会重复尝试反馈。现由同一处记录下载错误，反馈异常单独记录，不再触发第二次通知或交接。上游返回 404 的视频仍未取到。
 - 控制台路由、DSH 端点和视频相关测试通过 110 项，视频链接链路通过 142 项。日志见 `.tmp/verify-1217-reconnect.log` 与 `.tmp/verify-1217-chain.log`。本轮未向 QQ 发送测试消息。
+
+## 2026-12-19 公共工具去重、ffmpeg 路径收口与第三轮瘦身
+
+- 公共工具：新增 `src/html-text.js`（统一 stripTags/decodeEntities，接入 cn-search/lookup/web-browse）、`src/devtools-probe.js`（统一 httpJson/waitDevtoolsTarget，接入 web-browse/dyx-video/web-read-cookies）、`src/ego-run.js`（统一 runEgo/parseMarker，接入 ego-browse/ego-cookies/ego-structured/x-tweet-ego）、`src/ffmpeg-path.js`（统一 resolveFfmpeg 并移除 E:/ffmpeg 硬编码）、`src/ffmpeg-run.js`（统一 ffmpeg 子进程执行器，4 个调用模块保留各自对外契约）。新增离线回归 test-html-text / test-ego-run / test-ffmpeg-run / test-ffmpeg-path。
+- ffmpeg 消费模块：asmr / song-source / voice-clone / voice-listen / selfcheck / voice-synthesis 与 media 下的 save-route、video-clip-handler、video-sender、video-workers 改用 ffmpeg-path.js；带配置调用保持 env 优先于配置。
+- DSH 端点：probeDshBaseUrl 对非法 requiredPresets 类型 fail-closed，返回的 preset id 去空白；自愈换实例时清空 dshPresetIds 与 dshDefaultPreset。
+- bridge.js：`/api/media/video-clip` 智能体内联分支迁至 src/media/video-clip-route.js（18 项路由断言）；配置原子写/角色与预设读写抽到 src/config-store.js、src/role-store.js；11,251→10,935 行、617KB→602KB。
+- 元数据阻塞：200 个 src/scripts 文件原所有者为 Administrators 或旧机器孤儿 SID，OPS 写入报 METADATA_UNSUPPORTED；将所有者改回当前用户后 OPS 写入恢复。
+- 验收：全量离线 `node scripts/test-all.mjs` 141/141 通过、失败 0、按层级跳过 8（5 live + 3 online），用时 521.8s。新增回归 test-video-clip-route（18）、test-config-role-store（5/5）、test-html-text（9）、test-ego-run（9）、test-ffmpeg-run（10）、test-ffmpeg-path（54）。未重启在线服务。
+
