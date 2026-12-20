@@ -73,7 +73,7 @@ for (const name of PRESETS) {
   const row = load(patchFileFor(name))[0].insert[0];
   const guard = row.config.plugins.find((r) => r.id === 'qq-tool-restrict');
   ok(guard !== undefined, `${name}: 有 qq-tool-restrict 守卫行`);
-  // 2026-11-10：守卫实现只剩两份（lean5 = 群聊/一代精干版，fullpower = 主人私聊完全体），
+  // 2026-11-10：守卫实现只剩两份（精干版 = 群聊，现为 lean7；fullpower = 主人私聊完全体），
   // 可选的实现清单见 build 的 ALLOWED_GUARD_SPECIFIERS。
   // 旧断言硬钉 GUARD_SPECIFIER，换实现后就一直 red。这里按「裸说明符 + 已登记」判断。
   ok(typeof guard?.name === 'string' && guard.name.startsWith('qq-agent-presets/qq-tool-restrict'),

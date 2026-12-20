@@ -189,8 +189,8 @@ console.log('## qq-bridge 语音系统：控制台与 preset');
   ok(preset.includes('[sing:'), '人设给出 [sing:…] 唱歌标记');
   ok(/看不见就是正常状态/.test(preset), '人设说明语音工具组默认看不见是正常状态');
   // DSH 0.1.7 起守卫的权威实现只有一份，在 qq-agent-presets bundle 里
-  // （dsh/agent-presets/<preset>/qq-tool-restrict-lean5.mjs 只是 re-export 壳）。
-  ok(read(path.join('plugins', 'qq-agent-presets', 'qq-tool-restrict-lean5.mjs')).includes("'mcp__snowluma__'"),
+  // （dsh/agent-presets/<preset>/qq-tool-restrict.mjs 只是 re-export 壳）。
+  ok(read(path.join('plugins', 'qq-agent-presets', 'qq-tool-restrict-lean7.mjs')).includes("'mcp__snowluma__'"),
     'preset 白名单前缀放行语音工具');
 }
 

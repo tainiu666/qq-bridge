@@ -58,9 +58,8 @@ const RELATIVE_ROW_REWRITES = new Map([
   // ② isKept() 纳入 SAFE_EXACT（注册期保留 ⊆ 执行期允许，避免「guard 允许、schema 里没有」）。
   // 2026-12-07：SAFE_EXACT 里那批死名（mnemon_* / search_meme_wiki / platform_search / research
   // 等）已整批清掉，isKept 的这层兜底继续留着，防止以后再加名字时两边又不一致。
-  ['./qq-tool-restrict-lean5.mjs', 'qq-agent-presets/qq-tool-restrict-lean5.mjs'],
   // 2026-11-15：画图改成自己拼节点图，群聊要能调 mcp__comfy__ 的 comfy_draw / comfy_graph。
-  // lean5 / lean6 留在清单里（老 preset / 测试仍按旧名引用），群聊 preset 已指向 lean7。
+  // lean6 作为对照副本留在清单里，群聊 preset 已指向 lean7。
   // 2026-12-12：给群聊加云端出图时发现 DSH 进程缓存旧 URL，改 lean6 文件不生效，
   // 于是按「新文件名」换实现到 lean7（lean6 保留为对照副本，不再被加载）。
   ['./qq-tool-restrict-lean6.mjs', 'qq-agent-presets/qq-tool-restrict-lean6.mjs'],
@@ -71,7 +70,6 @@ const RELATIVE_ROW_REWRITES = new Map([
 const ALLOWED_GUARD_SPECIFIERS = new Set([
   'qq-agent-presets/qq-tool-restrict.mjs',
   'qq-agent-presets/qq-tool-restrict-fullpower.mjs',
-  'qq-agent-presets/qq-tool-restrict-lean5.mjs',
   'qq-agent-presets/qq-tool-restrict-lean6.mjs',
   'qq-agent-presets/qq-tool-restrict-lean7.mjs',
 ]);

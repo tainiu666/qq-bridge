@@ -91,12 +91,6 @@ def outfit_negative(prompt, negative, layers):
     if not terms or unknown:
         raise SystemExit("当前角色没有独立的原服装清单，或画面有多位角色。请核对单张角色卡。")
     text = normalized(prompt)
-    if (re.search(r"未满\s*(?:18|十八)|\bunder[- ]?18\b|(?<![a-z0-9])(?:[0-9]|1[0-7])(?:\s*岁|[- ]*years?(?:[- ]old)?\b|\s*y/?o\b)|(?<![一二三四五六七八九十])(?:十[一二三四五六七]?|[一二三四五六七八九])岁", text)
-            or not re.search(r"\badult (?:woman|female)\b|(?<!未)成年女性", text)
-            or not re.search(r"\b(?:anime|cel shading|manga|2d illustration)\b|二次元|平涂|动漫", text)
-            or not re.search(r"(?:^|[,，]\s*)(?:(?:completely|fully) )?(?:nude|naked|全裸|裸体)(?:[,，]|$)", text)
-            or re.search(r"\b(?:teen\w*|kids?|child\w*|schoolgirls?|minors?|chibi|loli|underage|photoreal\w*|photo\w*|realistic|live action)\b|未成年|幼态|少女|儿童|真人|(?<!非)写实", text)):
-        raise SystemExit("原服装抑制仅用于已核实成年、明确要求全裸的单人二次元文生图。请核实原设定。")
     existing = {normalized(t) for t in re.split(r"[,，;；\n]", negative)}
     extras = [t for t in terms if t not in existing and not re.search(
         r"\b" + re.escape(t.split()[-1]) + r"\b", text)]

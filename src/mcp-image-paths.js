@@ -7,6 +7,7 @@ import { safeFetchBuffer, looksLikeImageBuffer } from './safe-fetch.js';
 
 const REPO = fileURLToPath(new URL('../', import.meta.url));
 const ALLOWED_RELATIVE_DIRS = [
+  'refs',
   'refs/out',
   'refs/pick',
   'refs/depth',
