@@ -1,4 +1,6 @@
 
+import { isXAccountHost, xAccountFetchEnabled } from '../x-policy.js';
+
 export function registerWebRoutes(on, deps) {
   const {
     normalizeConvKeyInput, agentTokenOk, modeAllowed, cfg, resolveCookiesFileFor, readPage,
@@ -34,14 +36,14 @@ export function registerWebRoutes(on, deps) {
     const body = await readBody();
     const target = String(body?.url ?? '').trim();
     if (!target) { sendJson({ ok: false, error: 'url 不能为空' }, 400); return; }
-    const webCk = body?.cookiesFile || (await resolveCookiesFileFor(target)).file || undefined;
+    const xAnonymous = isXAccountHost(target) && !xAccountFetchEnabled(cfg);
+    const webCk = xAnonymous ? undefined : (body?.cookiesFile || (await resolveCookiesFileFor(target)).file || undefined);
     const result = await readPage(target, {
       maxChars: body?.maxChars,
       render: body?.render !== false,
-      backend: browseBackendForV2(target, cfg),
-      profileDir: path.join(STATE_DIR, 'web-read-profile'),
+      backend: xAnonymous ? 'native' : browseBackendForV2(target, cfg),
+      profileDir: path.join(STATE_DIR, xAnonymous ? 'web-read-profile-anon' : 'web-read-profile'),
       cookiesFile: webCk
-
     });
     if (!result.ok) {
       log(`[web-read] 失败 ${target.slice(0, 140)}：${result.error || '未知错误'}`);
@@ -115,12 +117,13 @@ export function registerWebRoutes(on, deps) {
     // 关键：profile 要按站点/账号复用，不能每次开一个全新的浏览器。
     // 实测「每次都换新 profile」会被抖音当成新设备 → 静默拦搜索结果（过码也没用）；
     // 复用同一个 profile 后第一次建信任，之后搜同一关键词 9~10 秒就出 19~20 条。
-    const ckFile = body?.cookiesFile || defaultCookiesFileFor(target);
+    const xAnonymous = isXAccountHost(target) && !xAccountFetchEnabled(cfg);
+    const ckFile = xAnonymous ? null : (body?.cookiesFile || defaultCookiesFileFor(target));
     // 【2026-11-12 重构·profile 泛滥】原来 profileKey 取自 target URL 的最后一段：
     // 刷一个关键词、看一个视频就新建一个 wb-profile-*，每个约 1MB 且永不回收
     // （实测清出 15 个一次性 profile，名字还是 base64 乱码）。
     // 改成「按站点固定」：同一个站永远用同一个 profile，登录态复用，目录也不会再增长。
-    const profileKey = siteProfileKeyV2(target);
+    const profileKey = xAnonymous ? 'anon-x' : siteProfileKeyV2(target);
     const profileDir = path.join(STATE_DIR, 'wb-profile-' + profileKey);
     // 【2026-11-12 修·抖音拖时间】实测抖音一次 browse 123.6 秒，比另外三个站加起来还长，
     // 整轮被它一家拖到 5 分钟。抖音不是慢在抓取，是慢在它自己的推荐流/滑块流程，
@@ -130,7 +133,7 @@ export function registerWebRoutes(on, deps) {
     const siteTimeoutMs = isDouyinTarget ? Math.min(baseTimeoutMs, 90000) : baseTimeoutMs;
     if (isDouyinTarget && siteTimeoutMs < baseTimeoutMs) log('[browse] 抖音单次限时 ' + Math.round(siteTimeoutMs / 1000) + 's（原 ' + Math.round(baseTimeoutMs / 1000) + 's）');
     const browseOpts = { cookiesFile: ckFile, profileDir, scrolls, profileUnique: false, screenshot: body?.screenshot !== false, timeoutMs: siteTimeoutMs };
-    const browseBackend = browseBackendForV2(target, cfg);
+    const browseBackend = xAnonymous ? 'native' : browseBackendForV2(target, cfg);
     // 这个 profile 还没在抖音眼里「正常浏览」过时，先回首页逛一圈攒点痕迹，
     // 否则第一次搜索多半被静默拦（过码也没用）。攒够了就记在 wb-trust-<key>.json 里，24 小时内不再热身。
     const trustFile = path.join(STATE_DIR, 'wb-trust-' + profileKey + '.json');

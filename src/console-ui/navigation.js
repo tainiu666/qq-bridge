@@ -1,7 +1,7 @@
 import { focusSession, refreshSessions, refreshPending } from './sessions.js';
 import { loadVoiceLibrary } from './voice.js';
 import { refreshMoodList, refreshRelationList, relationPanel } from './relations.js';
-import { refreshSocialStatus } from './social.js';
+import { refreshV2Activity } from './social-config.js';
 import { setSlangTab, refreshSlang } from './slang.js';
 import { refreshUsageChart, refreshUsage, refreshUsageRecent } from './usage.js';
 import { loadRawConfig } from './raw-config.js';
@@ -16,7 +16,6 @@ const consolePages = {
   sessions: ['会话与审批', '让每一段对话，都有迹可循。', '查看 QQ 与 DSH 的会话映射，以及等待你回复的审批和提问。'],
   persona: ['人格与角色', '给你的伙伴，一点独特个性。', '选择已有角色，或用自己的语言写下新的性格与表达方式。'],
   'social-v2': ['二代仿真', '自主参与，恰到好处。', '管理 AI 的工具、唤醒与发言节奏。展开需要调整的分组，修改后保存参数。'],
-  'social-v1': ['一代仿真', '为自然对话，设定合适的节奏。', '调整参与概率、活跃周期和分条发送；所有配置项完整保留。'],
   slang: ['黑话词库', '读懂群聊里的，言外之意。', '从候选到确认，让 AI 逐渐熟悉大家的表达习惯。'],
   memewiki: ['梗词库', '每个梗，都有出处。', '本地 SQLite 词库（state/memewiki/memes.db）：搜索、新增、改别名，另附「她查不到的词」补库清单。'],
   'member-aliases': ['群友外号', '听见外号，就知道是谁。', '维护群友外号对照表：填名字加外号与备注，保存后立刻生效。'],
@@ -106,7 +105,7 @@ document.querySelector('.skip-link').addEventListener('click', event => {
 function refreshPageData(page, deliveryFilter) {
   if (page === 'sessions') return Promise.allSettled([refreshSessions(), refreshPending()]);
   if (page === 'slang') return Promise.allSettled([refreshSlang()]);
-  if (page === 'social-v2' || page === 'social-v1') return Promise.allSettled([refreshSocialStatus()]);
+  if (page === 'social-v2') return Promise.allSettled([refreshV2Activity()]);
   if (page === 'usage') return Promise.allSettled([refreshUsage(), refreshUsageChart(), refreshUsageRecent()]);
   if (page === 'operations') return openDeliveries(deliveryFilter);
   return Promise.resolve();
@@ -126,11 +125,11 @@ document.querySelectorAll('input,select,textarea').forEach(input => {
     }
     input.setAttribute('aria-label', label.textContent.trim() + (siblings.length > 1 ? (siblings.indexOf(input) === 0 ? '（下限）' : '（上限）') : ''));
   } else {
-    const names = { consoleTokenInput: '新的控制台访问令牌', closedPreset: '封闭 Agent 使用的 DSH 预设', tsKind: '测试消息目标类型', aiNotifyKind: '后台提醒目标类型', sStateKey: '一代仿真会话', v2SessionSelect: '二代仿真白名单会话', slangLimitCand: '候选词显示数量', slangLimitConfirmed: '已确认词显示数量', slangLimitRejected: '已拒绝词显示数量' };
+    const names = { consoleTokenInput: '新的控制台访问令牌', closedPreset: '封闭 Agent 使用的 DSH 预设', tsKind: '测试消息目标类型', aiNotifyKind: '后台提醒目标类型', v2SessionSelect: '二代仿真白名单会话', slangLimitCand: '候选词显示数量', slangLimitConfirmed: '已确认词显示数量', slangLimitRejected: '已拒绝词显示数量' };
     input.setAttribute('aria-label', names[input.id] || input.placeholder || input.closest('section')?.querySelector('h2')?.textContent || '设置');
   }
 });
-const primaryActions = ['roleSet','roleCreate','socialSave','v2ConfigSave','v2ConfigSaveTop','wlSave','secSave','consoleTokenSave','tsSend','aiNotifySend','slangAdd','slangConfigSave','slangModalDirectConfirm','maAdd','selfcheckRun'];
+const primaryActions = ['roleSet','roleCreate','v2ConfigSave','v2ConfigSaveTop','wlSave','secSave','consoleTokenSave','tsSend','aiNotifySend','slangAdd','slangConfigSave','slangModalDirectConfirm','maAdd','selfcheckRun'];
 primaryActions.forEach(id => document.getElementById(id)?.classList.add('primary'));
 document.querySelectorAll('.meta[id$="Msg"], .meta[id$="Msg2"]').forEach(el => el.setAttribute('role','status'));
 document.getElementById('section-mode').querySelector('h2').dataset.note = '选择后即时生效';

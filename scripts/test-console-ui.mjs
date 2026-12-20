@@ -15,7 +15,7 @@ const args = process.argv.slice(2);
 const original = args.includes('--original');
 const record = args.includes('--record-baseline');
 const artifacts = args.find(x => x.startsWith('--artifacts='))?.slice('--artifacts='.length);
-const views = ['overview', 'sessions', 'persona', 'social-v2', 'social-v1', 'slang', 'memewiki', 'member-aliases', 'lora-roles', 'usage', 'access', 'operations', 'reference', 'raw-config'];
+const views = ['overview', 'sessions', 'persona', 'social-v2', 'slang', 'memewiki', 'member-aliases', 'lora-roles', 'usage', 'access', 'operations', 'reference', 'raw-config'];
 const legacyIds = JSON.parse((await readFile(join(here, 'console-ui-legacy-ids.json'), 'utf8')).replace(/^\uFEFF/, ''));
 const baselinePath = join(here, 'console-ui-contracts.json');
 if (record && !original) throw new Error('--record-baseline requires --original; only the pre-redesign console can define the baseline.');
@@ -123,9 +123,9 @@ try {
     return fixture.requests.at(-1)?.body;
   }
 
-  await test('All 225 legacy IDs remain present and every DOM ID is unique', async () => {
+  await test('All 191 legacy IDs remain present and every DOM ID is unique', async () => {
     const ids = await page.locator('[id]').evaluateAll(nodes => nodes.map(x => x.id));
-    assert.equal(legacyIds.length, 225);
+    assert.equal(legacyIds.length, 191);
     assert.deepEqual(legacyIds.filter(x => !ids.includes(x)), []);
     assert.equal(new Set(ids).size, ids.length, 'Duplicate DOM IDs detected');
   });
@@ -137,7 +137,7 @@ try {
       assert(visiblePages.length > 0, `${view} has no visible content`);
       assert(visiblePages.every(x => x === view), `${view} exposes another page: ${visiblePages.join(', ')}`);
     }
-    const drafts = { wlGroups: '100001, 100002', roleInput: '未保存的角色', v2AgentPreset: 'draft-preset', sKeywords: '未保存关键词', slangMeaning: '未保存的含义', tsMsg: '未发送的测试消息' };
+    const drafts = { wlGroups: '100001, 100002', roleInput: '未保存的角色', v2AgentPreset: 'draft-preset', slangMeaning: '未保存的含义', tsMsg: '未发送的测试消息' };
     for (const [id, value] of Object.entries(drafts)) await fill(id, value);
     await navigate('overview');
     await page.waitForTimeout(3300); // Exercise the real 3-second status polling interval.
@@ -148,7 +148,7 @@ try {
   });
 
   await test('Mode and preset contracts', async () => {
-    for (const mode of ['chat', 'reserved', 'reserved2', 'closed-agent']) {
+    for (const mode of ['chat', 'reserved2', 'closed-agent']) {
       assert.deepEqual(await clickWrite(`#modeRow [data-mode="${mode}"]`, '/api/mode'), { mode, closedAgentPreset: '' });
     }
     const select = await reveal('#closedPreset');
@@ -210,19 +210,6 @@ try {
     assert.deepEqual(await clickWrite('#v2ConfigSave', '/api/socialV2/config'), original ? body : { send: { maxMessageChars: 359 } });
     assert.deepEqual(await clickWrite('#v2PauseBtn', '/api/socialV2/activity'), { paused: true });
     assert.deepEqual(await clickWrite('#v2ResumeBtn', '/api/socialV2/activity'), { paused: false });
-  });
-
-  await test('First-generation social parameter and phase contracts', async () => {
-    await fill('sTrigger', 0.35);
-    await fill('sCheckMin', 12);
-    await fill('sKeywords', '鲸鱼，测试');
-    const body = await clickWrite('#socialSave', '/api/social');
-    assert.equal(body.triggerProbability, 0.35);
-    assert.equal(body.activeCheckMinMs, 12000);
-    assert.deepEqual(body.mustReplyKeywords, ['鲸鱼', '测试']);
-    await (await reveal('#sStateKey')).selectOption('group:123456789');
-    assert.deepEqual(await clickWrite('#sStateIdle', '/api/social/state'), { key: 'group:123456789', phase: 'idle' });
-    assert.deepEqual(await clickWrite('#socialFlush', '/api/social/flush'), {});
   });
 
   await test('Slang add, search, confirm modal, tab switching and parameter contracts', async () => {
@@ -1379,6 +1366,26 @@ try {
     assert.match(await page.locator('#videoDeliveriesSummary').textContent(), /筛出 1 \/ 7/);
     await page.selectOption('#mediaFilterStatus', '');
     await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 7);
+  });
+
+  if (!original) await test('最近媒体投递：快捷芯片、会话点击筛选与清空', async () => {
+    await navigate('operations');
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 7);
+    const gifChip = page.locator('#videoDeliveriesQuick button[data-delivery-type="gif"]');
+    assert.equal(await gifChip.getAttribute('aria-pressed'), 'false');
+    await gifChip.click();
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 1);
+    assert.equal(await page.locator('#mediaFilterType').inputValue(), 'gif');
+    assert.equal(await page.locator('#videoDeliveriesQuick button[data-delivery-type="gif"]').getAttribute('aria-pressed'), 'true');
+    await page.locator('#videoDeliveriesReset').click();
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 7);
+    await page.locator('#videoDeliveriesList [data-filter-scope="group:123456789"]').first().click();
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 4);
+    assert.equal(await page.locator('#mediaFilterScope').inputValue(), 'group:123456789');
+    assert.match(await page.locator('#videoDeliveriesSummary').textContent(), /筛出 4 \/ 7/);
+    await page.locator('#videoDeliveriesReset').click();
+    await page.waitForFunction(() => document.querySelectorAll('#videoDeliveriesList tbody tr').length === 7);
+    assert.equal(await page.locator('#mediaFilterScope').inputValue(), '');
   });
 
   if (!original) await test('慢响应但成功：4 秒的 /api/status 不被 3 秒轮询判成永久过期', async () => {

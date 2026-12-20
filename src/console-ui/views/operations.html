@@ -15,7 +15,7 @@
     </section>
 <section id="section-video-deliveries" data-page="operations" class="card span-all">
       <h2>最近媒体投递</h2>
-      <div class="meta">最近的图片、图集、GIF 与视频发送结果：未确认、替代预览和去重命中都记在这里，原因已脱敏。</div>
+      <div class="meta">最近的图片、图集、GIF 与视频发送结果：未确认、替代预览和去重命中都记在这里，原因已脱敏。点击会话名可只看该会话。</div>
       <div class="media-filter-row">
         <label class="sr-only" for="mediaFilterScope">按会话筛选媒体投递</label>
         <input type="search" id="mediaFilterScope" placeholder="筛选会话，例如 群 123456 或 QQ 号" autocomplete="off">
@@ -37,13 +37,18 @@
           <option value="processing">处理中</option>
         </select>
       </div>
+      <div class="delivery-quick-row" id="videoDeliveriesQuick" role="group" aria-label="按媒体类型快速筛选"></div>
+      <div class="delivery-quick-row" id="videoDeliveriesStatusQuick" role="group" aria-label="按投递状态快速筛选"></div>
       <div class="row" style="margin-top:10px;flex-wrap:wrap;align-items:center">
         <button id="videoDeliveriesRefresh" class="small" type="button">刷新</button>
         <label class="hint" style="margin:0"><input type="checkbox" id="videoDeliveriesAuto"> 本页可见时每 5 秒自动刷新</label>
-        <span class="meta" id="videoDeliveriesMsg">尚未读取。</span>
+        <label class="hint" style="margin:0">显示 <select id="videoDeliveriesLimit" aria-label="显示条数" style="width:104px"><option value="60">最近 60 条</option><option value="120">最近 120 条</option><option value="240">最近 240 条</option></select></label>
+        <button id="videoDeliveriesReset" class="small" type="button" disabled>清空筛选</button>
+        <button id="videoDeliveriesClear" class="small" type="button" title="清除已结束的投递记录，进行中的投递会保留">清除记录</button>
+        <span class="meta" id="videoDeliveriesMsg" role="status" aria-live="polite">尚未读取。</span>
       </div>
-      <div class="meta" id="videoDeliveriesSummary"></div>
-      <div id="videoDeliveriesList"></div>
+      <div class="meta" id="videoDeliveriesSummary" aria-live="polite"></div>
+      <div id="videoDeliveriesList" aria-live="polite"></div>
     </section>
 <section id="section-test-send" data-page="operations" class="card">
       <h2>测试发送</h2>

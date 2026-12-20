@@ -802,5 +802,63 @@ await test('投递账本：历史落盘的异常 note 收敛成固定文案，�
   }
 });
 
+await test('投递账本：同一次投递只保留最新状态，清除记录保留进行中且不动去重', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-ledger-'));
+  const file = path.join(dir, 'video-delivery.json');
+  let clock = 20_000_000;
+  const write = (target, data) => fs.writeFileSync(target, JSON.stringify(data));
+  try {
+    const tracker = createVideoDeliveryTracker({ file, now: () => clock, write });
+    const scope = 'group:456';
+    const source = videoSourceId('https://www.bilibili.com/video/BV1xx411c7mD?p=1');
+    clock += 1000;
+    const { record } = tracker.claim(scope, [source], 'queued');
+    clock += 1000;
+    tracker.claim(scope, [source], 'processing', record);
+    assert.equal(tracker.snapshot().events.length, 1, '排队→处理中只保留最新一条');
+    assert.equal(tracker.snapshot().events[0].status, 'processing');
+    clock += 1000;
+    tracker.finish(record, { status: 'sent', format: 'mp4', messageId: 'm-2' });
+    assert.equal(tracker.snapshot().events.length, 1, '完成后中间态应被最终状态替换');
+    assert.equal(tracker.snapshot().events[0].status, 'sent');
+    clock += 1000;
+    const activeSource = videoSourceId('https://www.bilibili.com/video/BV1yy411c7mE?p=1');
+    const active = tracker.claim(scope, [activeSource], 'queued').record;
+    assert.ok(active, '新的排队记录应创建');
+    const result = tracker.clearEvents();
+    assert.equal(result.cleared, 1, '应清除已结束的事件');
+    assert.equal(result.kept, 1, '进行中的事件应保留');
+    assert.equal(tracker.snapshot().events.length, 1);
+    assert.equal(tracker.snapshot().events[0].status, 'queued');
+    assert.equal(tracker.lookup(scope, [source]).status, 'sent', '清除事件不得动去重记录');
+    assert.equal(tracker.lookup(scope, [activeSource]).status, 'queued', '进行中记录保持原样');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test('投递账本：历史无 eventId 的中间态事件在加载时清理', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-ledger-'));
+  const file = path.join(dir, 'video-delivery.json');
+  const clock = 25_000_000;
+  try {
+    fs.writeFileSync(file, JSON.stringify({
+      records: [],
+      sources: [],
+      events: [
+        { at: clock - 1000, status: 'queued', scope: 'group:456', source: 'B站', note: '' },
+        { at: clock - 900, status: 'processing', scope: 'group:456', source: 'B站', note: '' },
+        { at: clock - 800, status: 'sent', scope: 'group:456', source: 'B站', note: '' },
+      ],
+    }));
+    const tracker = createVideoDeliveryTracker({ file, now: () => clock, write: (target, data) => fs.writeFileSync(target, JSON.stringify(data)) });
+    const events = tracker.snapshot().events;
+    assert.equal(events.length, 1, '历史孤立的中间态不应继续占着计数');
+    assert.equal(events[0].status, 'sent');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 console.log(failures === 0 ? '\n✅ 交付链路回归通过' : `\n❌ ${failures} 项失败`);
 process.exitCode = failures === 0 ? 0 : 1;

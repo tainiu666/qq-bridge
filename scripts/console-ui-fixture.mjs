@@ -308,10 +308,15 @@ function mediaDeliveryEventsFixture() {
   ];
 }
 
-function mediaDeliveriesFixture(searchParams) {
-  const all = mediaDeliveryEventsFixture();
+function mediaDeliveriesFixture(searchParams, sourceEvents) {
+  const all = Array.isArray(sourceEvents) ? sourceEvents : mediaDeliveryEventsFixture();
   const counts = {};
   for (const row of all) counts[row.status] = (counts[row.status] || 0) + 1;
+  const mediaTypeCounts = {};
+  for (const row of all) {
+    const type = row.mediaType || 'video';
+    mediaTypeCounts[type] = (mediaTypeCounts[type] || 0) + 1;
+  }
   const mediaType = String(searchParams.get('mediaType') || '');
   const status = String(searchParams.get('status') || '');
   const scope = String(searchParams.get('scope') || '');
@@ -326,12 +331,14 @@ function mediaDeliveriesFixture(searchParams) {
     if (scopeQuery && !row.scope.toLowerCase().includes(scopeQuery)) return false;
     return true;
   });
-  return { at: Date.parse(timestamp), retentionMs: MEDIA_EVENT_MS, maxEvents: 240, windowTotal: all.length, counts, events };
+  const limit = Math.max(1, Math.min(240, Number(searchParams.get('limit')) || 60));
+  return { at: Date.parse(timestamp), retentionMs: MEDIA_EVENT_MS, maxEvents: 240, windowTotal: all.length, counts, mediaTypeCounts, events: events.slice(0, limit) };
 }
 
 export function makeFixtureState() {
   return {
     mode: 'reserved2', role: '小鲸鱼', roleMode: 'active', closedAgentPreset: '', paused: false,
+    mediaDeliveryEvents: mediaDeliveryEventsFixture(),
     // 启动快照：/api/status 返回它，/api/restart 用 old 告诉控制台「重启前是哪个进程」。
     boot: { pid: 4821, startedAt: Date.parse(timestamp) - 3_600_000 },
     restartCount: 0,
@@ -587,7 +594,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           });
           // 媒体投递（2026-12-08）：旧 video-deliveries 保留，新接口按媒体类型细分，
           // 支持 mediaType/status/scope 三种筛选；事件行里的 mediaType 是加法字段。
-          case '/api/operations/media-deliveries': return json({ ok: true, ...mediaDeliveriesFixture(url.searchParams) });
+          case '/api/operations/media-deliveries': return json({ ok: true, ...mediaDeliveriesFixture(url.searchParams, state.mediaDeliveryEvents) });
           case '/api/social': return json({ config: state.social, states: state.socialStates, pendingSummaries: { 'group:123456789': 2 } });
           case '/api/memewiki/miss': return json({ ok: true, items: [] });
           case '/api/memewiki': {
@@ -689,6 +696,12 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
       }
       if (method === 'POST') {
         switch (path) {
+          case '/api/operations/media-deliveries/clear': {
+            const before = Array.isArray(state.mediaDeliveryEvents) ? state.mediaDeliveryEvents.length : 0;
+            const kept = (state.mediaDeliveryEvents || []).filter((row) => ['queued', 'processing', 'sending'].includes(row.status));
+            state.mediaDeliveryEvents = kept;
+            return json({ ok: true, cleared: before - kept.length, kept: kept.length, ...mediaDeliveriesFixture(new URLSearchParams(), kept) });
+          }
           case '/api/config/raw': {
             const next = body.config;
             if (!next || typeof next !== 'object' || Array.isArray(next)) return json({ ok: false, error: 'config 必须是 JSON 对象' }, 400);

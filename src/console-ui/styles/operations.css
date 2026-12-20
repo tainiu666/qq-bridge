@@ -80,15 +80,24 @@
   .check-row .check-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .check-row .check-head b { font-size:13px; }
   .check-row .meta { margin-top:2px; }
+  .delivery-quick-row { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .delivery-chip { display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border-radius:999px; border:1px solid var(--card-border); background:transparent; color:var(--muted); font-size:12px; cursor:pointer; }
+  .delivery-chip:hover { background:var(--surface-hover); color:var(--text); }
+  .delivery-chip[aria-pressed="true"] { color:var(--text); border-color:var(--text); background:var(--surface-hover); font-weight:600; }
+  .delivery-chip-count { font-variant-numeric:tabular-nums; opacity:.8; }
   .delivery-table { width:100%; border-collapse:collapse; font-size:12px; }
+  .delivery-table caption { text-align:left; }
   .delivery-table th { text-align:left; padding:6px 6px; border-bottom:1px solid var(--card-border); color:var(--muted); font-weight:500; white-space:nowrap; }
   .delivery-table td { padding:6px; border-bottom:1px solid var(--card-border); vertical-align:top; }
   .delivery-table td.d-time, .delivery-table td.d-scope { white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .delivery-scope-link { padding:0; border:0; background:none; color:inherit; font:inherit; cursor:pointer; text-decoration:underline dotted; text-underline-offset:2px; }
+  .delivery-scope-link:hover { color:var(--text); }
   @media (max-width:640px) {
     .delivery-table thead { display:none; }
     .delivery-table, .delivery-table tbody { display:block; }
     .delivery-table tr { display:block; border:1px solid var(--card-border); border-radius:9px; padding:7px 9px; margin-bottom:8px; }
     .delivery-table td { display:block; border:0; padding:2px 0; }
+    .delivery-table td::before { content:attr(data-label); display:block; font-size:11px; color:var(--muted); }
   }
   /* ── 媒体投递筛选 / 重启三服务 / 会话筛选（2026-12-08）────────────────── */
   .pill.y { background:var(--warn-bg); color:var(--warn-fg-strong); }

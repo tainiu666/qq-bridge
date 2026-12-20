@@ -80,7 +80,7 @@ function applyStatus(status) {
   document.querySelectorAll('#modeRow button').forEach(b => (b.classList.toggle('active', b.dataset.mode === status.mode), b.setAttribute('aria-pressed', String(b.dataset.mode === status.mode))));
   document.getElementById('roleText').textContent = status.role || '无';
   document.getElementById('roleModeText').textContent = status.roleMode === 'silent' ? '静默' : '正常';
-  const modeLabel = status.mode === 'reserved' ? '一代仿真模式' : status.mode === 'reserved2' ? '二代仿真模式' : status.mode === 'closed-agent' ? '封闭 Agent' : '聊天模式';
+  const modeLabel = status.mode === 'reserved2' ? '二代仿真模式' : status.mode === 'closed-agent' ? '封闭 Agent' : '聊天模式';
   updateOverview(status, modeLabel);
   document.getElementById('activity').textContent = status.activity || '（空）';
   const presetSel = document.getElementById('closedPreset');

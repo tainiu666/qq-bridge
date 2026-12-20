@@ -6,6 +6,7 @@ const ACTIVE_MS = 30 * 60 * 1000;
 const FILE_MS = 24 * 60 * 60 * 1000;
 const MAX_HISTORY = 512;
 const FINAL = new Set(['sent', 'fallback', 'unconfirmed']);
+const IN_PROGRESS = new Set(['queued', 'processing', 'sending']);
 // 运维事件账本与去重/发送记录用**不同的窗口**：失败和去重命中不会因为 10 分钟去重窗口过期就被抹掉，
 // 但也不会无限增长（2 小时 / 240 条，超出截断）。
 const EVENT_MS = 2 * 60 * 60 * 1000;
@@ -208,6 +209,8 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
   let albumNotes = [];
   let loaded = false;
   const keys = (values) => [...new Set(values.filter((value) => typeof value === 'string' && value))];
+  const eventIdOk = (value) => typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
+  const newEventId = () => crypto.randomBytes(8).toString('hex');
   function keepRecoveryReceipt(row) {
     const at = Number(row?.at);
     if (!FINAL.has(row?.status) || typeof row.key !== 'string' || !/^(?:group|private):\d{1,20}(?:\.guest)?$/.test(row.key)
@@ -231,14 +234,22 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     });
     recoveryReceipts = recoveryReceipts.filter(row => at >= row.at && at - row.at < ACTIVE_MS).slice(-MAX_HISTORY);
     sources = sources.filter((row) => at - row.at < FILE_MS).slice(-MAX_HISTORY);
-    events = events.filter((row) => at - row.at < EVENT_MS).slice(-MAX_EVENTS);
+    const activeEventIds = new Set(records.filter(row => IN_PROGRESS.has(row.status) && eventIdOk(row.eventId)).map(row => row.eventId));
+    events = events.filter((row) => {
+      if (!(at - row.at < EVENT_MS)) return false;
+      if (!IN_PROGRESS.has(row.status)) return true;
+      // 同一次投递只保留最新状态一条；旧版本没有 eventId 的中间态无法归并，视作过期过渡清掉。
+      return eventIdOk(row.eventId) && activeEventIds.has(row.eventId) && at - row.at < ACTIVE_MS;
+    }).slice(-MAX_EVENTS);
     albums = albums.filter((row) => row && typeof row.k === 'string' && at - Number(row.at || 0) < ALBUM_MS);
     const liveAlbumKeys = new Set(albums.map(row => row.k));
     albumNotes = albumNotes.filter((row) => row && row.id && liveAlbumKeys.has(row.k)
       && typeof row.k === 'string' && at - Number(row.at || 0) < ALBUM_MS);
   }
-  function pushEvent(status, scope, ids, note = '', mediaType = DEFAULT_MEDIA_TYPE) {
+  function pushEvent(status, scope, ids, note = '', mediaType = DEFAULT_MEDIA_TYPE, eventId = '') {
     if (!EVENT_STATUS.has(status)) return;
+    const id = eventIdOk(eventId) ? eventId : '';
+    if (id) events = events.filter((row) => row.eventId !== id);
     events.push({
       at: now(),
       status,
@@ -246,6 +257,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
       source: sourceKind(ids),
       note: normalizeNote(note),
       mediaType: mediaTypeOf(mediaType),
+      ...(id ? { eventId: id } : {}),
     });
     if (events.length > MAX_EVENTS) events = events.slice(-MAX_EVENTS);
   }
@@ -258,23 +270,34 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
       if (Array.isArray(saved.recoveryReceipts)) {
         for (const row of saved.recoveryReceipts) keepRecoveryReceipt(row);
       }
+      const convertedEventIds = new Set();
       records = (Array.isArray(saved.records) ? saved.records : []).filter((row) => row && Array.isArray(row.ids))
-        .map((row) => row.status === 'sending'
-          ? { ...row, ids: keys([...row.ids, ...(row.lockIds || [])]), lockIds: [], status: 'unconfirmed' }
-          : row);
+        .map((row) => {
+          const eventId = eventIdOk(row.eventId) ? row.eventId : newEventId();
+          if (row.status === 'sending') {
+            convertedEventIds.add(eventId);
+            return { ...row, eventId, ids: keys([...row.ids, ...(row.lockIds || [])]), lockIds: [], status: 'unconfirmed' };
+          }
+          return { ...row, eventId };
+        });
       sources = (Array.isArray(saved.sources) ? saved.sources : []).filter((row) => row && Array.isArray(row.ids));
       // 旧文件没有 events 字段；有的话也只接受白名单字段，防止历史数据里混进指纹。
       events = (Array.isArray(saved.events) ? saved.events : [])
         .filter((row) => row && EVENT_STATUS.has(row.status) && Number.isFinite(Number(row.at)))
-        .map((row) => ({
-          at: Number(row.at),
-          status: row.status,
-          scope: cleanScope(row.scope),
-          source: typeof row.source === 'string' ? row.source : '其他来源',
-          note: normalizeNote(row.note),
-          // 旧文件没有 mediaType：一律当视频，绝不因为字段缺失就把历史事件丢掉。
-          mediaType: mediaTypeOf(row.mediaType),
-        }));
+        .map((row) => {
+          const eventId = eventIdOk(row.eventId) ? row.eventId : '';
+          const interrupted = eventId && convertedEventIds.has(eventId) && IN_PROGRESS.has(row.status);
+          return {
+            at: Number(row.at),
+            status: interrupted ? 'unconfirmed' : row.status,
+            scope: cleanScope(row.scope),
+            source: typeof row.source === 'string' ? row.source : '其他来源',
+            note: interrupted ? 'QQ 回执未确认' : normalizeNote(row.note),
+            // 旧文件没有 mediaType：一律当视频，绝不因为字段缺失就把历史事件丢掉。
+            mediaType: mediaTypeOf(row.mediaType),
+            ...(eventId ? { eventId } : {}),
+          };
+        });
       // 图集账本：只接受形状正确的行，旧的 video-delivery.json 没有这两段就是空数组。
       albums = (Array.isArray(saved.albums) ? saved.albums : [])
         .filter((row) => row && typeof row.k === 'string' && /^(?:group|private):\d{1,20}(?:\.guest)?\|/.test(row.k))
@@ -361,10 +384,11 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
       lockIds: [source],
       variantId: 'clip-intent',
       status: 'processing',
+      eventId: newEventId(),
       at: now(),
     };
     records.push(record);
-    pushEvent('processing', key, record.ids, '', 'video');
+    pushEvent('processing', key, record.ids, '', 'video', record.eventId);
     save();
     return { record, superseded: superseded.length };
   }
@@ -395,9 +419,10 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     }
     const record = own || { key };
     Object.assign(record, { ids: identities, status, at: now() });
+    if (!eventIdOk(record.eventId)) record.eventId = newEventId();
     if (policy.gifVariant) record.gifVariant = policy.gifVariant;
     if (!records.includes(record)) records.push(record);
-    pushEvent(status, key, identities, '', mediaType);
+    pushEvent(status, key, identities, '', mediaType, record.eventId);
     // 记录本身仍按原规则只在 sending 时落盘（去重语义不变）；事件单独落盘，
     // 这样重启后仍能看到「刚排过队/刚处理过」，而不是只剩最终那一两条。
     save();
@@ -450,8 +475,9 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
       status,
       at: now(),
     });
+    if (!eventIdOk(record.eventId)) record.eventId = newEventId();
     if (!records.includes(record)) records.push(record);
-    pushEvent(status, key, record.ids, '', mediaType);
+    pushEvent(status, key, record.ids, '', mediaType, record.eventId);
     save();
     return { record };
   }
@@ -461,7 +487,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     if (!records.includes(record)) return false;
     record.status = status;
     record.at = now();
-    pushEvent(status, record.key, record.ids, '', mediaType);
+    pushEvent(status, record.key, record.ids, '', mediaType, record.eventId);
     save();
     return true;
   }
@@ -492,7 +518,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
       Object.assign(record, result, { at: now() });
     }
     else records = records.filter((row) => row !== record);
-    pushEvent(result.status, scope, identities, note, mediaType);
+    pushEvent(result.status, scope, identities, note, mediaType, record?.eventId);
     save();
   }
   function release(record) {
@@ -541,12 +567,19 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     if (partialScope) rows = rows.filter((row) => cleanScope(row.scope).toLowerCase().includes(partialScope));
     const counts = {};
     for (const row of (countsFiltered ? rows : events)) counts[row.status] = (counts[row.status] || 0) + 1;
+    const mediaTypeCounts = {};
+    if (includeMediaType) {
+      for (const row of events) {
+        const type = mediaTypeOf(row.mediaType);
+        mediaTypeCounts[type] = (mediaTypeCounts[type] || 0) + 1;
+      }
+    }
     return {
       at: now(),
       retentionMs: EVENT_MS,
       maxEvents: MAX_EVENTS,
       counts,
-      ...(includeMediaType ? { windowTotal: events.length } : {}),
+      ...(includeMediaType ? { windowTotal: events.length, mediaTypeCounts } : {}),
       // 旧字段集合必须默认保持不变（历史回归严格断言每个事件只有 at/note/scope/source/status）。
       // mediaType 仍保存在账本里、筛选也照旧可用，只有显式 includeMediaType:true 时才带出。
       events: rows.slice(-size).reverse().map((row) => {
@@ -581,6 +614,17 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     pushEvent(status, scope, Array.isArray(ids) ? ids : [], note, mediaType);
     save();
     return true;
+  }
+  /** 只清展示用事件账本：保留进行中的投递与去重/发送/图集账本，返回清除与保留条数。 */
+  function clearEvents() {
+    load();
+    prune();
+    const activeEventIds = new Set(records.filter(row => IN_PROGRESS.has(row.status) && eventIdOk(row.eventId)).map(row => row.eventId));
+    const keep = events.filter((row) => IN_PROGRESS.has(row.status) && eventIdOk(row.eventId) && activeEventIds.has(row.eventId));
+    const cleared = events.length - keep.length;
+    events = keep;
+    save();
+    return { cleared, kept: keep.length };
   }
   // ── X 图集续发账本（2026-12-07 新增）────────────────────────────────────
   // 线上复现：17:11 群员引用桥接那条「已发 4 张」的说明说「都发」，桥接没续发；
@@ -713,7 +757,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     return hit ? hit.k.slice(s.length + 1) : '';
   }
   return {
-    lookup, pendingFor, claimClipIntent, claim, claimVariant, update, setMetadata, finish, release, remember, sourceIds, recordDedupe, recordMedia, snapshot,
+    lookup, pendingFor, claimClipIntent, claim, claimVariant, update, setMetadata, finish, release, remember, sourceIds, recordDedupe, recordMedia, clearEvents, snapshot,
     albumBegin, albumImageHash, albumMark, albumStatus, albumWanted, albumSummary, albumNote, albumByNote,
   };
 }

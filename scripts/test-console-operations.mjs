@@ -5,7 +5,7 @@
  * 只做三件事，全部离线：
  *   1. 直接驱动 src/video-delivery.js 的 tracker，验证媒体事件、筛选、脱敏与有界窗口；
  *   2. 启动 scripts/console-ui-fixture.mjs 的随机端口内存夹具，按 HTTP 契约逐项断言；
- *   3. 读 public/console.html 文本做静态契约检查，另校验 24 条写请求基线未被改写。
+ *   3. 读 public/console.html 文本做静态契约检查，另校验 20 条写请求基线未被改写。
  *
  * 不启动桥接、不监听 3100、不加载生产配置、不发真实 QQ / DSH 消息。
  * 用法：node scripts/test-console-operations.mjs
@@ -128,6 +128,8 @@ check('tracker：默认 snapshot 保持旧字段集合，includeMediaType 才带
   assertEqual(Object.hasOwn(filtered.events[0], 'mediaType'), false, '筛选不放宽默认字段');
   const explicit = tracker.snapshot({ includeMediaType: true });
   assertEqual(explicit.events[0].mediaType, 'image', '显式开关才带出 mediaType');
+  assertEqual(Object.hasOwn(legacy, 'mediaTypeCounts'), false, '默认快照不带媒体类型计数');
+  assertDeepEqual(explicit.mediaTypeCounts, { image: 1 }, '显式开关才带出整窗媒体类型计数');
 });
 
 check('tracker：旧视频路由口径（mediaTypes=video/gif，counts 同步过滤）', () => {
@@ -259,6 +261,7 @@ await checkAsync('fixture：media-deliveries 返回四类媒体与关键状态',
   assertEqual(legacy.length, 1, '应保留一条无 mediaType 的旧事件');
   const countTotal = Object.values(body.counts).reduce((sum, n) => sum + n, 0);
   assertEqual(countTotal, body.events.length, 'counts 总和应等于全量事件');
+  assertDeepEqual(body.mediaTypeCounts, { gif: 1, image: 2, gallery: 2, video: 2 }, 'mediaTypeCounts 覆盖四类媒体');
 });
 
 await checkAsync('fixture：media-deliveries 支持 mediaType/status/scope 筛选', async () => {
@@ -428,10 +431,17 @@ check('静态：媒体投递控件与保留的旧 ID', () => {
   for (const wanted of ['unconfirmed', 'failed', 'sent', 'deduped']) {
     assert(html.includes('value="' + wanted + '"'), '状态选项缺少 ' + wanted);
   }
-  for (const id of ['videoDeliveriesRefresh', 'videoDeliveriesAuto', 'videoDeliveriesMsg', 'videoDeliveriesSummary', 'videoDeliveriesList']) {
+  for (const id of ['videoDeliveriesRefresh', 'videoDeliveriesAuto', 'videoDeliveriesMsg', 'videoDeliveriesSummary', 'videoDeliveriesList', 'videoDeliveriesQuick', 'videoDeliveriesStatusQuick', 'videoDeliveriesReset', 'videoDeliveriesLimit']) {
     assert(html.includes('id="' + id + '"'), '应保留 ' + id);
   }
   assert(html.includes('最近媒体投递'), '标题应为「最近媒体投递」');
+});
+
+check('静态：3100 控制台已移除一代仿真入口与旧接口调用', () => {
+  for (const gone of ['data-view="social-v1"', 'section-social-v1', 'sTrigger', 'sStateKey', 'socialSave', '一代仿真']) {
+    assert(!html.includes(gone), '不应再保留 ' + gone);
+  }
+  assert(html.includes('data-view="social-v2"'), '二代仿真入口应保留');
 });
 
 check('静态：读新接口 /api/operations/media-deliveries，不再用旧路由', () => {
@@ -775,10 +785,10 @@ await checkAsync('说明加载失败：明确提示、可从说明区重试，�
   assertEqual(els.rawConfigDocs.value, '', '说明加载不得写入说明容器');
 });
 
-await checkAsync('静态：24 条写请求基线未被改写，且不含 /api/config/raw', async () => {
+await checkAsync('静态：20 条写请求基线未被改写，且不含 /api/config/raw', async () => {
   const baseline = JSON.parse(await readFile(resolve(here, 'console-ui-contracts.json'), 'utf8'));
   assert(Array.isArray(baseline), '基线应为数组');
-  assertEqual(baseline.length, 24, '基线写请求条数');
+  assertEqual(baseline.length, 20, '基线写请求条数');
   assert(!baseline.some((row) => row.path === '/api/config/raw'), '基线不得包含 config/raw');
 });
 
@@ -790,7 +800,7 @@ await checkAsync('后端契约：旧路由只回 video/gif；config 版本与解
     isAgentCall: () => false,
     videoDelivery: { snapshot(options) { calls.push(options); return {}; } }
   });
-  for (const route of ['video-deliveries', 'media-deliveries?mediaType=image&status=sent&scope=group&scopeQuery=456&inProgress=1']) {
+  for (const route of ['video-deliveries', 'media-deliveries?mediaType=image&status=sent&scope=group&scopeQuery=456&inProgress=1&limit=120']) {
     const url = new URL('/api/operations/' + route, 'http://localhost');
     let result;
     assert(await router.dispatch({ req: { method: 'GET' }, url, sendJson: body => { result = body; } }), '缺少投递路由');
@@ -798,7 +808,7 @@ await checkAsync('后端契约：旧路由只回 video/gif；config 版本与解
   }
   assertEqual(calls.length, 2, '每次查询只读一次账本');
   deepStrictEqual(calls[0], { limit: 60, mediaTypes: ['video', 'gif'], countsFiltered: true }, '旧接口只统计视频和 GIF');
-  deepStrictEqual(calls[1], { limit: 60, mediaType: 'image', status: 'sent', scope: 'group', scopeQuery: '456', inProgress: true, includeMediaType: true }, '新接口保留全部筛选项和媒体类型');
+  deepStrictEqual(calls[1], { limit: 120, mediaType: 'image', status: 'sent', scope: 'group', scopeQuery: '456', inProgress: true, includeMediaType: true }, '新接口保留全部筛选项和媒体类型');
   const trackerSource = await readFile(join(projectRoot, 'src/video-delivery.js'), 'utf8');
   assert(/includeMediaType = false/.test(trackerSource), 'snapshot 默认不得输出 mediaType');
   // 版本号必须与解析结果来自同一次读取。
@@ -881,6 +891,37 @@ await checkAsync('后端源码：readConfigSnapshot 用同一份字节产出 con
   } finally {
     await unlink(file).catch(() => {});
   }
+});
+
+await checkAsync('后端契约：清除媒体投递记录走 POST，保留进行中并返回最新快照', async () => {
+  const router = createConsoleRouter();
+  const calls = [];
+  let cleared = 0;
+  registerOperationsRoutes(router.on, {
+    isAgentCall: () => false,
+    videoDelivery: {
+      snapshot(options) { calls.push(options); return { events: [] }; },
+      clearEvents() { cleared += 1; return { cleared: 3, kept: 1 }; },
+    },
+  });
+  let result;
+  assert(await router.dispatch({ req: { method: 'POST' }, url: new URL('/api/operations/media-deliveries/clear', 'http://localhost'), readBody: async () => ({}), sendJson: body => { result = body; } }), '缺少清除投递记录路由');
+  assertEqual(cleared, 1, '清除必须调用一次账本 clearEvents');
+  assertEqual(result?.ok, true, '清除应成功');
+  assertEqual(result?.cleared, 3, '应回传清除条数');
+  assertEqual(result?.kept, 1, '应回传保留条数');
+  assertEqual(calls.length, 1, '清除后返回一次最新快照');
+  const blocked = createConsoleRouter();
+  registerOperationsRoutes(blocked.on, { isAgentCall: () => true, videoDelivery: { snapshot: () => ({}), clearEvents: () => ({ cleared: 9, kept: 0 }) } });
+  let denied;
+  assert(await blocked.dispatch({ req: { method: 'POST' }, url: new URL('/api/operations/media-deliveries/clear', 'http://localhost'), readBody: async () => ({}), sendJson: body => { denied = body; } }), '拒绝路径仍应命中路由');
+  assertEqual(denied?.ok, false, 'agent 调用必须被拒');
+});
+
+await checkAsync('静态：媒体投递面板提供清除记录按钮并调用清除接口', async () => {
+  const html = await readFile(join(projectRoot, 'public/console.html'), 'utf8');
+  assert(html.includes('id="videoDeliveriesClear"'), '缺少清除记录按钮');
+  assert(html.includes('/api/operations/media-deliveries/clear'), '缺少清除接口调用');
 });
 
 await fixture.close();

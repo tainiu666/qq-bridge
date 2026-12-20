@@ -34,10 +34,27 @@ export function registerOperationsRoutes(on, deps) {
       const scope = String(url.searchParams.get('scope') ?? '').trim();
       const scopeQuery = url.searchParams.get('scopeQuery') ?? '';
       const inProgress = url.searchParams.get('inProgress') === '1';
+      const requestedLimit = Number(url.searchParams.get('limit'));
+      const limit = Number.isFinite(requestedLimit) && requestedLimit > 0 ? Math.floor(requestedLimit) : 60;
       // 只有新媒体接口显式带出 mediaType；旧 video-deliveries 与默认 snapshot 保持旧字段集合。
-      sendJson({ ok: true, ...deps.videoDelivery.snapshot({ limit: 60, mediaType, status, scope, scopeQuery, inProgress, includeMediaType: true }) });
+      sendJson({ ok: true, ...deps.videoDelivery.snapshot({ limit, mediaType, status, scope, scopeQuery, inProgress, includeMediaType: true }) });
     } catch (error) {
       // 与旧接口一致：跟踪器尚未初始化完（TDZ）时明确 503 + 可重试，不 500 风暴。
+      sendJson({ ok: false, error: '投递记录尚未就绪，请稍后重试' }, 503);
+    }
+  });
+  // ── 运维：清除最近媒体投递展示记录（仅控制台）──────────────────────────
+  // 只清事件账本，不动去重、发送与图集账本；进行中的投递行保留。
+  on('POST', '/api/operations/media-deliveries/clear', ({ req, sendJson }) => {
+    if (isAgentCall(req)) {
+      sendJson({ ok: false, error: '该接口仅控制台可用' }, 403);
+      return;
+    }
+    try {
+      const result = deps.videoDelivery.clearEvents();
+      sendJson({ ok: true, cleared: Number(result?.cleared) || 0, kept: Number(result?.kept) || 0,
+        ...deps.videoDelivery.snapshot({ limit: 240, includeMediaType: true }) });
+    } catch (error) {
       sendJson({ ok: false, error: '投递记录尚未就绪，请稍后重试' }, 503);
     }
   });
