@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>鹈鹕骑自行车</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: #07192b;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .scene {
+    width: min(100vw, 1200px);
+    aspect-ratio: 16 / 9;
+    position: relative;
+    overflow: hidden;
+    border-radius: 20px;
+    background: #86d8ed;
+    box-shadow: 0 20px 70px #0008;
+  }
+  svg { display: block; width: 100%; height: 100%; }
+  .wheel { transform-box: fill-box; transform-origin: center; animation: spin 1.1s linear infinite; }
+  .pelican { animation: bob .55s ease-in-out infinite alternate; }
+  .leg-a { transform-box: fill-box; transform-origin: 14px 5px; animation: pedal-a 1.1s ease-in-out infinite; }
+  .leg-b { transform-box: fill-box; transform-origin: 14px 5px; animation: pedal-b 1.1s ease-in-out infinite; }
+  .wing { transform-box: fill-box; transform-origin: 50% 100%; animation: flap 1.1s ease-in-out infinite alternate; }
+  .cloud { animation: drift 18s linear infinite; }
+  .cloud.two { animation-duration: 26s; animation-delay: -9s; }
+  .roadline { animation: road 1.4s linear infinite; }
+  .sun { animation: pulse 3s ease-in-out infinite; transform-origin: 82% 22%; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes bob { to { transform: translateY(-5px) rotate(-1deg); } }
+  @keyframes pedal-a { 0%,100% { transform: rotate(28deg); } 50% { transform: rotate(-28deg); } }
+  @keyframes pedal-b { 0%,100% { transform: rotate(-28deg); } 50% { transform: rotate(28deg); } }
+  @keyframes flap { to { transform: rotate(-7deg); } }
+  @keyframes drift { from { transform: translateX(-180px); } to { transform: translateX(1250px); } }
+  @keyframes road { from { transform: translateX(0); } to { transform: translateX(-150px); } }
+  @keyframes pulse { 50% { transform: scale(1.04); } }
+  .caption { position:absolute; left: 28px; bottom: 22px; color:#07304b; font-weight:800; letter-spacing:.08em; text-shadow:0 1px #fff8; }
+  .caption small { display:block; opacity:.7; font-weight:600; letter-spacing:.02em; }
+</style>
+</head>
+<body>
+<div class="scene">
+<svg viewBox="0 0 1200 675" role="img" aria-label="一只鹈鹕骑着自行车沿海边前进">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#8de4f5"/><stop offset="1" stop-color="#d8f6ee"/></linearGradient>
+    <linearGradient id="sea" x2="0" y2="1"><stop stop-color="#36b8c8"/><stop offset="1" stop-color="#087a9c"/></linearGradient>
+    <linearGradient id="sand" x2="0" y2="1"><stop stop-color="#f6d99b"/><stop offset="1" stop-color="#d89153"/></linearGradient>
+    <filter id="shadow"><feGaussianBlur stdDeviation="8"/></filter>
+  </defs>
+  <rect width="1200" height="675" fill="url(#sky)"/>
+  <g class="sun"><circle cx="980" cy="145" r="67" fill="#ffeaa3" opacity=".95"/><circle cx="980" cy="145" r="92" fill="#ffeaa3" opacity=".22"/></g>
+  <g class="cloud" fill="#fff" opacity=".75">
+    <circle cx="90" cy="140" r="28"/><circle cx="125" cy="123" r="42"/><circle cx="168" cy="141" r="30"/><rect x="90" y="140" width="78" height="25" rx="12"/>
+  </g>
+  <g class="cloud two" fill="#fff" opacity=".58">
+    <circle cx="370" cy="90" r="25"/><circle cx="408" cy="75" r="38"/><circle cx="450" cy="92" r="27"/><rect x="370" y="91" width="82" height="22" rx="11"/>
+  </g>
+  <path d="M0 322 Q130 285 260 324 T520 322 T780 324 T1040 320 T1300 324 V470 H0Z" fill="url(#sea)"/>
+  <path d="M0 355 Q150 325 290 358 T590 354 T900 356 T1200 350" fill="none" stroke="#b9f2ed" stroke-width="6" opacity=".6"/>
+  <path d="M0 445 Q180 420 350 448 T700 445 T1050 448 T1300 444 V675 H0Z" fill="url(#sand)"/>
+  <path d="M0 518 Q150 503 310 520 T620 516 T930 520 T1240 516" fill="none" stroke="#fff1bd" stroke-width="9" opacity=".6"/>
+  <ellipse cx="600" cy="575" rx="260" ry="31" fill="#6b482f" opacity=".25" filter="url(#shadow)"/>
+  <g class="roadline" fill="#fff4bd" opacity=".75">
+    <rect x="-150" y="568" width="100" height="9" rx="4"/><rect x="40" y="568" width="100" height="9" rx="4"/><rect x="230" y="568" width="100" height="9" rx="4"/><rect x="420" y="568" width="100" height="9" rx="4"/><rect x="610" y="568" width="100" height="9" rx="4"/><rect x="800" y="568" width="100" height="9" rx="4"/><rect x="990" y="568" width="100" height="9" rx="4"/><rect x="1180" y="568" width="100" height="9" rx="4"/>
+  </g>
+  <!-- bicycle -->
+  <g stroke="#183e54" stroke-width="8" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g class="wheel"><circle cx="420" cy="520" r="70" stroke="#eaf7f2" stroke-width="6"/><circle cx="420" cy="520" r="9" fill="#ef8a58"/><path d="M420 450V590M350 520H490M371 471L469 569M371 569L469 471" stroke-width="3" opacity=".7"/></g>
+    <g class="wheel"><circle cx="760" cy="520" r="70" stroke="#eaf7f2" stroke-width="6"/><circle cx="760" cy="520" r="9" fill="#ef8a58"/><path d="M760 450V590M690 520H830M711 471L809 569M711 569L809 471" stroke-width="3" opacity=".7"/></g>
+    <path d="M420 520 L510 400 L640 520 L420 520 M510 400 L760 520 M640 520 L680 414 L725 414 M680 414 L704 388"/>
+    <path d="M505 399 L478 380"/><path d="M680 414 L700 397"/>
+  </g>
+  <!-- pelican -->
+  <g class="pelican">
+    <ellipse cx="570" cy="293" rx="93" ry="117" fill="#f5f1df" stroke="#173d50" stroke-width="7"/>
+    <path class="wing" d="M548 236 Q475 254 490 354 Q540 376 587 313 Q579 268 548 236Z" fill="#d9e3d9" stroke="#173d50" stroke-width="7"/>
+    <circle cx="579" cy="174" r="60" fill="#f5f1df" stroke="#173d50" stroke-width="7"/>
+    <path d="M615 178 Q695 181 746 221 Q705 260 615 230 Q590 211 615 178Z" fill="#ed9c59" stroke="#173d50" stroke-width="7"/>
+    <path d="M625 211 Q690 222 731 228 Q692 263 628 239Z" fill="#f5b36d" opacity=".9"/>
+    <circle cx="600" cy="160" r="8" fill="#173d50"/><circle cx="603" cy="157" r="3" fill="#fff"/>
+    <path d="M548 392 Q570 414 591 402" fill="none" stroke="#ed9c59" stroke-width="13" stroke-linecap="round"/>
+    <g stroke="#ed9c59" stroke-width="9" stroke-linecap="round"><path class="leg-a" d="M548 382 L535 432 L590 451"/><path class="leg-b" d="M595 390 L620 435 L573 460"/></g>
+    <circle cx="590" cy="451" r="9" fill="#ed9c59" stroke="#173d50" stroke-width="4"/>
+    <path d="M547 383 Q572 396 598 386" fill="none" stroke="#173d50" stroke-width="8"/>
+  </g>
+  <text x="600" y="635" text-anchor="middle" fill="#07516a" font-size="18" font-weight="700" opacity=".75">海风正好 · 出发</text>
+</svg>
+<div class="caption">PELICAN RIDE<small>一场沿海岸线的快乐骑行</small></div>
+</div>
+</body>
+</html>
