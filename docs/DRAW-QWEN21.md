@@ -1,7 +1,7 @@
 # 千问 qwen21 分册（AGENTS.md 分册）
 
 > 图生图已默认走千问：传 `--image` 不给 `--base` 时自动 `qwen21 + edit_mode=restyle`。
-> 本文命令里的 `$PY` 指 `C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe`。
+> 本文命令里的 `$PY` 指本机 Python 解释器（按环境设置，例如 `PY=python`）。
 > 带日期的数字都是同 seed 实测结论，别再重复测；结论变了才改。
 
 ## 怎么读这本
@@ -99,13 +99,13 @@ $PY tools/comfy_flow.py draw --base qwen21 \
 
 | 项 | 定稿值 | 依据 |
 |---|---|---|
-| 尺寸 | 常规人像建议 `1024x1536`，全身可用 `832x1216` | `--size` 优先于 `--framing`。未指定时，参考编辑按原图比例选画幅，文生图使用默认值。默认长边上限 2048。旧版文生图采样补值见第 6 节。 |
+| 尺寸 | 常规人像建议 `1024x1536`，全身可用 `832x1216` | `--size` 优先于 `--framing`。未指定时，参考编辑按原图比例选画幅，文生图使用默认值。默认长边上限 4096。旧版文生图采样补值见第 6 节。 |
 | 步数 | **26（定稿，不再用 20）** | 26 是当前定稿要求；20 步在复杂解剖（胸/胯/腿/连接处）画不住，34 步不涨分只更慢 |
-| hires | **一律不用（三层都拦）** | ①`comfy_flow` 收到 `--hires` 直接忽略并打印 `[hires] 千问不用二次采样`；②MCP `comfy_draw` 在 qwen21 / 带 image / edit_mode 时**根本不再传这个参数**，回执里会回一句「hires 对千问无效，已忽略」；③她的运行期注入也写明千问不传 hires/upscale。千问靠直出大尺寸，二次采样只把发丝和皮肤糊成块 |
-| 超分 | 默认关（**千问会被忽略**） | 只加尺寸不加细节（同 seed 实测：超分那张头发一整块、蕾丝平涂）。MCP comfy_draw 在千问下直接不传 --upscale，回执会写「upscale 对千问无效」 |
+| hires | 可用，默认不用 | `comfy_flow` 与 MCP 现在都会透传 `--hires`；默认仍不开，二次采样可能把发丝和皮肤糊成块，需要时显式传入 |
+| 超分 | 默认关（可用） | 现在 MCP/CLI 都会透传 `--upscale`；同 seed 实测超分只加尺寸不加细节，默认仍不开 |
 | CFG | 2.5 | 底座默认，别乱提 |
 
-**发群的关系**：桥接发图上限 2560 长边，所以 2048 原生的图**不会被缩**，直接原样发出。4K 没意义——画不出（2048 顶）、也发不出（2560 顶）。
+**发群的关系**：桥接发图仍有自己的尺寸与体积处理，2048 原生的图通常不会被缩；更大的图可留在本地或发前再缩。
 
 **别把 2048 当目标（2026-12-09 实测）**：同一条 prompt，--size 1440x2160（被压成 1360x2048，约 2.8MP）技术分只有 **75.2**，低于 85 线当场判不合格、换 seed 重画；而 1024x1536 和 832x1216 都是 **100 分**。千问的质感来自「约 1MP 直出」，不是放大。超过约 2MP 时工具会打 [尺寸] 警告提醒你。--max-side 只在你确实有理由（例如要一张大图当素材）时才用。
 
@@ -153,3 +153,10 @@ $PY tools/comfy_flow.py draw --base qwen21 \
 4. **高领被画成颈饰**。写清衣领与前襟的连接和材质，换装时对照原图核对领口、袖口与遮挡。
 5. **脚趾容易被画面边缘切掉**：全身构图留一点余量，或用 `DRAW-EXPLICIT.md` 那句「画面到大腿中段为止」。
 6. **文案别写成 tuple**：写脚本拼提示词时每行末尾多一个逗号，`--prompt` 会收到 tuple，直接报 `expected str, not tuple`。
+
+## 8. 质量检查与调度（2026-12-20）
+
+- 画图提交共用 GPU 租约、单飞等待与任务台账；超时先 `$PY tools/draw_jobs.py pending` / `reconcile` 对账找回，不重复提交；详见 `DRAW-SDXL.md` 的「并发、租约与任务对账」。
+- 身份对照同样适用于千问改图：`$PY tools/qa.py <图> --identity-src <原角色图> --min-identity 0.78 --json`（MCP `identity_src` / `min_identity`，`comfy_check` 也可传）。不给 `--min-identity` 只报告，给了后低于阈值或算不出分判 FAIL；默认 `classic_cv` 是弱指标，别当锁脸硬证据。
+- 保真关新增 `histogram_similarity` / `phash_similarity` / `edge_structure` 与比例差提示（原 SSIM 字段与阈值不变）；细节见 `DRAW-SDXL.md` 的「身份关与保真辅助」。
+- QA 常驻 worker、配方 v2+lint、云端兜底图质检均对千问路线生效；`draft_variants` 只支持 hq2（光辉），照旧用 `--base qwen21` 时会被忽略并提示。

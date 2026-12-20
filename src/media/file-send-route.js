@@ -1,3 +1,5 @@
+import * as cloudProvenance from '../cloud-provenance.js';
+
 export function registerFileSendRoutes(on, deps) {
   const {
     videoSourceId, normalizeConvKeyInput, agentTokenOk, v2SessionInterjectionError, isAgentCall,
@@ -12,6 +14,8 @@ export function registerFileSendRoutes(on, deps) {
     const key = String(body.key ?? '').trim();
     const filePath = String(body.path ?? body.file ?? '').trim();
     const rawSourceUrl = String(body.sourceUrl ?? '').trim();
+    // 可选 cloud:true：调用方明确这是云端兜底成片（向后兼容；只加严质量闸，不放宽）。
+    const cloudRequest = body.cloud === true;
     const sourceUrlId = rawSourceUrl ? videoSourceId(rawSourceUrl) : '';
     const sourceUrl = sourceUrlId ? rawSourceUrl : '';
     const agentToken = String(req.headers['x-agent-token'] ?? body.token ?? '').trim();
@@ -108,7 +112,11 @@ export function registerFileSendRoutes(on, deps) {
       const homeDir = path.resolve(os.homedir());
       const inState = abs.startsWith(path.resolve(STATE_DIR) + path.sep);
       const inTmp = abs.startsWith(path.resolve(os.tmpdir()) + path.sep);
-      if (abs.startsWith(homeDir + path.sep) && !inState && !inTmp) {
+      // 云端兜底图默认落在 ~/.dsh/image-gen、~/.dsh/attachments 或家目录下的 DSH 工作区
+      // dsh-image-gen/，这些受管目录只对通过云图路径规则的文件破例，其它用户目录照旧拦。
+      const inHome = abs.startsWith(homeDir + path.sep);
+      const inCloud = inHome && cloudProvenance.isCloudImagePath(abs);
+      if (inHome && !inState && !inTmp && !inCloud) {
         throw new Error('出于安全考虑，不支持从用户目录取图（截图/个人文件）。请先把图片放到工作区或临时目录');
       }
       const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm' };
@@ -181,7 +189,13 @@ export function registerFileSendRoutes(on, deps) {
         // 【2026-12-05 质量闸】本地生成图必须先有「绑定这张图」的质量记录才允许普通发送。
         // 已知 FAIL、待复核未确认、状态未知一律拦下；拦的时候把下一步说清楚，
         // 而不是只回一句「不许发」。
-        const gate = await imageQualityGate(abs, buffer);
+        const provenanceFile = cloudProvenance.resolveCloudProvenanceFile(path.join(STATE_DIR, 'cloud-images.json'));
+        const gate = await imageQualityGate(abs, buffer, {
+          cloudProvenance, cloudHint: cloudRequest, provenanceFile,
+        });
+        if (gate.cloud) {
+          log(`[发图] 云端来源 ${gate.provenance}（why=${gate.why || '-'}）${key} ${path.basename(abs)} allow=${gate.allow}`);
+        }
         if (!gate.allow) {
           log(`[发图] 质量闸拦下 ${key}（${gate.code}）：${abs}`);
           sendJson({

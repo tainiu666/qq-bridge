@@ -46,6 +46,7 @@ function derivePaths(root, config, env) {
     snowLumaIndex: path.join(snowLumaDir, 'index.mjs'),
     pythonw: path.join(env.USERPROFILE || 'C:/Users/TaiNiu', '.dsh', 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'pythonw.exe'),
     loraWatch: path.join(root, 'tools', 'lora_watch.py'),
+    refsWatch: path.join(root, 'tools', 'refs_watch.py'),
     dshExe: path.join(env.LOCALAPPDATA || 'C:\\Users\\TaiNiu\\AppData\\Local', 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe'),
     guardScript: path.join(root, 'guard.mjs'),
     patchScript: path.join(root, 'scripts', 'patch-snowluma-sdk.mjs'),
@@ -67,7 +68,9 @@ function makeHarness(options = {}) {
   const bridgePort = resolveBridgePort(config);
   const paths = derivePaths(root, config, env);
   const missing = new Set((options.missing ?? []).map((name) => paths[name] ?? name));
-  const counts = { qq: 0, hider: 0, gsv: 0, idle: 0, comfy: 0, lora: 0, dsh: 0, ...(options.counts ?? {}) };
+  // 默认假根目录没有 refs_watch.py（旧用例走“不存在跳过”分支）；需要时显式传 refsWatchPresent: true。
+  if (!options.refsWatchPresent) missing.add(paths.refsWatch);
+  const counts = { qq: 0, hider: 0, gsv: 0, idle: 0, comfy: 0, lora: 0, refs: 0, dsh: 0, ...(options.counts ?? {}) };
   const openPorts = new Set(options.openPorts ?? []);
   const events = [];
   const logs = [];
@@ -87,6 +90,7 @@ function makeHarness(options = {}) {
     if (script.includes('gsv-idle')) return 'idle';
     if (script.includes('comfy_ctl')) return 'comfy';
     if (script.includes('lora_watch')) return 'lora';
+    if (script.includes('refs_watch')) return 'refs';
     if (script.includes('DeepSeek Harness.exe')) return 'dsh';
     return 'unknown';
   };
@@ -96,6 +100,7 @@ function makeHarness(options = {}) {
     if (cmd === 'schtasks.exe' && args.includes('QQBridge-TTS')) return 'tts-task';
     if (args[0] === paths.comfyCtl) return 'comfy-ctl';
     if (args[0] === paths.loraWatch) return 'lora-watch';
+    if (args[0] === paths.refsWatch) return 'refs-watch';
     if (cmd === paths.dshExe) return 'DSH';
     return 'unknown';
   };
@@ -301,6 +306,7 @@ await test('所有服务按原顺序拉起，命令参数与日志保持', async
     '未发现 gsv-idle，TTS 回收由桥接内置计时器负责（默认 2 分钟）',
     '启动 comfy-ctl pid=6002',
     '启动 lora-watch pid=6003',
+    '参考索引监听：tools/refs_watch.py 不存在，跳过',
     'DSH 已拉起（窗口出现要几秒；它起来后会自动把 MCP 子进程一起带起来）',
     '启动 DSH pid=6004',
     '桥接控制台已监听（4321）',
@@ -393,6 +399,7 @@ await test('全部已运行时不拉起任何服务，但仍做补丁与最终�
     'GSV 空闲管家已在跑（1 个）',
     'ComfyUI 软管家已在跑（2 个）',
     'LoRA 常驻建表已在跑（3 个）',
+    '参考索引监听：tools/refs_watch.py 不存在，跳过',
     'DSH 已在运行（4 个进程），跳过',
     '桥接控制台已监听（3100）',
     'ComfyUI 就绪（8188）',
@@ -442,6 +449,7 @@ await test('部分服务缺失：记录日志、继续可用服务与最终等�
     '未发现 gsv-idle，TTS 回收由桥接内置计时器负责（默认 2 分钟）',
     'ComfyUI 软管家：comfy_ctl.py 或 pythonw 不存在，跳过',
     'LoRA 常驻建表：tools/lora_watch.py 不存在，跳过',
+    '参考索引监听：tools/refs_watch.py 不存在，跳过',
     `没找到 ${h.paths.dshExe}，DSH 起不来`,
     '桥接控制台已监听（3101）',
     'ComfyUI 就绪（8188）',
@@ -487,6 +495,84 @@ await test('GPT-SoVITS 端口未起但进程已在：标记加载中，不重复
   assert.equal(result.stages.gsv.status, 'skipped');
   assert.equal(result.stages.gsv.reason, 'loading');
   assert.equal(result.ready.bridge, true);
+  assert.ok(h.logs.includes('启动流程结束'));
+});
+
+section('参考索引监听 refs_watch：独立常驻、防重复与缺失跳过');
+await test('refs_watch.py 不存在时记录跳过日志，不查询进程也不拉起', async () => {
+  const h = makeHarness();
+  const result = await runStartLifecycle(h.deps);
+  assert.ok(h.logs.includes('参考索引监听：tools/refs_watch.py 不存在，跳过'));
+  assert.equal(result.stages.refsWatch.status, 'missing');
+  assert.equal(eventsOf(h, 'ps').filter((e) => e.key === 'refs').length, 0, '脚本不存在时不应执行 refs_watch 进程查询');
+  assert.equal(eventsOf(h, 'spawn').filter((e) => e.label === 'refs-watch').length, 0, '脚本不存在时不应拉起 refs-watch');
+});
+await test('refs_watch.py 存在时用与 lora_watch 相同解释器常驻拉起，查询限定仓库根且排除 --once', async () => {
+  const h = makeHarness({ refsWatchPresent: true });
+  const result = await runStartLifecycle(h.deps);
+  const refsSpawns = eventsOf(h, 'spawn').filter((e) => e.label === 'refs-watch');
+  assert.equal(refsSpawns.length, 1);
+  const refsSpawn = refsSpawns[0];
+  assert.equal(refsSpawn.cmd, h.paths.ttsPythonw);
+  assert.deepEqual(refsSpawn.args, [h.paths.refsWatch]);
+  assert.deepEqual(refsSpawn.opts, { cwd: FIXTURE_ROOT, windowsHide: true, stdio: 'ignore', detached: true });
+  assert.ok(h.logs.includes('启动 refs-watch pid=6004'));
+  assert.equal(result.stages.refsWatch.status, 'started');
+  const refsPs = eventsOf(h, 'ps').filter((e) => e.key === 'refs');
+  assert.equal(refsPs.length, 1);
+  const query = refsPs[0].args[3];
+  assert.ok(query.includes('refs_watch'), '查询应匹配 refs_watch.py');
+  assert.ok(query.includes('--once'), '查询应排除 --once 一次性任务');
+  assert.ok(query.includes('Get-CimInstance'), '查询应排除自身 Get-CimInstance');
+  assert.ok(query.includes(h.deps.root.replace(/'/g, "''") + '\\tools\\refs_watch.py'), '查询应限定本仓库根的 tools/refs_watch.py');
+  const actions = actionList(h.events);
+  const loraAt = actions.indexOf('spawn:lora-watch');
+  assert.deepEqual(actions.slice(loraAt, loraAt + 4), ['spawn:lora-watch', 'ps:refs', 'spawn:refs-watch', 'ps:dsh']);
+  assert.deepEqual(eventsOf(h, 'spawn').map((e) => e.label), ['QQ.exe', 'hide-console-task', 'comfy-ctl', 'lora-watch', 'refs-watch', 'DSH']);
+  assert.equal(eventsOf(h, 'unref').length, 6, '新增常驻进程同样 detached + unref');
+});
+await test('refs_watch 已在跑时不重复拉起', async () => {
+  const h = makeHarness({
+    refsWatchPresent: true,
+    counts: { qq: 2, hider: 1, gsv: 1, idle: 1, comfy: 2, lora: 3, refs: 2, dsh: 4 },
+    openPorts: [5099, 15080],
+    guardRunning: true,
+  });
+  const result = await runStartLifecycle(h.deps);
+  assert.ok(h.logs.includes('参考索引监听已在跑（2 个）'));
+  assert.equal(result.stages.refsWatch.status, 'skipped');
+  assert.equal(result.stages.refsWatch.processes, 2);
+  assert.equal(eventsOf(h, 'spawn').some((e) => e.label === 'refs-watch'), false);
+  assert.equal(eventsOf(h, 'spawn').length, 0);
+});
+await test('refs_watch 解释器回退与 lora_watch 一致：TTS pythonw 缺失时用默认 pythonw', async () => {
+  const h = makeHarness({ refsWatchPresent: true, missing: ['ttsPythonw'] });
+  const result = await runStartLifecycle(h.deps);
+  const loraSpawn = eventsOf(h, 'spawn').find((e) => e.label === 'lora-watch');
+  const refsSpawn = eventsOf(h, 'spawn').find((e) => e.label === 'refs-watch');
+  assert.ok(loraSpawn, 'lora-watch 应仍按原逻辑拉起');
+  assert.ok(refsSpawn, 'refs-watch 应拉起');
+  assert.equal(loraSpawn.cmd, h.paths.pythonw);
+  assert.equal(refsSpawn.cmd, h.paths.pythonw);
+  assert.deepEqual(refsSpawn.args, [h.paths.refsWatch]);
+  assert.equal(result.stages.refsWatch.status, 'started');
+});
+await test('refs_watch 找不到 pythonw 时跳过', async () => {
+  const h = makeHarness({ refsWatchPresent: true, missing: ['ttsPythonw', 'pythonw'] });
+  const result = await runStartLifecycle(h.deps);
+  assert.ok(h.logs.includes(`参考索引监听：找不到 pythonw（${h.paths.pythonw}），跳过`));
+  assert.equal(result.stages.refsWatch.status, 'missing');
+  assert.equal(eventsOf(h, 'spawn').some((e) => e.label === 'refs-watch'), false);
+});
+await test('refs_watch 拉起失败不阻断后续 DSH 与收尾', async () => {
+  const h = makeHarness({
+    refsWatchPresent: true,
+    spawnFailure: (label) => (label === 'refs-watch' ? 'refs 同步失败' : false),
+  });
+  const result = await runStartLifecycle(h.deps);
+  assert.ok(h.logs.includes('启动 refs-watch 失败：refs 同步失败'));
+  assert.equal(result.stages.refsWatch.status, 'failed');
+  assert.ok(eventsOf(h, 'spawn').some((e) => e.label === 'DSH'));
   assert.ok(h.logs.includes('启动流程结束'));
 });
 

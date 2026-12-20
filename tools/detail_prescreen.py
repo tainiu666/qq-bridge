@@ -6,25 +6,59 @@
 
 必须在 ComfyUI 的 venv 里跑（有 torch + ultralytics + cv2）：
   F:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/.venv/Scripts/python.exe
-"""
-import argparse, json, os, sys
 
-BBOX = 'F:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/models/ultralytics/bbox'
+2026-12-20 常驻 worker 化：
+  - 模型按文件名缓存到模块级，一个进程只加载一次；
+  - 检测主流程抽成可 import 调用的 run()，CLI 与 qa_worker 共用同一套 JSON 结构；
+  - 检测加锁串行，避免 HTTP 工作线程并发调 YOLO 出问题。
+"""
+import argparse, json, os, sys, threading
+
+BBOX = (os.environ.get("QQB_QA_BBOX")
+        or 'F:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/models/ultralytics/bbox')
+
+# 模型缓存：按模型文件名存已加载的 YOLO 实例（同一进程只 load 一次）。
+_MODELS = {}
+# YOLO 的 load/predict 不是线程安全的；检测串行执行。
+_LOCK = threading.RLock()
+
+
+def load_model(model):
+    """取已缓存的 YOLO 实例，第一次调用时才加载（ultralytics 延迟导入，离线单测不碰 torch）。"""
+    with _LOCK:
+        m = _MODELS.get(model)
+        if m is None:
+            from ultralytics import YOLO
+            m = YOLO(os.path.join(BBOX, model))
+            _MODELS[model] = m
+        return m
+
+
+def cached_models():
+    """当前进程已缓存的模型名列表（给 /health 观测用）。"""
+    with _LOCK:
+        return list(_MODELS.keys())
+
+
+def clear_models():
+    """清空缓存（测试/换模型目录时用）。"""
+    with _LOCK:
+        _MODELS.clear()
 
 
 def det(model, img_path, conf):
-    from ultralytics import YOLO  # 延迟导入：离线单测只 import 纯判定函数时不碰 torch
-    m = YOLO(os.path.join(BBOX, model))
-    res = m.predict(img_path, conf=conf, verbose=False)
-    out = []
-    if res:
-        r = res[0]
-        if r.boxes is not None:
-            for b in r.boxes:
-                x1, y1, x2, y2 = [float(v) for v in b.xyxy[0].tolist()]
-                out.append({'box': [round(x1), round(y1), round(x2), round(y2)],
-                            'conf': round(float(b.conf[0]), 3)})
-    return out
+    with _LOCK:
+        m = load_model(model)
+        res = m.predict(img_path, conf=conf, verbose=False)
+        out = []
+        if res:
+            r = res[0]
+            if r.boxes is not None:
+                for b in r.boxes:
+                    x1, y1, x2, y2 = [float(v) for v in b.xyxy[0].tolist()]
+                    out.append({'box': [round(x1), round(y1), round(x2), round(y2)],
+                                'conf': round(float(b.conf[0]), 3)})
+        return out
 
 
 def iou(a, b):
@@ -108,6 +142,37 @@ def build_flags(faces_count, hands_count, weak, hand_conf, want_faces=None, want
     return flags
 
 
+def run(image, out=None, conf=0.35, hand_conf=0.5, faces=None, hands=0):
+    """检测主流程：返回与 CLI --json 完全相同的 report 字典（annotated 仅在 out 给出时存在）。"""
+    from PIL import Image, ImageDraw
+    im = Image.open(image).convert('RGB')
+    W, H = im.size
+    det_faces = dedupe(det('face_yolov8m.pt', image, conf))
+    raw_hands = det('hand_yolov8n.pt', image, conf)
+    det_hands = dedupe([h for h in raw_hands if h['conf'] >= hand_conf])
+    weak = [h for h in raw_hands if h['conf'] < hand_conf]
+
+    flags = build_flags(len(det_faces), len(det_hands), weak, hand_conf,
+                        want_faces=faces, want_hands=hands)
+
+    report = {'image': image, 'size': [W, H],
+              'faces': [{**f, 'cell': cell_of(f['box'], W, H)} for f in det_faces],
+              'hands': [{**h, 'cell': cell_of(h['box'], W, H)} for h in det_hands],
+              'hands_weak': [{**h, 'cell': cell_of(h['box'], W, H)} for h in weak],
+              'flags': flags,
+              'note': '指头数量需人眼（无手部关键点模型）；本预筛只抓脸/手数量与位置'}
+
+    if out:
+        d = ImageDraw.Draw(im)
+        for f in det_faces:
+            d.rectangle(f['box'], outline=(0, 255, 0), width=6)
+        for h in det_hands:
+            d.rectangle(h['box'], outline=(255, 0, 0), width=6)
+        im.save(out, quality=92)
+        report['annotated'] = out
+    return report
+
+
 def main():
     for s in (sys.stdout, sys.stderr):
         try: s.reconfigure(encoding='utf-8')
@@ -126,38 +191,14 @@ def main():
     ap.add_argument('--json', action='store_true')
     a = ap.parse_args()
 
-    from PIL import Image, ImageDraw
-    im = Image.open(a.image).convert('RGB')
-    W, H = im.size
-    faces = dedupe(det('face_yolov8m.pt', a.image, a.conf))
-    raw_hands = det('hand_yolov8n.pt', a.image, a.conf)
-    hands = dedupe([h for h in raw_hands if h['conf'] >= a.hand_conf])
-    weak = [h for h in raw_hands if h['conf'] < a.hand_conf]
-
-    flags = build_flags(len(faces), len(hands), weak, a.hand_conf,
-                        want_faces=a.faces, want_hands=a.hands)
-
-    report = {'image': a.image, 'size': [W, H],
-              'faces': [{**f, 'cell': cell_of(f['box'], W, H)} for f in faces],
-              'hands': [{**h, 'cell': cell_of(h['box'], W, H)} for h in hands],
-              'hands_weak': [{**h, 'cell': cell_of(h['box'], W, H)} for h in weak],
-              'flags': flags,
-              'note': '指头数量需人眼（无手部关键点模型）；本预筛只抓脸/手数量与位置'}
-
-    if a.out:
-        d = ImageDraw.Draw(im)
-        for f in faces:
-            d.rectangle(f['box'], outline=(0, 255, 0), width=6)
-        for h in hands:
-            d.rectangle(h['box'], outline=(255, 0, 0), width=6)
-        im.save(a.out, quality=92)
-        report['annotated'] = a.out
+    report = run(a.image, out=a.out, conf=a.conf, hand_conf=a.hand_conf,
+                 faces=a.faces, hands=a.hands)
 
     if a.json:
         print(json.dumps(report, ensure_ascii=False))
     else:
-        print('FACES=%d HANDS=%d' % (len(faces), len(hands)))
-        for f in flags:
+        print('FACES=%d HANDS=%d' % (len(report['faces']), len(report['hands'])))
+        for f in report['flags']:
             print('  ! ' + f)
         print('  (绿框=脸, 红框=手; 指头仍要人眼看)')
 

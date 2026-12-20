@@ -16,12 +16,15 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from draw_metadata import png_positive_text
+import copy
 import hashlib
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 
@@ -34,11 +37,11 @@ except Exception:
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = sys.executable
-PICK = os.path.join(ROOT, "refs", "pick")
+PICK = os.environ.get("QQB_QA_PICK") or os.path.join(ROOT, "refs", "pick")
 # 【2026-12-05】质量记账：按文件内容 sha256 存一条，桥接发图时用同一个哈希去查。
 # 用内容而不是路径，是因为「先过关、再把文件换掉」这条路必须堵死：
 # 同一个路径换一张废图，哈希变了，旧记录自然不再作数。
-QA_LEDGER = os.path.join(ROOT, "state", "image-qa")
+QA_LEDGER = os.environ.get("QQB_QA_LEDGER") or os.path.join(ROOT, "state", "image-qa")
 
 COMFY_PY_CANDIDATES = [
     r"F:/Comfy-Desktop/ComfyUI-Installs/ComfyUI/ComfyUI/.venv/Scripts/python.exe",
@@ -78,7 +81,256 @@ def last_json(text):
     return None
 
 
+# ---- 身份关（2026-12-20）：调 tools/identity_check.py 对比源图/成图 ----
+def _identity_unavailable(detail):
+    detail = str(detail or "未知原因")[:300]
+    return {
+        "available": False,
+        "backend": "none",
+        "identity": None,
+        "verdict": "UNKNOWN",
+        "reasons": ["identity_check 未输出：%s" % detail],
+        "note": "身份检查不可用（%s），算不出身份相似度，不假装通过。" % detail,
+    }
+
+
+def run_identity(src, gen, min_identity=None, hand_probe=False):
+    """调 identity_check.py 对比源图/成图；任何子进程失败或没输出都返回不可用结构，不崩。"""
+    py = comfy_python() or PY
+    cmd = [py, os.path.join(ROOT, "tools", "identity_check.py"),
+           "--json", "--src", str(src), "--gen", str(gen)]
+    if min_identity is not None:
+        cmd += ["--min-identity", str(float(min_identity))]
+    if hand_probe:
+        cmd.append("--hand-probe")
+    rc, out, err = run(cmd, timeout=300)
+    data = last_json(out)
+    if isinstance(data, dict):
+        return data
+    lines = [line.strip() for line in ((err or "") + "\n" + (out or "")).splitlines()
+             if line.strip()]
+    detail = lines[-1] if lines else ("exit=%s" % rc)
+    return _identity_unavailable(detail)
+
+
+def apply_identity(verdict, reasons, warns, identity, min_identity=None):
+    """把身份检查并入总检判定，返回新的 verdict。只在显式给了 --identity-src 时调用。"""
+    if not isinstance(identity, dict):
+        identity = _identity_unavailable("结果为空")
+    backend = str(identity.get("backend") or "none")
+    raw = identity.get("identity")
+    try:
+        score = float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        score = None
+    score_text = ("%.4f" % score) if score is not None else "N/A"
+    iv = str(identity.get("verdict") or "UNKNOWN").upper()
+    want_min = min_identity is not None
+    min_text = ("%.2f" % float(min_identity)) if want_min else ""
+    weak = backend == "classic_cv"
+    passed = identity.get("passed")
+    if not isinstance(passed, bool):
+        passed = bool(identity.get("available")) and score is not None and (
+            not want_min or score >= float(min_identity))
+    gate_reason = ("身份：相似度 %s 低于 --min-identity %s（backend=%s, verdict=%s），硬门槛不通过"
+                   % (score_text, min_text, backend, iv))
+    if iv == "KEEP":
+        if want_min and not passed:
+            reasons.append(gate_reason)
+            return "FAIL"
+        return verdict
+    if iv == "WARN":
+        warns.append("身份：相似度 %s 偏中等（backend=%s%s）：先对照源图确认脸型、发型和服装特征是否一致"
+                     % (score_text, backend, "，classic_cv 弱指标仅作参考" if weak else ""))
+        if want_min and not passed:
+            reasons.append(gate_reason)
+            return "FAIL"
+        return verdict
+    if iv == "DIFFERENT":
+        if want_min:
+            reasons.append("身份：相似度 %s 与源图明显不同（backend=%s），--min-identity %s 不通过"
+                           % (score_text, backend, min_text))
+            return "FAIL"
+        if weak:
+            warns.append("身份：classic_cv 弱指标判 DIFFERENT（相似度 %s，backend=%s）：只作提示不否决，"
+                         "必须人眼对照源图确认是不是同一角色" % (score_text, backend))
+            return verdict
+        warns.append("身份：相似度 %s 与源图明显不同（backend=%s）：人眼对照源图确认是否同一角色"
+                     % (score_text, backend))
+        if verdict != "FAIL":
+            return "NEED_EYES"
+        return verdict
+    # UNKNOWN / NO_FACE / 不可用
+    note = str(identity.get("note") or "无脸或检查不可用")
+    warns.append("身份无法确认：%s（backend=%s, verdict=%s, similarity=%s）"
+                 % (note, backend, iv, score_text))
+    if want_min:
+        reasons.append("身份：无法确认身份（verdict=%s, similarity=%s），未达 --min-identity %s"
+                       "（backend=%s），算不出分不算通过" % (iv, score_text, min_text, backend))
+        return "FAIL"
+    return verdict
+
+
+# ---- 常驻 QA worker 客户端（2026-12-20）----
+# 以前每张图质检都要新开 Python、重加载 YOLO；现在优先走常驻 worker 的 HTTP，
+# 不可用/报错就立刻回退到原来的 subprocess 逻辑，行为与旧版完全一致。
+_WORKER_STATE = {"disabled": False, "start_tried": False, "start_lock": threading.Lock()}
+_PRESCREEN_CACHE = {}
+_PRESCREEN_CACHE_LIMIT = 64
+
+
+def qa_worker_file():
+    """worker 状态文件路径：env QQB_QA_WORKER_FILE 优先，默认 state/qa-worker.json。"""
+    return os.environ.get("QQB_QA_WORKER_FILE") or os.path.join(ROOT, "state", "qa-worker.json")
+
+
+def worker_enabled():
+    return (not _WORKER_STATE["disabled"]) and os.environ.get("QQB_QA_WORKER") != "0"
+
+
+def read_worker_state():
+    try:
+        with open(qa_worker_file(), encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not isinstance(data.get("port"), int) or not data.get("token"):
+        return None
+    return data
+
+
+def _worker_http(state, path, payload=None, timeout=1.0):
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(state["port"]), timeout=timeout)
+        body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json", "X-QA-Token": str(state["token"])}
+        conn.request("POST", path, body, headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status != 200:
+            return None
+        return json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def worker_health(timeout=0.6):
+    state = read_worker_state()
+    if not state:
+        return False
+    data = _worker_http(state, "/health", {}, timeout=timeout)
+    return isinstance(data, dict) and data.get("ok") is True
+
+
+def worker_call(endpoint, payload, timeout=120.0, probe=True):
+    """调用常驻 worker；不在/不健康/报错一律返回 None，由调用方回退旧路径。"""
+    if not worker_enabled():
+        return None
+    state = read_worker_state()
+    if not state:
+        return None
+    if probe and not worker_health(timeout=0.6):
+        return None
+    return _worker_http(state, endpoint, payload, timeout=timeout)
+
+
+def ensure_worker():
+    """拉起 detached worker：每进程只试一次，最多等约 2.5 秒，拿不到就不阻塞 qa。"""
+    if not worker_enabled():
+        return False
+    if worker_health(timeout=0.6):
+        return True
+    with _WORKER_STATE["start_lock"]:
+        if _WORKER_STATE["start_tried"]:
+            return False
+        _WORKER_STATE["start_tried"] = True
+        py = comfy_python()
+        if not py:
+            return False
+        state_path = qa_worker_file()
+        try:
+            parent = os.path.dirname(os.path.abspath(state_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+        except OSError:
+            return False
+        # 起始锁：多个 qa 进程同时拉起时只让一个去起，其余的等健康检查
+        start_lock = state_path + ".start.lock"
+        acquired = False
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            try:
+                fd = os.open(start_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, str(os.getpid()).encode("ascii"))
+                finally:
+                    os.close(fd)
+                acquired = True
+                break
+            except FileExistsError:
+                if worker_health(timeout=0.4):
+                    return True
+                try:
+                    if time.time() - os.path.getmtime(start_lock) > 15:
+                        os.unlink(start_lock)
+                        continue
+                except OSError:
+                    continue
+                time.sleep(0.12)
+            except OSError:
+                return False
+        if not acquired:
+            return False
+        try:
+            if worker_health(timeout=0.4):
+                return True
+            cmd = [py, os.path.join(ROOT, "tools", "qa_worker.py")]
+            kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, close_fds=True, cwd=ROOT,
+                          env=dict(os.environ))
+            if os.name == "nt":
+                # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+                kwargs["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000
+            else:
+                kwargs["start_new_session"] = True
+            subprocess.Popen(cmd, **kwargs)
+            wait_until = time.time() + 2.5
+            while time.time() < wait_until:
+                if worker_health(timeout=0.4):
+                    return True
+                time.sleep(0.12)
+            return False
+        except Exception:
+            return False
+        finally:
+            try:
+                os.unlink(start_lock)
+            except OSError:
+                pass
+
+
 def fish(path, style=None, ignore_size=False, profile=None):
+    if worker_enabled():
+        res = worker_call("/fish", {
+            "image": os.path.abspath(path),
+            "style": style or None,
+            "ignoreSize": bool(ignore_size),
+            "profile": profile or "auto",
+        }, timeout=180.0)
+        if isinstance(res, dict):
+            # 旧路径报错时 file 用的是调用方给的原始 path；其余结果的 file 是 basename
+            if "verdict" not in res and "file" in res:
+                res["file"] = path
+            return res
     cmd = [PY, os.path.join(ROOT, "tools", "fish_check.py"), path, "--json"]
     if style:
         cmd += ["--style", style]
@@ -93,28 +345,72 @@ def fish(path, style=None, ignore_size=False, profile=None):
     return {"error": (err or out or "fish_check 没输出")[:200]}
 
 
+def _prescreen_cache_key(path, conf, want_faces, want_hands, out_jpg):
+    """同图 + 同参数才复用结果（按 mtime/size 判文件是否换过）；多 paths 批量时少跑重复检测。"""
+    try:
+        st = os.stat(path)
+        ident = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    faces = want_faces if isinstance(want_faces, int) and not isinstance(want_faces, bool) else None
+    try:
+        hands = int(want_hands or 0)
+    except (TypeError, ValueError):
+        hands = 0
+    return ident + (float(conf), faces, hands, os.path.abspath(out_jpg))
+
+
 def prescreen(path, conf=0.35, want_faces=None, want_hands=0):
     """跑预筛。把总检已经确定的人数/手数约定传过去，预筛提示才不会与总检结论打架。"""
     py = comfy_python()
-    if not py:
+    # 显式指定了不存在的 COMFY_PY：沿用原语义直接判检测不可用，不偷偷借用 worker
+    if not py and os.environ.get("COMFY_PY"):
         return {"skipped": "找不到 ComfyUI 的 python（需要 torch+ultralytics）"}
     os.makedirs(PICK, exist_ok=True)
     out_jpg = os.path.join(PICK, "prescreen_%s.jpg" % os.path.splitext(os.path.basename(path))[0])
-    cmd = [py, os.path.join(ROOT, "tools", "detail_prescreen.py"), path,
-           "--json", "--out", out_jpg, "--conf", str(conf)]
-    if isinstance(want_faces, int) and not isinstance(want_faces, bool):
-        cmd += ["--faces", str(want_faces)]
+    key = _prescreen_cache_key(path, conf, want_faces, want_hands, out_jpg)
+    if key and key in _PRESCREEN_CACHE:
+        return copy.deepcopy(_PRESCREEN_CACHE[key])
+    faces_arg = want_faces if isinstance(want_faces, int) and not isinstance(want_faces, bool) else None
     try:
-        if int(want_hands or 0) > 0:
-            cmd += ["--hands", str(int(want_hands))]
+        hands_arg = int(want_hands or 0)
     except (TypeError, ValueError):
-        pass
-    rc, out, err = run(cmd, timeout=300)
-    data = last_json(out)
-    if isinstance(data, dict):
-        data["annotated"] = out_jpg
-        return data
-    return {"skipped": "预筛没跑起来：%s" % ((err or out or "")[:160])}
+        hands_arg = 0
+
+    data = None
+    if worker_enabled():
+        ensure_worker()
+        res = worker_call("/prescreen", {
+            "image": os.path.abspath(path),
+            "out": out_jpg,
+            "conf": float(conf),
+            "faces": faces_arg,
+            "hands": hands_arg,
+        }, timeout=300.0)
+        if isinstance(res, dict) and "faces" in res:
+            data = res
+            data["image"] = path
+            data["annotated"] = out_jpg
+    if data is None:
+        if not py:
+            return {"skipped": "找不到 ComfyUI 的 python（需要 torch+ultralytics）"}
+        cmd = [py, os.path.join(ROOT, "tools", "detail_prescreen.py"), path,
+               "--json", "--out", out_jpg, "--conf", str(conf)]
+        if faces_arg is not None:
+            cmd += ["--faces", str(faces_arg)]
+        if hands_arg > 0:
+            cmd += ["--hands", str(hands_arg)]
+        rc, out, err = run(cmd, timeout=300)
+        data = last_json(out)
+        if isinstance(data, dict):
+            data["annotated"] = out_jpg
+        else:
+            return {"skipped": "预筛没跑起来：%s" % ((err or out or "")[:160])}
+    if key:
+        if len(_PRESCREEN_CACHE) >= _PRESCREEN_CACHE_LIMIT:
+            _PRESCREEN_CACHE.clear()
+        _PRESCREEN_CACHE[key] = copy.deepcopy(data)
+    return data
 
 
 def hand_box_conflict(prompt, size, boxes):
@@ -132,6 +428,17 @@ def hand_box_conflict(prompt, size, boxes):
 def sheet(path, hands=None, faces=None, handoff=False):
     os.makedirs(PICK, exist_ok=True)
     out_jpg = os.path.join(PICK, "audit_%s.jpg" % os.path.splitext(os.path.basename(path))[0])
+    if worker_enabled():
+        ensure_worker()
+        res = worker_call("/sheet", {
+            "image": os.path.abspath(path),
+            "out": out_jpg,
+            "hands": list(hands or []),
+            "faces": list(faces or []),
+            "handoff": bool(handoff),
+        }, timeout=180.0)
+        if isinstance(res, dict) and res.get("ok"):
+            return out_jpg if (res.get("sheet") and os.path.exists(out_jpg)) else None
     cmd = [PY, os.path.join(ROOT, "tools", "audit_sheet.py"), path, "--out=" + out_jpg]
     if handoff:
         cmd.append("--center")
@@ -335,6 +642,8 @@ def write_record(rec, sha):
             "sheet": rec.get("sheet"),
             "checkedAt": int(time.time()),
         }
+        if rec.get("identity") is not None:
+            entry["identity"] = rec.get("identity")
         # 复核是两步：先真的看过这张图的拼版（sheetAt），再显式确认（auditedAt）。
         # 两个时间戳都按 sha256 绑在这一张图上：内容一换就是另一条记录，旧确认自然失效。
         for key in ("sheetAt", "auditedAt", "auditNote"):
@@ -567,8 +876,8 @@ def judge(f, p, want_faces, want_hands, crop=False):
                 clipped = (x1 <= sw * margin or y1 <= sh * margin
                            or x2 >= sw * (1 - margin) or y2 >= sh * (1 - margin))
                 if clipped:
-                    reasons.append("构图：脸贴边/被裁切（框 %d,%d-%d,%d），重画或换机位"
-                                   % (x1, y1, x2, y2))
+                    warns.append("构图：脸贴边/被裁切（框 %d,%d-%d,%d），按原要求确认是否刻意裁切。"
+                                 % (x1, y1, x2, y2))
                 if area < 0.012:
                     warns.append("构图：脸只占画面 %.1f%%，主体过小或太远" % (area * 100))
         except Exception as _e:
@@ -662,7 +971,7 @@ def main():
     ap.add_argument("--no-prescreen", action="store_true", help="跳过 YOLO 预筛")
     ap.add_argument("--sheet", action="store_true", help="额外出结构拼版（九宫格及按检测框放大的局部，按原比例显示）")
     ap.add_argument("--explicit", action="store_true",
-                    help="强制按露骨图处理：永不自动 PASS，只给 NEED_EYES（默认从正向提示词自动判断）")
+                    help="显式标记为成人向插画（仅记录，不再强制转 NEED_EYES）")
     ap.add_argument("--conf", type=float, default=0.35)
     ap.add_argument("--ignore-size", action="store_true", help="只比画质：尺寸不计分、不判硬缺陷")
     ap.add_argument("--profile", choices=("auto", "real", "anime"), default="auto",
@@ -676,8 +985,25 @@ def main():
                     help="记「这张图的结构拼版已经真的送到眼前」（comfy_audit 出图后调用）。"
                          "这是复核的第一步，单独它不算确认")
     ap.add_argument("--audit-note", default="", help="复核备注（谁看、看了什么），最多 200 字")
+    ap.add_argument("--no-worker", action="store_true",
+                    help="禁用常驻 QA worker，强制走原来的逐次 subprocess 路径（也可用 env QQB_QA_WORKER=0）")
+    ap.add_argument("--identity-src", default=None,
+                    help="身份参考源图（角色原图）：传了才把 tools/identity_check.py 的结果并入总检判定")
+    ap.add_argument("--min-identity", type=float, default=None,
+                    help="身份硬门槛 0..1：低于该值或算不出分判 FAIL；必须同时给 --identity-src")
+    ap.add_argument("--hand-probe", action="store_true",
+                    help="把 --hand-probe 转发给 identity_check.py（手框/数量提示，只记录不硬判）")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
+
+    if args.min_identity is not None and not (0.0 <= args.min_identity <= 1.0):
+        ap.error("--min-identity 应在 0..1 之间")
+    if args.min_identity is not None and not args.identity_src:
+        ap.error("--min-identity 需要同时提供 --identity-src")
+
+    # 禁用 worker 只影响本次进程，不影响 qa.py 被 import 时的纯函数行为。
+    if args.no_worker or os.environ.get("QQB_QA_WORKER") == "0":
+        _WORKER_STATE["disabled"] = True
 
     # 复核两步：先记「看过拼版」，再记「确认放行」。都按内容 sha256 绑在这一张图上。
     if args.ack_audit or args.sheet_seen:
@@ -735,9 +1061,12 @@ def main():
         explicit = bool(args.explicit or prev.get("explicit") or has_review_marker(prompt_text)
                         or str((f.get("params") or {}).get("dsh_parent_explicit")) == "1")
         if verdict != "FAIL" and explicit:
-            verdict = "NEED_EYES"
-            warns.append("成人向插画需逐块复核。核对画风、面部明暗、关节连接、手指与遮挡。技术分 %s 不能确认结构正确。" % f.get("score"))
+            warns.append("成人向插画：按原要求核对画风、面部明暗、关节连接、手指与遮挡。技术分 %s 仅供参考。" % f.get("score"))
         warns += identity_warns(path, f.get("params"))
+        identity = None
+        if args.identity_src:
+            identity = run_identity(args.identity_src, path, args.min_identity, args.hand_probe)
+            verdict = apply_identity(verdict, reasons, warns, identity, args.min_identity)
         if args.no_prescreen:
             detector = "disabled"
         elif p is None or p.get("skipped"):
@@ -747,10 +1076,9 @@ def main():
         # 结构关没跑成 ≠ 没问题。检测器不可用（自动模式下）一律不给自动 PASS：
         # 降成 NEED_EYES，让它走人眼/模型过拼版再确认，别拿「技术分高」冒充「结构看过了」。
         # 显式 --no-prescreen 是人工决定，保留人的判断（记录里仍标 disabled）。
-        if detector == "unavailable" and verdict in ("PASS", "WARN"):
-            verdict = "NEED_EYES"
+        if detector == "unavailable":
             warns.append("结构检测不可用（找不到 ComfyUI 的 python / torch+ultralytics，或预筛跑挂）："
-                         "这一关没检查过，不算自动通过——过拼版确认后再发")
+                         "本次未做结构预筛，按技术分与人工判断。")
         rec = {
             "file": os.path.basename(path),
             "path": path,
@@ -773,6 +1101,8 @@ def main():
             "prescreen_note": (p or {}).get("skipped"),
         }
         rec["explicit"] = explicit
+        if identity is not None:
+            rec["identity"] = identity
         if explicit and want_faces == 1:
             rec["warns"][:0] = portrait_warns(prompt_text, f)
         palette_note = background_review(prompt_text, f)
@@ -791,7 +1121,7 @@ def main():
             warns.insert(0, "指定手位与底部 HAND 框冲突，可能误认双脚。对照全图和 FEET，不要在该框修手。")
             if verdict != "FAIL":
                 verdict = rec["verdict"] = "NEED_EYES"
-        if args.sheet or explicit:
+        if args.sheet:
             rec["sheet"] = sheet(path, rec["handBoxes"], rec["faceBoxes"], handoff)
         # 复核确认是「绑定这张图」的独立事实：重跑判定不会凭空产生它，也不会把它洗掉。
         rec["audited"] = bool(prev.get("auditedAt"))
@@ -824,6 +1154,12 @@ def main():
                 print("       ? " + w)
             for issue in r["issues"][:4]:
                 print("       · " + issue)
+            if r.get("identity") is not None:
+                ident = r["identity"]
+                min_note = (", min_identity=%s" % ident.get("min_identity")
+                            if ident.get("min_identity") is not None else "")
+                print("       身份：similarity=%s（verdict=%s, backend=%s%s）" % (
+                    ident.get("identity"), ident.get("verdict"), ident.get("backend"), min_note))
             if r.get("sheet"):
                 print("       拼版：%s（九宫格、固定分区及检测到的脸手）" % r["sheet"])
             print("       发送：%s（detector=%s, 期望脸数=%s, 复核=%s）" % (

@@ -51,17 +51,21 @@
 - 语音合成与发送参数：`src/voice-synthesis.js` + `bridge.js`。情绪/风格档位表在 **`socialV2.voice.tts.profiles`**（`daily` / `sweet` / `spicy` / `explain`，可覆写 temperature/top_k/top_p/repetition_penalty/speed_factor/text_split_method 和可选 `voice` 换嗓子）。`voiceCfg()` 必须把 `v.tts?.profiles` 透出；纯函数 `applyVoiceProfile()` 的优先级：显式 `[voice:sweet:...]` 标记 > 自动判断（情绪/语气/长度）> 缺省 daily。回归：`scripts/test-voice-profiles.mjs`。
 - 标记参数白名单与解析在 `src/voice-marks.js`；出站队列在 `src/voice-outbox.js`；空标记不朗读、超长正文保留；队列默认并发 1，失败不堵后续。
 - 语音走 `[voice:文本]` 后台队列，唱歌走 `[sing:歌名]` 独立队列；无正文的纯语音/唱歌同步要回执。跨进程传文件路径必须绝对化（`absoluteVoicePath()`），防止 OneBot 按自己的 CWD 找不到文件发出空语音。
-- 克隆 TTS 懒启动、按需回收：空闲阈值 `socialV2.voice.tts.idleStopMinutes`（默认 2 分钟），`state/gpu-lease.json` 协调唱歌/合成，guard 看门狗兜底；唱歌租约存续期间不得被 TTS 回收误清。
+- 克隆 TTS 懒启动、按需回收：空闲阈值 `socialV2.voice.tts.idleStopMinutes`（默认 2 分钟），`state/gpu-lease.json` 统一协调 tts/sing/draw（`src/gpu-lease.js` + `tools/gpu_lease.py`），guard 看门狗兜底；唱歌租约存续期间不得被 TTS 回收误清。画图期间活跃 draw 租约会让 TTS/唱歌等待，开唱前 `freeComfyMemory()` 看到活跃 draw 租约或 ComfyUI `/queue` 非空闲就不卸载模型。
 - 降级可见：克隆失败回退通用音色要打日志并记 `state/voice-stats.jsonl`；不要静默换嗓。
 
 ## 7. 画图与参考图
 
 - **出图前必读分册**（按分支取用，别一次全读）：`docs/DRAW-SDXL.md`（二次元/大肥鱼本人/SDXL LoRA/画质锯齿与参数速查表）、`docs/DRAW-QWEN21.md`（千问人像/换装编辑）、`docs/DRAW-REFS.md`（参考图库 refs.py 与五机位）。参数必须照速查表，不在表里的组合先停。
 - 默认通道本地 ComfyUI；图生图默认千问 `qwen21`（`edit_mode` 必带），文生图默认光辉 `waiIllustriousSDXL_v170`；显式 `--base illustrious` / `--denoise` / ControlNet / `--ckpt` 才走 SDXL img2img。千问不用 hires、不用 upscale，别把 2048 当目标（超约 2MP 会警告）；上千问/本地写实尺度优先本地。
-- 参考图铁律：`refs/wardrobe/` 是软链（工作区外），必须先 `$PY tools/refs.py stage <ID>` 复制到 `refs/pick/` 再喂 `--image`；`refs/depth/` 与 `refs/anime_line` 可直接用。`tools/refs.py -q` 的中文检索依赖 `srch`；2026-12-19 起 `tools/refs_index_util.py` 提供回退，索引重建脚本 `wardrobe_index.py` 也会生成 `srch`，不要再绕过它手写裸索引。回归：`tools/test_refs_index_util.py`。
+- 参考图铁律：`refs/wardrobe/` 是软链（工作区外），必须先 `$PY tools/refs.py stage <ID>` 复制到 `refs/pick/` 再喂 `--image`；`refs/depth/` 与 `refs/anime/line/`（检索 kind 名 `anime_line`）可直接用。`tools/refs.py -q` 的中文检索依赖 `srch`；2026-12-19 起 `tools/refs_index_util.py` 提供回退，索引重建脚本 `wardrobe_index.py` 也会生成 `srch`，不要再绕过它手写裸索引。回归：`tools/test_refs_index_util.py`。骨架图约定 `refs/openpose/<stem>.png`（可选 `.json`），`tools/pose_fill.py` 支持 `--list/--dry-run` 与经 ComfyUI 预处理器补齐（当前缺 `controlnet_aux` 预处理器节点，实跑退出码 2）；`refs.py missing` 列出缺深度/骨架的姿势；`tools/refs_watch.py` 监听 refs 变化并重建 `wardrobe_index.json`/`pose_tags.json`，已接入 `start-lifecycle.mjs`（pythonw 常驻）与 `stop-targets.ps1`。
 - LoRA 底座不匹配一律提交前拦截（`guard_lora_base` / `guard_graph_loras`，MCP 侧统一回传 stderr）；千问 LoRA 不挂光辉，H3 视频 LoRA 留「非角色/视频」。名字模糊匹配会告警，相似度低直接报错；三张表键用 basename，目录递归、子目录路径用系统分隔符。
 - LoRA 目录变了跑 `$PY tools/lora_sync.py --civitai` 再 `tools/lora_organize.py --apply`（顺序反了落进其他）；常驻 `tools/lora_watch.py` 由启停脚本拉起。角色触发词以 `LORA_TUNING`/控制台回执为准，文件词表无角色词时显式置空，不拿通用外观词充数。
 - 画图自检：技术分 ≠ 能发，露骨图强制 `NEED_EYES` 人工分区看；img2img/参考编辑必须过保真关；身份关的 warns 必须打印。具体见 `docs/DRAW-SDXL.md` 与 `tools/qa.py`。
+- GPU 仲裁与排队（2026-12-20）：`comfy_flow.py` / `draw_hq2.py` 提交前领取 draw 租约，活跃 TTS/唱歌租约存在时等待（默认 `QQB_DRAW_LEASE_WAIT_MS=120000`），超时明确报占用方；结束/超时 finally 释放并按 1/3 TTL 续租；`state/draw-jobs.jsonl` 记任务台账（`QQB_DRAW_JOBS_FILE` 可覆盖），超时后用 `$PY tools/draw_jobs.py pending` / `reconcile` 对账找回，禁止直接重复提交；回执带 `JOB=`、`PROMPT_ID=`、`LEASE_WAIT_MS=`、`RECONCILED=`。`QQB_GPU_LEASE_FILE` 可覆盖租约路径。
+- 质检提速与身份关（2026-12-20）：`tools/qa_worker.py` 常驻本机 HTTP（状态 `state/qa-worker.json`，空闲 15 分钟退出），`qa.py` 的 `fish()/prescreen()/sheet()` 优先走 worker 并自动拉起，失败或 `QQB_QA_WORKER=0`/`--no-worker` 时回退旧子进程；`detail_prescreen.py` 的 YOLO 权重进程内只加载一次。身份关：`qa.py --identity-src <原图> [--min-identity 0..1] [--hand-probe]`，MCP 对应 `identity_src`/`min_identity`/`fidelity_src`；默认 `classic_cv` 只是弱指标，无门槛时其 DIFFERENT 只告警、标准后端 DIFFERENT 升 NEED_EYES；有 `--min-identity` 时低于阈值或算不出分 FAIL。`fidelity_check.py` 新增 `histogram_similarity/phash_similarity/edge_structure`，比例差异 >2% 打 `aspect_warning`，原 SSIM 阈值与字段不变。
+- 试稿选优（2026-12-20）：`draw_hq2.py --draft-variants N`（1–6，MCP `draft_variants`）先用低成本参数出 N 张试稿，按技术分选最佳 seed 再跑正式定稿，试稿文件清理；结果 JSON/回执带 `DRAFT=variants=N chosen=<seed> scores=...`。`comfy_flow.py` 忽略 `draft_variants`。
+- 配方与云端兜底（2026-12-20）：配方 `DRAW_RECIPE_VERSION=2`，读取兼容 v1 并内存迁移，保存经 `sanitizeDrawRecipeInput`；`lintDrawRecipe` 对过时参数（如 `upscale:true`、`steps:36`、`face:true`）给中文提醒，MCP 回执 `RECIPE_LINT=`。云端兜底图由 `src/cloud-provenance.js` 识别（`<DSH_HOME>/image-gen`、`attachments`、工作区 `dsh-image-gen/image-<hex>.<ext>`、PNG `dsh_cloud`、sha 侧车 `state/cloud-images.json`、请求 `cloud:true`），发图闸对云端图同样要求质量记录，不再按 not_generated 放行；`QQB_CLOUD_IMAGE_DIRS` / `QQB_CLOUD_PROVENANCE_FILE` 可覆盖。
 
 ## 8. 常用命令速查
 
@@ -77,8 +81,14 @@ $env:QQ_BRIDGE_TEST_LIVE='1'; node scripts/test-all.mjs --live   # 显式同意�
 $PY tools/draw_hq2.py --prompt "..." --loras "DeepseekChan_illust.safetensors:0.8" --size 896x1216 --no-upscale --hires 1.68:0.55:26 --steps 20 --no-face --check
 $PY tools/comfy_flow.py draw --image refs/pick/xxx.png --prompt "..."
 $PY tools/refs.py stage <ID>
+$PY tools/draw_jobs.py pending            # 待对账任务
+$PY tools/draw_jobs.py reconcile          # 超时后找回已完成任务
+$PY tools/qa.py refs/out/x.png --identity-src refs/1769.png --min-identity 0.78 --json
+$PY tools/pose_fill.py --list             # 缺深度/骨架的姿势
+$PY tools/refs_watch.py --once            # 立即重建参考索引
 ```
 
 ## 9. 变更记录入口
 
 - 2026-12-19：语音档位接线、X-ego 退出码、参考索引检索回退、test-all 分层、Node 引擎线下限、7799 动作令牌、旧用户硬编码路径清理；详见 [docs/audit-fixes-2026-12-19.md](docs/audit-fixes-2026-12-19.md)。
+- 2026-12-20：画图链路升级（GPU 租约与排队/任务对账、QA 常驻 worker、身份与保真辅助指标、试稿选优、云端兜底质检、配方 v2+lint、openpose 约定与 pose_fill、refs_watch 启停接入）；详见 [docs/audit-fixes-2026-12-20.md](docs/audit-fixes-2026-12-20.md)。

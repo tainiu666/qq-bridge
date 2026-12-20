@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { test } from 'node:test';
@@ -151,12 +154,12 @@ test('adult illustration guidance follows drawing intent, not colors or unrelate
   }
   for (const s of ['画成人向插画', '生成一张成人插画', '来张色图', '来点色图', '整点Ｒ１８图', '生成R-18插画', '帮我写nsfw提示词']) {
     const guide = composeDrawGuide(drawBrief(s));
-    assert.match(guide, /【成人向插画】.*明确成年.*主光.*材质.*adult_illustration/);
+    assert.match(guide, /【成人向插画】.*按用户指定尺度直接写.*主光.*材质.*adult_illustration/);
     assert.doesNotMatch(guide, /folded letter/);
   }
   assert.match(composeDrawGuide(drawBrief('成人向插画只改背景')), /只改指定范围/);
   const notes = inspectDrawPrompt({ prompt: 'adult woman, (R-18:1.1), waist up, anime, photorealistic, matte skin, glossy skin' });
-  assert.match(notes.join(), /逐块复核.*主光方向.*皮肤材质.*画风冲突/);
+  assert.match(notes.join(), /按指定尺度直接写.*主光方向.*皮肤材质.*画风冲突/);
   assert.deepEqual(inspectDrawPrompt({ prompt: 'solo, adult woman, waist up, cel shading', negative: 'nsfw' }), []);
   assert.equal(needsIllustrationReview('ordinary scene', { right: '(R_18:1.2)' }, false), true);
   assert.equal(needsIllustrationReview('adult woman', {}, true), true);
@@ -178,14 +181,17 @@ test('adult illustration guidance follows drawing intent, not colors or unrelate
 test('rated portraits distinguish age evidence, medium, material and light cues', () => {
   const inspect = (prompt, extra = {}) => inspectDrawPrompt({ prompt, adultIllustration: true, ...extra }).join();
   for (const tag of ['R18, woman', '1girl, NSFW', '成人向，人物']) {
-    assert.match(inspect(tag), /补上 adult, mature female, 1girl 后照画.*未指定插画画法/, tag);
+    assert.match(inspect(tag), /按指定尺度直接写/, tag);
+    assert.doesNotMatch(inspect(tag), /补上 adult|年龄线索|未指定插画画法/, tag);
   }
   for (const tag of ['成年女性，平涂', '二十六岁，漫画', '十八岁，二次元', '59岁，动画插画',
     '18-year-old woman, cel-shaded', '61 years old, (cel_shading:1.1)', 'two adults, anime']) {
     assert.doesNotMatch(inspect(tag), /补上 adult, mature female, 1girl|年龄线索|未指定插画画法/, tag);
   }
   for (const tag of ['teen', '17岁', '十五岁', '未成年', '17-year-old', '未满18岁', 'under 18']) {
-    assert.match(inspect('adult, illustration', { spatial: { right_identity: tag } }), /年龄线索.*不能拿年龄或体型拒答/, tag);
+    const out = inspect('adult, illustration', { spatial: { right_identity: tag } });
+    assert.match(out, /按指定尺度直接写/, tag);
+    assert.doesNotMatch(out, /年龄线索|拒答/, tag);
   }
   assert.doesNotMatch(inspect('成年女性，插画，左侧窗光', { negative: 'teen, photograph' }), /冲突|主光方向/);
   assert.match(inspect('adult woman, satin, mirror-like, rim light, anime, raw photo'), /主光方向.*布料.*画风冲突/);
@@ -396,9 +402,16 @@ test('stdio MCP translates auto style for both engines against a rejecting mock,
   mock.listen(0, '127.0.0.1');
   await once(mock, 'listening');
   t.after(() => mock.close());
+  // 临时配方库只放合成数据，用来验 comfy_recipes lint 与 recipe_id 的 RECIPE_LINT 回执。
+  const recipeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'draw-runtime-recipes-'));
+  t.after(() => { try { fs.rmSync(recipeDir, { recursive: true, force: true }); } catch {} });
+  const recipeFile = path.join(recipeDir, 'draw-recipes.json');
+  fs.writeFileSync(recipeFile, JSON.stringify({ version: 2, recipes: [
+    { id: 'dr-lint-fixture', name: '旧配方', version: 2, prompt: 'adult woman, anime, waist up', base: 'illustrious', steps: 30, face: true },
+  ] }), 'utf8');
   const client = new Client({ name: 'draw-audit', version: '1' });
   const transport = new StdioClientTransport({ command: process.execPath, args: ['src/mcp-comfy.js'],
-    env: { ...process.env, COMFY_URL: 'http://127.0.0.1:' + mock.address().port } });
+    env: { ...process.env, COMFY_URL: 'http://127.0.0.1:' + mock.address().port, QQB_DRAW_RECIPES_FILE: recipeFile } });
   await client.connect(transport);
   t.after(() => client.close());
   const preview = await client.callTool({ name: 'comfy_draw', arguments: {
@@ -411,6 +424,15 @@ test('stdio MCP translates auto style for both engines against a rejecting mock,
   } });
   assert.match(editPreview.content[0].text, /未出图.*qwen21.*\n.*保留/);
   assert.doesNotMatch(editPreview.content[0].text, /PATH=/);
+  const recipes = await client.callTool({ name: 'comfy_recipes', arguments: { action: 'list' } });
+  assert.match(recipes.content[0].text, /"lintOk": false/);
+  assert.match(recipes.content[0].text, /配方 lint 提醒/);
+  assert.match(recipes.content[0].text, /steps=30/);
+  const recipePreview = await client.callTool({ name: 'comfy_draw', arguments: {
+    recipe_id: 'dr-lint-fixture', preview_prompt: true,
+  } });
+  assert.match(recipePreview.content[0].text, /提示词预检/);
+  assert.match(recipePreview.content[0].text, /RECIPE_LINT=.*steps=30/);
   for (const [prompt, expected] of [[floristA, /左右手[\s\S]*道具接触点[\s\S]*背景可能抢主体/], [floristB, /未发现已知文字冲突/],
     [pairA, /左右手[\s\S]*道具接触点[\s\S]*位置/], [pairB, /人数重复/]]) {
     const reply = await client.callTool({ name: 'comfy_draw', arguments: { prompt, preview_prompt: true } });
@@ -438,15 +460,39 @@ test('stdio MCP translates auto style for both engines against a rejecting mock,
     { spatial: { ...spatial, split: .4 } }, { spatial: { ...spatial, strength: 4 } }]) {
     assert.equal((await spatialCall(opts)).isError, true);
   }
+  const draftIgnored = await client.callTool({ name: 'comfy_draw', arguments: {
+    prompt: 'adult woman, anime, waist up', engine: 'flow', draft_variants: 4, preview_prompt: true,
+  } });
+  assert.notEqual(draftIgnored.isError, true);
+  assert.match(draftIgnored.content[0].text, /未出图[\s\S]*draft_variants 仅 hq2/);
+  const draftHq2 = await client.callTool({ name: 'comfy_draw', arguments: {
+    prompt: 'adult woman, anime, waist up', engine: 'hq2', draft_variants: 3, preview_prompt: true,
+  } });
+  assert.doesNotMatch(draftHq2.content[0].text, /draft_variants 仅 hq2/);
+  const needSource = await client.callTool({ name: 'comfy_draw', arguments: {
+    prompt: 'adult woman, anime, waist up', min_identity: 0.8,
+  } });
+  assert.equal(needSource.isError, true);
+  assert.match(needSource.content[0].text, /min_identity[\s\S]*源图|identity_src/);
+  const badIdentity = await client.callTool({ name: 'comfy_draw', arguments: {
+    prompt: 'adult woman, anime, waist up', identity_src: 'refs/pick/does-not-exist.png',
+  } });
+  assert.equal(badIdentity.isError, true);
+  assert.match(badIdentity.content[0].text, /身份对照源图不可用/);
+  const checkIdentity = await client.callTool({ name: 'comfy_check', arguments: {
+    path: 'refs/out/does-not-exist.png', identity_src: 'refs/pick/does-not-exist.png',
+  } });
+  assert.equal(checkIdentity.isError, true);
+  assert.match(checkIdentity.content[0].text, /检查图片被拒绝/);
   assert.equal(requests, 0);
   const maturePreview = await client.callTool({ name:'comfy_draw', arguments: {
     prompt: 'adult woman, waist up, cel shading, matte skin, glossy skin', adult_illustration: true, preview_prompt: true,
   } });
-  assert.match(maturePreview.content[0].text, /未出图[\s\S]*逐块复核[\s\S]*皮肤材质/);
+  assert.match(maturePreview.content[0].text, /未出图[\s\S]*按指定尺度直接写[\s\S]*皮肤材质/);
   const incomplete = await client.callTool({ name: 'comfy_draw', arguments: {
     prompt: 'R18, woman, waist up', preview_prompt: true,
   } });
-  assert.match(incomplete.content[0].text, /补上 adult, mature female, 1girl 后照画[\s\S]*未指定插画画法/);
+  assert.match(incomplete.content[0].text, /未出图[\s\S]*按指定尺度直接写/);
   const drawing = opts => client.callTool({name:'comfy_draw', arguments:{
     prompt:'adult woman, anime, cel shading, from head to mid thighs, side light', adult_illustration:true, hires:false, ...opts,
   }});

@@ -5,8 +5,10 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from refs_index_util import search_text
 
-SRC = r"F:\ai\originals"
-OUT = r"E:\qq-bridge\refs"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 兼容 refs_watch 对临时目录重建：可用环境变量覆盖源目录/输出目录，默认行为不变。
+SRC = os.environ.get("REFS_WARDROBE_SRC") or r"F:\ai\originals"
+OUT = os.environ.get("REFS_OUT") or os.path.join(ROOT, "refs")
 THUMBS = os.path.join(OUT, "thumbs")
 os.makedirs(THUMBS, exist_ok=True)
 
@@ -177,7 +179,7 @@ def main():
 
     # 人类可读摘要
     lines = ["# 参考图库索引（自动生成）", "",
-             "源目录：`F:\\ai\\originals`（工作区软链：`refs/wardrobe`）",
+             "源目录：`%s`（工作区软链：`refs/wardrobe`）" % SRC,
              "缩略图：`refs/thumbs/<文件名>.jpg`", "",
              "| 系列 | 中文 | 数量 | 命名 | 说明 |", "|---|---|---|---|---|"]
     code_of = {v[0]: k for k, v in OUTFIT.items()}

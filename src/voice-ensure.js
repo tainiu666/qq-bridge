@@ -7,15 +7,28 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// GPU 租约逻辑统一在 ./gpu-lease.js。个别回归脚本只把本文件复制到临时目录加载（不带同目录
+// gpu-lease.js），这时回退到当前工作目录 / 环境变量指定的实现，并把租约绑定回本模块的 ROOT，
+// 保证临时测试目录内的租约读写不会碰到仓库正式 state。
+let leaseModule;
+try {
+  leaseModule = await import('./gpu-lease.js');
+} catch (firstError) {
+  const fallback = process.env.QQB_GPU_LEASE_MODULE || path.join(process.cwd(), 'src', 'gpu-lease.js');
+  try {
+    leaseModule = await import(pathToFileURL(path.resolve(fallback)).href);
+  } catch {
+    throw firstError;
+  }
+}
+export const BOOT_WAIT_MS = leaseModule.BOOT_WAIT_MS;
 const PYTHON = process.env.VOICE_CLONE_PY || 'F:/tts/gsv/Scripts/python.exe';
 const REPO = process.env.VOICE_CLONE_REPO || 'F:/tts/GPT-SoVITS-main';
 const HOST = '127.0.0.1';
 const DEFAULT_PORT = 15080;
-const bootWait = Number(process.env.GSV_BOOT_WAIT_MS);
-const BOOT_WAIT_MS = Number.isFinite(bootWait) && bootWait > 0 ? bootWait : 90000;
 const LOG_FILE = path.join(ROOT, 'state', 'gsv-lazy.log');
 const HEARTBEAT = path.join(ROOT, 'state', 'gsv-lastuse.json');
 const LOCK_FILE = path.join(ROOT, 'state', 'gsv-lazy.lock');
@@ -27,6 +40,29 @@ function log(msg) {
     if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > 2 * 1024 * 1024) fs.renameSync(LOG_FILE, LOG_FILE + '.1');
     fs.appendFileSync(LOG_FILE, line, 'utf8');
   } catch { /* 日志写不了不影响主流程 */ }
+}
+
+// 全部 GPU 租约接口（保持 bridge.js / singing.js / 既有测试的 import 不变）。
+export const SING_LEASE_TTL_MS = leaseModule.SING_LEASE_TTL_MS;
+export const DRAW_LEASE_TTL_MS = leaseModule.DRAW_LEASE_TTL_MS;
+export const isActiveSingLease = (...args) => leaseModule.isActiveSingLease(...args);
+export const isStartingTtsLease = (...args) => leaseModule.isStartingTtsLease(...args);
+export const isActiveTtsLease = (...args) => leaseModule.isActiveTtsLease(...args);
+export const isActiveDrawLease = (...args) => leaseModule.isActiveDrawLease(...args);
+const gpuLease = leaseModule.createGpuLease({ root: ROOT, log });
+export const readGpuLease = (...args) => gpuLease.readGpuLease(...args);
+export const writeGpuLease = (...args) => gpuLease.writeGpuLease(...args);
+export const releaseGpuLease = (...args) => gpuLease.releaseGpuLease(...args);
+export const claimSingingLease = (...args) => gpuLease.claimSingingLease(...args);
+export const claimTtsLease = (...args) => gpuLease.claimTtsLease(...args);
+export const clearReclaimableLease = (...args) => gpuLease.clearReclaimableLease(...args);
+export const claimDrawLease = (...args) => gpuLease.claimDrawLease(...args);
+export const releaseDrawLease = (...args) => gpuLease.releaseDrawLease(...args);
+export const renewGpuLease = (...args) => gpuLease.renewGpuLease(...args);
+
+/** 读租约失败当没有（旧状态 / 注入桩抛错不能把调用方带崩）。 */
+function safeReadLease(read) {
+  try { return read(); } catch { return null; }
 }
 
 /** 从 cloneUrl 里取端口；取不到就用 fallback（默认 15080）。 */
@@ -209,215 +245,8 @@ export function stopCloneService(reason = 'stop', opts = {}) {
 }
 
 // ── GPU 租约（2026-12-08）────────────────────────────────────────────────
-// 8G 卡上 ComfyUI / TTS / 唱转只能有一个主角。TTS 与唱转都归桥接管，
-// 用一张小文件登记「现在谁在占」，避免唱歌到一半被 ensureCloneService 拉起 TTS 抢显存。
-const LEASE_FILE = path.join(ROOT, 'state', 'gpu-lease.json');
-
-const LEASE_LOCK = LEASE_FILE + '.lock';
-
-/**
- * 租约文件的一把跨进程互斥锁（桥接 / guard / 唱转都会改同一张租约）。
- *
- * 【2026-12-08 补】光靠「读两次再删」挡不住真正的并发：两次读之间唱歌刚登记了
- * sing 租约，我们再把文件删掉 —— 唱歌的租约照样被抢走。现在所有「写 / 换 / 删」
- * 都在这把锁里做「读—判—改」。同步自旋（Atomics.wait 不占 CPU），
- * 超过 5 秒的残留锁（进程被结束）直接破掉，避免一次崩溃把租约永久锁死。
- */
-function withLeaseLock(fn, timeoutMs = 500) {
-  try { fs.mkdirSync(path.dirname(LEASE_LOCK), { recursive: true }); } catch {}
-  const started = Date.now();
-  let fd = null;
-  while (Date.now() - started < timeoutMs) {
-    try { fd = fs.openSync(LEASE_LOCK, 'wx'); break; }
-    catch {
-      try {
-        if (Date.now() - fs.statSync(LEASE_LOCK).mtimeMs > 5000) {
-          fs.rmSync(LEASE_LOCK, { force: true });
-          continue;
-        }
-      } catch {}
-      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8); } catch {}
-    }
-  }
-  if (fd === null) return { ok: false, value: undefined };
-  try { return { ok: true, value: fn() }; }
-  finally {
-    try { fs.closeSync(fd); } catch {}
-    try { fs.rmSync(LEASE_LOCK, { force: true }); } catch {}
-  }
-}
-
-/** 读租约，读失败当没有（旧状态 / 坏 JSON 都不能把调用方带崩）。 */
-function safeReadLease(read) {
-  try { return read(); } catch { return null; }
-}
-
-function storeGpuLease(holder, note) {
-  const temporary = LEASE_FILE + '.' + process.pid + '.tmp';
-  try {
-    fs.writeFileSync(temporary, JSON.stringify({ holder, note, at: Date.now() }), 'utf8');
-    fs.renameSync(temporary, LEASE_FILE);
-  } finally {
-    try { fs.rmSync(temporary, { force: true }); } catch {}
-  }
-}
-
-export function writeGpuLease(holder, note = '') {
-  try {
-    if (!holder) return releaseGpuLease('', note);
-    const result = withLeaseLock(() => {
-      const current = readGpuLease();
-      if (holder !== 'sing' && isActiveSingLease(current)) return false;
-      if (holder === 'sing' && isStartingTtsLease(current)) return false;
-      storeGpuLease(holder, note);
-      return true;
-    });
-    return result.ok && result.value;
-  } catch { return false; }
-}
-
-export function readGpuLease() {
-  try { return JSON.parse(fs.readFileSync(LEASE_FILE, 'utf8').replace(/^\uFEFF/, '')); } catch { return null; }
-}
-
-// 唱歌租约的有效期（与 ensureCloneService 里等让位的窗口一致）。
-export const SING_LEASE_TTL_MS = 15 * 60000;
-
-/**
- * 唱歌租约是否仍然活跃。
- * holder 必须是 sing 且带得上时间戳；旧格式（没有 at）算「不可证明活跃」，允许回收，
- * 但旧格式的 tts 租约同样能识别出来，不会因为解析习惯不同就卡住。
- */
-export function isActiveSingLease(lease, now = Date.now()) {
-  if (!lease || lease.holder !== 'sing') return false;
-  const at = Number(lease.at);
-  if (!Number.isFinite(at) || at <= 0) return false;
-  return now - at < SING_LEASE_TTL_MS;
-}
-
-export function isStartingTtsLease(lease, now = Date.now()) {
-  if (lease?.holder !== 'tts' || lease.note !== 'starting') return false;
-  const at = Number(lease.at);
-  return at > 0 && now >= at && now - at < BOOT_WAIT_MS;
-}
-
-export async function claimSingingLease() {
-  const deadline = Date.now() + BOOT_WAIT_MS;
-  while (!writeGpuLease('sing', 'singSong')) {
-    const current = readGpuLease();
-    if (isActiveSingLease(current) || current?.holder !== 'tts' || Date.now() >= deadline) return false;
-    await new Promise(resolve => setTimeout(resolve, 250));
-  }
-  return true;
-}
-
-/**
- * 按 holder 交还租约：只清「本来就是我这条路径占的」那一份。
- *
- * 【2026-12-08 修】以前 TTS 的每条停止路径都 writeGpuLease('', ...) 无条件删文件，
- * 于是唱歌期间只要 TTS 停止路径跑一次，sing 租约就没了 —— ensureCloneService 随后
- * 半路把 TTS 拉起来抢显存。现在：
- *   - expectedHolder 不匹配 → 不动；
- *   - 非 sing 的路径遇到活跃 sing 租约 → 不动（不管是不是自己的）；
- *   - 清之前再读一次，防异步并发（对账/看门狗/合成三条路径同时跑）。
- *
- * @param {string} expectedHolder 'tts' / 'sing'；空串表示不校验（仅清理陈旧文件的场景）。
- * @param {string} note 写日志用。
- * @param {{readLease?: Function, writeLease?: Function}} [deps] 只给单测替换。
- * @returns {boolean} 是否真的清掉了。
- */
-export function releaseGpuLease(expectedHolder, note = '', deps = {}) {
-  const read = typeof deps.readLease === 'function' ? deps.readLease : readGpuLease;
-  const write = typeof deps.writeLease === 'function' ? deps.writeLease : null;
-  const expected = String(expectedHolder || '');
-  const canRelease = (lease) => {
-    if (!lease || !lease.holder) return false;
-    if (expected && lease.holder !== expected) return false;
-    if (expected !== 'sing' && isActiveSingLease(lease)) return false;
-    if (isStartingTtsLease(lease)) return false;
-    return true;
-  };
-  // 单测路径：注入读写，判定逻辑与生产完全一致，只是不碰盘。
-  if (write) {
-    if (!canRelease(safeReadLease(read))) return false;
-    if (!canRelease(safeReadLease(read))) return false;
-    write('', note);
-    return true;
-  }
-  // 生产路径：锁内「读—判—删」。唱歌登记与自己交还排在同一把锁上，
-  // 所以不会出现「读到旧 tts 租约 → 唱歌登记 → 我们删掉 sing」的抢租约。
-  try {
-    const r = withLeaseLock(() => {
-      if (!canRelease(readGpuLease())) return false;
-      fs.rmSync(LEASE_FILE, { force: true });
-      return true;
-    });
-    return r.ok === true && r.value === true;
-  } catch { return false; }
-}
-
-/**
- * 登记 TTS 租约：占卡的是活跃 sing 租约时绝不覆盖。
- *
- * 【2026-12-08 补】ensureCloneService 原来直接 writeGpuLease('tts')，唱歌期间的
- * 「等待 — 超时 — 拉起」链路上只要走到写租约，就把 sing 就地改写成了 tts，
- * 之后所有基于租约的判定都会误以为卡是 TTS 的。现在这条路径一律走 claim。
- *
- * @returns {boolean} 是否成功登记，或在确认端口已监听后复用了现有 TTS 租约。
- */
-export function claimTtsLease(note = 'tts', deps = {}) {
-  const read = typeof deps.readLease === 'function' ? deps.readLease : readGpuLease;
-  const write = typeof deps.writeLease === 'function' ? deps.writeLease : null;
-  if (isActiveSingLease(safeReadLease(read))) return false;
-  function claim(latest, save) {
-    if (isActiveSingLease(latest)) return false;
-    // 预热和连续合成共用同一服务。复用只刷新心跳，不能覆盖其他启动者或唱歌的租约。
-    if (latest?.holder === 'tts' && latest.note !== 'starting') return note === 'already-up';
-    if (note === 'starting' && isStartingTtsLease(latest)) return false;
-    return save('tts', note) !== false;
-  }
-  if (write) return claim(safeReadLease(read), write);
-  try {
-    const r = withLeaseLock(() => claim(readGpuLease(), storeGpuLease));
-    return r.ok === true && r.value === true;
-  } catch { return false; }
-}
-
-/**
- * 只清理「已证明是陈旧」的租约：活跃的 sing 租约一律保留。
- * TTS 不在听时（启动对账 / guard 看门狗 / 停止路径）都走这里，统一 holder 判定。
- *
- * @param {string} reason 写日志用。
- * @param {{readLease?: Function, writeLease?: Function}} [deps]
- * @returns {{cleared: boolean, holder: string, kept: boolean}}
- */
-export function clearReclaimableLease(reason, deps = {}) {
-  const read = typeof deps.readLease === 'function' ? deps.readLease : readGpuLease;
-  const write = typeof deps.writeLease === 'function' ? deps.writeLease : null;
-  const lease = safeReadLease(read);
-  if (!lease || !lease.holder) return { cleared: false, holder: '', kept: false };
-  if (isActiveSingLease(lease) || isStartingTtsLease(lease)) {
-    log((lease.holder === 'sing' ? '唱歌租约仍活跃' : '语音服务正在启动') + '，保留不动（' + reason + '）');
-    return { cleared: false, holder: lease.holder, kept: true };
-  }
-  const clear = () => {
-    const current = write ? safeReadLease(read) : readGpuLease();
-    if (!current?.holder) return { cleared: false, holder: '', kept: false };
-    if (current.holder !== lease.holder || current.at !== lease.at || current.note !== lease.note ||
-        isActiveSingLease(current) || isStartingTtsLease(current)) {
-      return { cleared: false, holder: current.holder, kept: true };
-    }
-    if (write) write('', reason);
-    else fs.rmSync(LEASE_FILE, { force: true });
-    return { cleared: true, holder: current.holder, kept: false };
-  };
-  if (write) return clear();
-  try {
-    const result = withLeaseLock(clear);
-    if (result.ok) return result.value;
-  } catch {}
-  return { cleared: false, holder: lease.holder, kept: false };
-}
+// 租约实现已迁移到 ./gpu-lease.js（上面的 leaseModule / gpuLease 绑定本模块的 ROOT），
+// 所有原导出在本文件顶部 re-export，bridge.js / singing.js / 测试的 import 不变。
 
 /** 停止路径用的端口：显式 opts.port > opts.tc.cloneUrl > config.json。 */
 function stopPort(opts = {}) {

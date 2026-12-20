@@ -30,6 +30,7 @@ function Get-StopOrder {
         { $_ -in @('python.exe', 'pythonw.exe') } {
             if ($entry -eq "$($Context.Root)\scripts\asr-multi-server.py") { return 1 }
             if ($entry -eq "$($Context.Root)\tools\lora_watch.py") { return 0 }
+            if ($entry -eq "$($Context.Root)\tools\refs_watch.py" -and $tokens -notcontains '--once') { return 0 }
             if ($Context.GsvPython -in @($exe, $tokens[0]) -and $entry -in @($Context.GsvEntry, 'api_v2.py', '.\api_v2.py')) { return 1 }
             if ($Context.ComfyPython -in @($exe, $tokens[0]) -and $entry -in @("$($Context.ComfyRoot)\main.py", 'ComfyUI\main.py', '.\ComfyUI\main.py')) { return 2 }
         }

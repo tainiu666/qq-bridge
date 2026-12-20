@@ -6,6 +6,14 @@
   python tools/refs.py list  --kind pose_pair --limit 10
   python tools/refs.py sheet --kind outfit --color 红 --pick AUT-0012,AUT-0033 -o red_autumn
   python tools/refs.py path  AUT-0012 upper80v2_P012_front
+  python tools/refs.py pose-lock full_sexy_P012_front   # 线稿+深度(+骨架) 命令
+  python tools/refs.py missing --kind openpose          # 列缺深度/骨架的姿势
+
+素材约定：
+  refs/depth/<stem>.png     深度图（tools/pose_fill.py --kind depth 补）
+  refs/openpose/<stem>.png  OpenPose 骨架图（tools/pose_fill.py --kind openpose 补），
+                            可选关键点 JSON 放 refs/openpose/<stem>.json。
+  pose-lock 只在骨架图存在时额外打印 openpose 命令，没有骨架不改动原有输出。
 """
 import os, sys, json, argparse, glob
 import re
@@ -43,6 +51,47 @@ def load():
         with open(FACES, encoding="utf-8") as f:
             items += json.load(f)["items"]
     return items
+
+
+OPENPOSE_DIRNAME = "openpose"
+
+
+def is_pose_item(it):
+    """姿势条目：k 以 pose 开头（pose_full / pose_sexy / pose_upper / pose_pair）。"""
+    return isinstance(it, dict) and str(it.get("k", "")).startswith("pose")
+
+
+def pose_stems(items):
+    """从索引条目提取姿势 stem（去重排序），供缺失清单/pose_fill 共用。"""
+    return sorted({str(it["n"]) for it in items if is_pose_item(it) and it.get("n")})
+
+
+def depth_path(ref_root, stem):
+    return os.path.join(ref_root, "depth", stem + ".png")
+
+
+def openpose_path(ref_root, stem):
+    """OpenPose 骨架图约定：refs/openpose/<stem>.png。"""
+    return os.path.join(ref_root, OPENPOSE_DIRNAME, stem + ".png")
+
+
+def openpose_json_path(ref_root, stem):
+    """可选的 OpenPose 关键点 JSON：refs/openpose/<stem>.json。"""
+    return os.path.join(ref_root, OPENPOSE_DIRNAME, stem + ".json")
+
+
+def missing_pose_assets(stems, ref_root, kinds=("depth", "openpose"), force=False):
+    """纯函数：返回各 kind 需要补的 stem 列表（对应图已在就跳过；force=True 全列）。"""
+    out = {}
+    for kind in kinds:
+        if kind == "depth":
+            path_fn = depth_path
+        elif kind == "openpose":
+            path_fn = openpose_path
+        else:
+            raise ValueError("未知素材类型：%s（只支持 depth / openpose）" % kind)
+        out[kind] = [s for s in stems if force or not os.path.isfile(path_fn(ref_root, s))]
+    return out
 
 
 def match(it, kind, color, bright, idx_from, idx_to, view, query=None):
@@ -316,8 +365,23 @@ def cmd_tags(a):
                 print("    注：" + got["note"])
 
 
+def cmd_missing(a):
+    """列出姿势线稿缺深度图 / OpenPose 骨架图的条目（离线，不连 ComfyUI）。"""
+    kinds = ("depth", "openpose") if a.kind == "both" else (a.kind,)
+    stems = pose_stems(load())
+    missing = missing_pose_assets(stems, REF, kinds)
+    for kind in kinds:
+        left = missing[kind]
+        print("%s 缺失 %d / %d" % (kind, len(left), len(stems)))
+        for s in left[: a.limit]:
+            print("  " + s)
+        if len(left) > a.limit:
+            print("  ...还有 %d 条（--limit 调整）" % (len(left) - a.limit))
+    return missing
+
+
 def cmd_poselock(a):
-    """按姿势名/stem 找齐人偶线稿 + 配对深度图，线稿暂存进 refs/pick/，并打印可直接跑的命令。"""
+    """按姿势名/stem 找齐人偶线稿 + 配对深度图(+骨架图)，线稿暂存进 refs/pick/，并打印可直接跑的命令。"""
     import shutil
     items = load()
     poses = [it for it in items if str(it.get("k", "")).startswith("pose")]
@@ -357,6 +421,7 @@ def cmd_poselock(a):
         it = next((p for p in poses if p["n"] == stem), {})
         br = os.path.join(SRC, stem + ".png")
         dp = os.path.join(depth_dir, stem + ".png")
+        op = openpose_path(REF, stem)
         print("")
         print("姿势：%s  [%s]  %s" % (stem, it.get("cls", "?"), it.get("nm", "")))
         line_path = ""
@@ -371,6 +436,9 @@ def cmd_poselock(a):
             print("  深度：%s" % os.path.relpath(dp, os.path.dirname(REF)).replace(os.sep, "/"))
         else:
             print("  深度：无配对")
+        # 骨架图只在存在时打印，避免没有骨架素材时改变原有 pose-lock 输出。
+        if os.path.exists(op):
+            print("  骨架：%s" % os.path.relpath(op, os.path.dirname(REF)).replace(os.sep, "/"))
 
         if line_path:
             rel_line = os.path.relpath(line_path, os.path.dirname(REF)).replace(os.sep, "/")
@@ -386,6 +454,16 @@ def cmd_poselock(a):
                 print("")
                 print("  # 双挂（深度为主 + 线稿轻补轮廓）")
                 print('  $PY tools/comfy_flow.py draw --controlnet depth --cn-image %s --cn-strength 0.6 --cn-end 0.65 \\' % rel_dp)
+                print('    --controlnet2 canny --cn-image2 %s --cn-strength2 0.25 --cn-end2 0.5 --prompt "..." --check' % rel_line)
+        if os.path.exists(op):
+            rel_op = os.path.relpath(op, os.path.dirname(REF)).replace(os.sep, "/")
+            print("")
+            print("  # 骨架锁姿势（openpose）")
+            print('  $PY tools/comfy_flow.py draw --controlnet openpose --cn-image %s --cn-strength 0.6 --prompt "..." --check' % rel_op)
+            if line_path:
+                print("")
+                print("  # 双挂（骨架为主 + 线稿轻补轮廓）")
+                print('  $PY tools/comfy_flow.py draw --controlnet openpose --cn-image %s --cn-strength 0.6 \\' % rel_op)
                 print('    --controlnet2 canny --cn-image2 %s --cn-strength2 0.25 --cn-end2 0.5 --prompt "..." --check' % rel_line)
         print("")
         out.append(stem)
@@ -521,6 +599,11 @@ def main():
     p6.add_argument("--view", choices=["正面", "侧面", "斜侧", "俯视", "仰视"], help="机位筛选")
     p6.add_argument("--all", action="store_true", help="命中多条时全部处理")
     p6.set_defaults(fn=cmd_poselock)
+
+    p6b = sub.add_parser("missing", help="列出缺深度图/OpenPose 骨架图的姿势")
+    p6b.add_argument("--kind", choices=["depth", "openpose", "both"], default="both")
+    p6b.add_argument("--limit", type=int, default=20)
+    p6b.set_defaults(fn=cmd_missing)
 
     p7 = sub.add_parser("tags", help="任意素材 ID 或中文名 → prompt 用的英文 tag")
     p7.add_argument("names", nargs="+")

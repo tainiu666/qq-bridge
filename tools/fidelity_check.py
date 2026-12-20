@@ -25,6 +25,11 @@
 【重要】全图/整栏 SSIM **不等于锁脸**。它只说明「整体灰度结构像不像」：
 换衣服、换姿势、改质感都会让分数掉下来，而脸被换成另一个人只要构图相近反而可能高分。
 分数只用来发现「重绘幅度明显超出声明」，脸像不像、饰品在不在必须人眼看。
+
+【2026-12-20·抗画幅辅助指标】新增与尺度/画幅无关的 histogram_similarity（HSV 直方图交集）、
+phash_similarity（感知哈希）、edge_structure（同尺寸边缘结构 F1），全部用 numpy/PIL 实现（cv2
+可用但不强制）。源图与成图宽高比差异 > 2% 时：JSON 增加 aspect_warning / aspect_note，文本打印
+「比例不同，SSIM 参考性下降，看辅助指标」。原有 verdict 阈值与退出码语义保持不变。
 """
 import argparse
 import json
@@ -89,6 +94,68 @@ def color_stats(im, size):
     a = np.asarray(im.resize(size, Image.LANCZOS), dtype=np.float64)
     sat = a.max(axis=2) - a.min(axis=2)
     return {'mean': a.mean(axis=(0, 1)), 'sat': float(sat.mean())}
+
+
+def _resample():
+    return getattr(Image, 'Resampling', Image).LANCZOS
+
+
+def _dct_matrix(n):
+    k = np.arange(n)[:, None]
+    m = np.arange(n)[None, :]
+    D = np.cos(np.pi * (2 * m + 1) * k / (2 * n)) * np.sqrt(2.0 / n)
+    D[0, :] /= np.sqrt(2.0)
+    return D
+
+
+def phash_bits(im, hash_size=8, img_size=32):
+    """感知哈希（DCT-II 低频符号），返回 64 位布尔数组。"""
+    g = np.asarray(im.convert('L').resize((img_size, img_size), _resample()), dtype=np.float64)
+    D = _dct_matrix(img_size)
+    dct = D @ g @ D.T
+    low = dct[:hash_size, :hash_size].ravel()[1:]
+    return low > np.median(low)
+
+
+def phash_similarity(im_a, im_b):
+    """pHash 位一致率（0..1），把随机图约 0.5 的基线压到 0。"""
+    a, b = phash_bits(im_a), phash_bits(im_b)
+    raw = float(np.mean(a == b))
+    return float(np.clip((raw - 0.5) / 0.5, 0.0, 1.0))
+
+
+def histogram_similarity(im_a, im_b):
+    """HSV 三通道直方图交集（0..1），先各自缩到固定尺寸，与画幅比例无关。"""
+    def hist(im):
+        arr = np.asarray(im.convert('RGB').resize((96, 96), _resample()).convert('HSV'),
+                         dtype=np.int32)
+        h, _ = np.histogramdd(arr.reshape(-1, 3), bins=(12, 4, 4),
+                              range=((0, 256), (0, 256), (0, 256)))
+        s = h.sum()
+        return h / s if s else h
+    return float(np.clip(np.minimum(hist(im_a), hist(im_b)).sum(), 0.0, 1.0))
+
+
+def edge_structure(im_a, im_b, size=(128, 128)):
+    """边缘结构 F1：各自缩到同尺寸后看梯度边缘是否落在同一位置。"""
+    def edges(im):
+        g = np.asarray(im.convert('L').resize(size, _resample()), dtype=np.float64)
+        gy, gx = np.gradient(g)
+        mag = np.hypot(gx, gy)
+        if mag.max() < 1e-9:
+            return np.zeros_like(mag, dtype=bool)
+        return (mag >= np.quantile(mag, 0.90)) & (mag > 1e-9)
+    ea, eb = edges(im_a), edges(im_b)
+    sa, sb = float(ea.sum()), float(eb.sum())
+    if sa == 0 and sb == 0:
+        return 1.0
+    if sa == 0 or sb == 0:
+        return 0.0
+    tp = float(np.logical_and(ea, eb).sum())
+    if tp == 0:
+        return 0.0
+    prec, rec = tp / sa, tp / sb
+    return float(np.clip(2 * prec * rec / (prec + rec + 1e-12), 0.0, 1.0))
 
 
 def verdict_of(s):
@@ -187,6 +254,20 @@ def main():
     worst = blocks[0]
 
     f1 = edge_f1(edge_map(ga), edge_map(gb))
+    # 抗画幅/尺度辅助指标：先各自缩到固定尺寸，避免构图比例差异把分数拉低
+    hist_sim = histogram_similarity(base, gi)
+    phash_sim = phash_similarity(base, gi)
+    edge_sim = edge_structure(base, gi)
+    ar_src = base.width / float(max(1, base.height))
+    ar_gen = gi.width / float(max(1, gi.height))
+    aspect_pct = abs(ar_src - ar_gen) / max(ar_src, 1e-9) * 100.0
+    aspect_warn = aspect_pct > 2.0
+    aspect_note = None
+    if aspect_warn:
+        aspect_note = ('比例不同，SSIM 参考性下降，看辅助指标'
+                       '（源图比例 %.4f，成图比例 %.4f，差异 %.1f%%；'
+                       'histogram_similarity=%.4f phash_similarity=%.4f edge_structure=%.4f）'
+                       % (ar_src, ar_gen, aspect_pct, hist_sim, phash_sim, edge_sim))
     ca, cb = color_stats(base, size), color_stats(gi, size)
     dmean = [round(float(x), 2) for x in (cb['mean'] - ca['mean'])]
     dsat = round(cb['sat'] - ca['sat'], 2)
@@ -197,12 +278,21 @@ def main():
         'ssim': round(s, 4), 'whole_ssim': round(whole, 4), 'panel': panel,
         'scored': True,
         'edge_f1': round(f1, 4),
+        'histogram_similarity': round(hist_sim, 4),
+        'phash_similarity': round(phash_sim, 4),
+        'edge_structure': round(edge_sim, 4),
+        'aspect_ratio_src': round(ar_src, 4),
+        'aspect_ratio_gen': round(ar_gen, 4),
+        'aspect_diff_pct': round(aspect_pct, 2),
+        'aspect_warning': bool(aspect_warn),
         'worst_cell': worst['cell'], 'worst_ssim': worst['ssim'],
         'blocks': blocks,
         'rgb_shift': dmean, 'sat_shift': dsat,
         'verdict': v,
         'advice': advice(v, s, a.denoise, panel, a.restyle, a.edit_mode),
     }
+    if aspect_note:
+        report['aspect_note'] = aspect_note
     if panel != 'whole':
         report['panel_note'] = ('源图是左右合成图，已只比%s栏（角色本体）；'
                                 '整图 SSIM %.4f 仅供参考，判定用的是这一栏。'
@@ -216,6 +306,11 @@ def main():
             print('（整图 SSIM=%.4f 仅参考：合成图的整图分数没有判定意义）' % whole)
         print('改动最大块 = %s（ssim %.3f）' % (worst['cell'], worst['ssim']))
         print('色偏 RGB%s 饱和度%+.1f' % (dmean, dsat))
+        print('抗画幅辅助：HIST_SIM=%.4f PHASH_SIM=%.4f EDGE_STRUCT=%.4f'
+              % (hist_sim, phash_sim, edge_sim))
+        if aspect_note:
+            print('比例不同，SSIM 参考性下降，看辅助指标（源图比例 %.4f，成图比例 %.4f，差异 %.1f%%）'
+                  % (ar_src, ar_gen, aspect_pct))
         print('建议：' + report['advice'])
 
     if a.min_ssim is not None and s < a.min_ssim:

@@ -5,6 +5,21 @@ import { isCloudDrawing, temporaryCloudFailure } from './draw-gate.js';
 const LOCAL = new Set(['mcp__comfy__comfy_draw', 'mcp__comfy__comfy_repair_hands']);
 const channels = tool => LOCAL.has(tool) ? 'local' : isCloudDrawing(tool) ? 'cloud' : null;
 
+// 统计状态白名单（含后续新增的 timeout_reconciled / identity / cloud_qa）。
+// 注意：判定闸门的可发状态仍只有 PASS/WARN/NEED_EYES/FAIL，这里只是统计口径。
+export const DRAW_STATUSES = Object.freeze([
+  'PASS', 'WARN', 'NEED_EYES', 'unchecked', 'technical', 'low_saturation', 'timeout',
+  'timeout_reconciled', 'qa_fail', 'qa_unknown', 'fidelity', 'offline', 'oom', 'error',
+  'identity', 'cloud_qa',
+]);
+const DRAW_STATUS_SET = new Set(DRAW_STATUSES);
+
+const FAILURE_CAUSES = Object.freeze({
+  low_saturation: '低饱和', technical: '技术自检', qa_fail: '总检未过', qa_unknown: '总检无结果',
+  fidelity: '保真', timeout: '超时', timeout_reconciled: '超时', offline: '连接', oom: '显存不足',
+  identity: '身份一致性', cloud_qa: '云端质检', unchecked: '未自检', error: '其他',
+});
+
 // Never persist arbitrary tool output from successful calls (paths, prompts, preview).
 export function drawResultFields(tool, text, elapsedMs) {
   if (!channels(tool)) return {};
@@ -19,7 +34,7 @@ export function drawResultFields(tool, text, elapsedMs) {
       if (key === 'style' && /^(standard|monochrome|soft|low_key)$/.test(value)) draw.style = value;
       if (key === 'engine' && /^(flow|hq2|hand)$/.test(value)) draw.engine = value;
       if (key === 'base' && /^(illustrious|qwen21)$/.test(value)) draw.base = value;
-      if (key === 'status' && /^(PASS|WARN|NEED_EYES|unchecked|technical|low_saturation|timeout|qa_fail|qa_unknown|fidelity|offline|oom|error)$/.test(value)) draw.status = value;
+      if (key === 'status' && DRAW_STATUS_SET.has(value)) draw.status = value;
     }
   }
   return { draw };
@@ -45,8 +60,7 @@ export function summarizeDraws(events) {
     const ms = item.draw?.elapsedMs ?? (start?.at != null ? at - start.at : null);
     const status = item.draw?.status;
     const cause = item.ok ? null : channel === 'cloud' ? (temporaryCloudFailure(item.error) ? '云端临时不可用' : '其他')
-      : ({ low_saturation: '低饱和', technical: '技术自检', qa_fail: '总检未过', qa_unknown: '总检无结果',
-          fidelity: '保真', timeout: '超时', offline: '连接', oom: '显存不足' })[status]
+      : (Object.hasOwn(FAILURE_CAUSES, status) ? FAILURE_CAUSES[status] : undefined)
         || (/饱和度 [\d.]+，检查是否/.test(item.error) ? '低饱和' : '其他');
     rows[channel].push({ at, ms, cause, status });
   }

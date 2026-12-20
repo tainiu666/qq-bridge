@@ -38,6 +38,10 @@ const GSV_QUERY = String.raw`(Get-CimInstance Win32_Process -Filter "Name='pytho
 const IDLE_QUERY = String.raw`(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -match 'gsv-idle\.mjs' } | Measure-Object).Count`;
 const COMFY_CTL_QUERY = String.raw`(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -match 'comfy_ctl\.py\s+daemon' } | Measure-Object).Count`;
 const LORA_WATCH_QUERY = String.raw`(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -match 'lora_watch\.py' -and $_.CommandLine -notmatch '--once' -and $_.CommandLine -notmatch 'Get-CimInstance' } | Measure-Object).Count`;
+function buildRefsWatchQuery(root) {
+  const script = String(root ?? '').replace(/'/g, "''") + '\\tools\\refs_watch.py';
+  return String.raw`(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Replace('/', '\') -match [regex]::Escape('${script}') -and $_.CommandLine -notmatch '--once' -and $_.CommandLine -notmatch 'Get-CimInstance' } | Measure-Object).Count`;
+}
 const DSH_QUERY = "(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'DeepSeek Harness.exe' } | Measure-Object).Count";
 
 function errorText(error) { return error?.message ?? String(error); }
@@ -155,6 +159,7 @@ export async function runStartLifecycle(deps) {
   const pythonw = path.join(env.USERPROFILE || 'C:/Users/TaiNiu', '.dsh', 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'pythonw.exe');
   const dshExe = path.join(env.LOCALAPPDATA || 'C:\\Users\\TaiNiu\\AppData\\Local', 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe');
   const loraWatch = path.join(root, 'tools', 'lora_watch.py');
+  const refsWatch = path.join(root, 'tools', 'refs_watch.py');
   const patchScript = path.join(root, 'scripts', 'patch-snowluma-sdk.mjs');
   const guardScript = path.join(root, 'guard.mjs');
   const safeDeps = { root, nodeExe, psExe, log, execFileSync, spawnSync, spawn };
@@ -289,6 +294,25 @@ export async function runStartLifecycle(deps) {
       return { status: 'skipped', processes: loraWatchAlive };
     }
     const child = spawnHidden(safeDeps, loraWatchExe, [loraWatch], root, 'lora-watch');
+    return { status: child ? 'started' : 'failed' };
+  });
+
+  await collectStage(stages, 'refsWatch', safeDeps, async () => {
+    const refsWatchExe = exists(TTS_PYTHONW) ? TTS_PYTHONW : pythonw;
+    if (!exists(refsWatch)) {
+      log('参考索引监听：tools/refs_watch.py 不存在，跳过');
+      return { status: 'missing', path: refsWatch };
+    }
+    if (!exists(refsWatchExe)) {
+      log(`参考索引监听：找不到 pythonw（${refsWatchExe}），跳过`);
+      return { status: 'missing', path: refsWatchExe };
+    }
+    const refsWatchAlive = psCount(safeDeps, buildRefsWatchQuery(root));
+    if (refsWatchAlive > 0) {
+      log(`参考索引监听已在跑（${refsWatchAlive} 个）`);
+      return { status: 'skipped', processes: refsWatchAlive };
+    }
+    const child = spawnHidden(safeDeps, refsWatchExe, [refsWatch], root, 'refs-watch');
     return { status: child ? 'started' : 'failed' };
   });
 

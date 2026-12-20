@@ -2,8 +2,7 @@
 
 > **2026-11-30：本册只管文生图**。图生图（`--image`）已默认切千问，见 `docs/DRAW-QWEN21.md`。要光辉做 img2img 必须显式加 `--denoise`（或 `--base illustrious`）；ControlNet 仍走本册。
 
-> 本文命令里的 `$PY` 指本机 Python：先执行
-> `PY="C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe"` 再跑，
+> 本文命令里的 `$PY` 指本机 Python 解释器：先设置 `PY=python`（或你的解释器路径）再跑，
 > 别直接把 `$PY` 当命令复制。
 
 > **怎么读这本**：要出图直接抄「快速开始」；挑参数只看「参数速查表」；出事查「还活着的坑」；
@@ -35,7 +34,7 @@
 默认底模 `waiIllustriousSDXL_v170`（光辉），主力脚本 `tools/draw_hq2.py`。
 管：大肥鱼本人、二次元角色立绘、二次元换装/换姿势、所有挂 SDXL LoRA 的图。
 
-**不**管：写实真人（走 `docs/DRAW-QWEN21.md`）、私处特写（走 `docs/DRAW-EXPLICIT.md`）。
+**不**管：写实真人（走 `docs/DRAW-QWEN21.md`）、私处特写（历史记录见 `docs/DRAW-EXPLICIT.md`；现行见本册「成年角色插画」）。
 
 ```bash
 # 最常用（已按下面「画质」一节定稿）
@@ -56,7 +55,7 @@ $PY tools/draw_hq2.py --prompt "deepseekchan, 1girl, ..." \
 
 光辉的正向或 `spatial.shared_style` 明确指定赛璐璐或平涂时，hq2 与 flow 从默认负面词移除 `cel shading`、`flat color`、`plain shading`。局部纯色背景不触发。保留 `flat lighting` 和用户手写的画风负面词。正负词有冲突时，先核对意图。
 
-工具参数表有 `adult_illustration` 时传 `true`。标记只开启预检与强制复核，不替用户决定衣着或动作，也不追加特写 LoRA。评级本身无法证明年龄。正向或分区带评级时也会要求复核。只查文字用 `preview_prompt=true`。未提供预检参数的旧工具只自行审词。
+工具参数表有 `adult_illustration` 时传 `true`。标记只开启预检与提示，不替用户决定衣着或动作，也不追加特写 LoRA。评级本身无法证明年龄。正向或分区带评级时也会要求复核。只查文字用 `preview_prompt=true`。未提供预检参数的旧工具只自行审词。
 
 预检分别看正向和人物分区中的年龄线索、画风、主光与反光材质。单独写评级或人物性别无法确认年龄。出现冲突时回到角色设定核实，不用成年标签覆盖原设定。轮廓光只说明边缘受光，写清主光方向。绸缎与金属同框时，把反光分别写到对应材质上。
 
@@ -174,7 +173,7 @@ $PY tools/draw_hq2.py --prompt "..." --loras "DeepseekChan_illust.safetensors:0.
 - `--no-upscale` 输出就是二次采样尺寸，1.68 × 896 = 1504、长边 2040，几乎正好 2048，全程零超分伪影
 - 缩放算法保持默认 `bicubic`；`lanczos` 会在超分锐边后再锐一次，锯齿更严重
 - **`--freeu` 会抹细节**：同组加 FreeU 只有 95.6，蝴蝶结蕾丝直接花掉，v170 上别开
-- **超分模型（只在显式开 `--upscale` 时用）默认是 `4x_fatal_Anime_500000_G.pth`**（不是早年文档写的 4x-AnimeSharp）；但**2026-12-01 起超分默认关**，定稿别开。`MAX_SIDE=2048` 是硬上限，`--long-side` 改不大
+- **超分模型（只在显式开 `--upscale` 时用）默认是 `4x_fatal_Anime_500000_G.pth`**（不是早年文档写的 4x-AnimeSharp）；但**2026-12-01 起超分默认关**，定稿别开。`MAX_SIDE=4096` 是当前上限，`--long-side` 在上限内可调
 - 这一档输出 1504x2040 约 2.6 MB，离 QQ 12 MB 上限很远
 
 对比图在 `refs/pick/q_cmp3.jpg`（1:1 像素四列）。
@@ -270,7 +269,7 @@ $PY tools/fidelity_check.py --src refs/1769.png --gen refs/out/xxx.png --denoise
 |---|---|---|
 | `PASS` | 技术 ≥85 且结构预筛没抓到硬缺陷 | 能 |
 | `WARN` | 技术 ≥85，只有提示项（漏检/手少/构图） | 能，回执带提醒 |
-| `NEED_EYES` | 技术过关但必须过分区拼版（露骨图 / 结构存疑 / 检测器不可用） | **不能**，除非复核确认 |
+| `NEED_EYES` | 技术过关但必须过分区拼版（结构存疑 / 多人交接） | **不能**，除非复核确认 |
 | `FAIL` | 技术分不够、多脸多手、参数关缩水、文件不可读 | 永远不能 |
 
 - **NEED_EYES 的复核是两步**。先用 `comfy_audit(path)` 实际查看拼版，逐块确认后再用 `comfy_audit(path, confirm=true)` 记账。只生成拼版不算确认。文件内容变更后旧确认失效。FAIL 不可确认。
@@ -400,7 +399,7 @@ $PY tools/comfy_flow.py draw --controlnet depth  --cn-image refs/depth/X.png --c
 - **姿势库那 1439 张是「人偶线稿」（白底黑线 + 球形关节），不是 openpose 骨架**：openpose 要的是黑底彩色关节点（红颈/蓝右臂/绿左臂），靠颜色编码分左右，人偶线稿没有这套编码，喂进去无效
 - **人偶线稿的正解是 canny**（本来就写着），实测喂照片会崩、喂人偶线稿就稳：桥式同 seed 对比 `canny+照片 62.7` vs `canny+人偶线稿 76.1`（姿势都准，后者眼睛被线稿眼线带歪，加 `eyes open, red eyes` 修）
 - canny 喂人偶线稿用 `--cn-strength 0.5`；分数偏低多是空墙/地板让亮度标准差变小，不是画质问题
-- **openpose 这条暂时封着**：没有骨架素材，也没装预处理器节点（custom_nodes 只有 GGUF/Impact-Pack/yesha_auto_lora，没有 controlnet_aux）；要用得先装 aux 或用 YOLO-pose 现算骨架
+- **openpose 走骨架图约定**（2026-12-20）：`refs/openpose/<stem>.png`（可选关键点 `.json`），`refs.py pose-lock` 有骨架时自动追加 openpose 命令；`tools/pose_fill.py --list/--dry-run` 查缺口。真补齐要 ComfyUI 有 `comfyui_controlnet_aux` 及 depth/openpose 预处理器节点（2026-12-20 本机仍缺，实跑在探测阶段退出 2，不会上传或提交任务）。人偶线稿仍不能直接当 openpose 喂。
 - 双 CN 默认不开，只在「既要形体准又要关节准」时才上；单挂 depth 已经够常规需求
 
 ---
@@ -467,6 +466,31 @@ QQ 的 hq2 两段采样最多等 670 秒，子进程上限 695 秒，预设上�
 - `queueMs` 从提交到执行开始，`executionMs` 包括加载与执行，`checkMs` 为初检，前三项按尝试累加，缺少时间戳时省略相应指标。`qaMs` 是最终总检，`totalMs` 是工具总耗时。控制台的调用耗时还包含工具通信。
 - 本地优先，云端仅兜底。云端明确临时不可用时按运行期规则换通道一次，结果未知先核对。桥接按生图、改图分别提示避开故障通道 2 分钟，成功即解除，普通 400 不触发。提示由大肥鱼执行，未强制拦截外部插件。
 
+### 并发、租约与任务对账（2026-12-20）
+
+- 画图提交前先领 `draw` 租约（`src/gpu-lease.js` / `tools/gpu_lease.py`，`state/gpu-lease.json`）。TTS 或唱歌活跃时等待，等待上限 `QQB_DRAW_LEASE_WAIT_MS`（默认 120000）；超时抛错并说明占用方，不会抢显存。结束或异常都在 finally 释放；长任务按 1/3 TTL 续租。
+- 每次提交写 `state/draw-jobs.jsonl`（`QQB_DRAW_JOBS_FILE` 可覆盖）：submitted → done / timeout / failed。超时不要直接重画，先跑 `$PY tools/draw_jobs.py pending` 或 `reconcile` 用原 `prompt_id` 找回结果；`comfy_flow.py` / `draw_hq2.py` 提交前也会 best-effort 对账一次，回执/JSON 带 `job_id`、`prompt_id`、`lease_wait_ms`、`reconciled`，MCP 回执带 `JOB=`、`PROMPT_ID=`、`LEASE_WAIT_MS=`、`RECONCILED=`。
+- 唱歌/TTS 在活跃 draw 租约期间也会等待；`freeComfyMemory()` 命中活跃 draw 租约或 ComfyUI `/queue` 仍忙时不发 `/free`。
+
+### 试稿选优（2026-12-20）
+
+`$PY tools/draw_hq2.py --prompt "..." --draft-variants 3 --check`（MCP `draft_variants: 2..6`）：先用低步数、不 hires 的试稿参数出 N 张，按技术分选最佳 seed 再跑正式定稿，试稿文件自动清理。回执/JSON 带 `draft:{variants,chosen_seed,scores}` 与 `DRAFT=variants=N chosen=<seed> scores=...`。只在 hq2 生效，flow 忽略该参数。
+
+### 身份关与保真辅助（2026-12-20）
+
+- 身份对照：`$PY tools/qa.py <图> --identity-src refs/1769.png --min-identity 0.78 --json`（MCP `identity_src` / `min_identity` / `fidelity_src`）。不给 `--min-identity` 只报告；给了以后低于阈值或算不出分判 FAIL。无脸返回 `UNKNOWN/NO_FACE`，不假装通过。默认后端 `classic_cv` 是弱指标，无门槛时 DIFFERENT 只告警，标准后端（insightface 或本地 CLIP/DINO）DIFFERENT 升 NEED_EYES。当前本机默认走 `classic_cv`，别把它当锁脸硬证据。
+- `fidelity_check.py` 原字段与阈值不变，新增 `histogram_similarity`、`phash_similarity`、`edge_structure`、`aspect_ratio_*`、`aspect_warning`；源图与成图比例差 >2% 时提示 SSIM 参考性下降，先看辅助指标。
+- `qa.py` 默认优先复用常驻 `tools/qa_worker.py`（状态 `state/qa-worker.json`，空闲 15 分钟退出）；worker 不在时自动拉起，失败回退旧子进程。`QQB_QA_WORKER=0` 或 `--no-worker` 可强制禁用。worker 不热重载代码，更新质检脚本后要 `/shutdown` 或删状态文件再跑一次。
+- `--hand-probe` 只记录手框/手数提示，不硬判；本机无手部关键点模型，指头数量/粘连仍需看拼版 HAND 块。
+
+### 配方 v2 与 lint（2026-12-20）
+
+配方文件写 `version: 2`，旧 v1/无版本配方读取时内存迁移，过时参数（如 `upscale:true`、`steps:36`、`face:true`）不会被静默改写，由 `lintDrawRecipe` 给中文提醒；保存时经 `sanitizeDrawRecipeInput` 清洗字段与类型、LoRA 最多 16 条。MCP `comfy_draw` 用 `recipe_id` 时回执带 `RECIPE_LINT=`（最多显示 4 条）；`comfy_recipes(action="list")` 也会列出 lint 摘要。
+
+### 云端兜底图质检（2026-12-20）
+
+云端 `generate_image` / `edit_image` 落盘图不再因为没有 `prompt/workflow` 元数据而被当成 `not_generated` 放行：`src/cloud-provenance.js` 识别 `<DSH_HOME>/image-gen`、`attachments`、工作区 `dsh-image-gen/image-<hex>.<ext>`、PNG `dsh_cloud` 字段、`state/cloud-images.json` 里按 sha 记的侧车，以及发图请求的 `cloud:true`；发图闸对云端图同样要求绑定 sha 的质量记录。识别不了的云图可用 `QQB_CLOUD_IMAGE_DIRS` 补目录，或在 `qq_send_local_image` 请求里带 `cloud:true`。
+
 ### 总检（一条命令）
 
 | 命令 | 作用 |
@@ -475,17 +499,21 @@ QQ 的 hq2 两段采样最多等 670 秒，子进程上限 695 秒，预设上�
 | `qa.py <图> --sheet` | 输出九宫格、固定分区和检测到的脸手放大块，供逐块复核 |
 | `qa.py <图> --faces 2` | 双人图 |
 | `qa.py <图> --no-prescreen` | 跳过 YOLO（没装 torch 时） |
+| `qa.py <图> --identity-src <原图>` | 追加身份相似度对照（默认 classic_cv 弱指标，只报告） |
+| `qa.py <图> --identity-src <原图> --min-identity 0.78` | 身份硬门槛：低于阈值或算不出分 FAIL |
+| `qa.py <图> --identity-src <原图> --hand-probe` | 附手框/手数提示，只记录不硬判 |
+| `qa.py <图> --no-worker` | 不走常驻 worker，强制旧子进程路径 |
 | `qa.py <图> --ignore-size` | 2026-12-03 起**已无实际作用**（尺寸本来就不计分了），参数保留兼容 |
 
 **三态判定（2026-12-03 加，比自己猜分要紧）**：总检输出三种结果，别只看分数——
 
 | 结果 | 含义 | 该做什么 |
 |---|---|---|
-| `PASS` | 技术关全过且不是露骨图 | 可以发 |
+| `PASS` | 技术关全过 | 可以发 |
 | `NEED_EYES` | 技术过关，但**必须人眼过分区拼版** | 跑 `audit_sheet.py` 逐块看裆部/四肢/手指，看完再决定 |
 | `FAIL` | 不许发 | 换 seed 或换构图重画 |
 
-露骨图（正向里出现 nude / pussy / nipple / spread legs 等）**永远不会给自动 PASS**，脚本会强制转 `NEED_EYES` 并自动出 `refs/pick/audit_*.jpg`；退出码 0/2/1 对应三态，自动化流程要把 2 当「未完成」。
+露骨图不再被强制转 `NEED_EYES`：技术关和结构预筛通过就按 PASS/WARN 处理；只有结构存疑、多人交接或手部补丁等才转 `NEED_EYES`。退出码 0/2/1 对应三态，自动化流程仍把 2 当「未完成」。
 
 ### 图生图 / 改图（`comfy_flow.py draw`）
 
@@ -505,7 +533,7 @@ QQ 的 hq2 两段采样最多等 670 秒，子进程上限 695 秒，预设上�
 | 光辉局部修手 | `comfy_repair_hands` | 局部 20 步、CFG 5、denoise 默认 0.5（0.1–0.6），采样长边至多 1024，保持整图原尺寸 |
 | 深度图（1320 张） | `--controlnet depth --cn-strength 0.6 --cn-end 0.65` | 0.8 或 end 1.0 会把头锁成无五官的蛋 |
 | 双挂 | `--controlnet2 ... --cn-strength2 0.25~0.35` | 第二个超过 0.4 会把人体锁成塑料 |
-| 骨架 | 无法用 | 本机无骨架素材、无预处理器节点 |
+| 骨架 | `refs/openpose/<stem>.png` | 约定见参考分册；本机预处理器节点未装前 `pose_fill.py` 只能列缺口，有骨架图后 `--controlnet openpose --cn-strength 0.6` |
 
 ### 取素材（`refs.py`）
 
@@ -515,6 +543,9 @@ QQ 的 hq2 两段采样最多等 670 秒，子进程上限 695 秒，预设上�
 | `refs.py pose-lock <名>` | 找齐人偶线稿+深度图并打印出图命令 |
 | `refs.py stage <ID>` | 工作区外素材复制进 `refs/pick/` 才能当 `--image` |
 | `pose_tags.py lookup <中文名>` | 姿势中文名 → danbooru tag |
+| `refs.py missing [--kind depth|openpose|both]` | 列出缺深度/骨架的姿势 |
+| `pose_fill.py --list` / `--dry-run` | 看缺口或演练补齐（需 ComfyUI 预处理器节点） |
+| `refs_watch.py --once` | 立即重建 `wardrobe_index.json` 与 `pose_tags.json` |
 
 ---
 

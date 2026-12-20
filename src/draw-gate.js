@@ -128,13 +128,44 @@ export function isInOutputDir(filePath, outDir) {
   return file.startsWith(dir + '/');
 }
 
+// 云端成片来源标记：写入 PNG tEXt 字段，供发图闸门识别「这也是生成图」。
+// 只定义纯常量与纯函数，写 PNG / 写 SHA 侧车由 bridge 负责；本模块不碰磁盘。
+export const CLOUD_MARKER_FIELD = 'dsh_cloud';
+export const CLOUD_PNG_FIELDS = Object.freeze(['dsh_cloud', 'dsh_cloud_engine', 'dsh_cloud_model', 'dsh_cloud_at']);
+export const CLOUD_MARKER_VALUE = '1';
+
+function cloudText(value, max = 120) {
+  if (value === undefined || value === null) return '';
+  return String(value).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max);
+}
+
+/**
+ * 生成要写进云端成片 PNG 的溯源文本字段。纯函数：不读时间、不读环境。
+ * 例：{ engine: 'openai-compat', model: 'gpt-image-2.6', at: 1700000000000 }
+ *  → { dsh_cloud: '1', dsh_cloud_engine: 'openai-compat', dsh_cloud_model: 'gpt-image-2.6', dsh_cloud_at: '1700000000000' }
+ */
+export function cloudSourceFields({ engine, model, at } = {}) {
+  const out = { [CLOUD_MARKER_FIELD]: CLOUD_MARKER_VALUE };
+  const engineText = cloudText(engine, 40);
+  if (engineText) out.dsh_cloud_engine = engineText;
+  const modelText = cloudText(model, 120);
+  if (modelText) out.dsh_cloud_model = modelText;
+  const atText = at instanceof Date ? at.toISOString() : cloudText(at, 40);
+  if (atText) out.dsh_cloud_at = atText;
+  return out;
+}
+
 /**
  * @param {Buffer} buf 文件内容（可为空 Buffer）
- * @param {{filePath?:string, outDir?:string}} [opts]
+ * @param {{filePath?:string, outDir?:string, cloudMarker?:unknown, cloudPath?:string}} [opts]
  * @returns {{generated:boolean, why:string}}
  */
 export function detectGenerated(buffer, opts = {}) {
   const fields = pngTextFields(buffer);
+  // 云端来源优先：PNG 带 dsh_cloud，或调用方已确认是云端产物（cloudMarker/cloudPath）。
+  if (Object.hasOwn(fields, CLOUD_MARKER_FIELD) || opts.cloudMarker || opts.cloudPath) {
+    return { generated: true, why: 'cloud_metadata' };
+  }
   if (fields.dsh_engine) return { generated: true, why: 'dsh_engine' };
   if (fields.prompt || fields.workflow) return { generated: true, why: 'comfy_prompt_block' };
   if (isInOutputDir(opts.filePath, opts.outDir)) return { generated: true, why: 'output_dir' };
@@ -289,6 +320,11 @@ export function translateHq2Args(input = {}) {
     args.push('--hand');
     if (input.handDenoise != null) args.push('--hand-denoise', String(input.handDenoise));
   }
+
+  // 试稿选优：仅 hq2 支持，1 是默认值（不传），>1 才加 --draft-variants。
+  if (Number.isInteger(input.draftVariants) && input.draftVariants > 1) {
+    args.push('--draft-variants', String(input.draftVariants));
+  }
   return { args, notes };
 }
 
@@ -336,22 +372,12 @@ export function translateFlowArgs(input = {}) {
     if (input.controlnetEnd != null) args.push('--cn-end', String(input.controlnetEnd));
   }
 
-  // 千问不吃 hires：传了要说清楚被忽略，别让它以为自己开了二次采样。
   if (input.hires) {
-    if (/qwen/i.test(String(input.effectiveBase || ''))) {
-      notes.push('hires 对千问无效（二次采样会把发丝和皮肤糊成块），已忽略；要更大改 size，最多 2048 长边');
-    } else {
-      args.push('--hires');
-      if (typeof input.hires === 'string' && input.hires.trim()) args.push(input.hires.trim());
-    }
+    args.push('--hires');
+    if (typeof input.hires === 'string' && input.hires.trim()) args.push(input.hires.trim());
   }
-  // 千问也不吃像素超分：那一轮只会在 max_side 上被压回去，白等；明确告知而不是假装开了。
   if (input.upscale !== false && input.upscale !== undefined && input.upscale !== null) {
-    if (/qwen/i.test(String(input.effectiveBase || ''))) {
-      notes.push('upscale 对千问无效（改图靠直出尺寸），已忽略；要更大改 size（上限 2048）');
-    } else {
-      args.push('--upscale', input.upscale === true ? 'auto' : String(input.upscale));
-    }
+    args.push('--upscale', input.upscale === true ? 'auto' : String(input.upscale));
   }
   if (input.upscaleModel) args.push('--upscale-model', String(input.upscaleModel));
   if (input.allowMismatch) args.push('--allow-mismatch');
@@ -379,4 +405,126 @@ export function routeDraw(input = {}) {
     out.notes.push('千问改图必须带模式，已补 restyle');
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// 画图回执渲染：python/MCP 新字段（身份、任务号、租约、对账、试稿、配方 lint）
+// 统一在 JS 侧格式化，字段缺失时返回空，不改动旧回执内容。
+// ---------------------------------------------------------------------------
+function receiptText(value, max = 200) {
+  const s = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? s.slice(0, Math.max(0, max - 1)) + '…' : s;
+}
+
+function receiptSummary(value, max = 200) {
+  if (value == null || value === false || value === '') return '';
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return receiptText(value, max);
+  if (Array.isArray(value)) {
+    return receiptText(value.map(item => receiptSummary(item, 80)).filter(Boolean).join('，'), max);
+  }
+  if (typeof value === 'object') {
+    const parts = [];
+    for (const [key, item] of Object.entries(value)) {
+      if (item == null || typeof item === 'object') continue;
+      parts.push(key + '=' + receiptText(item, 80));
+      if (parts.join(' ').length >= max) break;
+    }
+    if (parts.length) return receiptText(parts.join(' '), max);
+    try { return receiptText(JSON.stringify(value), max); } catch { return ''; }
+  }
+  return '';
+}
+
+/** 出图回执的任务号/租约/对账行；字段不存在则不输出。 */
+export function jobReceiptLines(got) {
+  if (!got || typeof got !== 'object') return [];
+  const lines = [];
+  const job = receiptText(got.job_id, 120);
+  if (job) lines.push('JOB=' + job);
+  const promptId = receiptText(got.prompt_id, 120);
+  if (promptId) lines.push('PROMPT_ID=' + promptId);
+  const wait = Number(got.lease_wait_ms);
+  if (got.lease_wait_ms != null && Number.isFinite(wait) && wait > 0) lines.push('LEASE_WAIT_MS=' + Math.round(wait));
+  const reconciled = receiptSummary(got.reconciled, 240);
+  if (reconciled) lines.push('RECONCILED=' + reconciled);
+  return lines;
+}
+
+/** hq2 试稿选优回执行；兼容 variants/chosen/scores 与少量别名。 */
+export function draftReceiptLine(draft) {
+  if (draft == null || draft === false) return null;
+  if (typeof draft !== 'object' || Array.isArray(draft)) {
+    const text = receiptSummary(draft, 120);
+    return text ? 'DRAFT=' + text : null;
+  }
+  const variants = draft.variants ?? draft.variant_count ?? draft.count ?? draft.n;
+  const chosen = draft.chosen ?? draft.chosen_seed ?? draft.chosenSeed ?? draft.seed ?? draft.chosen_index;
+  const rawScores = Array.isArray(draft.scores) ? draft.scores
+    : Array.isArray(draft.candidates)
+      ? draft.candidates.map(c => (c && typeof c === 'object') ? (c.score ?? c.check ?? c.scores) : c)
+      : null;
+  const bits = [];
+  if (variants != null) bits.push('variants=' + receiptText(variants, 20));
+  if (chosen != null) bits.push('chosen=' + receiptText(chosen, 60));
+  if (rawScores && rawScores.length) {
+    bits.push('scores=' + rawScores.map(v => {
+      if (v == null) return '-';
+      if (Array.isArray(v)) return v.map(x => x == null ? '-' : String(x)).join(',');
+      const num = Number(v);
+      return Number.isFinite(num) ? String(Math.round(num * 100) / 100) : receiptText(v, 40);
+    }).join('/'));
+  }
+  return bits.length ? 'DRAFT=' + bits.join(' ') : null;
+}
+
+/** qa.identity 存在时的一行回执：IDENTITY=<backend> <score|NA> VERDICT=<...> 摘要。 */
+export function identityReceiptLine(identity) {
+  if (!identity || typeof identity !== 'object') return null;
+  const backend = receiptText(identity.backend || identity.identity_backend || 'unknown', 40) || 'unknown';
+  const raw = identity.identity ?? identity.score;
+  const score = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Number(raw).toFixed(4) : 'NA';
+  const verdict = receiptText(identity.verdict || 'UNKNOWN', 24).toUpperCase();
+  const parts = [];
+  if (Array.isArray(identity.reasons)) {
+    for (const item of identity.reasons) {
+      const text = receiptText(item, 160);
+      if (text) parts.push(text);
+    }
+  }
+  if (identity.note) {
+    const text = receiptText(identity.note, 200);
+    if (text) parts.push(text);
+  }
+  const summary = receiptText([...new Set(parts)].join('；'), 260);
+  return 'IDENTITY=' + backend + ' ' + score + ' VERDICT=' + verdict + (summary ? ' ' + summary : '');
+}
+
+/** 身份硬门槛：低于阈值或算不出分判 FAIL；没给门槛不拦。 */
+export function identityGate(identity, minIdentity) {
+  if (minIdentity == null || minIdentity === '') return { ok: true, value: null, reason: '' };
+  const min = Number(minIdentity);
+  if (!Number.isFinite(min)) return { ok: true, value: null, reason: '' };
+  const rec = identity && typeof identity === 'object' ? identity : null;
+  const raw = rec ? (rec.identity ?? rec.score) : null;
+  const value = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null;
+  if (value == null) {
+    return { ok: false, value: null, reason: '身份相似度算不出（identity=NA），按 min_identity=' + min + ' 判 FAIL' };
+  }
+  if (value < min) {
+    return { ok: false, value, reason: '身份相似度 ' + value.toFixed(4) + ' < min_identity ' + min };
+  }
+  return { ok: true, value, reason: '' };
+}
+
+/** 配方 lint 回执行：最多显示 max 条，过长截断；无 notes 返回 null。 */
+export function recipeLintLine(notes, max = 4) {
+  const rawList = Array.isArray(notes) ? notes : (notes == null ? [] : [notes]);
+  const list = rawList
+    .map(s => (typeof s === 'string' || typeof s === 'number') ? receiptText(s, 140) : '')
+    .filter(Boolean);
+  if (!list.length) return null;
+  const limit = Math.max(1, Number.isFinite(Number(max)) ? Math.trunc(Number(max)) : 4);
+  const shown = list.slice(0, limit);
+  const more = list.length > shown.length ? '；…共 ' + list.length + ' 条' : '';
+  return receiptText('RECIPE_LINT=' + shown.join('；') + more, 520);
 }

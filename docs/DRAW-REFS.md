@@ -1,7 +1,6 @@
 # 参考图库分册（AGENTS.md 分册）
 
-> 本文命令里的 `$PY` 指本机 Python：先执行
-> `PY="C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe"` 再跑，
+> 本文命令里的 `$PY` 指本机 Python 解释器：先设置 `PY=python`（或你的解释器路径）再跑，
 > 别直接把 `$PY` 当命令复制。
 
 ## 怎么读这本
@@ -28,7 +27,7 @@ QQ 侧用 `refs_search` 找精确 ID，再调用 `refs_pick`。`kind="depth"` �
 ## 检索器 tools/refs.py
 
 ```bash
-PY="C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe"
+PY="python"  # 按你的环境替换
 
 $PY tools/refs.py list  -k autumn -c 红|深红 -n 12     # 查清单
 $PY tools/refs.py list  -q "站立 单臂" -n 8             # 中文语义检索：空格=且，| =或
@@ -125,4 +124,12 @@ $PY tools/refs.py pose-lock 跪立 --all               # 命中多条全跑
 |---|---|---|
 | 人偶线稿（1439 张，白底黑线+球关节） | **canny** | `--cn-strength 0.5` |
 | 深度图（1320 张，灰度人体） | **depth** | `--cn-strength 0.6 --cn-end 0.65` |
-| 彩色骨架图（0 张） | openpose ❌ | 本机没有，需装 controlnet_aux 或 YOLO-pose 现算 |
+| 彩色骨架图（约定 `refs/openpose/<stem>.png`） | **openpose** | `--controlnet openpose --cn-strength 0.6`；没有文件时 `pose-lock` 按原样只给 canny/depth |
+
+## 骨架图与索引重建（2026-12-20）
+
+- 骨架图约定：`refs/openpose/<stem>.png`（可选关键点 `refs/openpose/<stem>.json`，和姿势线稿/深度图同 stem）。有骨架时 `refs.py pose-lock` 会自动多打印 openpose 命令；没有时输出保持原样。
+- `$PY tools/refs.py missing [--kind depth|openpose|both] [--limit N]` 列缺口；2026-12-20 实测：姿势线稿 1439 个，缺深度 119，缺 openpose 1439。
+- 补齐：`$PY tools/pose_fill.py --dry-run` 只看计划，`--kind both --limit N` 经 ComfyUI 预处理器节点补（`LoadImage → 预处理器 → SaveImage`，输出先写 `.part` 再替换）；预处理器候选含 DepthAnything/MiDaS/LeReS/Metric3D、Openpose/DWPose。当前 ComfyUI 0.49.2 没有这些预处理器节点（也没装 `comfyui_controlnet_aux`），实跑会在探测阶段退出码 2；装了节点后再跑并先 `--limit 1` 看线稿关键点检出质量。
+- 索引自动重建：`$PY tools/refs_watch.py --once` 立即跑一次，`--interval 60` 常驻；监听 `refs/wardrobe`（解开根软链）、`refs/depth`、`refs/openpose`、`refs/anime`，指纹变化并去抖后重建 `refs/wardrobe_index.json` 与 `refs/pose_tags.json`。已接入 `start-lifecycle.mjs`（在 lora_watch 后、dsh 前，以 pythonw 常驻）与 `stop-targets.ps1`（只停 `<Root>\tools\refs_watch.py` 且不带 `--once` 的进程）。测试或手工演练用 `--dry-run` 或临时 `--root/--state-dir`，别直接指向真实 state。
+- 环境变量：`REFS_WARDROBE_SRC` 覆盖素材源目录（默认 `F:\ai\originals`）、`REFS_OUT` 覆盖 refs 输出目录；`wardrobe_index.py` 的 `srch` 检索串照旧生成。

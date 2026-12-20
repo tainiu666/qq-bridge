@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { stopAsrServer } from './voice-clone.js';
-import { claimSingingLease, releaseGpuLease, stopCloneServiceGraceful, writeGpuLease, SING_LEASE_TTL_MS } from './voice-ensure.js';
+import { claimSingingLease, releaseGpuLease, stopCloneServiceGraceful, writeGpuLease, readGpuLease, isActiveDrawLease, SING_LEASE_TTL_MS } from './voice-ensure.js';
 import { isPythonYtDlp, probeAudio, resolveYtDlp } from './voice-core.js';
 import { ffmpegName, resolveFfmpegDir } from './ytdlp-merge.js';
 import { resolveSongSource, downloadDirectAudio } from './song-source.js';
@@ -121,6 +121,33 @@ export function run(cmd, args, { cwd, onLog, timeoutMs = 2400000, tailLines = 40
  */
 async function freeComfyMemory(onLog = () => {}) {
   const base = String(process.env.COMFYUI_BASE || 'http://127.0.0.1:8188').replace(/\/+$/, '');
+  const drawBusy = () => {
+    try { return isActiveDrawLease(readGpuLease()); } catch { return false; }
+  };
+  // 画图租约活跃时绝不卸载模型：画图正在用显存和模型。
+  if (drawBusy()) {
+    onLog('[sing] 正在画图，暂不卸载 ComfyUI 模型');
+    return false;
+  }
+  // 租约可能滞后（画图刚起还没写租约），顺手看 ComfyUI /queue 有没有 running/pending；
+  // 读队列失败（超时/旧版本）按旧行为继续尝试 /free。
+  try {
+    const qres = await fetch(base + '/queue', { signal: AbortSignal.timeout(3000) });
+    if (qres.ok) {
+      const q = await qres.json();
+      const busy = (Array.isArray(q?.queue_running) ? q.queue_running.length : 0)
+        + (Array.isArray(q?.queue_pending) ? q.queue_pending.length : 0);
+      if (busy > 0) {
+        onLog('[sing] 正在画图，暂不卸载 ComfyUI 模型');
+        return false;
+      }
+    }
+  } catch { /* 读不到队列按旧行为继续 */ }
+  // 查队列的几百毫秒里可能又开始画图，POST /free 前再确认一次租约。
+  if (drawBusy()) {
+    onLog('[sing] 正在画图，暂不卸载 ComfyUI 模型');
+    return false;
+  }
   try {
     const res = await fetch(base + '/free', {
       method: 'POST',

@@ -27,14 +27,18 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
+import contextlib
 import urllib.error
 import urllib.request
 from draw_character import COSTUMES, character_traits, missing_traits, model_key, normalized, outfit_negative
 
 from draw_policy import retry_fits, wait_for_images, STYLES as CHECK_STYLES, RetryPrompt, anime_intent, draw_seeds, history_timing, resolve_style
 from draw_spatial import condition_regions, handoff_guide, parse_spatial, styled_text
+from draw_jobs import append_job, new_job_id, now_ms as jobs_now_ms, reconcile_pending, update_job
+from gpu_lease import claim_draw_lease, read_lease, release_draw_lease, renew_lease, resolve_lease_file
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -72,7 +76,8 @@ NEG_COMMON = ("text, letters, watermark, signature, logo, artist name, copyright
               "poster border, frame, picture frame, comic panel, panel borders, speech bubble, "
               "multiple views, character sheet, front view and back view together, "
               "extra limbs, extra arms, extra legs, extra fingers, fused fingers, bad hands, "
-              "bad anatomy, blurry, jpeg artifacts, lowres")
+              "bad anatomy, blurry, jpeg artifacts, lowres, "
+              "censored, mosaic censor, bar censor, pixelated")
 
 NEG_ILI = NEG_COMMON + (", flat color, cel shading, flat lighting, sticker, plain shading, "
                         "2d cutout, washed out, grey haze")
@@ -96,7 +101,8 @@ def illustration_negative(prompt, defaults=NEG_ILI, spatial=None):
 
 
 NEG_QWEN = ("low quality, worst quality, blurry, jpeg artifacts, watermark, text, logo, "
-            "signature, extra fingers, deformed hands, distorted face, oversaturated")
+            "signature, extra fingers, deformed hands, distorted face, oversaturated, "
+            "censored, mosaic censor, bar censor, pixelated")
 
 # 写实档专属负面词：qwen21 内置那几句压不住塑料脸、动漫脸和过度磨皮。
 NEG_REAL = ("anime, cartoon, illustration, 3d render, cgi, doll-like, plastic skin, airbrushed, "
@@ -192,8 +198,29 @@ def strip_genital_neg(text):
     return t.strip(" ,")
 
 
+_R18_HINT = re.compile(
+    r"(?<![a-z0-9])(?:nude|naked|topless|pussy|vagina|labia|clitoris|vulva|nipples?|areolas?|"
+    r"spread[-_ ]legs|bare[-_ ]breasts?|penetration|explicit|nsfw|r[-_\s]?18g?)(?![a-z0-9])"
+    r"|成人(?:向|插画)|涩图|色图|裸体|全裸|赤裸|裸身|露骨|阴部|阴唇|私处|下体|乳晕|张开双腿|m字腿",
+    re.I)
 
-MAX_SIDE = 2048          # 别超：4096 实测 10.7MB，必超 QQ 12MB 上限
+
+def r18_prompt_boost(prompt, base):
+    """本地成人向内容直接补上去审查与细节质量词，不改用户主体描述。"""
+    if not prompt or not _R18_HINT.search(prompt):
+        return prompt
+    low = prompt.casefold()
+    if base == "qwen21":
+        if not re.search(r"无修正|无马赛克|uncensored|no censor", low):
+            return prompt.rstrip("，,。. ") + "，无修正、无马赛克，解剖与皮肤细节清晰真实"
+        return prompt
+    if not re.search(r"\buncensored\b|无修正", low):
+        return prompt.rstrip(", ") + ", uncensored, detailed anatomy, detailed skin"
+    return prompt
+
+
+
+MAX_SIDE = 4096          # 本地成图可用到 4096；QQ 发送端另有自己的体积/尺寸处理
 UPLOAD_TTL = 8 * 3600    # 上传缓存有效期（秒）
 EDIT_MODES = ("outfit", "pose", "restyle")
 
@@ -1422,18 +1449,17 @@ def draw_graph(args, prompt, negative, loras, seed):
                positive=pos, negative=neg, latent_image=latent)
 
     base_size = (w, h)
-    if args.hires and base == "qwen21":
-        # 2026-12-03 主人定：千问一律不用 hires。它的画风靠直出大尺寸，
-        # 二次采样只会把发丝和皮肤糊成块，实测不如直接 --size 1024x1536。
-        print("[hires] 千问不用二次采样，已忽略 --hires %s（要更大改 --size）" % args.hires)
-        args.hires = None
     if args.hires:
         scale, hden, hsteps = _parse_hires(args.hires)
         nw, nh = _fit(w * scale, h * scale, args.max_side)
-        # 千问在上一段就把 args.hires 置空了，根本走不到这里，所以这一段只服务光辉。
-        # 2026-12-09 清掉了原来那两条「base == qwen21」的死分支（永假，纯误导读者）。
-        up = g.add("LatentUpscale", samples=g.out(ks, 0), upscale_method="bilinear",
-                   width=nw, height=nh, crop="disabled")
+        if base == "qwen21":
+            # 千问 latent 是 16 像素步长，LatentUpscale 的宽高按 8 像素换算。
+            nw, nh = max(64, nw // 16 * 16), max(64, nh // 16 * 16)
+            up = g.add("LatentUpscale", samples=g.out(ks, 0), upscale_method="bilinear",
+                       width=nw // 2, height=nh // 2, crop="disabled")
+        else:
+            up = g.add("LatentUpscale", samples=g.out(ks, 0), upscale_method="bilinear",
+                       width=nw, height=nh, crop="disabled")
         ks2 = g.add("KSampler", seed=seed + 1, steps=hsteps or max(8, int(steps * 0.5)),
                     cfg=cfg, sampler_name=sampler, scheduler=scheduler, denoise=hden,
                     model=model, positive=pos, negative=neg, latent_image=g.out(up, 0))
@@ -1487,21 +1513,177 @@ def prompt_payload(graph, client, check_style=None):
     return payload
 
 
-def submit(graph, save_id, timeout=600, out_dir=None, check_style=None, timing=None):
+# ----------------------------------------------------------------------------
+# GPU 租约与任务台账
+# ----------------------------------------------------------------------------
+DRAW_LEASE_WAIT_DEFAULT_MS = 120000
+
+
+def _env_positive_ms(name, default):
+    try:
+        val = float(os.environ.get(name) or '')
+        if math.isfinite(val) and val > 0:
+            return int(val) if float(val).is_integer() else val
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
+def _draw_lease_wait_cap_ms():
+    return _env_positive_ms("QQB_DRAW_LEASE_WAIT_MS", DRAW_LEASE_WAIT_DEFAULT_MS)
+
+
+def _draw_lease_ttl_ms(timeout_s):
+    raw = os.environ.get("QQB_DRAW_LEASE_TTL_MS")
+    try:
+        val = float(raw or '')
+        if math.isfinite(val) and val > 0:
+            return int(val) if float(val).is_integer() else val
+    except (TypeError, ValueError):
+        pass
+    base = max(float(timeout_s or 0) * 1000.0, 600000.0)
+    return int(base + 60000.0)
+
+
+def _describe_lease_holder(lease):
+    if not isinstance(lease, dict):
+        return "未知占用"
+    holder = lease.get("holder") or "未知"
+    note = lease.get("note") or ""
+    tag = ("（" + str(note) + "）") if note else ""
+    if holder == "tts":
+        return "语音合成 TTS" + tag
+    if holder == "sing":
+        return "唱歌 sing" + tag
+    if holder == "draw":
+        return "其他画图任务" + tag
+    return str(holder) + tag
+
+
+@contextlib.contextmanager
+def draw_lease(engine, timeout, timing=None, deadline=None):
+    """外层持有 draw 租约：按剩余 timeout 等待、TTL/3 后台续租、只释放自己的 note。"""
+    started = time.monotonic()
+    end = deadline if deadline is not None else started + max(0.0, float(timeout or 0))
+    remaining_ms = max(0.0, (end - time.monotonic()) * 1000.0)
+    wait_ms = min(remaining_ms, float(_draw_lease_wait_cap_ms()))
+    ttl_ms = _draw_lease_ttl_ms(timeout)
+    lease_file = resolve_lease_file()
+    note = "%s-%d-%s" % (engine or "draw", os.getpid(), uuid.uuid4().hex[:8])
+    ok = claim_draw_lease(note=note, wait_ms=wait_ms, ttl_ms=ttl_ms, file=lease_file)
+    if not ok:
+        current = read_lease(lease_file)
+        who = _describe_lease_holder(current)
+        raise RuntimeError(
+            "GPU 画图租约被%s占用，等待 %.1f 秒仍未拿到；请稍后重试，或查看 %s 确认占用结束后再画。"
+            % (who, wait_ms / 1000.0, lease_file))
+    waited_ms = int(round((time.monotonic() - started) * 1000))
+    if timing is not None:
+        timing["lease_wait_ms"] = waited_ms
+    stop = threading.Event()
+
+    def _renew_loop():
+        interval = max(0.05, float(ttl_ms) / 3000.0)
+        warned = False
+        while not stop.wait(interval):
+            try:
+                ok_renew = renew_lease("draw", note=note, file=lease_file, ttl_ms=ttl_ms,
+                                       expected_note=note)
+            except Exception:
+                ok_renew = False
+            if not ok_renew and not warned:
+                warned = True
+                print("[租约] 续租失败（可能已过期或被其他进程接管）：%s" % lease_file, file=sys.stderr)
+
+    thread = threading.Thread(target=_renew_loop, name="draw-lease-renew", daemon=True)
+    thread.start()
+    try:
+        yield {"lease_file": str(lease_file), "lease_wait_ms": waited_ms, "note": note}
+    finally:
+        stop.set()
+        try:
+            thread.join(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            release_draw_lease(note, lease_file, expected_note=note)
+        except Exception:
+            pass
+
+
+def _reconcile_for_submit(comfy_url, timing=None):
+    results = []
+    try:
+        results = reconcile_pending(comfy_url=comfy_url, budget_ms=5000) or []
+    except Exception as e:
+        print("[对账] 跳过：%s" % e, file=sys.stderr)
+        results = []
+    for r in results:
+        print("[对账] 找回 job=%s prompt_id=%s -> %s"
+              % (r.get("job_id"), r.get("prompt_id"), r.get("path")), file=sys.stderr)
+    if timing is not None:
+        timing["reconciled"] = results
+    return results
+
+
+def _update_draw_job(job_id, written, **patch):
+    if not written or not job_id:
+        return
+    try:
+        update_job(job_id, **patch)
+    except Exception as e:
+        print("[台账] 更新失败（不影响出图）：%s" % e, file=sys.stderr)
+
+
+def submit(graph, save_id, timeout=600, out_dir=None, check_style=None, timing=None,
+           engine="flow", base=None, seed=None):
     if timeout <= 0:
         raise RuntimeError("剩余时间不足，未提交绘图任务。")
     deadline = time.monotonic() + timeout
-    save_ids = [save_id] if isinstance(save_id, str) else save_id
+    save_ids = [save_id] if isinstance(save_id, str) else list(save_id or [])
     client = uuid.uuid4().hex
-    submitted = time.time_ns() // 1_000_000
-    resp = _json("/prompt", prompt_payload(graph, client, check_style), timeout=60)
-    pid = resp.get("prompt_id")
-    if not pid:
-        raise RuntimeError("ComfyUI 没返回 prompt_id：%s" % json.dumps(resp, ensure_ascii=False)[:400])
-    got, status = wait_for_images(_json, pid, save_ids, deadline)
-    if timing is not None:
-        timing.update(history_timing(status, submitted))
-    return [_download(img, out_dir) for img in got]
+    out_dir_abs = os.path.abspath(out_dir or OUTDIR)
+    # 每次新提交前 best-effort 对账（总预算约 5 秒），找回上次超时但已完成的图。
+    _reconcile_for_submit(COMFY, timing)
+    with draw_lease(engine, timeout, timing=timing, deadline=deadline):
+        submitted = time.time_ns() // 1_000_000
+        resp = _json("/prompt", prompt_payload(graph, client, check_style),
+                     timeout=min(60.0, max(1.0, deadline - time.monotonic())))
+        pid = resp.get("prompt_id")
+        if not pid:
+            raise RuntimeError("ComfyUI 没返回 prompt_id：%s"
+                               % json.dumps(resp, ensure_ascii=False)[:400])
+        job_id = new_job_id()
+        job_written = False
+        try:
+            job_record = {
+                "id": job_id, "prompt_id": pid, "pid": os.getpid(), "at": jobs_now_ms(),
+                "engine": engine, "base": base, "out_dir": out_dir_abs,
+                "save_ids": save_ids, "status": "submitted",
+            }
+            if seed is not None:
+                job_record["seed"] = seed
+            job_written = bool(append_job(job_record))
+        except Exception as e:
+            print("[台账] 写入失败（不影响出图）：%s" % e, file=sys.stderr)
+        if timing is not None:
+            timing["job_id"] = job_id
+            timing["prompt_id"] = pid
+        try:
+            got, status = wait_for_images(_json, pid, save_ids, deadline)
+            if timing is not None:
+                timing.update(history_timing(status, submitted))
+            files = [_download(img, out_dir) for img in got]
+        except BaseException as e:
+            msg = str(e) or e.__class__.__name__
+            status_now = "timeout" if ("超时" in msg or "timeout" in msg.casefold()) else "failed"
+            _update_draw_job(job_id, job_written, status=status_now,
+                             finished_at=jobs_now_ms(), error=msg[:300])
+            raise
+        _update_draw_job(job_id, job_written, status="done",
+                         files=[os.path.abspath(p) for p in files],
+                         finished_at=jobs_now_ms(), error=None)
+        return files
 
 
 def stamp_png(paths, meta):
@@ -1823,6 +2005,7 @@ def cmd_draw(args):
     prompt = lora_prompt(prompt, loras, identity=getattr(args, "character_identity", False)
                          and base == "illustrious" and not args.spatial and not args.image,
                          negative=args.negative)
+    prompt = r18_prompt_boost(prompt, base)
     keep_look = base == "qwen21" and args.image and args.edit_mode in ("outfit", "pose")
     prompt, _makeup_note = apply_makeup(prompt, enabled=not keep_look and not getattr(args, "no_makeup", False),
                                        base=base)
@@ -1869,9 +2052,10 @@ def cmd_draw(args):
                 negative = ", ".join(filter(None, (negative, NEG_REAL)))
     # Do not suppress requested mature features in an illustration or change a reference's identity.
     if base == "qwen21" and not args.raw_negative and not keep_look and not anime_intent(prompt):
-        negative = ", ".join(filter(None, (negative, NEG_UGLY)))
-        if any(word in prompt for word in RISKY_POS):
-            print("[写实] 核对人物年龄、体型与默认人像负面词有无冲突。", file=sys.stderr)
+        if not _R18_HINT.search(requested_prompt):
+            negative = ", ".join(filter(None, (negative, NEG_UGLY)))
+            if any(word in requested_prompt for word in RISKY_POS):
+                print("[写实] 核对人物年龄、体型与默认人像负面词有无冲突。", file=sys.stderr)
     # 剥掉压制色情的私处负词
     negative = strip_genital_neg(negative)
     if getattr(args, "remove_outfit", False):
@@ -1891,7 +2075,7 @@ def cmd_draw(args):
                   (s, w, h, steps, cfg, sampler, scheduler, denoise))
             return 0
         try:
-            files = submit(g.dump(), save, timeout=deadline - time.monotonic(), out_dir=args.out, check_style=args.check_style, timing=timing)
+            files = submit(g.dump(), save, timeout=deadline - time.monotonic(), out_dir=args.out, check_style=args.check_style, timing=timing, engine="flow", base=base, seed=s)
         except RuntimeError as e:
             msg = str(e)
             # 超分是纯放大，显存不够时退回不超分重跑，别让一张图把整个请求打挂
@@ -1899,7 +2083,7 @@ def cmd_draw(args):
                 print("[超分显存不够，退回不超分重跑]", file=sys.stderr)
                 args.upscale = None
                 g, save, (w, h), _m = draw_graph(args, prompt, negative, loras, s)
-                files = submit(g.dump(), save, timeout=deadline - time.monotonic(), out_dir=args.out, check_style=args.check_style, timing=timing)
+                files = submit(g.dump(), save, timeout=deadline - time.monotonic(), out_dir=args.out, check_style=args.check_style, timing=timing, engine="flow", base=base, seed=s)
             else:
                 raise
         stamp_png(files, {
@@ -1936,6 +2120,10 @@ def cmd_draw(args):
                 "upscaled": args.upscale is not None,
                 "loras": ["%s:%s" % (name, weight) for name, weight in loras],
                 "check_report": info,
+                "job_id": timing.get("job_id"),
+                "prompt_id": timing.get("prompt_id"),
+                "lease_wait_ms": timing.get("lease_wait_ms"),
+                "reconciled": timing.get("reconciled") or [],
                 "issues": info["issues"] if info else ["未取得技术评分"] if args.check else []}
         if best is None or (score is not None and
                             (best["check"] is None or score > best["check"])):
@@ -2064,7 +2252,7 @@ def cmd_graph(args):
     if args.dry_run:
         print(json.dumps(graph, ensure_ascii=False, indent=1))
         return 0
-    files = submit(graph, save_ids, timeout=args.timeout, out_dir=args.out)
+    files = submit(graph, save_ids, timeout=args.timeout, out_dir=args.out, engine="graph")
     for p in files:
         print("PATH=%s" % p)
     return 0
@@ -2085,8 +2273,8 @@ def cmd_upscale(args):
     source = Path(args.image).resolve(strict=True)
     if not source.is_relative_to(Path(OUTDIR).resolve()) or not source.is_file():
         raise RuntimeError("只接受 refs/out 下已生成的成图")
-    if not 768 <= args.target <= MAX_SIDE:
-        raise RuntimeError("目标长边必须在 768–2048")
+    if not 64 <= args.target <= MAX_SIDE:
+        raise RuntimeError("目标长边必须在 64–%d" % MAX_SIDE)
     before = fish_score(str(source), args.check_style)
     if not before or before[0] < 85:
         raise RuntimeError("底图没有通过技术自检（需 %.0f 分以上，当前 %.1f），请先改好底图"
@@ -2099,12 +2287,16 @@ def cmd_upscale(args):
     img, _, _ = append_upscale(g, g.out(load, 0), w, h, args.target, args.upscale_model)
     style = before[1]["style"]
     save = g.add("SaveImage", images=img, filename_prefix="flow/" + check_style_tag(args.tag or "finish", style))
-    result = submit(g.dump(), save, check_style=style)[0]
+    timing = {}
+    result = submit(g.dump(), save, check_style=style, timing=timing, engine="flow", base="illustrious")[0]
     after = fish_score(result, style)
     if not after or after[0] < 85:
         raise RuntimeError("超分成品未通过技术自检（需 85 分以上，当前 %.1f）"
                            % (after[0] if after else 0.0))
     print(json.dumps({"path": result, "size": image_size(result), "check": after[0], "check_report": after[1],
+                      "job_id": timing.get("job_id"), "prompt_id": timing.get("prompt_id"),
+                      "lease_wait_ms": timing.get("lease_wait_ms"),
+                      "reconciled": timing.get("reconciled") or [],
                       "preview": image_preview(result)}, ensure_ascii=False))
     return 0
 

@@ -7517,10 +7517,23 @@ async function main() {
     });
   }
 
-  async function imageQualityGate(absPath, buffer) {
-    const det = detectGenerated(buffer, { filePath: absPath, outDir: QA_OUT_DIR });
-    if (!det.generated) return { allow: true, code: 'not_generated' };
+  // 【2026-12-20 云端兜底】云端成片（工作区 dsh-image-gen、DSH vault/attachments、带 dsh_cloud
+  // 或侧车 sha 命中）也必须过同一份 QA 记录。云端识别来自发图路由注入的 opts.cloudProvenance
+  // （bridge.js 的离线 VM 夹具会剥掉 import，新模块未在夹具白名单里，直接 import 会让夹具缺绑定），
+  // 这里只消费纯函数；不改变本地图/非生成图的既有判定。
+  async function imageQualityGate(absPath, buffer, opts = {}) {
+    const cloudApi = opts.cloudProvenance || null;
+    const cloudPath = Boolean(cloudApi?.isCloudImagePath?.(absPath));
     const sha = crypto.createHash('sha256').update(buffer).digest('hex');
+    const cloudSidecar = !cloudPath && Boolean(cloudApi?.isCloudImageSha?.(sha, opts.provenanceFile));
+    const cloudRequest = opts.cloudHint === true;
+    const det = detectGenerated(buffer, {
+      filePath: absPath, outDir: QA_OUT_DIR,
+      cloudPath, cloudMarker: cloudSidecar || cloudRequest,
+    });
+    if (!det.generated) return { allow: true, code: 'not_generated', why: det.why, provenance: 'not_generated' };
+    const cls = cloudApi?.classifyCloudProvenance?.({ cloudPath, cloudSidecar, cloudRequest, why: det.why })
+      || { cloud: det.why === 'cloud_metadata', provenance: det.why === 'cloud_metadata' ? 'cloud_metadata' : 'local' };
     let entry = readQaRecord(sha);
     if (!entry) {
       // 兼容旧图：没有记录就当场复审一次（qa.py 自己会把记录写进去），不拿「没记录」当通过。
@@ -7530,7 +7543,18 @@ async function main() {
         log(`[发图] 质量闸：${path.basename(absPath)} 没有可用的质量记录（qa.py 没输出），按未知拦下`);
       }
     }
-    return imageSendDecision(entry, { generated: true, fileSha: sha });
+    const decision = imageSendDecision(entry, { generated: true, fileSha: sha });
+    if (cls.cloud && typeof cloudApi?.recordCloudImage === 'function') {
+      // 侧车只记来源，不参与也不改变 QA 判定；写失败绝不影响发图结果。
+      try {
+        cloudApi.recordCloudImage(sha, {
+          provenance: cls.provenance, why: det.why, path: absPath,
+          verdict: decision.verdict, score: Number.isFinite(entry?.score) ? entry.score : undefined,
+          bytes: buffer.length,
+        }, opts.provenanceFile);
+      } catch { /* 侧车失败安全 */ }
+    }
+    return { ...decision, why: det.why, provenance: cls.provenance, cloud: cls.cloud };
   }
 
   // ── 大肥鱼表情包（dsh-nekowhale-stickers 的桥接侧落地）────────────────────

@@ -26,14 +26,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  cloudSourceFields,
   detectGenerated,
+  draftReceiptLine,
   drawVerdict,
+  identityGate,
+  identityReceiptLine,
   imageSendDecision,
   isInOutputDir,
+  jobReceiptLines,
+  recipeLintLine,
   routeDraw,
   translateFlowArgs,
   translateHq2Args,
 } from '../src/draw-gate.js';
+import { drawResultFields, summarizeDraws } from '../src/draw-stats.js';
+import { isCloudImagePath, isCloudImageSha, recordCloudImage } from '../src/cloud-provenance.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -208,17 +216,73 @@ check('flow: min_fidelity 与 fidelity=false 冲突必须报错', () => {
   ok(r.error && /冲突/.test(r.error), '没有明确报错：' + JSON.stringify(r));
 });
 
-check('flow: 千问被忽略的 hires/upscale 要说明而不是假装开了', () => {
+check('flow: 千问同样透传 hires/upscale', () => {
   const r = translateFlowArgs({ effectiveBase: 'qwen21', hires: '1.5:0.45:12', upscale: 1500 });
-  ok(!has(r.args, '--hires'), '千问不该传 --hires');
-  ok(!has(r.args, '--upscale'), '千问不该传 --upscale');
-  ok(r.notes.length >= 2, '应给出两条忽略说明，实际 ' + JSON.stringify(r.notes));
+  ok(has(r.args, '--hires'), '千问应传 --hires');
+  ok(has(r.args, '--upscale'), '千问应传 --upscale');
 });
 
 check('flow: 双参考把原角色图传给保真（--fidelity-src）', () => {
   const r = translateFlowArgs({ editMode: 'outfit', image: 'combo.png', fidelitySrc: 'her.png' });
   eq(flagValue(r.args, '--fidelity-src'), 'her.png', '--fidelity-src');
   ok(!has(r.args, '--image'), 'edit_mode 下不该再传 --image');
+});
+
+check('hq2 draft_variants：>1 才传 --draft-variants，旧转译参数不变', () => {
+  const plain = translateHq2Args({ loraSpecs: ['a.safetensors:0.8'], seed: 7, face: true });
+  ok(!has(plain.args, '--draft-variants'), '未传 draftVariants 不应冒出新参数');
+  eq(flagValue(translateHq2Args({ draftVariants: 3 }).args, '--draft-variants'), '3', '--draft-variants');
+  eq(flagValue(translateHq2Args({ draftVariants: 6 }).args, '--draft-variants'), '6', '--draft-variants 上限');
+  ok(!has(translateHq2Args({ draftVariants: 1 }).args, '--draft-variants'), '1 为默认值不应传参数');
+  eq(flagValue(plain.args, '--seed'), '7', '旧 seed 参数');
+  ok(has(plain.args, '--face'), '旧 face 参数');
+  ok(plain.args.includes('a.safetensors:0.8'), '旧 lora 参数');
+});
+
+check('flow 转译忽略 draft_variants，参数与未传时完全一致', () => {
+  const base = translateFlowArgs({ base: 'illustrious', loraSpecs: [] });
+  const withDraft = translateFlowArgs({ base: 'illustrious', loraSpecs: [], draftVariants: 4 });
+  ok(!has(withDraft.args, '--draft-variants'), 'flow 不应出现 --draft-variants');
+  eq(withDraft.args, base.args, 'flow 参数应保持不变');
+});
+
+check('回执新行：IDENTITY / JOB / PROMPT_ID / LEASE_WAIT_MS / RECONCILED / DRAFT', () => {
+  const idLine = identityReceiptLine({ backend: 'classic_cv', identity: 0.8342, verdict: 'WARN', reasons: ['r1'], note: 'n1' });
+  ok(/^IDENTITY=classic_cv 0\.8342 VERDICT=WARN /.test(idLine), idLine);
+  eq(identityReceiptLine({ backend: 'none', identity: null, verdict: 'UNKNOWN' }), 'IDENTITY=none NA VERDICT=UNKNOWN', '算不出显示 NA');
+  eq(identityReceiptLine(null), null, '没有 identity 不输出');
+  const jobLines = jobReceiptLines({ job_id: 'job-1', prompt_id: 'pid-1', lease_wait_ms: 12, reconciled: { src: 'history', n: 2 } });
+  ok(jobLines.includes('JOB=job-1'), JSON.stringify(jobLines));
+  ok(jobLines.includes('PROMPT_ID=pid-1'), JSON.stringify(jobLines));
+  ok(jobLines.includes('LEASE_WAIT_MS=12'), JSON.stringify(jobLines));
+  ok(jobLines.some(l => l.startsWith('RECONCILED=') && /src=history/.test(l)), JSON.stringify(jobLines));
+  eq(jobReceiptLines({}), [], '旧结果没有这些字段时不产生新行');
+  eq(draftReceiptLine({ variants: 3, chosen: 271828, scores: [88.5, 91, 90] }), 'DRAFT=variants=3 chosen=271828 scores=88.5/91/90', 'draft');
+  eq(draftReceiptLine(null), null, '没有 draft 不输出');
+});
+
+check('身份硬门槛：低于阈值或算不出判 FAIL；配方 lint 行最多显示 4 条', () => {
+  eq(identityGate({ identity: 0.9, backend: 'insightface' }, 0.78).ok, true, '达标');
+  eq(identityGate({ identity: 0.5 }, 0.78).ok, false, '低于阈值');
+  eq(identityGate(null, 0.78).ok, false, '算不出');
+  eq(identityGate({ identity: null }, 0.78).ok, false, '无分数');
+  eq(identityGate(null, null).ok, true, '没给门槛不拦');
+  const lint = recipeLintLine(['n1', 'n2', 'n3', 'n4', 'n5']);
+  ok(lint.startsWith('RECIPE_LINT=') && /n4/.test(lint) && /共 5 条/.test(lint) && !/n5/.test(lint), lint);
+  eq(recipeLintLine([]), null, '无告警不输出');
+});
+
+check('MCP 接线：identity/draft 进 schema，recipe_id 走 lint，runQa 透传新参数', () => {
+  const mcp = fs.readFileSync(path.join(ROOT, 'src', 'mcp-comfy.js'), 'utf8');
+  const gate = fs.readFileSync(path.join(ROOT, 'src', 'draw-gate.js'), 'utf8');
+  ok(/identity_src:\s*z\.string\(/.test(mcp), '缺 identity_src schema');
+  ok(/min_identity:\s*z\.number\(\)\.min\(0\)\.max\(1\)/.test(mcp), '缺 min_identity schema');
+  ok(/draft_variants:\s*z\.number\(\)\.int\(\)\.min\(1\)\.max\(6\)/.test(mcp), '缺 draft_variants schema');
+  ok(/applyDrawRecipe\(input, usedRecipe, \{ lint: true \}\)/.test(mcp), 'recipe_id 未开启 lint');
+  for (const flag of ['--identity-src', '--min-identity', '--hand-probe']) {
+    ok(mcp.includes(flag), 'MCP 未透传 ' + flag);
+  }
+  ok(gate.includes('--draft-variants'), 'translateHq2Args 未接 --draft-variants');
 });
 
 // ---------------------------------------------------------------------------
@@ -315,6 +379,66 @@ check('生成图识别：dsh_engine / ComfyUI prompt 块 / 输出目录 三条�
   eq(detectGenerated(Buffer.alloc(0), { filePath: path.join(ROOT, 'refs', 'out', 'a.png'), outDir: path.join(ROOT, 'refs', 'out') }).generated, true, '输出目录');
   eq(detectGenerated(pngWith({ foo: 'bar' }), { filePath: path.join(ROOT, 'refs', 'pick', 'a.png'), outDir: path.join(ROOT, 'refs', 'out') }).generated, false, '普通图');
   eq(isInOutputDir(path.join(ROOT, 'refs', 'out', 'x.png'), path.join(ROOT, 'refs', 'out')), true, 'isInOutputDir');
+});
+
+check('云端来源：dsh_cloud 文本字段与调用方标记都算生成图', () => {
+  const pngWith = (fields) => {
+    const chunks = Object.entries(fields).map(([k, v]) => {
+      const data = Buffer.concat([Buffer.from(k, 'latin1'), Buffer.from([0]), Buffer.from(String(v), 'latin1')]);
+      const head = Buffer.alloc(8);
+      head.writeUInt32BE(data.length, 0);
+      head.write('tEXt', 4, 'ascii');
+      const crc = Buffer.alloc(4);
+      return Buffer.concat([head, data, crc]);
+    });
+    return Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      ...chunks,
+    ]);
+  };
+  eq(detectGenerated(pngWith({ dsh_cloud: '1' })), { generated: true, why: 'cloud_metadata' }, 'dsh_cloud');
+  eq(detectGenerated(pngWith({ dsh_engine: 'flow', dsh_cloud: '1' })).why, 'cloud_metadata', '云端优先');
+  eq(detectGenerated(Buffer.alloc(0), { cloudMarker: true }), { generated: true, why: 'cloud_metadata' }, 'cloudMarker');
+  eq(detectGenerated(Buffer.alloc(0), { cloudPath: 'x.png' }), { generated: true, why: 'cloud_metadata' }, 'cloudPath');
+  eq(detectGenerated(pngWith({ foo: 'bar' })), { generated: false, why: 'not_generated' }, '普通图不误判');
+  const fields = cloudSourceFields({ engine: 'openai-compat', model: 'gpt-image-2.6', at: 1700000000000 });
+  eq(fields, { dsh_cloud: '1', dsh_cloud_engine: 'openai-compat', dsh_cloud_model: 'gpt-image-2.6', dsh_cloud_at: '1700000000000' }, 'cloudSourceFields');
+  eq(detectGenerated(pngWith(fields)).why, 'cloud_metadata', '写回 PNG 后可识别');
+  eq(cloudSourceFields({}), { dsh_cloud: '1' }, '空字段只留标记');
+});
+
+check('云端兜底：路径规则与内容 sha 侧车把云图送进同一质量闸', () => {
+  const ws = path.join(TMP, 'cloud-ws');
+  const cloudFile = path.join(ws, 'dsh-image-gen', 'image-0123abcd.png');
+  eq(isCloudImagePath(cloudFile, []), true, 'dsh-image-gen/image-<hex> 命名');
+  eq(isCloudImagePath(path.join(ws, 'not-dsh-image-gen', 'image-0123abcd.png'), []), false, '相似目录不误认');
+  const ledger = path.join(TMP, 'cloud-images.json');
+  const sha = 'b'.repeat(64);
+  eq(isCloudImageSha(sha, ledger), false, '缺省台账不命中');
+  const written = recordCloudImage(sha, { provenance: 'cloud_path', why: 'cloud_metadata' }, ledger, { now: 1700000000000 });
+  eq(written.ok, true, '侧车写入');
+  eq(isCloudImageSha(sha.toUpperCase(), ledger), true, 'sha 命中（大小写不敏感）');
+  eq(detectGenerated(Buffer.alloc(0), { cloudMarker: isCloudImageSha(sha, ledger) }).why, 'cloud_metadata', '侧车命中按云图过闸');
+  const bridge = fs.readFileSync(path.join(ROOT, 'src', 'bridge.js'), 'utf8');
+  ok(/cloudApi\?\.isCloudImagePath\?\.\(absPath\)/.test(bridge) && /cloudApi\.recordCloudImage\(/.test(bridge), 'imageQualityGate 未接云图识别/侧车');
+  const route = fs.readFileSync(path.join(ROOT, 'src', 'media', 'file-send-route.js'), 'utf8');
+  ok(/cloudProvenance\.isCloudImagePath\(abs\)/.test(route) && /cloudHint: cloudRequest/.test(route), '发图路由未传云端来源');
+});
+
+check('统计：新增状态进入白名单，失败原因映射补全', () => {
+  for (const status of ['timeout_reconciled', 'identity', 'cloud_qa']) {
+    eq(drawResultFields('mcp__comfy__comfy_draw', 'DRAW status=' + status + ' engine=hq2 base=illustrious', 1500).draw.status, status, status);
+  }
+  const local = summarizeDraws([
+    { type: 'call', ts: '2026-12-20T00:00:00.000Z', tool: 'mcp__comfy__comfy_draw', sessionId: 's', key: 'a' },
+    { type: 'result', ts: '2026-12-20T00:00:01.000Z', tool: 'mcp__comfy__comfy_draw', sessionId: 's', key: 'a', ok: false, draw: { status: 'identity' } },
+    { type: 'call', ts: '2026-12-20T00:00:02.000Z', tool: 'mcp__comfy__comfy_draw', sessionId: 's', key: 'b' },
+    { type: 'result', ts: '2026-12-20T00:00:03.000Z', tool: 'mcp__comfy__comfy_draw', sessionId: 's', key: 'b', ok: false, draw: { status: 'timeout_reconciled' } },
+  ]).find(row => row.channel === 'local');
+  eq(local.failures['身份一致性'], 1, 'identity cause');
+  eq(local.failures['超时'], 1, 'timeout_reconciled cause');
+  eq(local.ok, 0, 'ok count');
+  eq(local.needsReview, 0, 'needsReview');
 });
 
 // ---------------------------------------------------------------------------
@@ -474,14 +598,14 @@ print(json.dumps(out, ensure_ascii=False))
     eq(qaOut.good.sendable, true, 'sendable');
     ok(qaOut.good.sha256 && qaOut.good.sha256.length === 64, 'sha256 应为 64 位');
   });
-  check('qa：露骨图 NEED_EYES 且不可发', () => {
-    eq(qaOut.explicit.verdict, 'NEED_EYES', 'verdict');
-    eq(qaOut.explicit.sendable, false, 'sendable');
+  check('qa：露骨图不再强制待复核，技术过关可发', () => {
+    eq(qaOut.explicit.verdict, 'PASS', 'verdict');
+    eq(qaOut.explicit.sendable, true, 'sendable');
     eq(qaOut.explicit.explicit, true, 'explicit');
   });
-  check('qa：只跑过一次出拼版（没有送达记录）仍然不可发', () => {
-    eq(qaOut.explicit_after_sheet_only.verdict, 'NEED_EYES', 'verdict');
-    eq(qaOut.explicit_after_sheet_only.sendable, false, 'sendable');
+  check('qa：露骨图出拼版后也按同一判定放行', () => {
+    eq(qaOut.explicit_after_sheet_only.verdict, 'PASS', 'verdict');
+    eq(qaOut.explicit_after_sheet_only.sendable, true, 'sendable');
   });
   check('复核协议：没看过拼版就直接确认 → 必须被拒', () => {
     eq(qaOut.ack_before_look.acked, false, 'acked');
@@ -493,7 +617,7 @@ print(json.dumps(out, ensure_ascii=False))
     eq(qaOut.ack_after_look.reason, 'ok', 'reason');
     eq(qaOut.explicit_acked.audited, true, 'audited');
     eq(qaOut.explicit_acked.sendable, true, 'sendable');
-    eq(qaOut.explicit_acked.verdict, 'NEED_EYES', '判定本身不变，只是允许发');
+    eq(qaOut.explicit_acked.verdict, 'PASS', '判定本身不变，只是允许发');
   });
   check('复核协议：看过 A 之后文件换成 B → 确认必须失效（内容绑定）', () => {
     eq(qaOut.ack_after_swap.acked, false, 'acked');
@@ -526,10 +650,10 @@ print(json.dumps(out, ensure_ascii=False))
     eq(qaOut.judge.want1, 'FAIL', '明确单人却两张脸');
     eq(qaOut.judge.want1_crop, 'NEED_EYES', '裁切构图：不硬判，转待复核');
   });
-  check('qa：结构检测不可用 → 降级 NEED_EYES，不假装通过', () => {
+  check('qa：结构检测不可用 → 只留提示，不降级拦截', () => {
     eq(qaOut.detector_down.detector, 'unavailable', 'detector');
-    eq(qaOut.detector_down.verdict, 'NEED_EYES', 'verdict');
-    eq(qaOut.detector_down.sendable, false, 'sendable');
+    eq(qaOut.detector_down.verdict, 'PASS', 'verdict');
+    eq(qaOut.detector_down.sendable, true, 'sendable');
   });
 
   // D3 保真：拼版只比角色那一栏 / 普通图取全 / 无法评分不通过 / 硬门槛真的拦

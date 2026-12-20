@@ -34,6 +34,7 @@ const GUARD = ROOT + '\\guard.mjs';
 const BRIDGE = ROOT + '\\src\\bridge.js';
 const ASR = ROOT + '\\scripts\\asr-multi-server.py';
 const LORA = ROOT + '\\tools\\lora_watch.py';
+const REFS = ROOT + '\\tools\\refs_watch.py';
 const GSV_SCRIPT = ROOT + '\\scripts\\gsv-server.ps1';
 const HIDER_SCRIPT = ROOT + '\\scripts\\hide-console-watch.ps1';
 const START_BAT = ROOT + '\\start.bat';
@@ -84,6 +85,16 @@ addOrder('python-asr-absolute', { Name: 'python.exe', CommandLine: 'python.exe "
 addOrder('pythonw-asr-absolute', { Name: 'pythonw.exe', CommandLine: 'pythonw.exe ' + ASR }, 1);
 addOrder('python-lora-watch', { Name: 'python.exe', CommandLine: 'python.exe "' + LORA + '"' }, 0);
 addOrder('pythonw-lora-precedence-over-comfy', { Name: 'pythonw.exe', ExecutablePath: CTX.ComfyPython, CommandLine: '"' + CTX.ComfyPython + '" "' + LORA + '"' }, 0);
+addOrder('python-refs-watch', { Name: 'python.exe', CommandLine: 'python.exe "' + REFS + '"' }, 0);
+addOrder('pythonw-refs-watch', { Name: 'pythonw.exe', CommandLine: 'pythonw.exe ' + REFS }, 0);
+addOrder('python-refs-watch-flag-before', { Name: 'python.exe', CommandLine: 'python.exe -u "' + REFS + '" --interval 30' }, 0);
+addOrder('python-refs-watch-once', { Name: 'python.exe', CommandLine: 'python.exe ' + REFS + ' --once' }, -1);
+addOrder('python-refs-watch-once-before-script', { Name: 'python.exe', CommandLine: 'python.exe --once ' + REFS }, -1);
+addOrder('python-refs-watch-once-quoted', { Name: 'python.exe', CommandLine: 'python.exe "' + REFS + '" "--once"' }, -1);
+addOrder('python-refs-watch-other-root', { Name: 'python.exe', CommandLine: 'python.exe C:\\other\\tools\\refs_watch.py' }, -1);
+addOrder('python-refs-watch-sibling-root-prefix', { Name: 'python.exe', CommandLine: 'python.exe ' + ROOT + '2\\tools\\refs_watch.py' }, -1);
+addOrder('python-refs-watch-suffix-bak', { Name: 'python.exe', CommandLine: 'python.exe ' + REFS + '.bak' }, -1);
+addOrder('python-refs-watch-wrong-dir', { Name: 'python.exe', CommandLine: 'python.exe ' + ROOT + '\\scripts\\refs_watch.py' }, -1);
 addOrder('python-asr-precedence-over-comfy-exe', { Name: 'python.exe', ExecutablePath: CTX.ComfyPython, CommandLine: '"' + CTX.ComfyPython + '" "' + ASR + '"' }, 1);
 addOrder('python-gsv-executable-absolute-entry', { Name: 'python.exe', ExecutablePath: CTX.GsvPython, CommandLine: '"' + CTX.GsvPython + '" -u "' + CTX.GsvEntry + '"' }, 1);
 addOrder('python-gsv-token0-relative-entry', { Name: 'python.exe', CommandLine: CTX.GsvPython.replaceAll('\\', '/') + ' api_v2.py' }, 1);
@@ -208,6 +219,9 @@ function mixedFixtures() {
     mk('cmd-start', { ProcessId: 8004, Name: 'cmd.exe', CommandLine: 'cmd.exe /c "' + START_BAT + '"' }),
     mk('near-bridge-wrong-root', { ProcessId: 8023, CommandLine: 'node.exe C:\\other\\qq-bridge\\src\\bridge.js' }),
     mk('lora', { ProcessId: 8002, Name: 'python.exe', CommandLine: 'python.exe ' + LORA }),
+    mk('refs', { ProcessId: 8012, Name: 'python.exe', CommandLine: 'python.exe ' + REFS }),
+    mk('near-refs-once', { ProcessId: 8027, Name: 'python.exe', CommandLine: 'python.exe ' + REFS + ' --once' }),
+    mk('near-refs-other-root', { ProcessId: 8028, Name: 'python.exe', CommandLine: 'python.exe C:\\other\\tools\\refs_watch.py' }),
     mk('no-commandline', { ProcessId: 8024, CommandLine: null }),
     mk('guard-absolute', { ProcessId: 8001, CommandLine: 'node.exe "' + GUARD + '"' }),
     mk('near-snow-other-home', { ProcessId: 8025, CommandLine: 'node.exe C:\\SnowLuma\\index.mjs' }),
@@ -218,7 +232,7 @@ function mixedFixtures() {
 const mixed = mixedFixtures();
 const mixedInputMarkers = mixed.map(p => p.Marker);
 const expectedMixedMarkers = [
-  'ps-gsv', 'guard-lock', 'cmd-start', 'lora', 'guard-absolute',
+  'ps-gsv', 'guard-lock', 'cmd-start', 'lora', 'refs', 'guard-absolute',
   'bridge', 'asr', 'gsv',
   'comfy-2', 'comfy-1',
   'snow-relative', 'snow-absolute',
@@ -242,6 +256,16 @@ const selectCases = [
     id: 'single',
     comfyOnly: false,
     processes: [fakeProcess({ ProcessId: 8033, CommandLine: 'node.exe ' + BRIDGE })],
+  },
+  {
+    id: 'refs-filtering',
+    comfyOnly: false,
+    processes: [
+      { ...fakeProcess({ ProcessId: 8100, Name: 'python.exe', CommandLine: 'python.exe ' + REFS }), Marker: 'refs-watch' },
+      { ...fakeProcess({ ProcessId: 8101, Name: 'python.exe', CommandLine: 'python.exe ' + REFS + ' --once' }), Marker: 'refs-once' },
+      { ...fakeProcess({ ProcessId: 8102, Name: 'python.exe', CommandLine: 'python.exe C:\\other\\tools\\refs_watch.py' }), Marker: 'refs-other-root' },
+      { ...fakeProcess({ ProcessId: 8103, Name: 'python.exe', CommandLine: 'python.exe ' + LORA }), Marker: 'lora-watch' },
+    ],
   },
   {
     id: 'comfy-only-no-hit',
@@ -457,7 +481,7 @@ test('Select-StopTargets：按 0->1->2->3 稳定排序，排除未归属/自身/
   assert.deepEqual(arr(r.indices), expectedMixedIndices, '输出必须是调用方传入的原对象（按输入下标校验）');
   assert.deepEqual(arr(r.inputMarkers), mixedInputMarkers, '输入数组顺序不应被修改');
   assert.deepEqual(arr(r.afterMarkers), mixedInputMarkers, '输入对象集合不应被原地改动');
-  for (const excluded of ['self', 'notepad', 'near-guard-suffix', 'near-comfy-bare-main', 'near-bridge-wrong-root', 'no-commandline', 'near-snow-other-home', 'near-gsv-generic-python']) {
+  for (const excluded of ['self', 'notepad', 'near-guard-suffix', 'near-comfy-bare-main', 'near-bridge-wrong-root', 'no-commandline', 'near-snow-other-home', 'near-gsv-generic-python', 'near-refs-once', 'near-refs-other-root']) {
     assert.ok(!arr(r.markers).includes(excluded), excluded + ' 不应出现在停机目标中');
   }
   assert.ok(arr(r.indices).every(i => i >= 0), '每个输出元素都应通过引用等于某个输入对象');
@@ -483,6 +507,14 @@ test('稳定排序：同一停机级别完全保持调用方传入顺序（与 P
   assert.deepEqual(arr(comfy.indices), [0, 2, 4]);
 });
 
+test('refs_watch：仅停本仓库根常驻进程，--once 与其他目录同名脚本不误杀', windowsOnly, () => {
+  const r = selectResult('refs-filtering');
+  assert.equal(r.count, 2, '只应选择仓库根常驻 refs_watch.py 与 lora_watch.py');
+  assert.deepEqual(arr(r.markers), ['refs-watch', 'lora-watch']);
+  assert.deepEqual(arr(r.indices), [0, 3], '输出必须是调用方传入的原对象');
+  assert.deepEqual(arr(r.inputMarkers), ['refs-watch', 'refs-once', 'refs-other-root', 'lora-watch']);
+  assert.deepEqual(arr(r.afterMarkers), ['refs-watch', 'refs-once', 'refs-other-root', 'lora-watch']);
+});
 test('边界：空输入、全未命中、无 ComfyUI 目标返回空对象流；单目标直接输出原对象', windowsOnly, () => {
   const empty = selectResult('empty');
   assert.equal(empty.count, 0);

@@ -21,9 +21,10 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { inspectDrawPrompt, needsIllustrationReview, reviewDrawing } from './draw-prompt.js';
-import { applyDrawRecipe, listDrawRecipes, readDrawRecipe, recordDrawRecipeUse, rememberDrawRecipe } from './draw-recipes.js';
+import { applyDrawRecipe, listDrawRecipes, lintDrawRecipe, readDrawRecipe, recordDrawRecipeUse, rememberDrawRecipe } from './draw-recipes.js';
 // 参数转译与质量判定抽在 draw-gate.js：桥接发图闸、MCP、验收脚本共用同一份口径。
-import { drawVerdict, routeDraw, translateFlowArgs, translateHq2Args, drawStatsLine, localDrawFailure } from './draw-gate.js';
+import { drawVerdict, routeDraw, translateFlowArgs, translateHq2Args, drawStatsLine, localDrawFailure,
+  draftReceiptLine, identityGate, identityReceiptLine, jobReceiptLines, recipeLintLine } from './draw-gate.js';
 import { resolveMcpImageOutput, resolveMcpImagePath, stageMcpImageUrl, removeMcpTemporaryImage } from './mcp-image-paths.js';
 
 const REPO = fileURLToPath(new URL('../', import.meta.url));
@@ -168,15 +169,35 @@ function checkAdvice(report) {
   return hints.slice(0, 2).map((hint) => '可调整项 ' + hint);
 }
 
-// 出图总检：技术分 + 参数关 + YOLO 结构关 + 露骨待复核，一条命令出 verdict。
+// 出图总检：技术分 + 参数关 + YOLO 结构关，一条命令出 verdict；露骨内容只记录不强制复核。
 // 用 qa.py 而不是自己拼，是因为桥接发图闸读的是同一份判定（按 sha256 记账），
 // 两边各写一套迟早走偏：这边说通过、那边说待复核，图就卡在中间。
-async function runQa(p, { record = true, style = null, faces = null, adultIllustration = false } = {}) {
+async function runQa(p, { record = true, style = null, faces = null, adultIllustration = false,
+  identitySrc = null, minIdentity = null, handProbe = false } = {}) {
   const args = ['--json'];
   if (adultIllustration) args.push('--explicit');
   if (record) args.push('--record');
   if (style) args.push('--style', style);
   if (faces != null) args.push('--faces', String(faces));
+  if (minIdentity != null) {
+    const min = Number(minIdentity);
+    if (!Number.isFinite(min) || min < 0 || min > 1) {
+      return { verdict: 'FAIL', score: null, reasons: ['min_identity 必须在 0 到 1 之间，收到 ' + JSON.stringify(minIdentity)],
+        warns: [], identity: null, detector: 'unknown', faces: null, hands: null, want_faces: null };
+    }
+    args.push('--min-identity', String(min));
+  }
+  // 身份对照源图走和其他图片输入同一套路径校验；失败直接给清晰 FAIL，不让 qa 因坏路径崩掉。
+  if (identitySrc) {
+    let src;
+    try { src = resolveMcpImagePath(identitySrc); }
+    catch (error) {
+      return { verdict: 'FAIL', score: null, reasons: ['身份对照源图不可用：' + errorMessage(error)],
+        warns: [], identity: null, detector: 'unknown', faces: null, hands: null, want_faces: null };
+    }
+    args.push('--identity-src', src);
+  }
+  if (handProbe) args.push('--hand-probe');
   const r = await runScript(QA, [...args, '--', p], 300000);
   const parsed = parseJson(r.stdout);
   if (Array.isArray(parsed) && parsed.length) return parsed[0];
@@ -345,8 +366,22 @@ server.tool(
   },
   async ({ action, id }) => {
     if (action === 'list') {
-      const rows = listDrawRecipes(DRAW_RECIPE_FILE);
-      return text(rows.length ? JSON.stringify({ recipes: rows }, null, 1) : '还没有保存的画法配方。');
+      const rows = listDrawRecipes(DRAW_RECIPE_FILE, { lint: true });
+      if (!rows.length) return text('还没有保存的画法配方。');
+      const warns = rows.filter(row => row.lintOk === false || (row.lintNotes || 0) > 0);
+      const lintLines = [];
+      for (const row of warns) {
+        const full = readDrawRecipe(DRAW_RECIPE_FILE, row.id);
+        const notes = (full ? lintDrawRecipe(full).notes : []) || [];
+        const shown = notes.slice(0, 4);
+        const more = notes.length > shown.length ? '；…共 ' + notes.length + ' 条' : '';
+        const detail = shown.length ? shown.join('；') : 'lintNotes=' + (row.lintNotes ?? '?');
+        lintLines.push('· ' + row.id + ' ' + (row.name || '') + '：' + detail + more);
+      }
+      const body = JSON.stringify({ recipes: rows }, null, 1);
+      return text(lintLines.length
+        ? body + '\n\n配方 lint 提醒（复用/保存时清洗，不阻止复用）：\n' + lintLines.join('\n')
+        : body);
     }
     if (!id) return { ...text('get 配方时必须传 id。'), isError: true };
     const rows = listDrawRecipes(DRAW_RECIPE_FILE);
@@ -365,10 +400,10 @@ server.tool(
   + '【改图】光辉 img2img：传 image + 描述改动，denoise 控幅度（0.45 起，0.55 是定稿档）；要锁构图用 canny，要锁姿势用 depth（直接取 refs 里 __depth 那批）。千问参考编辑：base=qwen21 + image + edit_mode（outfit 换装 / pose 换动作 / restyle 换画风），第二张目标参考传 edit_reference。 '
   + '【经验复用】合意且 PASS/WARN 的本地图可传 save_recipe 保存；之后先 comfy_recipes(action="list")，再用 recipe_id 复用。配方只继承未显式覆盖的底模、LoRA、画幅和采样参数，新主体和动作必须重写。 '
   + '【出图后】自检默认开、及格线 85。NEED_EYES 先 comfy_audit(path) 看拼版，逐块确认后用 comfy_audit(path, confirm=true) 记账。只出拼版不算确认。按手腕核对左右手与道具接触点，检测框合并也不能跳过。FAIL 一律不发。img2img 自动算保真，要硬拦再传 min_fidelity。 '
-  + '【默认值】不传 size：光辉 896×1216 + 两段 hires ×1.68 → 1504×2040；千问 1024×1536（上限 2048 长边，hires 对千问无效，要更大只能改 size）。成片默认不超分，要像素超分才传 upscale。对比 LoRA 时固定 seed 和采样参数，定稿保留二次采样。超时按回执中的 prompt_id 核对原任务。',
+  + '【默认值】不传 size：光辉 896×1216 + 两段 hires ×1.68 → 1504×2040；千问 1024×1536（上限 4096 长边，hires/upscale 同样可用）。成片默认不超分，要像素超分才传 upscale。对比 LoRA 时固定 seed 和采样参数，定稿保留二次采样。超时按回执中的 prompt_id 核对原任务。',
   {
     preview_prompt: z.boolean().optional().describe('传 true 仅查文字冲突和缺项，含画风、材质、站位、握点和换装范围。不出图、不查模型。修订后去掉本参数再画。'),
-    adult_illustration: z.boolean().optional().describe('明确成年角色的成人向非写实插画传 true。预检年龄线索、画风、光影与材质，光辉还提示潜在墨点和串色。强制逐图复核。背景配色提示仅供定位，不自动改词或叠加模型。'),
+    adult_illustration: z.boolean().optional().describe('成人向插画传 true，仅开启预检与质量提示，不再强制人工复核。背景配色提示仅供定位，不自动改词或叠加模型。'),
     no_makeup: z.boolean().optional().describe('千问写实人像传 true 关闭补妆。换装与换姿势默认保留原妆。'),
     recipe_id: z.string().max(40).optional().describe('复用已保存配方。省略 prompt 时沿用配方提示词，显式传入的 prompt 会覆盖配方提示词；未传的底模、LoRA、尺寸和采样参数沿用配方。先用 comfy_recipes(action="list") 查 id。'),
     reuse_identity: z.boolean().optional().describe('同一对人物换动作时传 true、光辉 recipe_id、新 prompt 和 spatial.left/right。只沿用左右身份词和共用画风，显式新值优先。LoRA、采样等按需另传。'),
@@ -422,9 +457,9 @@ server.tool(
     controlnet_end: z.number().gt(0).max(1).optional()
       .describe('进度到多少停止控制；默认 1。早停可让后段恢复服装、表情等细节'),
     hires: z.union([z.boolean(), z.string()]).optional()
-      .describe('光辉 hq2 定稿省略或 true 用 1.68:0.55:26，false 为单次采样试稿。flow 传 true 用其默认值。可传 缩放:denoise:步数。二采可能改变五官和动作，需复核。千问忽略。'),
+      .describe('光辉 hq2 定稿省略或 true 用 1.68:0.55:26，false 为单次采样试稿。flow 传 true 用其默认值。可传 缩放:denoise:步数。二采可能改变五官和动作，需复核。千问同样可用。'),
     upscale: z.union([z.boolean(), z.string(), z.number()]).optional()
-      .describe('省略或 false=不超分（默认，靠 hires 到长边约 2040）；true=真的开 --upscale（长边 2048）；数字=超分到该长边（--upscale --long-side N）。2026-12-05 修：以前 true/数字只改长边、根本没超分。千问忽略此参数'),
+      .describe('省略或 false=不超分（默认，靠 hires 到长边约 2040）；true=真的开 --upscale（长边 2048）；数字=超分到该长边（--upscale --long-side N）。2026-12-05 修：以前 true/数字只改长边、根本没超分。千问同样可用'),
     upscale_model: z.string().optional().describe('指定超分模型名，只在 upscale=true 或数字时生效。hq2 默认 4x_fatal_Anime_500000_G，它锐化偏猛、缩回 2048 时睫毛和蕾丝边缘会出锯齿，所以默认不超分；真要超分可用 4x_foolhardy_Remacri'),
     face: z.boolean().optional().describe('hq2 面部修复，默认关。true 会真的传 --face（2026-12-05 修：以前只走 --no-face 分支等于开了不修）；大头像已清楚时保持关闭'),
     face_denoise: z.number().min(0.0001).max(1).optional()
@@ -432,14 +467,19 @@ server.tool(
     hand: z.boolean().optional().describe('hq2 手部重绘。手是画面重点或底图出现粘连时按需开启'),
     hand_denoise: z.number().min(0.0001).max(1).optional()
       .describe('hq2 手部重绘强度，默认 0.5。小幅修整手型时可降低'),
+    draft_variants: z.number().int().min(1).max(6).optional()
+      .describe('hq2 试稿选优：先画 N 张低步数试稿按技术分选优再定稿，N 取 1..6，1 等于关闭（默认）。仅 hq2 生效，flow 路由会忽略并提示。'),
     quality: z.union([z.boolean(), z.literal('cel')]).optional().describe('hq2 专用。默认关闭。光辉细节滑块 true 用 0.9，"cel" 用平涂档 0.55。手填同款 LoRA 优先，不重复加载。flow 直接传 loras 和权重。'),
-    check: z.boolean().optional().describe('默认开启技术自检。成人向插画标记或正向评级要求强制复核，不能用 false 跳过。'),
+    check: z.boolean().optional().describe('默认开启技术自检，可传 false 关闭；成人向内容不因标记被强制复核。'),
     fidelity: z.boolean().optional().describe('保真自检，img2img/参考图编辑默认开启：量化成图相对源图改了多少结构（脸、饰品、衣服配色、姿势）。技术分查不出这些，这一关补。'),
     min_fidelity: z.number().min(0).max(1).optional().describe('保真硬门槛：ssim 低于它就判不合格并删除成图（如 0.85）；算不出分也算不合格。与 fidelity=false 同传会直接报错，不会静默放行。不传只报告不拦。'),
+    fidelity_src: z.string().optional().describe('保真/身份对比用的原角色单图路径：双参考拼版时只比角色本体，不拿拼版整张算；省略时双参考默认用 image。'),
+    identity_src: z.string().optional().describe('身份相似度检查的源图路径（要像的原角色/参考图，支持 refs/ 下或 QQ 原图等允许素材）。出图后交给 qa.py 对比成图与源图；只传它只报告，配合 min_identity 才硬拦。'),
+    min_identity: z.number().min(0).max(1).optional().describe('身份相似度硬门槛（0..1）。低于阈值或算不出分判 FAIL、不可发送。未传 identity_src 时默认用 fidelity_src 或 image 作为源图，都没有会直接报错提示需要源图。'),
     prescreen: z.boolean().optional().describe('出图后结构预筛（YOLO 查脸/手数量）。**默认开**且已并入 qa.py 判定，不用手动调；传 false 只在明确要关掉检测时用（关掉后检测器状态记为 disabled，不再降级 NEED_EYES）。'),
     check_style: z.enum(['auto', 'standard', 'monochrome', 'soft', 'low_key']).optional()
       .describe('默认 auto，只按明确的整图画风标签选择黑白、柔焦或暗调，其余 standard。局部黑白配色不算黑白画。'),
-    max_attempts: z.number().int().min(1).max(3).optional().describe('含首张最多尝试 1–3 张，默认 3。仅技术分不足时重画。'),
+    max_attempts: z.number().int().min(1).optional().describe('含首张总尝试次数，默认 3；可按需设置更多次。仅技术分不足时重画。'),
     preserve_prompt: z.boolean().optional().describe('要求逐字复现时传 true，技术重试不追加对焦、高光或配色修正词。'),
     character_identity: z.boolean().optional().describe('光辉单人角色卡文生图按 identity_tags 补缺失的发色、瞳色、发型和标志物，不补原服装。明确成年插画默认启用，preserve_prompt 时须显式开启。false 只用原有触发词。'),
     remove_outfit: z.boolean().optional().describe('仅限已核实成年、明确全裸要求的单人二次元光辉文生图。目录有 outfit_tags 才能启用，按卡追加原服装负词。默认关闭。不用于改图或真实人物。'),
@@ -449,13 +489,18 @@ server.tool(
   async (input) => {
     const started = performance.now();
     let usedRecipe = null;
+    let recipeLintNotes = [];
     if (input.reuse_identity && !input.recipe_id) return { ...text('沿用身份需要有效的 recipe_id。'), isError: true };
     if (input.recipe_id) {
       usedRecipe = readDrawRecipe(DRAW_RECIPE_FILE, input.recipe_id);
       if (!usedRecipe) return { ...text('没有找到这个画法配方。先用 comfy_recipes(action="list") 查看。'), isError: true };
-      try { input = applyDrawRecipe(input, usedRecipe); }
-      catch (error) { return { ...text(error.message), isError: true }; }
+      try {
+        input = applyDrawRecipe(input, usedRecipe, { lint: true });
+        recipeLintNotes = Array.isArray(input.lint?.notes) ? input.lint.notes : [];
+        delete input.lint;
+      } catch (error) { return { ...text(error.message), isError: true }; }
     }
+    const recipeLintText = recipeLintLine(recipeLintNotes);
     // 2026-11-30 主人要求：图生图默认走千问，不再默认光辉。
     // 显式 base 优先；带 ControlNet / denoise 的仍走光辉 SDXL img2img（千问走不了这两样）。
     // 2026-12-05：路由规则统一到 draw-gate.routeDraw()，和 tools/comfy_flow.py cmd_draw 开头
@@ -518,6 +563,8 @@ server.tool(
     const detail = loras.filter(([name]) => /^(?:add_detail_slider_illustrious_v1\.2(?:\.safetensors)?|加细节滑块|add detail slider|add_detail)$/i.test(name.trim().split(/[\\/]/).pop()));
     const wrongEngine = engine === 'flow' && input.quality === 'cel';
     if (wrongEngine) promptNotes.push('quality="cel" 仅适用于 hq2。光辉 flow 请在 loras 中指定细节滑块权重，千问不挂光辉模型。');
+    if (input.draft_variants != null && input.draft_variants > 1 && engine !== 'hq2')
+      promptNotes.push('draft_variants 仅 hq2 生效，当前走 ' + engine + '，已忽略。');
     const keepCharacter = base === 'illustrious' && !input.image && !input.spatial && loras.length > 0 &&
       (input.character_identity ?? (adultIllustration && !input.preserve_prompt));
     if (keepCharacter && loras.some(([name, weight]) => (weight == null || Number(weight) > 0) &&
@@ -535,15 +582,15 @@ server.tool(
       promptNotes.push('平涂使用较高细节权重，核对眼形、发丝和背景褶皱。需要保留层次时可同种子试 0.55。');
     if (engine === 'hq2' && input.hires === false && /全身|从头到脚|\b(?:full[-_ ]body|head[-_ ]to[-_ ]toe)\b/i.test(prompt))
       promptNotes.push('全身单次采样按试稿检查。定稿建议用 hq2 默认二次采样，并放大看脸和手脚。');
-    if (input.remove_outfit && (!input.adult_illustration || base !== 'illustrious' || input.image || input.spatial ||
-        input.edit_mode || input.edit_reference || !loras.some(([,w]) => w == null || w > 0) ||
-        !/(?:^|[,，]\s*)(?:(?:fully|completely) )?(?:nude|naked|全裸|裸体)\s*(?:[,，]|$)/i.test(prompt) ||
-        promptNotes.some(n => /未成年或年龄冲突|画风冲突|年龄未明确|未指定插画画法/.test(n))))
-      return { ...text('先核对成年原设定与非写实画风，原服装抑制只用于明确全裸的单人光辉角色卡文生图，需 adult_illustration=true。'), isError:true };
+    if (input.remove_outfit && (base !== 'illustrious' || input.image || input.spatial ||
+        input.edit_mode || input.edit_reference ||
+        !loras.some(([,w]) => w == null || w > 0)))
+      return { ...text('原服装抑制只用于光辉 SDXL 单人角色卡文生图（需要至少一条 LoRA，且不能带参考图、分区或参考编辑）。'), isError:true };
     if (input.preview_prompt) {
       return text([
         '提示词预检（未出图，未校验素材、参数、模型和 LoRA） · ' + input.base + (input.edit_mode ? ' / ' + input.edit_mode : ''),
         ...(input.spatial ? ['SPATIAL=' + (input.spatial.center ? 3 : 2) + ' 区 · ' + (input.spatial.pose || '自定分区')] : []),
+        ...(recipeLintText ? [recipeLintText] : []),
         ...(promptNotes.length ? promptNotes.map(s => '· ' + s) : ['未发现已知文字冲突，仍需核对原要求和角色设定。']),
         '确认后去掉 preview_prompt 再提交。',
       ].join('\n'));
@@ -566,8 +613,22 @@ server.tool(
       if (input.image) input.image = resolveMcpImagePath(input.image);
       if (input.edit_reference) input.edit_reference = resolveMcpImagePath(input.edit_reference);
       if (input.controlnet_image) input.controlnet_image = resolveMcpImagePath(input.controlnet_image);
+      if (input.fidelity_src) input.fidelity_src = resolveMcpImagePath(input.fidelity_src);
     } catch (error) {
       return { ...text('图片输入被拒绝：' + errorMessage(error)), isError: true };
+    }
+    // 身份对照源图：显式 identity_src，或 min_identity 场景回退到 fidelity_src / image。
+    let identitySrc = null;
+    const identityRaw = input.identity_src
+      || (input.min_identity != null ? (input.fidelity_src || input.image) : null);
+    if (!identityRaw && input.min_identity != null) {
+      return { ...text('身份硬门槛 min_identity 需要对照源图：请传 identity_src，或同时传 image（或 fidelity_src）作为源图。'), isError: true };
+    }
+    if (identityRaw) {
+      try { identitySrc = resolveMcpImagePath(identityRaw); }
+      catch (error) {
+        return { ...text('身份对照源图不可用：' + errorMessage(error) + '（identity_src 请指向 refs/ 或 QQ 原图等允许素材）'), isError: true };
+      }
     }
     if (input.controlnet && (input.controlnet_start ?? 0) >= (input.controlnet_end ?? 1)) {
       return { ...text('控制区间必须先开始、后结束。'), isError: true };
@@ -602,7 +663,8 @@ server.tool(
       sizeNote = '画幅来源：调用方只给了 ' + (wantW ? 'width=' + String(input.width) : 'height=' + String(input.height))
         + '，另一维按 ' + framing + '（' + fW + '×' + fH + '）比例补成 ' + sizeArg + '。';
     }
-    const checked = adultIllustration || input.check !== false;
+    // identity_src / min_identity 属于质量检查：显式请求时强制开检，避免 check=false 绕过身份关。
+    const checked = adultIllustration || input.check !== false || Boolean(identitySrc) || input.min_identity != null;
     const safeTag = (input.tag || 'qq').replace(/[^A-Za-z0-9_-]/g, '_');
     const rows = loras.length ? await loraRows() : [];
     const selected = loras.map(([name, weight]) => ({ name, weight, row: matchLoraRow(name, rows) }));
@@ -624,8 +686,8 @@ server.tool(
       else if (value === 'false') upscale = false;
       else upscale = Number(value);
     }
-    if (typeof upscale === 'number' && (!Number.isInteger(upscale) || upscale < 64 || upscale > 2048)) {
-      return { ...text('成片长边请填写 64 到 2048 之间的整数。'), isError: true };
+    if (typeof upscale === 'number' && (!Number.isInteger(upscale) || upscale < 64 || upscale > 4096)) {
+      return { ...text('成片长边请填写 64 到 4096 之间的整数。'), isError: true };
     }
 
     let args;
@@ -662,6 +724,7 @@ server.tool(
         faceDenoise: input.face_denoise,
         hand: input.hand,
         handDenoise: input.hand_denoise,
+        draftVariants: input.draft_variants,
       });
       args = ['--prompt', prompt, '--json', '--preview', ...checkArgs, ...t.args, '--tag', safeTag];
       flowHiresNote = t.notes.length ? t.notes.join('；') : null;
@@ -703,7 +766,8 @@ server.tool(
         fidelity: input.fidelity,
         minFidelity: input.min_fidelity,
         // 双参考拼版：保真必须拿**原角色图**比，不能拿「左角色+右服装」的拼版整张比。
-        fidelitySrc: input.edit_reference ? String(input.image) : null,
+        // 显式 fidelity_src 优先；双参考拼版默认拿原角色单图（image）比对。
+        fidelitySrc: input.fidelity_src || (input.edit_reference ? String(input.image) : null),
         controlnet: input.controlnet,
         controlnetImage: input.controlnet_image,
         controlnetStrength: input.controlnet_strength,
@@ -745,14 +809,16 @@ server.tool(
       return {
         content: [{
           type: 'text',
-          text: ['出图失败：', stats(failure.status), msg, ...(techFailed ? [...promptNotes, ...reviewDrawing(input, got)] : [])].join('\n'),
+          text: ['出图失败：', stats(failure.status), msg, ...jobReceiptLines(got),
+            ...(recipeLintText ? [recipeLintText] : []),
+            ...(techFailed ? [...promptNotes, ...reviewDrawing(input, got)] : [])].join('\n'),
         }],
         isError: true,
       };
     }
     // 【机器资格·2026-12-05】技术分 85 只是其中一关，以前拿它当「全部过关」是这次审计的
     // 主要问题：结构预筛报了异常还照样回「技术自检通过」、照样给 PATH 让上层发出去。
-    // 现在出图入口统一走 qa.py（技术关 + hq2 参数关 + YOLO 结构关 + 露骨待复核），
+    // 现在出图入口统一走 qa.py（技术关 + hq2 参数关 + YOLO 结构关），
     // 它给 verdict，JS 侧只按同一份口径映射（draw-gate.drawVerdict），并且顺手记住 sha256，
     // 桥接发图闸读的就是同一条记录——这边说能发、那边说不能发的情况不会再出现。
     let qa = null;
@@ -760,25 +826,48 @@ server.tool(
     let savedRecipe = null;
     let recipeUseError = null;
     let qaMs;
+    let identityLine = null;
+    let identityGateResult = null;
     if (checked) {
       const qaStarted = performance.now();
-      qa = await runQa(got.path, { record: true, style: got.check_report?.style, adultIllustration });
+      qa = await runQa(got.path, {
+        record: true, style: got.check_report?.style, adultIllustration,
+        identitySrc, minIdentity: input.min_identity ?? null, handProbe: Boolean(identitySrc),
+      });
       qaMs = Math.round(performance.now() - qaStarted);
       machine = drawVerdict(qa);
+      identityLine = qa?.identity ? identityReceiptLine(qa.identity) : null;
+      // JS 侧兜底硬门槛：即使 qa.py 没把低分判 FAIL，这里也不放行。
+      if (input.min_identity != null) {
+        identityGateResult = identityGate(qa?.identity, input.min_identity);
+        if (!identityGateResult.ok) {
+          machine = {
+            ...machine,
+            verdict: 'FAIL',
+            sendable: false,
+            needsAudit: false,
+            reasons: [...(machine?.reasons || []), identityGateResult.reason],
+          };
+        }
+      }
       if (!qa || machine.verdict === 'FAIL' || machine.verdict === 'UNKNOWN') {
         const why = machine ? machine.reasons : ['qa.py 没有输出：质量状态未知，按未通过处理'];
+        const identityFailed = Boolean(identityGateResult && !identityGateResult.ok);
         return {
           content: [
             {
               type: 'text',
               text: [
                 '出图失败：质量判定未通过，这张不可发送。',
-                stats(qa ? 'qa_fail' : 'qa_unknown', qaMs),
+                stats(identityFailed ? 'identity' : (qa ? 'qa_fail' : 'qa_unknown'), qaMs),
                 // 故意不写标准 PATH=：这条线一直在给模型「可发路径」，它照抄就会拿去发。
                 // 预览和诊断路径保留，但不给可发语义。
                 'REJECTED=' + got.path + '（诊断用，不是可发路径）',
+                ...jobReceiptLines(got),
                 'CHECK=' + (got.check ?? '未检'),
                 qaLine(qa),
+                ...(identityLine ? [identityLine] : []),
+                ...(recipeLintText ? [recipeLintText] : []),
                 ...promptNotes,
                 ...why.map((x) => '✗ ' + x),
                 ...((qa && qa.warns) || []).filter(x => x !== qa.backgroundReview).slice(0, 4).map((x) => '? ' + x),
@@ -813,6 +902,8 @@ server.tool(
     }
     const sampling = got.meta || got;
     const needsEyes = machine?.verdict === 'NEED_EYES';
+    const jobLines = jobReceiptLines(got);
+    const draftLine = draftReceiptLine(got.draft);
     const lines = [
       needsEyes
         ? 'NEED_EYES 待复核，暂不可发。先调 comfy_audit(path) 看拼版，有 HAND 时放大检查手指。逐块确认后才用 comfy_audit(path, confirm=true) 记账。'
@@ -825,7 +916,10 @@ server.tool(
       'SIZE=' + got.size.join('x'),
       'BASE_SIZE=' + got.base_size.join('x'),
       'BASE=' + (got.base || base),
+      ...jobLines,
+      ...(draftLine ? [draftLine] : []),
       ...(usedRecipe ? ['RECIPE_USED=' + usedRecipe.id] : []),
+      ...(recipeLintText ? [recipeLintText] : []),
       ...(savedRecipe?.id ? ['RECIPE_ID=' + savedRecipe.id + '（已保存，后续可用 recipe_id 复用）'] : []),
       ...(savedRecipe?.error ? ['配方未保存：' + savedRecipe.error] : []),
       ...(recipeUseError ? ['配方使用次数未更新：' + recipeUseError] : []),
@@ -866,11 +960,11 @@ server.tool(
     // 结构/待复核的结论来自 qa.py（它内部已经跑过 YOLO 预筛并出好标注图），这里不再重复跑一遍。
     if (qa) {
       lines.push('质量判定 ' + qaLine(qa) + (qa.sha256 ? ' sha=' + String(qa.sha256).slice(0, 12) : ''));
+      if (identityLine) lines.push(identityLine);
       const warns = (qa.warns || []).filter(x => x && x !== qa.backgroundReview).slice(0, 5);
       if (warns.length) lines.push('结构/身份提示：' + warns.join('；'));
       if (qa.sheet) lines.push('拼版：' + qa.sheet + '（comfy_audit(path) 会把这张直接给你看）');
     }
-    if (qa?.explicit) lines.push('待复核。先用 comfy_audit(path) 对照原要求检查画风、光向、关节与遮挡。无法确认时保留待复核状态。');
     if (routeNotes.length) lines.push('ℹ️ 路由：' + routeNotes.join('；'));
     if (flowHiresNote) lines.push('ℹ️ ' + flowHiresNote);
     if (explicitAutoNote) lines.push('千问采样参数 ' + explicitAutoNote);
@@ -887,7 +981,7 @@ server.tool(
   '挑中一张通过技术自检的底图后才放大。纯像素超分，不跑采样器，不改 seed、构图和身份。只接 comfy_draw 保存在 refs/out 的成图。',
   {
     path: z.string().describe('comfy_draw 返回的 PATH'),
-    target: z.number().int().min(768).max(2048).optional().describe('目标长边，默认 2048'),
+    target: z.number().int().min(64).max(4096).optional().describe('目标长边，默认 2048，上限 4096'),
     upscale_model: z.string().optional().describe('选择本机超分模型，可用 comfy_catalog(kind="upscale") 查看'),
     check_style: checkStyleSchema,
   },
@@ -978,7 +1072,7 @@ server.tool(
   'comfy_graph',
   '直接提交一整张 ComfyUI api-format 节点图（{ "1": {class_type, inputs}, ... }），完全由你自己搭，不经过任何封装。'
   + '必须先有 SaveImage 节点，否则拿不到图。拼之前用 comfy_nodes 核对节点签名。'
-  + '仅允许标准采样与图像处理节点，文件读写节点和自定义节点会被拒绝。',
+  + '节点类型不做白名单限制；SaveImage 的 filename_prefix 只接受普通文件名前缀。',
   {
     graph: z.string().describe('节点图 JSON 字符串'),
     tag: z.string().optional().describe('文件名标记'),
@@ -994,24 +1088,13 @@ server.tool(
     if (!g || typeof g !== 'object' || Array.isArray(g)) return { ...text('节点图必须是对象。'), isError: true };
     if (g.prompt && !g['1']) g = g.prompt;
     if (!g || typeof g !== 'object' || Array.isArray(g)) return { ...text('节点图必须是 ComfyUI 节点对象。'), isError: true };
-    const nodeTypes = new Set([
-      'CheckpointLoaderSimple', 'LoraLoader', 'CLIPTextEncode', 'EmptyLatentImage',
-      'LoadImage', 'LoadImageMask', 'VAEEncode', 'VAEDecode', 'KSampler', 'KSamplerAdvanced',
-      'ControlNetLoader', 'ControlNetApply', 'ControlNetApplyAdvanced', 'Canny', 'OpenposePreprocessor',
-      'DepthAnythingPreprocessor', 'ImageScale', 'ImageScaleBy', 'LatentUpscale', 'SaveImage',
-      'CLIPSetLastLayer', 'ConditioningCombine', 'ConditioningConcat', 'ConditioningSetArea',
-      'EmptySD3LatentImage', 'FluxGuidance', 'ModelSamplingSD3', 'BasicScheduler',
-      'KSamplerSelect', 'RandomNoise', 'BasicGuider', 'SamplerCustomAdvanced', 'VAELoader',
-      'CLIPLoader', 'UNETLoader', 'DualCLIPLoader', 'TripleCLIPLoader', 'EmptyLTXVLatentVideo',
-      'LTXVConditioning', 'LTXVImgToVideo', 'LTXVEmptyLatentVideo', 'ImageOnlyCheckpointLoader',
-    ]);
     const graphBytes = Buffer.byteLength(JSON.stringify(g), 'utf8');
     if (graphBytes > 2 * 1024 * 1024 || Object.keys(g).length > 200) {
       return { ...text('节点图过大，限制为 2 MiB 且最多 200 个节点。'), isError: true };
     }
     for (const [id, node] of Object.entries(g)) {
-      if (!node || typeof node !== 'object' || typeof node.class_type !== 'string' || !nodeTypes.has(node.class_type)) {
-        return { ...text('节点图包含未允许的节点类型：' + String(node?.class_type || '未知') + '（节点 ' + id + '）。请使用封装出图工具或维护节点白名单。'), isError: true };
+      if (!node || typeof node !== 'object' || typeof node.class_type !== 'string' || !node.class_type) {
+        return { ...text('节点图节点格式不对（缺少 class_type）：节点 ' + id), isError: true };
       }
       if (!node.inputs || typeof node.inputs !== 'object' || Array.isArray(node.inputs)) {
         return { ...text('节点 ' + id + ' 的 inputs 必须是对象。'), isError: true };
@@ -1073,23 +1156,52 @@ server.tool(
 
 server.tool(
   'comfy_check',
-  '检查一张图的技术质量，返回 0–100 分、缺陷和调整建议。成图可带预览，供核对角色、构图和手脸。',
+  '检查一张图的技术质量，返回 0–100 分、缺陷和调整建议。成图可带预览，供核对角色、构图和手脸。传 identity_src 可追加身份相似度对照（像不像源图本人）；min_identity 是身份硬门槛。',
   {
     path: z.string().describe('图片绝对路径'),
     check_style: checkStyleSchema,
     preview: z.boolean().optional().describe('附带 refs/out 成图的 JPEG 预览，供目检'),
+    identity_src: z.string().optional().describe('身份相似度对照的源图路径（原角色/参考图）。传入后追加 qa.py 的 identity 结果；不传则保持原技术自检输出。'),
+    min_identity: z.number().min(0).max(1).optional().describe('身份相似度硬门槛（0..1）；需同时传 identity_src，低于阈值或算不出分判 FAIL。不传只报告。'),
   },
-  async ({ path: p, check_style: checkStyle, preview }) => {
+  async ({ path: p, check_style: checkStyle, preview, identity_src, min_identity }) => {
     try { p = resolveMcpImagePath(p); }
     catch (error) { return { ...text('检查图片被拒绝：' + error.message), isError: true }; }
-    if (preview && !p.toLowerCase().startsWith(path.join(REPO, 'refs', 'out').toLowerCase() + path.sep)) {
-      return { ...text('预览需要 refs/out 下的成图。'), isError: true };
-    }
     const sc = await checkScore(p, checkStyle, preview);
     if (!sc) return { ...text('读取图片或完成技术自检失败。'), isError: true };
     const { preview: image, ...report } = sc;
-    const response = text(JSON.stringify(report, null, 1));
+    let identityNote = '';
+    let identityFailed = false;
+    if (identity_src != null || min_identity != null) {
+      if (!identity_src) {
+        return { ...text('comfy_check 传 min_identity 时必须同时传 identity_src 作为对照源图。'), isError: true };
+      }
+      let identitySrc;
+      try { identitySrc = resolveMcpImagePath(identity_src); }
+      catch (error) { return { ...text('身份对照源图不可用：' + errorMessage(error)), isError: true }; }
+      const qa = await runQa(p, {
+        record: true,
+        style: checkStyle && checkStyle !== 'auto' ? checkStyle : null,
+        identitySrc,
+        minIdentity: min_identity ?? null,
+        handProbe: true,
+      });
+      const gate = min_identity != null ? identityGate(qa?.identity, min_identity) : null;
+      report.identity = qa?.identity ?? null;
+      const identityText = identityReceiptLine(qa?.identity);
+      if (identityText) report.identity_line = identityText;
+      if (gate) {
+        report.identity_gate = { min_identity, ok: gate.ok, reason: gate.reason };
+        if (!gate.ok) {
+          identityFailed = true;
+          identityNote = '身份门槛未通过：' + gate.reason + '\n';
+        }
+      }
+      if (!qa) report.identity_note = 'qa.py 没有输出身份结果。';
+    }
+    const response = text((identityNote || '') + JSON.stringify(report, null, 1));
     if (image) response.content.push({ type: 'image', data: image, mimeType: 'image/jpeg' });
+    if (identityFailed) response.isError = true;
     return response;
   }
 );

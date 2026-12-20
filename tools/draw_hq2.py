@@ -19,6 +19,7 @@
 """
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -32,11 +33,12 @@ from draw_policy import retry_fits, wait_for_images, RetryPrompt, draw_seeds, hi
 from draw_character import outfit_negative
 from comfy_flow import (
     CHECK_STYLES, MAX_SIDE, NEG_EXTRA_EARS, NEG_ILI, _parse_hires, check_style_tag, illustration_negative,
-    cleanup_candidates, fish_score,
+    cleanup_candidates, fish_score, r18_prompt_boost,
     image_preview,
     guard_lora_base, lora_base, lora_prompt, lora_tuning, prompt_payload, resolve, resolve_ckpt,
-    resolve_lora_layers,
+    resolve_lora_layers, draw_lease, _reconcile_for_submit,
 )
+from draw_jobs import append_job, new_job_id, now_ms as jobs_now_ms, update_job
 
 SERVER = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
 PASS_SCORE = 85.0            # 技术分下限（2026-11-30 主人从 70 提到 85），和 comfy_flow.py / AGENTS.md 一致
@@ -157,6 +159,7 @@ def build_graph(a):
     # 2026-12-06 主人定：二次元线（含 Q 版）一律不补妆，只有千问写实女性才补。
     _pos_text = lora_prompt(a.prompt, layers, identity=getattr(a, "character_identity", False),
                             negative=a.negative)
+    _pos_text = r18_prompt_boost(_pos_text, "illustrious")
     # 2026-12-06：把实际挂上的 LoRA、触发词、权重打出来，画不像时先核这行。
     if layers:
         _bits = []
@@ -242,98 +245,343 @@ def build_graph(a):
 
 
 def run(a):
-    graph, save_id = build_graph(a)
-    if time.monotonic() >= a.deadline:
-        raise RuntimeError("准备耗时超出限制，尚未提交绘图任务。")
-    client = "draw-hq2-%d" % random.randint(1000, 9999)
-    submitted = time.time_ns() // 1_000_000
-    try:
-        r = http_json("/prompt", prompt_payload(graph, client, a.check_style))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "ignore")
-        raise SystemExit("提交失败 %s: %s" % (e.code, body[:800]))
-    except urllib.error.URLError as e:
-        raise SystemExit("连不上 ComfyUI（%s）：%s" % (SERVER, e))
-
-    if r.get("node_errors"):
-        raise SystemExit("节点校验失败：%s" % json.dumps(r["node_errors"], ensure_ascii=False)[:800])
-    pid = r.get("prompt_id")
-    if not pid:
-        raise SystemExit("没拿到 prompt_id：%s" % json.dumps(r, ensure_ascii=False)[:400])
-
-    images, status = wait_for_images(http_json, pid, [save_id], a.deadline)
-
-    os.makedirs(a.out_dir, exist_ok=True)
-    saved = []
-    for im in images:
-        q = urllib.parse.urlencode({
-            "filename": im.get("filename", ""),
-            "subfolder": im.get("subfolder", ""),
-            "type": im.get("type", "output"),
-        })
-        with urllib.request.urlopen(SERVER + "/view?" + q, timeout=120) as resp:
-            data = resp.read()
-        base = os.path.basename(im.get("filename", "out.png"))
-        dest = os.path.join(a.out_dir, base if not os.path.exists(os.path.join(a.out_dir, base))
-                            else "%s-%d%s" % (os.path.splitext(base)[0], int(time.time()) % 100000,
-                                              os.path.splitext(base)[1]))
-        with open(dest, "wb") as f:
-            f.write(data)
-        # 2026-12-01：把生成参数写进 PNG 文本块，自检才能判断「hires 有没有缩水」
-        # （锯齿是分辨率相关的阶梯，纯像素统计测不出来，只能靠参数兜底）
+    timing = {}
+    _reconcile_for_submit(SERVER, timing)
+    reconciled = timing.get("reconciled") or []
+    with draw_lease("hq2", max(0.0, a.deadline - time.monotonic()), timing=timing,
+                    deadline=a.deadline):
+        graph, save_id = build_graph(a)
+        if time.monotonic() >= a.deadline:
+            raise RuntimeError("准备耗时超出限制，尚未提交绘图任务。")
+        client = "draw-hq2-%d" % random.randint(1000, 9999)
+        submitted = time.time_ns() // 1_000_000
         try:
-            from PIL import Image as _PLImage, PngImagePlugin
-            lora_desc = ",".join(
-                '%s:%s' % (n["inputs"]["lora_name"], n["inputs"]["strength_model"])
-                for n in graph.values() if n["class_type"] == "LoraLoader")
-            with _PLImage.open(dest) as _im0:
-                _img0 = _im0.copy()
-                _old_text = dict(getattr(_im0, "text", None) or {})
-            info = PngImagePlugin.PngInfo()
-            for _k, _v in _old_text.items():      # 先留住 ComfyUI 的 prompt/workflow，别覆盖
-                info.add_text(str(_k), str(_v))
-            info.add_text("dsh_engine", "hq2")
-            info.add_text("dsh_steps", str(a.steps))
-            info.add_text("dsh_base_size", "%dx%d" % (a.width, a.height))
-            info.add_text("dsh_hires", "none" if a.no_hires else
-                          "%s:%s:%s" % (a.hires_scale, a.hires_denoise, a.hires_steps))
-            info.add_text("dsh_upscale", "none" if (a.no_upscale or not a.upscale) else str(a.upscale_model))
-            info.add_text("dsh_seed", str(a.seed))
-            info.add_text("dsh_loras", lora_desc)
-            _img0.save(dest, pnginfo=info, compress_level=2)   # 内存里的副本写回，避开 Windows 文件锁
-        except Exception as _e:
-            print("元数据写入失败（不影响出图）：%s" % _e, file=sys.stderr)
-        saved.append((dest, len(data)))
+            r = http_json("/prompt", prompt_payload(graph, client, a.check_style))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "ignore")
+            raise SystemExit("提交失败 %s: %s" % (e.code, body[:800]))
+        except urllib.error.URLError as e:
+            raise SystemExit("连不上 ComfyUI（%s）：%s" % (SERVER, e))
 
-    meta = {
-        "seed": a.seed, "size": "%dx%d" % (a.width, a.height),
-        "sampler": a.sampler, "scheduler": a.scheduler, "steps": a.steps, "cfg": a.cfg,
-        "hires": None if a.no_hires else "%sx/denoise %s/%s steps" % (a.hires_scale, a.hires_denoise, a.hires_steps),
-        "face": None if (a.no_face or not getattr(a, "face", False)) else "guide %d / denoise %s / cycle %d" % (a.face_guide, a.face_denoise, a.face_cycle),
-        "hand": ("guide %d / denoise %s" % (a.hand_guide, a.hand_denoise)) if a.hand else None,
-        "upscale": None if (a.no_upscale or not a.upscale) else a.upscale_model,
-    }
-    dest = saved[-1][0]
-    timing = history_timing(status, submitted)
-    started = time.monotonic()
-    result = fish_score(dest, a.check_style) if a.check else None
-    if a.check:
-        timing["checkMs"] = round((time.monotonic() - started) * 1000)
-    score, details = result if result else (None, {})
-    issues = details.get("issues") or []
-    if a.check and score is None:
-        issues.append("未取得技术评分")
-    return {
-        "path": dest, "files": [d for d, _ in saved],
-        "seed": a.seed, "size": image_size(dest),
-        "base_size": [a.width, a.height], "check": score, "issues": issues,
-        "check_report": details if result else None,
-        "passed": score >= PASS_SCORE if score is not None else None,
-        "engine": "hq2", "meta": meta, "timing": timing,
-        "loras": [f'{node["inputs"]["lora_name"]}:{node["inputs"]["strength_model"]}'
-                  for node in graph.values() if node["class_type"] == "LoraLoader"],
-    }
+        if r.get("node_errors"):
+            raise SystemExit("节点校验失败：%s" % json.dumps(r["node_errors"], ensure_ascii=False)[:800])
+        pid = r.get("prompt_id")
+        if not pid:
+            raise SystemExit("没拿到 prompt_id：%s" % json.dumps(r, ensure_ascii=False)[:400])
 
+        job_id = new_job_id()
+        job_written = False
+        try:
+            job_written = bool(append_job({
+                "id": job_id, "prompt_id": pid, "pid": os.getpid(), "at": jobs_now_ms(),
+                "engine": "hq2", "base": "illustrious",
+                "out_dir": os.path.abspath(a.out_dir), "save_ids": [save_id],
+                "status": "submitted", "seed": a.seed,
+            }))
+        except Exception as _je:
+            print("[台账] 写入失败（不影响出图）：%s" % _je, file=sys.stderr)
+        timing["job_id"] = job_id
+        timing["prompt_id"] = pid
+        try:
+            images, status = wait_for_images(http_json, pid, [save_id], a.deadline)
+            os.makedirs(a.out_dir, exist_ok=True)
+            saved = []
+            for im in images:
+                q = urllib.parse.urlencode({
+                    "filename": im.get("filename", ""),
+                    "subfolder": im.get("subfolder", ""),
+                    "type": im.get("type", "output"),
+                })
+                with urllib.request.urlopen(SERVER + "/view?" + q, timeout=120) as resp:
+                    data = resp.read()
+                base = os.path.basename(im.get("filename", "out.png"))
+                dest = os.path.join(a.out_dir, base if not os.path.exists(os.path.join(a.out_dir, base))
+                                    else "%s-%d%s" % (os.path.splitext(base)[0], int(time.time()) % 100000,
+                                                      os.path.splitext(base)[1]))
+                with open(dest, "wb") as f:
+                    f.write(data)
+                # 2026-12-01：把生成参数写进 PNG 文本块，自检才能判断「hires 有没有缩水」
+                # （锯齿是分辨率相关的阶梯，纯像素统计测不出来，只能靠参数兜底）
+                try:
+                    from PIL import Image as _PLImage, PngImagePlugin
+                    lora_desc = ",".join(
+                        '%s:%s' % (n["inputs"]["lora_name"], n["inputs"]["strength_model"])
+                        for n in graph.values() if n["class_type"] == "LoraLoader")
+                    with _PLImage.open(dest) as _im0:
+                        _img0 = _im0.copy()
+                        _old_text = dict(getattr(_im0, "text", None) or {})
+                    info = PngImagePlugin.PngInfo()
+                    for _k, _v in _old_text.items():      # 先留住 ComfyUI 的 prompt/workflow，别覆盖
+                        info.add_text(str(_k), str(_v))
+                    info.add_text("dsh_engine", "hq2")
+                    info.add_text("dsh_steps", str(a.steps))
+                    info.add_text("dsh_base_size", "%dx%d" % (a.width, a.height))
+                    info.add_text("dsh_hires", "none" if a.no_hires else
+                                  "%s:%s:%s" % (a.hires_scale, a.hires_denoise, a.hires_steps))
+                    info.add_text("dsh_upscale", "none" if (a.no_upscale or not a.upscale) else str(a.upscale_model))
+                    info.add_text("dsh_seed", str(a.seed))
+                    info.add_text("dsh_loras", lora_desc)
+                    _img0.save(dest, pnginfo=info, compress_level=2)   # 内存里的副本写回，避开 Windows 文件锁
+                except Exception as _e:
+                    print("元数据写入失败（不影响出图）：%s" % _e, file=sys.stderr)
+                saved.append((dest, len(data)))
+        except BaseException as _e:
+            msg = str(_e) or _e.__class__.__name__
+            st_draw = "timeout" if ("超时" in msg or "timeout" in msg.casefold()) else "failed"
+            if job_written:
+                try:
+                    update_job(job_id, status=st_draw, finished_at=jobs_now_ms(), error=msg[:300])
+                except Exception:
+                    pass
+            raise
+        if job_written:
+            try:
+                update_job(job_id, status="done",
+                           files=[os.path.abspath(d) for d, _ in saved],
+                           finished_at=jobs_now_ms(), error=None)
+            except Exception as _je:
+                print("[台账] 更新失败（不影响出图）：%s" % _je, file=sys.stderr)
+
+        meta = {
+            "seed": a.seed, "size": "%dx%d" % (a.width, a.height),
+            "sampler": a.sampler, "scheduler": a.scheduler, "steps": a.steps, "cfg": a.cfg,
+            "hires": None if a.no_hires else "%sx/denoise %s/%s steps" % (a.hires_scale, a.hires_denoise, a.hires_steps),
+            "face": None if (a.no_face or not getattr(a, "face", False)) else "guide %d / denoise %s / cycle %d" % (a.face_guide, a.face_denoise, a.face_cycle),
+            "hand": ("guide %d / denoise %s" % (a.hand_guide, a.hand_denoise)) if a.hand else None,
+            "upscale": None if (a.no_upscale or not a.upscale) else a.upscale_model,
+        }
+        dest = saved[-1][0]
+        timing.update(history_timing(status, submitted))
+        timing.setdefault("lease_wait_ms", 0)
+        timing["job_id"] = job_id
+        timing["prompt_id"] = pid
+        timing["reconciled"] = reconciled
+        started = time.monotonic()
+        result = fish_score(dest, a.check_style) if a.check else None
+        if a.check:
+            timing["checkMs"] = round((time.monotonic() - started) * 1000)
+        score, details = result if result else (None, {})
+        issues = details.get("issues") or []
+        if a.check and score is None:
+            issues.append("未取得技术评分")
+        return {
+            "path": dest, "files": [d for d, _ in saved],
+            "seed": a.seed, "size": image_size(dest),
+            "base_size": [a.width, a.height], "check": score, "issues": issues,
+            "check_report": details if result else None,
+            "passed": score >= PASS_SCORE if score is not None else None,
+            "engine": "hq2", "meta": meta, "timing": timing,
+            "job_id": job_id, "prompt_id": pid,
+            "lease_wait_ms": timing.get("lease_wait_ms", 0),
+            "reconciled": reconciled,
+            "loras": [f'{node["inputs"]["lora_name"]}:{node["inputs"]["strength_model"]}'
+                      for node in graph.values() if node["class_type"] == "LoraLoader"],
+        }
+
+
+DRAFT_MAX_VARIANTS = 6
+DRAFT_RESTORE_ATTRS = ("no_hires", "steps", "face", "hand", "upscale", "no_upscale", "tag", "deadline", "check", "seed")
+MAX_DRAFT_SEED = 2 ** 31 - 1
+
+
+def _valid_draft_score(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (tuple, list)):
+        if not value:
+            return None
+        return _valid_draft_score(value[0])
+    if isinstance(value, dict):
+        if "score" not in value:
+            return None
+        return _valid_draft_score(value.get("score"))
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0:
+        return None
+    return num
+
+
+def pick_best_draft(variants):
+    """纯函数：从 [{seed, score}] 选最高有效分；分数缺失/异常/并列按顺序回退。"""
+    entries = []
+    for item in variants or []:
+        if isinstance(item, dict):
+            seed, score = item.get("seed"), item.get("score")
+        elif isinstance(item, (tuple, list)) and item:
+            seed = item[0]
+            score = item[1] if len(item) > 1 else None
+        else:
+            continue
+        entries.append((seed, score))
+    if not entries:
+        return {"seed": None, "index": -1, "score": None}
+    best_idx = 0
+    best_score = None
+    for idx, (_seed, raw) in enumerate(entries):
+        score = _valid_draft_score(raw)
+        if score is None:
+            continue
+        if best_score is None or score > best_score:
+            best_idx, best_score = idx, score
+    return {"seed": entries[best_idx][0], "index": best_idx,
+            "score": _valid_draft_score(entries[best_idx][1])}
+
+
+def draft_seeds_for(seed, count, rng=None):
+    """纯函数：固定 seed>=0 第一张用该 seed，其余用邻近 seed；随机 seed 用不重复随机数。"""
+    count = max(0, int(count or 0))
+    if not count:
+        return []
+    rnd = rng or random
+    try:
+        fixed = seed is not None and int(seed) >= 0
+    except (TypeError, ValueError):
+        fixed = False
+    if fixed:
+        first = int(seed)
+        out = [first]
+        step = 1
+        while len(out) < count:
+            cand = first + step
+            if cand > MAX_DRAFT_SEED:
+                cand = 1 + ((cand - 1) % MAX_DRAFT_SEED)
+            if cand not in out:
+                out.append(cand)
+            step += 1
+        return out
+    out = []
+    guard = 0
+    while len(out) < count and guard < count * 50 + 50:
+        guard += 1
+        cand = rnd.randint(1, MAX_DRAFT_SEED)
+        if cand not in out:
+            out.append(cand)
+    return out
+
+
+def draft_time_ok(remaining_s, elapsed_s):
+    """还有没有余量继续试稿/给正式图留时间：剩余要大于上次试稿耗时*2（至少 5 秒）。"""
+    try:
+        remaining = float(remaining_s)
+        elapsed = max(0.0, float(elapsed_s))
+    except (TypeError, ValueError):
+        return False
+    return remaining > max(5.0, elapsed * 2.0)
+
+
+def prepare_drafts(a, run_fn=None, score_fn=None, cleanup_fn=None, rng=None, clock=None, log=None):
+    """低成本试稿并选最优 seed；异常/超时只减少试稿数，不抛错；结束时恢复参数并删试稿文件。"""
+    requested = int(getattr(a, "draft_variants", 1) or 1)
+    orig_seed = getattr(a, "seed", None)
+    info = {"variants": 0, "chosen_seed": orig_seed, "scores": []}
+    if requested <= 1 or getattr(a, "dry_run", False):
+        return info
+    runner = run_fn or run
+    scorer = score_fn or fish_score
+    cleaner = cleanup_fn or cleanup_candidates
+    now = clock or time.monotonic
+    say = log or (lambda msg: print(msg, file=sys.stderr))
+    saved = {name: getattr(a, name) for name in DRAFT_RESTORE_ATTRS if hasattr(a, name)}
+    orig_deadline = saved.get("deadline")
+    if orig_deadline is None:
+        try:
+            orig_deadline = now() + float(getattr(a, "timeout", 600) or 600)
+        except (TypeError, ValueError):
+            orig_deadline = now() + 600.0
+    configured = min(requested, DRAFT_MAX_VARIANTS)
+    seeds = draft_seeds_for(orig_seed, configured, rng)
+    variants = []
+    draft_files = []
+    last_elapsed = None
+    try:
+        a.no_hires = True
+        try:
+            a.steps = min(int(saved.get("steps", 12) or 12), 12)
+        except (TypeError, ValueError):
+            a.steps = 12
+        a.face = False
+        a.hand = False
+        a.upscale = False
+        a.no_upscale = True
+        base_tag = saved.get("tag") or "hq2"
+        a.tag = str(base_tag) if str(base_tag).endswith("_draft") else str(base_tag) + "_draft"
+        a.check = True
+        for idx, seed in enumerate(seeds):
+            remaining = float(orig_deadline) - float(now())
+            if remaining <= 0:
+                break
+            if idx == 0 and remaining <= 5.0:
+                say("[试稿] 剩余时间 %.1f 秒，跳过试稿直接定稿" % remaining)
+                break
+            if idx > 0 and not draft_time_ok(remaining, last_elapsed if last_elapsed is not None else 0.0):
+                say("[试稿] 时间预算不足，减少试稿数：已跑 %d/%d" % (len(variants), configured))
+                break
+            a.seed = seed
+            a.deadline = min(float(orig_deadline), float(now()) + max(8.0, remaining * 0.35))
+            started = now()
+            try:
+                res = runner(a)
+            except (Exception, SystemExit) as exc:
+                elapsed = max(0.0, float(now()) - float(started))
+                last_elapsed = elapsed
+                msg = str(exc) or exc.__class__.__name__
+                say("[试稿 %d/%d] seed=%s 失败（%s），按缺失分回退" % (idx + 1, configured, seed, msg[:160]))
+                variants.append({"seed": seed, "score": None, "path": None})
+                if float(now()) >= float(orig_deadline) or "超时" in msg or "timeout" in msg.casefold():
+                    break
+                continue
+            path = res.get("path") if isinstance(res, dict) else None
+            files = []
+            if isinstance(res, dict):
+                files = res.get("files") or ([path] if path else [])
+            for p in files:
+                if p and p not in draft_files:
+                    draft_files.append(p)
+            score = res.get("check") if isinstance(res, dict) else None
+            if score is None and path:
+                try:
+                    score = scorer(path, getattr(a, "check_style", None))
+                except Exception as exc:
+                    say("[试稿 %d/%d] seed=%s 评分异常：%s" % (idx + 1, configured, seed, str(exc)[:120]))
+                    score = None
+            valid = _valid_draft_score(score)
+            variants.append({"seed": seed, "score": valid, "path": path})
+            say("[试稿 %d/%d] seed=%s score=%s" % (idx + 1, configured, seed,
+                                                    ("%.1f" % valid) if valid is not None else "缺失"))
+            elapsed = max(0.0, float(now()) - float(started))
+            last_elapsed = elapsed
+            if len(variants) < len(seeds):
+                remaining = float(orig_deadline) - float(now())
+                if not draft_time_ok(remaining, elapsed):
+                    say("[试稿] 时间预算不足，减少试稿数：已跑 %d/%d" % (len(variants), configured))
+                    break
+    finally:
+        for name in DRAFT_RESTORE_ATTRS:
+            if name in saved:
+                setattr(a, name, saved[name])
+            else:
+                try:
+                    delattr(a, name)
+                except Exception:
+                    pass
+        if draft_files:
+            try:
+                removed = cleaner(draft_files, False)
+            except Exception as exc:
+                say("[试稿] 清理异常：%s" % exc)
+                removed = []
+            say("[试稿] 已清理 %d 张试稿文件" % (len(removed or [])))
+    best = pick_best_draft(variants)
+    if variants and best.get("seed") is not None:
+        a.seed = best["seed"]
+        info = {"variants": len(variants), "chosen_seed": best["seed"],
+                "scores": [_valid_draft_score(v.get("score")) for v in variants]}
+    else:
+        info = {"variants": len(variants), "chosen_seed": orig_seed, "scores": []}
+    return info
 
 def main():
     ap = argparse.ArgumentParser(description="定稿版出图链路（两段 hires + FaceDetailer + 超分）")
@@ -409,6 +657,8 @@ def main():
                     help="自检不合格也保留成图（默认删除，避免废图流出去）")
     ap.add_argument("--check-style", choices=("auto", *CHECK_STYLES), default="auto")
     ap.add_argument("--retry", type=int, default=3, help="含首张的总尝试次数（默认 3）")
+    ap.add_argument("--draft-variants", type=int, default=1, choices=range(1, 7), metavar="N",
+                    help="正式生成前做 N 张低成本试稿并选技术分最高的 seed（1=关闭，范围 1..6）")
     ap.add_argument("--retry-on-quality-failure", action="store_true", help="允许固定种子首张技术分不足时换种子")
     ap.add_argument("--preserve-prompt", action="store_true", help="技术重试不追加修正词")
     ap.add_argument("--character-identity", action="store_true", help="按单人角色卡补缺失的外观词，不补原服装")
@@ -436,6 +686,13 @@ def main():
     # 剥掉压制色情的私处负词
     a.negative = strip_genital_neg(a.negative)
     a.out_dir = os.path.abspath(a.out_dir)
+    draft_info = None
+    if a.draft_variants > 1 and not getattr(a, "dry_run", False):
+        try:
+            draft_info = prepare_drafts(a)
+        except Exception as exc:
+            print("[试稿] 异常，跳过试稿：%s" % exc, file=sys.stderr)
+            draft_info = None
     scores, timings = [], []
     retry_prompt = RetryPrompt(a.prompt, "illustrious", a.check_style, locked=a.preserve_prompt)
     for attempt, tries, a.seed in draw_seeds(a):
@@ -463,6 +720,8 @@ def main():
                       % ", ".join(os.path.basename(p) for p in removed), file=sys.stderr)
             print("技术分 %.1f，换 seed 重画" % result["check"], file=sys.stderr)
 
+    if draft_info is not None:
+        result["draft"] = draft_info
     failed = a.check and not result["passed"]
     if failed:
         result["passed"] = False
