@@ -1,2 +1,0 @@
-$procs = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*qq-bridge*' -and $_.CommandLine -like '*bridge.js*' }
-if (-not $procs) { Write-Output 'NO_BRIDGE_PROC' } else { foreach ($x in $procs) { Write-Output ('KILL ' + $x.ProcessId); Stop-Process -Id $x.ProcessId -Force } }

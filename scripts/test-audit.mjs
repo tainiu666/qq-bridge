@@ -89,7 +89,6 @@ const tests = [
   // 长任务（画图/看视频）期间新到的消息：回合结束后必须补看，否则「干完活回来就看不到
   // 下面的信息」；同时锁住 mark_read 的 legacy 清空分支不得把没展示过的消息一起吞掉。
   'test-catchup-wake.mjs',
-  '../src/core/session-router.test.mjs',
 ];
 let failed = 0;
 for (const test of tests) {

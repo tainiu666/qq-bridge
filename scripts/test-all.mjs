@@ -32,8 +32,6 @@ const LIVE_TESTS = new Set([
   'test-mcp-exec.mjs',           // 读取真实 config.json 并以 write 模式启动 @snowluma/mcp，调用真实 SnowLuma query_action
 ]);
 const ONLINE_TESTS = new Set([
-  'test-ego-structured.mjs',     // 真浏览器访问 douyin/bilibili 页面
-  'test-ego-structured-edge.mjs',// 真浏览器访问 douyin 页面
   'test-mcp-web-search.mjs',     // 经 MCP 调用真实联网搜索/抓取
 ]);
 
