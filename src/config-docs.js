@@ -36,7 +36,7 @@ export const CONFIG_DOCS = {
   // ── 顶层：身份、白名单、控制台 ──
   'ownerQQ': '主人（你）的 QQ 号；判断「是不是主人」全靠它',
   'sessionCwd': 'DSH 会话工作目录，空=用默认',
-  'agentPreset': '一代仿真使用的 DSH 预设名',
+  'agentPreset': '旧版仿真使用的 DSH 预设名（3100 控制台已下线）',
   'workspaceTitle': 'DSH 中该工作区的显示名称',
   'allow.private': '允许私聊的 QQ 号白名单',
   'allow.groups': '允许的群号白名单',
@@ -69,8 +69,8 @@ export const CONFIG_DOCS = {
   'slang.workspaceTitle': '学黑话工作区的显示名',
   'slang.autoResearch': '是否自动联网研究看不懂的词',
 
-  // ── social：一代仿真（胆量/概率型搭话） ──
-  'social.enabled': '一代仿真总开关',
+  // ── social：旧版仿真参数（3100 控制台已下线） ──
+  'social.enabled': '旧版仿真总开关（3100 控制台已下线）',
   'social.maxReplyChars': '单条回复最大字符数',
   'social.mustReplyKeywords': '命中这些词必须回复（无需概率）',
   'social.contextWindow': '参考最近多少条消息',
@@ -106,6 +106,12 @@ export const CONFIG_DOCS = {
   'socialV2.provideRecommendations': '是否在提示词里给她推荐参数（潜水时长/概率等）',
   'socialV2.initialPromptMaxChars': '会话首条初始提示词的字数上限',
   'socialV2.paused': '全局暂停开关；true=不唤醒、不说话（改完立即生效）',
+  'socialV2.x.useAccount': '是否允许 X（推特）内容抓取使用登录态 cookie/ego 真档案；默认 false，只用公开接口与匿名下载',
+  'socialV2.x.minIntervalMs': 'X 公共接口两次探测之间的最小间隔（毫秒，默认 100；想更保守可调大到 1000~2000）',
+  'socialV2.x.cacheTtlMs': 'X 推文媒体探测成功结果的内存缓存时长（毫秒，默认 600000）',
+  'socialV2.x.failureCacheTtlMs': 'X 探测失败结果的短缓存时长（毫秒，默认 45000）',
+  'socialV2.x.backoffMs': 'X 公共接口持续失败后的首次退避时长（毫秒，默认 30000）',
+  'socialV2.x.maxBackoffMs': 'X 公共接口指数退避上限（毫秒，默认 600000）',
   'socialV2.role.scopeInGroup': '角色卡是否在群里生效（false=只在私聊生效）',
 
   // tools：每个开关对应一个 QQ 工具，false=不给 AI 这个工具
@@ -266,7 +272,7 @@ export const CONFIG_DOCS = {
   // context：注入多少上下文
   'socialV2.context.recentLimit': '保留/参考最近多少条消息',
   'socialV2.context.unreadLimit': '未读消息最多保留多少条',
-  'socialV2.context.contextWindow': '一代/通用上下文窗口条数',
+  'socialV2.context.contextWindow': '旧版/通用上下文窗口条数',
   'socialV2.context.inlineWakeMessages': '唤醒时是否把消息正文直接写进提示词',
   'socialV2.context.wakeMessageLimit': '唤醒提示词里带多少条未读',
   'socialV2.context.wakeRecentLimit': '唤醒提示词里带多少条最近消息做背景',

@@ -376,7 +376,7 @@ async function checkGalleryGif({ url, fallback, downloads }) {
     assert.equal(result.status, 200, JSON.stringify(result.data));
     assert.deepEqual(steps, [...downloads, 'convert', 'image']);
     assert.equal(result.data.sent, 1);
-  }, {}, {
+  }, { x: { useAccount: true } }, {
     validateFetchUrl: async () => {},
     dumpEgoCookiesNetscape: async () => ({ ok: false, error: 'fixture' }),
     fetchGallery: async () => ({ ok: false, error: 'fixture' }),

@@ -209,7 +209,7 @@ const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本�
     "../src/group-context.js", "../src/group-history.js", "../src/group-state.js", "../src/group-scheduler.js",
    "../src/meme-wiki.js", "../src/draw-gate.js", "../src/draw-prompt.js", "../src/lookup.js",
   "../src/http-client.js", "../src/voice-clone.js", "../src/voice-plan.js", "../src/voice-review.js", "../src/voice-quality.js", "../src/singing.js",
-  "../src/selfcheck.js", "../src/bili-video.js", "../src/dyx-video.js", "../src/dyx-video-ego.js", "../src/x-video-fx.js", "../src/ytdlp-video.js", "../src/ytdlp-merge.js",
+  "../src/selfcheck.js", "../src/bili-video.js", "../src/dyx-video.js", "../src/dyx-video-ego.js", "../src/x-video-fx.js", "../src/x-policy.js", "../src/x-fetch-pipeline.js", "../src/ytdlp-video.js", "../src/ytdlp-merge.js",
   "../src/video-clip.js", "../src/share-card.js", "../src/video-link-batch.js", "../src/video-directives.js", "../src/media-delivery.js", "../src/video-download-scheduler.js",
   "../src/album-delivery.js",
   "../src/sing-outbox.js",

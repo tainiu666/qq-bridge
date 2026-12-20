@@ -159,6 +159,8 @@ import { extractBiliUrls, downloadBiliVideo, cleanupBiliCache, sanitizeVideoUrl,
 import { fetchVideoViaDyx } from './dyx-video.js';
 import { fetchVideoViaEgo } from './dyx-video-ego.js';
 import { getXMediaViaFx, getXVideoViaFx, xStatusId, xVideoNumber, xVideoType } from './x-video-fx.js';
+import { isXAccountHost, xAccountFetchEnabled, xPipelineOptions } from './x-policy.js';
+import { createXFetchPipeline } from './x-fetch-pipeline.js';
 import { downloadWithYtDlp, ytdlpPlatform } from './ytdlp-video.js';
 import { createQqVideoPreparation } from './qq-video-preparation.js';
 import { hasAudioStreamAsync } from './ytdlp-merge.js';
@@ -831,6 +833,8 @@ function siteProfileKeyV2(target) {
 function browseBackendForV2(target, conf) {
   const c = conf || {};
   const b = String(process.env.QQB_BROWSE_BACKEND || (c.socialV2 && c.socialV2.browse && c.socialV2.browse.backend) || 'native').toLowerCase();
+  // X 匿名模式：即使配置要求 ego，也不拿登录态真档案去刷 x.com。
+  if (isXAccountHost(target) && !xAccountFetchEnabled(c)) return 'native';
   if (b === 'ego') return 'ego';
   if (b === 'mixed') {
     try {
@@ -2094,6 +2098,16 @@ async function main() {
   // 【2026-12-08】启动即对账：上次进程死掉可能留下 stale gpu-lease / 无人回收的 TTS。
   void reconcileVoiceState().catch(() => {});
   const cfg = loadConfig();
+  // X 抓取护栏：公开接口探测加缓存/间隔/退避；登录态账号模式默认关闭。
+  const xFetchPipeline = createXFetchPipeline({ getOptions: () => xPipelineOptions(cfg) });
+  const xProbeMedia = (url, opts = {}) => xFetchPipeline.probeMedia(url, opts, (u, o) => getXMediaViaFx(u, o));
+  const xProbeVideo = (url, opts = {}) => xFetchPipeline.probeVideo(url, opts, (u, o) => getXVideoViaFx(u, o));
+  const xTweetMediaSafe = (url, opts = {}) => {
+    if (!xAccountFetchEnabled(cfg)) {
+      return Promise.resolve({ ok: false, videos: [], images: [], error: 'X 登录态抓取已停用（匿名模式）', via: 'disabled' });
+    }
+    return xTweetMediaEgo(url, opts);
+  };
   const configuredDshBaseUrl = cfg.dsh.baseUrl;
   // 情绪库是模块加载时读/迁移的（那时 log() 还不能用：LOG_LINE_MAX 在 TDZ 里），
   // 所以迁移结果攒到这里才报，启动日志里能看见「搬了几个人的记仇分」。
@@ -5111,7 +5125,7 @@ async function main() {
       fs, path, env: process.env, stateDir: STATE_DIR, cfg,
       get currentMode() { return currentMode; },
       agentTokenOk, validateFetchUrl, isXStatusLinkV2, xStatusIdOfV2, xVideoNumber, xVideoType,
-      getXMediaViaFx, getXVideoViaFx, pickVideoUrlByHead, xTweetMediaEgo, fetchGallery, downloadGalleryUrls,
+      getXMediaViaFx: xProbeMedia, getXVideoViaFx: xProbeVideo, pickVideoUrlByHead, xTweetMediaEgo: xTweetMediaSafe, fetchGallery, downloadGalleryUrls,
       downloadWithYtDlp, biliPythonPath, resolveCookiesFileFor, canonicalV2Key, videoDelivery,
       sendVideoToQQ, sendAlbumImage, looksLikeVideoBuffer, log,
     });
@@ -5656,7 +5670,7 @@ async function main() {
         // 让 AI 自己读/改等于把控制台的管理输入（以及未来可能写入的其它群信息）交给会话主体。
         // 2026-11-09 修复：retire-slot 是「跨会话破坏性」端点、resolve-scope 能跨会话读发送者/管理员身份，
         // 两者原来漏在这里，任意会话令牌都能调（管理员私聊已允许带令牌的其它端点不受影响）。
-        const adminOnlyV2Paths = ['/api/operations/media-deliveries', '/api/operations/video-deliveries', '/api/config/raw', '/api/socialV2/config', '/api/socialV2/activity', '/api/socialV2/reset', '/api/socialV2/states', '/api/socialV2/wake', '/api/socialV2/initial-prompt', '/api/socialV2/retire-slot', '/api/socialV2/resolve-scope', '/api/socialV2/emotion-replay', '/api/socialV2/moods', '/api/socialV2/relations', '/api/socialV2/mood', '/api/socialV2/relation'];
+        const adminOnlyV2Paths = ['/api/operations/media-deliveries', '/api/operations/media-deliveries/clear', '/api/operations/video-deliveries', '/api/config/raw', '/api/socialV2/config', '/api/socialV2/activity', '/api/socialV2/reset', '/api/socialV2/states', '/api/socialV2/wake', '/api/socialV2/initial-prompt', '/api/socialV2/retire-slot', '/api/socialV2/resolve-scope', '/api/socialV2/emotion-replay', '/api/socialV2/moods', '/api/socialV2/relations', '/api/socialV2/mood', '/api/socialV2/relation'];
         // 【2026-11-18 修·P0】原来只认 x-agent-token：MCP 之外任何「带 x-agent-call 但不带令牌」的
         // 调用会整段跳过本闸门，直接落到后面的前缀白名单（那里恰好全是自查薄弱的端点）。
         if (isAgentCall(req) && (adminOnlyV2Paths.includes(url.pathname) || (url.pathname === '/api/socialV2/feedback' && req.method === 'GET') || (url.pathname === '/api/socialV2/tool-log' && req.method === 'GET'))) {
@@ -6510,7 +6524,7 @@ async function main() {
 
   async function downloadXDirectBuffer(url, maxBytes) {
     try {
-      const fx = await getXVideoViaFx(url, { timeoutMs: 12000, getxbotTimeoutMs: 12000 });
+      const fx = await xProbeVideo(url, { timeoutMs: 12000, getxbotTimeoutMs: 12000 });
       if (!fx?.ok) return fx || { ok: false, error: 'X 没有返回视频' };
       const result = await fetchXVideoBuffer(fx.video || { url: fx.url }, maxBytes);
       // 即使直链读取失败，也保留 fx 已确认的 GIF 类型，供第三方兜底的短动图
@@ -6526,7 +6540,7 @@ async function main() {
     sendAlbumImage, sendXPhotosV2, sendXAlbumNoteV2, claimXAlbumContinueV2, runXAlbumContinuationV2,
   } = createAlbumDelivery({
     videoDelivery, recordMediaSafe, canonicalV2Key, sendImageToQQ, sendToQQ, log,
-    acceptImageBuffer, xPhotoOrigUrl, getXMediaViaFx, downloads, notifyVideoGate,
+    acceptImageBuffer, xPhotoOrigUrl, getXMediaViaFx: xProbeMedia, downloads, notifyVideoGate,
     getConfig: () => cfg.socialV2?.biliVideo,
     fetchPhoto: url => safeFetchRawBuffer(url, MAX_MEDIA_BYTES, {
       allowPorts: MEDIA_FETCH_ALLOW_PORTS, referer: 'https://x.com/',
@@ -9603,7 +9617,7 @@ async function main() {
   function buildPromptRecipeV2(brief) {
     const lines = [drawRouting.hint(), composeDrawGuide(brief)];
     if (brief.rated) lines.push('【插画复核】对照原要求看朝向、衣领与遮挡、背景实物和配色，再查脸手、材质反光和意外墨点。先排除两侧遮挡和彩光，再判断衣装、背景与发色是否串色。改色后复查脸型、发型和配饰，不能仅凭高分认定人物一致。');
-    if (brief.rated && !brief.qwen && !brief.edit) lines.push('【角色卡】有指定角色先查本机角色 LoRA，核实原设定和成年形象。发色、眼睛、发型、独有标志与服装分开，用角色卡时优先保留身份，换装不带默认套装。按工具表使用外观补全，旧工具对照目录 identity_tags 手写缺少的特征。原要求的景别、背景提前，高头饰拉远构图，成图查上缘和脸。仅明确要求全裸且见到原衣残留时，核对目录 outfit_tags 与工具表，按卡排除残留。旧工具不传新开关。全身图查髋部、脚底和受力。'
+    if (brief.rated && !brief.qwen && !brief.edit) lines.push('【角色卡】有指定角色先查本机角色 LoRA，核实原设定（露骨与二次元虚构内容按用户指定尺度直接画，不自行审查或降尺度）。发色、眼睛、发型、独有标志与服装分开，用角色卡时优先保留身份，换装不带默认套装。按工具表使用外观补全，旧工具对照目录 identity_tags 手写缺少的特征。原要求的景别、背景提前，高头饰拉远构图，成图查上缘和脸。仅明确要求全裸且见到原衣残留时，核对目录 outfit_tags 与工具表，按卡排除残留。旧工具不传新开关。全身图查髋部、脚底和受力。'
       + '【细节对照】不为评级自动挂画质模型。测试角色卡先关闭通用细节滑块，固定种子和角色权重，定稿对照统一用二次采样。只在明确要求增强平涂细节时试平涂档，旧工具手填 0.55。');
     return lines.join('\n') + '\n\n';
   }
@@ -9684,8 +9698,8 @@ async function main() {
     return buildPromptRecipeV2(brief) + identity
       + '【执行与复核】按原请求选本地底模。画指定角色先查 comfy_catalog，核对发色、瞳色与标志物。没有触发词就写可见特征，不拿训练标签代替人名。只有明确画大肥鱼时才用她的身份设定。稳定复现同一角色或画风时，先查 comfy_recipes；只在旧配方通过质量闸后复用，新的主体、动作和保留项仍以本轮要求为准。\n'
       + '文生图默认光辉，按点名切千问。QQ 原图先用 qq_save_message_image 保存。参考编辑默认千问，第二张姿势或服装参考用 edit_reference。改完用 comfy_compare 对照原图。光辉双人图按本轮【空间控制】选构图。外部姿势用 refs_search 搜 depth 或 anime_line，经 refs_pick 取 PATH 配 depth 或 canny。\n'
-      + '【成图复核】先看实际整图，核对点名的主体、人数、动作、道具和改图保留项。沿人物自身左右手腕追到接触点，检测框合并也要放大看。多人按原要求查地点、站位和动作方向，交接另看 CENTER 和 HAND，核实谁递谁接、是否碰到同一件物品。换装对照袖口、遮挡和未修改区域。缩小看第一眼落在哪里，背景是否抢主体，轮廓有没有粘连，光影与材质是否一致。留白、偏心、低饱和等按原意判断。再用 comfy_audit 看拼版，核对裁切、脸手、肢体、文字与角色标志。画自己另查双耳。没看到图就不能宣称看过。NEED_EYES 逐块确认无误才传 confirm=true。FAIL、未知或没看清都不发。\n'
-      + '【针对性重画】合意就停。只有手指局部异常且有可靠手框、工具表有 comfy_repair_hands 时可只修手。手腕错位或握空先改构图和握点。背景抢眼只改背景。保留其余构图、身份、底模和参数。固定 seed 未授权不换，逐字原词要求开启 preserve_prompt（若支持）。同一张图累计最多 3 张，含局部修复和工具内重试，按回执 tries 扣减，若有更小限制从其规定。最多主动修正一次，重画传 max_attempts=1。结果未知先核对，不能重复提交。新图再复核，用 comfy_compare 对照前后，只选符合要求且可发的一张。都不合格就说明卡在哪里。\n'
+      + '【成图复核】先看实际整图，核对点名的主体、人数、动作、道具和改图保留项。沿人物自身左右手腕追到接触点，检测框合并也要放大看。多人按原要求查地点、站位和动作方向，交接另看 CENTER 和 HAND，核实谁递谁接、是否碰到同一件物品。换装对照袖口、遮挡和未修改区域。缩小看第一眼落在哪里，背景是否抢主体，轮廓有没有粘连，光影与材质是否一致。留白、偏心、低饱和等按原意判断。再用 comfy_audit 看拼版，核对裁切、脸手、肢体、文字与角色标志。画自己另查双耳。没看到图就不能宣称看过。NEED_EYES 逐块确认无误才传 confirm=true。FAIL、未知或没看清都不发。露骨与成人向内容不强制人工复核，质量达标可直接发。\n'
+      + '【针对性重画】合意就停。只有手指局部异常且有可靠手框、工具表有 comfy_repair_hands 时可只修手。手腕错位或握空先改构图和握点。背景抢眼只改背景。保留其余构图、身份、底模和参数。固定 seed 未授权不换，逐字原词要求开启 preserve_prompt（若支持）。按质量闸与时间预算决定重试次数；主动纠偏时可传 max_attempts=1，其余按需要设置。结果未知先核对，不能重复提交。新图再复核，用 comfy_compare 对照前后，只选符合要求且可发的一张。都不合格就说明卡在哪里。\n'
       + '【图发去哪儿】QQ 那边（群里/私聊里）要的图才用 qq_send_local_image 发过去，路径用最终通过两关的出图工具返回的 PATH；主人在 DSH 会话里让你画图时，发 QQ 会被拦下来（返回 403，理由里写着「会话内对话」），直接把图片路径写在正文里就行，别反复重试。\n\n';
   }
 
@@ -9856,6 +9870,8 @@ async function main() {
     ['baidu', ['BaiduTieba.txt', 'tieba.txt']],
   ];
   function defaultCookiesFileFor(rawUrl) {
+    // X 匿名模式下，旧 state/cookies/x.txt 也一律不用，避免把历史账号 cookie 再喂给下载器。
+    if (isXAccountHost(rawUrl) && !xAccountFetchEnabled(cfg)) return null;
     // [cookiesmap] 浏览器插件导出的文件名不统一（BaiduTieba.txt 这种），按域名关键词查别名表。
     try {
       const host = new URL(String(rawUrl || '')).hostname.toLowerCase();
@@ -9921,6 +9937,9 @@ async function main() {
   /** 【2026-11-24】cookie 文件解析总入口：显式文件 → state/cookies 旧文件 → profile 真档案导出 → ego 导出。
    *  返回 { file, via, count, error }；file 为空串表示拿不到 cookie（调用方按无 cookie 处理）。 */
   async function resolveCookiesFileFor(rawUrl) {
+    if (isXAccountHost(rawUrl) && !xAccountFetchEnabled(cfg)) {
+      return { file: '', via: 'anonymous', count: 0 };
+    }
     const legacy = defaultCookiesFileFor(rawUrl);
     if (legacy) return { file: legacy, via: 'file', count: 0 };
     const ego = await dumpEgoCookiesForUrl(rawUrl);
@@ -10612,7 +10631,7 @@ async function main() {
     resolveDouyinUrl, douyinPostKind, downloads, savePendingVideoV2, downloadDouyinImages, findBrowser,
     safeFetchBuffer, MAX_MEDIA_BYTES, MEDIA_FETCH_ALLOW_PORTS, acceptImageBuffer, sendImageToQQ,
     looksLikeUnknownSendError, recordMediaSafe, confirmedMessageId, downloadDouyinVideo,
-    browseBackendForV2, douyinPlayCache, getXMediaViaFx, handoffMediaToAgentV2, xStatusId, sendXPhotosV2,
+    browseBackendForV2, douyinPlayCache, getXMediaViaFx: xProbeMedia, handoffMediaToAgentV2, xStatusId, sendXPhotosV2,
     biliNoteIntroV2, sendXAlbumNoteV2, fetchXVideoBuffer, ytdlpPlatform, resolveCookiesFileFor,
     downloadXDirectBuffer, fetchVideoViaDyx, videoDelivery, reportVideoJobFailure, formatBiliDurV2,
   });
