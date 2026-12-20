@@ -1,5 +1,7 @@
 # 模型清单（2026-11-18 全量扫描）
 
+> 数量为 2026-11-18 快照；2026-12-19 实测 LoRA 目录已有 82 个 `.safetensors`，现行数量与清单以当前目录和文件为准。
+
 扫的是 `F:/Comfy-Desktop/ComfyUI-Shared/models`，ComfyUI 实际读取的共享目录。
 统计口径：`.safetensors / .ckpt / .pt / .pth / .bin / .gguf / .sft`。
 
@@ -12,7 +14,7 @@
 | text_encoders | 2 | 33.99 GB |
 | vae | 4 | 4.12 GB |
 | controlnet | 3 | 6.99 GB |
-| loras | 50 | 9.88 GB |
+| loras | 50（2026-11-18 快照；2026-12-19 实测 82） | 9.88 GB |
 | upscale_models | 4 | 0.19 GB |
 | ultralytics/bbox | 2 | 0.05 GB |
 | **合计** | **69** | **94.59 GB** |
@@ -213,7 +215,7 @@ hf-mirror 仅 1.3 MB/s、huggingface.co 直连 1.9 MB/s。大文件一律走魔�
 | `qwen3vl_8b_fp8_scaled.safetensors` | **78 秒** | 基准 |
 | `qwen3vl_8b_int8_convrot.safetensors` | **71 秒** | 肉眼无差异 |
 
-对比图：`refs/out/enc_full_cmp.png`（整图）、`refs/out/enc_face_cmp.png`（脸部放大）
+对比图：`refs/out/enc_full_cmp.png`（整图）、`refs/out/enc_face_cmp.png`（脸部放大）（历史实验图，盘上已不存在，可按原流程重跑生成）
 
 ## 结论：留 int8，删 fp8
 
@@ -282,7 +284,7 @@ hf-mirror 仅 1.3 MB/s、huggingface.co 直连 1.9 MB/s。大文件一律走魔�
 
 清理后：模型总数 72 → **69**，总占用 103.75 → **94.59 GB**。
 
-**未动**：`ZMD-IDOR.safetensors`（保留）、其余 49 个 LoRA、所有 checkpoints / controlnet / vae / upscale / H3 五件套、以及 `refs/out/` 里的测试图。
+**未动**：`ZMD-IDOR.safetensors`（保留）、其余 LoRA（2026-12-19 全目录共 82 个）、所有 checkpoints / controlnet / vae / upscale / H3 五件套、以及 `refs/out/` 里的测试图。
 
 ## 同日删除（更早，H3 装机时）
 

@@ -102,7 +102,7 @@ HQ2 的 `face_denoise`、`hand_denoise` 可以分别控制脸、手的重绘。�
 ## 二、引擎：`tools/comfy_flow.py`
 
 ```bash
-PY="C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe"
+PY="python"  # 按你的环境替换
 
 $PY tools/comfy_flow.py catalog                 # 全部模型/采样器
 $PY tools/comfy_flow.py catalog --kind lora     # 只看 LoRA（带底座标签）
@@ -132,7 +132,7 @@ $PY tools/comfy_flow.py upscale refs/out/xxx.png   # 只放大选中的成图
 | `--controlnet canny\|depth` | 控制网 | 需配 `--cn-image`；canny 固定 0.5、depth 0.6/end 0.65。**openpose 本机用不了** |
 | `--cn-strength` / `--cn-start` / `--cn-end` | 控制权重和采样区间 | 省略时从 0 控制到 1，默认权重 0.5 |
 | `--hires 1.5:0.45:12` | latent 放大 + 二次采样 | 缩放:denoise:步数；这里只是示例 |
-| `--max-side 2048` | 边长上限 | 别调 4096，必超 QQ 12MB |
+| `--max-side 4096` | 边长上限 | 默认 4096；QQ 发送端另有自己的体积/尺寸处理 |
 | `--upscale` | 真超分 | 不带值=缩到 `--max-side`；带值=目标长边，如 `--upscale 1536`。**只放大不增细节**，要细节走 `--hires` |
 | `--upscale-model` | 指定超分模型 | 默认取 catalog 里第一个 4x；hq2 的默认是 `4x_fatal_Anime_500000_G.pth` |
 | `--check --retry 3` | 出图自检 + 自动重画 | 低于 `--min-score`（默认 85）换 seed；**每张自己没达标的候选当场删掉**（只删本次生成的这批），保留最终通过那张 |

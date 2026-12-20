@@ -107,7 +107,7 @@
 所有情绪相关日志前缀都是 `[情绪]`，写在 `state/bridge.log`：
 
 ```
-[情绪] group:780075412 神：被凶（傻逼）｜anger 0.02→0.41｜心情值 -0.32 主导 anger｜关系 膈应 -21.6
+[情绪] group:<群号> 神：被凶（傻逼）｜anger 0.02→0.41｜心情值 -0.32 主导 anger｜关系 膈应 -21.6
 [情绪] 管理员哄她（抱抱/别气），记仇分 神 3.8→1.3
 [情绪] 已从 attitude.json 迁移 4 个人的记仇分（老文件留着当备份）
 ```
@@ -115,10 +115,10 @@
 ## 工具
 
 ```bash
-NODE=C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe
+NODE=node  # Node 22.15+；按你的环境替换
 
 $NODE scripts/preview-emotion.mjs                      # 列出所有有情绪记录的会话
-$NODE scripts/preview-emotion.mjs group:780075412      # 看这个会话的提示词段 / /心情 / /脾气
+$NODE scripts/preview-emotion.mjs group:<群号>      # 看这个会话的提示词段 / /心情 / /脾气
 $NODE scripts/emotion-prune.mjs                        # 干跑：会删哪些老账、谁的记仇过期了
 $NODE scripts/emotion-prune.mjs --apply                # 真写（自动备份 emotion.json.bak-*）
 ```

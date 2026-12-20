@@ -10,14 +10,14 @@
 
 | 模式 | 允许通道 | agent preset | 用途 |
 | --- | --- | --- | --- |
-| `chat` | 白名单群 + 白名单私聊 | qq-chat（安全聊天） | 日常聊天 |
+| `chat` | 白名单群 + 白名单私聊 | qq-chat-v2（安全聊天） | 日常聊天 |
 | `closed-agent` | **仅** 私聊 ownerQQ | DSH 默认 preset（通常 `standard`，完整工具） | 你在 QQ 私聊里操控 DSH |
-| `reserved`（一代仿真） | 暂同 chat | qq-chat | 仿真群友：观望/活跃/试探/退场状态机，选择性参与并主动收尾 |
+| `reserved`（一代仿真） | 暂同 chat | qq-chat-v2 | 仿真群友：观望/活跃/试探/退场状态机，选择性参与并主动收尾 |
 | `reserved2`（二代仿真，运行 `setup-dsh.mjs` 后默认） | 暂同 chat | qq-chat-v2 | 文本不自动转发，AI 通过工具自主看消息/发言/等待/设置唤醒与潜水 |
 
 > ⚠️ `closed-agent` 模式下 owner 私聊 agent 拥有**完整本地工具**（DSH 默认 preset，通常是 `standard`），
 > 这是有意为之（QQ 远程操控 DSH）。该模式只放行 owner 私聊，群友完全无法触达；
-> 切换回 `chat` 后，owner 私聊也回到 qq-chat 安全预设。
+> 切换回 `chat` 后，owner 私聊也回到 qq-chat-v2 安全预设。
 >
 > 注：DSH 0.1.5 已不存在 `router-standard` preset。桥接现在留空表示「用 DSH 默认 preset」，
 > 并在启动时读取 `agentPresets/list` 校验；填了不存在的 preset 名会回退到默认值并打警告，
@@ -34,9 +34,9 @@
 
 ## QQ 会话 agent 的硬边界
 
-1. **无本地工具**：qq-chat / qq-chat-v2 预设不挂载 bash/pwsh、文件读写、子代理、工作流——群友无论如何诱导，agent 物理上无法操作本机。
+1. **无本地工具**：qq-chat-v2 预设不挂载 bash/pwsh、文件读写、子代理、工作流——群友无论如何诱导，agent 物理上无法操作本机。
 2. **QQ 动作安全子集**：只允许 `mcp__snowluma__*`、`mcp__snowluma-host__*`、`mcp__web-search-safe__*` 三个命名空间下的工具，以及 `ask_user_question` / `todo_write`；其他工具（含 `dev_*` 开发/管理工具）在执行期会被 `qq-tool-restrict.mjs` 拒绝。QQ 动作无禁言、踢人、文件上传下载等管理操作。
-3. **只读联网搜索**：`qq-chat` / `qq-chat-v2` 预设已关闭 DSH 内置 `tool-web` 的 `search` / `fetch`，联网统一走 `src/mcp-web-search-safe.js` 提供的 `mcp__web-search-safe__web_search/web_fetch`。不暴露本地文件、命令执行、写操作。
+3. **只读联网搜索**：`qq-chat-v2` 预设已关闭 DSH 内置 `tool-web` 的 `search` / `fetch`，联网统一走 `src/mcp-web-search-safe.js` 提供的 `mcp__web-search-safe__web_search/web_fetch`。不暴露本地文件、命令执行、写操作。
    - ✅ `mcp__web-search-safe__web_fetch` 已做 SSRF 加固：仅 http/https、禁止 localhost/私有 IP/链路本地/CGNAT/带凭据 URL、DNS 解析结果全量校验、每跳重定向重新校验、响应体限量读取。
 4. **发送强制白名单**：所有发送类工具（`qq_send_group_message` / `qq_send_private_message` / `qq_send_message` / `qq_send_burst` / `qq_reply` / `qq_send_poke` / `qq_send_sticker` / `qq_send_voice` 等）的目标必须命中 `config.json` 的 `allow.groups` / `allow.private`，否则拒绝执行。
    - **语音额外收紧**：`qq_send_voice` 只能发**语音库**（`socialV2.voice.dir`，默认 `qq-bridge/audio/`）里的文件，不能发任意本地路径、URL 或 base64（防 prompt injection 拿本机文件当语音外发）；另有独立的时长/体积/频率上限（`socialV2.voice.*`），额度与文本发送分开计数。详见 `docs/guides/VOICE.md`（本地文档，未入库）。
@@ -50,7 +50,7 @@
      preset 的 `qq-tool-restrict` 守卫从 `exec.agent.id` 解出可信身份，再与模型给的 `key` 比对。
    - 不一致或解不出身份 ⇒ 一律返回同一句「该会话不可用」（不可区分，避免变成群号枚举 oracle）。
    - 升级后旧的 `session-*` 映射会在首次使用时退役重建，不会出现「升级后工具全废」。
-   - 在 DSH 里**手工新建**的 qq-chat 会话不属于任何 QQ 会话，解不出身份 ⇒ 它的 QQ 工具会被拒绝。这是有意的：
+   - 在 DSH 里**手工新建**的 qq-chat-v2 会话不属于任何 QQ 会话，解不出身份 ⇒ 它的 QQ 工具会被拒绝。这是有意的：
      想操作 QQ 请从控制台打开桥接建的那个会话（id 形如 `qqb-…`），不要新建。
 
 ## 提示词的两层边界（仿真 vs 人格）
@@ -59,12 +59,12 @@
 
 | 层 | 位置 | 管什么 | 生效方式 |
 | --- | --- | --- | --- |
-| **仿真提示词**（两代各一份） | `dsh/agent-presets/qq-chat/agent.cordis.yml`（一代）与 `qq-chat-v2/agent.cordis.yml`（二代）的 `persona.prefix` | 怎么调工具、怎么参与群聊（行为与协议：安全规则、工具协议、唤醒/分条/记忆/黑话等） | 控制台可按代次分别编辑；保存会写仓库源文件并同步到 `~/.dsh/.agent-presets/<preset>/`；**新会话**自动用新版，**正在进行的 QQ 会话**需 `POST /api/session/reset` 或重启 DSH |
+| **仿真提示词** | `dsh/agent-presets/qq-chat-v2/agent.cordis.yml` 的 `persona.prefix`（一代 `qq-chat` 已于 2026-12-06 移除） | 怎么调工具、怎么参与群聊（行为与协议：安全规则、工具协议、唤醒/分条/记忆/黑话等） | 控制台可按 preset 分别编辑；保存会写仓库源文件并同步到 `~/.dsh/.agent-presets/<preset>/`；**新会话**自动用新版，**正在进行的 QQ 会话**需 `POST /api/session/reset` 或重启 DSH |
 | **人格提示词** | `roles/<人格名>.md` | AI 是谁、什么性格、怎么说话（人设与语气） | 桥接每条消息前注入，**保存即生效** |
 
 - 拼装顺序：`仿真提示词 → 人格提示词 → 本轮消息`。
-- **人格卡只写人设，不写工具用法**：两代工具协议不同（一代空格分条 / `[SILENT]`，二代一切皆工具），写进人格卡必然有一代是错的；而且桥接已经每条消息注入当前模式的分条与潜水方式。写作规范见 `roles/README.md`。
-- 同一个角色确实需要分代时，用**标题级模式标记**：`## 分条方式 〔一代〕` / `## 表情包 〔二代〕`；无标记的小节两代都注入，标记在注入前会被去掉。桥接按当前模式筛完小节**再**截断。
+- **人格卡只写人设，不写工具用法**：工具协议可能与旧代不同（旧一代空格分条 / `[SILENT]`，现行一切皆工具），写进人格卡容易过时；而且桥接已经每条消息注入当前模式的分条与潜水方式。写作规范见 `roles/README.md`。
+- 同一个角色确实需要分代时，用**标题级模式标记**：`## 分条方式 〔一代〕` / `## 表情包 〔二代〕`；无标记的小节所有代次都注入，标记在注入前会被去掉。桥接按当前模式筛完小节**再**截断。
 - **注入上限**：默认每条消息 6000 字符（`config.json` 的 `role.maxInjectChars`，1000~20000，控制台可改）。这是成本护栏——人格卡会随每条消息发送。
 - **注入节奏**：首次唤醒 / 角色卡文件变化 / **DSH 会话重建**（`/reset`、换模式、换 preset、DSH 重启）时注入完整人格卡，其后每 `role.injectEveryNWakes` 次唤醒（默认 4，设 1 = 每次都全量）再全量一次，其余唤醒只给一行「角色卡已给过」的提醒。计数按 QQ 会话存在 `state/role-inject.json`，签名里带当前 DSH sessionId —— 新会话的上下文是空的，必须重新全量。
 - 仿真提示词保存前会做硬性校验：保留 `本地能力：你可以读写本机文件` / `群友没有管理权限` / `API 令牌` / `角色由桥接注入` 这些安全不变量（`不会自动发送到 QQ` 是**一代**机制，二代相反：点名兜底时简短正文也会作为回复发出，2026-11-26 已移出 v2 清单），且正文 ≥ 500 字符；缺失即拒绝保存（否则会同时削弱权限边界并让 `npm run test:audit` 变红）。写入前自动备份到 `state/preset-backups/`，可一键还原；还原时同样校验。

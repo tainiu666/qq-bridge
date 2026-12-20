@@ -17,10 +17,10 @@
 | R05 | 视频指令 | 前置格式指令与后置 GIF 指令不能分别作用于对应链接 | [video-auto](../scripts/test-video-auto.mjs#L127) | 离线通过 |
 | R06 | 视频指令 | 前置格式指令与后置裁剪指令不能分别作用于对应链接 | [video-auto](../scripts/test-video-auto.mjs#L127) | 离线通过 |
 | R07 | 图集账本 | 图集记录淘汰后，旧说明可能再次发送已送达或未确认图片 | [qq-media-send](../scripts/test-qq-media-send.mjs#L255)、[重载](../scripts/test-qq-media-send.mjs#L267) | 离线通过 |
-| R08 | 群聊上下文 | 一名群员对另一人说“别发了”会拦截机器人给原提问者的回复 | [group-context](../scripts/test-group-context.mjs#L160) | 离线通过 |
+| R08 | 群聊上下文 | 一名群员对另一人说“别发了”会拦截机器人给原提问者的回复 | [group-context](../scripts/test-group-context.mjs#L203) | 离线通过 |
 | R09 | B 站分 P | 元数据 ID 缺失分 P 后缀且网页参数冲突时仍继续下载 | [ytdlp-download-audio](../scripts/test-ytdlp-download-audio.mjs#L94) | 离线通过 |
-| R10 | 群聊唤醒 | 明确 @ 机器人后说“别回了”仍触发唤醒 | [group-context](../scripts/test-group-context.mjs#L91) | 离线通过 |
-| R11 | 收件人继承 | 连续短补句重置计时，超过原始 30 秒仍继承他人收件人 | [group-context](../scripts/test-group-context.mjs#L99) | 离线通过 |
+| R10 | 群聊唤醒 | 真实 @ 自己后加称呼和明确拒绝时不唤醒 | [group-context](../scripts/test-group-context.mjs#L92) | 离线通过 |
+| R11 | 收件人继承 | 连续短补句重置计时，超过原始 30 秒仍继承他人收件人 | [group-context](../scripts/test-group-context.mjs#L100) | 离线通过 |
 | R12 | 语音恢复 | 未知任务状态被恢复并发送 | [voice-chain](../scripts/test-voice-chain.mjs#L326) | 离线通过 |
 | R13 | 裁剪指令 | “别发完整版”会让明确裁剪指令失效，整条视频被发送 | [video-auto](../scripts/test-video-auto.mjs#L46) | 离线通过 |
 | R14 | X 视频位次 | 仅有 variants 且缺主 URL 时，第二位可能返回第一位 | [video-link-chain](../scripts/test-video-link-chain.mjs#L118) | 离线通过 |
@@ -33,7 +33,7 @@
 | R21 | 作息时区 | 纽约秋季回拨少计算约 1 小时等待时间 | [移除记录](functional-audit-2026-12-12.md#L43) | 功能已移除 |
 | R22 | GIF 指令 | “别发视频只发 GIF”被识别成否定 GIF 意图，结果发送 MP4 | [video-auto](../scripts/test-video-auto.mjs#L37) | 离线通过 |
 | R23 | GIF 超时 | 单档或后续档超时可能被误报为输入错误或体积超限 | [qq-media-send](../scripts/test-qq-media-send.mjs#L142)、[后续档](../scripts/test-qq-media-send.mjs#L157) | 离线通过 |
-| R24 | 语音提示 | 默认语音工具关闭时，群聊提示仍推荐仅工具可用的语音/唱歌工具 | [functional-audit](../scripts/test-functional-audit.mjs#L48)、[9 组 MCP](../scripts/test-qq-delivery-receipts.mjs#L322) | 离线通过 |
+| R24 | 语音提示 | 默认语音工具关闭时，群聊提示仍推荐仅工具可用的语音/唱歌工具 | [functional-audit](../scripts/test-functional-audit.mjs#L48)、[9 组 MCP](../scripts/test-qq-delivery-receipts.mjs#L332) | 离线通过 |
 | R25 | GIF 指令 | “别发视频，只发 GIF”逗号前的非 GIF 否定会抑制明确 GIF 意图 | [video-auto](../scripts/test-video-auto.mjs#L37) | 离线通过 |
 
 ## 中优先级
@@ -44,14 +44,14 @@
 | R27 | GIF 超时预算 | 总预算小于单档预算时，单档执行仍可能超过总预算 | [qq-media-send](../scripts/test-qq-media-send.mjs#L165) | 离线通过 |
 | R28 | 语音提示 | 默认关闭语音工具时，唱歌提示仍残留工具名 | [functional-audit](../scripts/test-functional-audit.mjs#L54) | 离线通过 |
 | R29 | 工具开关提示 | 关闭等待或视频裁剪后，最终唤醒提示仍要求调用对应工具 | [functional-audit](../scripts/test-functional-audit.mjs#L61) | 离线通过 |
-| R30 | 语音工具开关 | voice.enabled 与 sendVoice 组合会让工具清单、注册和调用结果不一致 | [tool-surface](../scripts/test-tool-surface.mjs#L71)、[9 组 MCP](../scripts/test-qq-delivery-receipts.mjs#L322) | 离线通过 |
+| R30 | 语音工具开关 | voice.enabled 与 sendVoice 组合会让工具清单、注册和调用结果不一致 | [tool-surface](../scripts/test-tool-surface.mjs#L71)、[9 组 MCP](../scripts/test-qq-delivery-receipts.mjs#L332) | 离线通过 |
 | R31 | 视频回执 | 重复请求中间片段回执丢失真实起点 | [video-auto](../scripts/test-video-auto.mjs#L59) | 离线通过 |
 | R32 | 视频回执 | 片尾不足请求时长时，重复请求回执返回原请求时长 | [video-auto](../scripts/test-video-auto.mjs#L59) | 离线通过 |
 | R33 | Token 账本 | 淘汰采样跨越投影基线时，累计可能重复计入 | [token-usage](../scripts/test-token-usage.mjs#L212) | 离线通过 |
 | R34 | Token 账本 | 无投影基线时，重放包含淘汰记录的快照会重复计入 | [token-usage](../scripts/test-token-usage.mjs#L236) | 离线通过 |
 | R35 | Token 账本 | 多轮重试快照重放会抬高走势图逐轮用量 | [token-usage](../scripts/test-token-usage.mjs#L264) | 离线通过 |
-| R36 | 梗词预查 | 标题结尾的“吗”被清洗，可能匹配到去掉末字的另一标题 | [group-context](../scripts/test-group-context.mjs#L290) | 离线通过 |
-| R37 | 梗词预查 | 标题中的逗号被误认为别名分隔符 | [group-context](../scripts/test-group-context.mjs#L299) | 离线通过 |
-| R38 | 梗词预查 | 别名逗号周围的空格未统一，重复别名被误判为唯一 | [group-context](../scripts/test-group-context.mjs#L307) | 离线通过 |
-| R39 | 梗词搜索 | `%` 被当作 LIKE 通配符，匹配无关词条 | [group-context](../scripts/test-group-context.mjs#L317) | 离线通过 |
-| R40 | 梗词搜索 | `_` 被当作 LIKE 通配符，匹配无关词条 | [group-context](../scripts/test-group-context.mjs#L317) | 离线通过 |
+| R36 | 梗词预查 | 标题结尾的“吗”被清洗，可能匹配到去掉末字的另一标题 | [group-context](../scripts/test-group-context.mjs#L399) | 离线通过 |
+| R37 | 梗词预查 | 标题中的逗号被误认为别名分隔符 | [group-context](../scripts/test-group-context.mjs#L408) | 离线通过 |
+| R38 | 梗词预查 | 别名逗号周围的空格未统一，重复别名被误判为唯一 | [group-context](../scripts/test-group-context.mjs#L416) | 离线通过 |
+| R39 | 梗词搜索 | `%` 被当作 LIKE 通配符，匹配无关词条 | [group-context](../scripts/test-group-context.mjs#L426) | 离线通过 |
+| R40 | 梗词搜索 | `_` 被当作 LIKE 通配符，匹配无关词条 | [group-context](../scripts/test-group-context.mjs#L426) | 离线通过 |

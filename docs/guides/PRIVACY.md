@@ -19,7 +19,7 @@ node scripts/privacy-scan.mjs --json         # 机读输出（给 CI 用）
 
 > `--history` 需要**完整克隆**（`git fetch --unshallow`），且只跑低误报规则。
 > 它按「历史 blob」逐份扫描，因此不会因为同一文件在几十个提交里没变而重复报告。
-> 目前它会稳定报出 `docs/AUDIT_REPORT_2026-09-18.md` 里的本机路径泄漏 ——
+> 历史上它曾稳定报出 `docs/AUDIT_REPORT_2026-09-18.md`（仅本地内部文档，不入库）里的本机路径泄漏 ——
 > **清掉历史之前，这条不会被消除**，这正是它应该起的作用。
 
 退出码：`0` = 干净，`1` = 有命中（**必须逐个判读**），`2` = 规则文件坏了或目录扫不动。
@@ -73,7 +73,7 @@ node scripts/privacy-scan.mjs --json         # 机读输出（给 CI 用）
 | 已 push，但**没有被 fork / 没人拉过** | `git filter-repo --replace-text` 清历史，再 `git push --force`。要提前通知协作者 |
 | 已 push 且可能被 fork / 已公开一段时间 | **当作已泄露**：① 立刻**轮换**所有涉及的凭据（控制台令牌、SnowLuma token、DSH launch token 都是本地生成，轮换成本低）；② 再清历史；③ 新仓库（QSH）从干净起点开始，不带旧历史 |
 
-> 这也是 `QSH_FORK_AND_SITE_PLAN.md` 建议**新建仓库、不带 qq-bridge 历史**的原因之一：
+> 这也是 `QSH_FORK_AND_SITE_PLAN.md`（本地计划稿，不入库）建议**新建仓库、不带 qq-bridge 历史**的原因之一：
 > 旧历史里既有 11 MB 演示视频，也有难以逐条确认的本地痕迹。新起点一次扫干净，成本最低。
 
 ## 五、CI 里怎么用
@@ -96,7 +96,7 @@ CI 上只扫**已跟踪**文件（未跟踪文件在干净 checkout 里不存在
 | --- | --- | --- |
 | `public/console.html` | 真实群号 `100012` × 2 | **必须替换为占位符**（这是会随 QSH 一起发布的文件） |
 | `src/bridge.js` | `accessToken` 键名（配置读取处，无真实值） | 误报：键名不是值；已在规则里区分"有实际值" |
-| `docs/guides/PROJECT_GUIDE.md`、`docs/guides/VOICE.md` | 真实 QQ 号/群号、`C:\Users\<名字>`、`D:\<工作盘>` | **不带进新仓库**（旧项目的实现说明，已被 `QSH_PLAN.md` 取代） |
+| `docs/guides/PROJECT_GUIDE.md`、`docs/guides/VOICE.md`（本地非公开文档，不入库） | 真实 QQ 号/群号、`C:\Users\<名字>`、`D:\<工作盘>` | **不带进新仓库**（旧项目的实现说明，已被 `QSH_PLAN.md` 取代） |
 | `docs/audits/*`、`docs/design/*`、`docs/research/*`、`docs/legacy/*` | 本机路径、真实 QQ 号 | 同上：**不带进新仓库**；只把 `AUDIT_FIXES` 与 `SECURITY_BASELINE` 带走（这两份已确认只含占位符） |
 | `scripts/test-*`、`scripts/console-ui-*`、`src/sensitive.js`、`config.example.json` | 刻意构造的假 ID / 假凭据 / 占位符 | 误报：已在 `allowPaths` 白名单里 |
 

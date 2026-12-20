@@ -3,7 +3,7 @@
 > 说明仓库目录、主要脚本和运行数据的用途。
 > 本文**只描述现状**，不构成改动指令。文档索引见 [README.md](README.md)。
 >
-> 最后核对：2026-12-02。
+> 最后核对：2026-12-19。
 
 ---
 
@@ -21,13 +21,12 @@ DSH/                         ← 工作区根（不是仓库根）
 
 | 目录 | 作用 | 能不能删/动 |
 | --- | --- | --- |
-| `src/` | **桥接内核**：主程序、DSH 客户端、三个 MCP server、黑话/表情/语音共享库 | 不能动。`bridge.js` 是主程序（约 19,014 行，QSH 计划拆分）；`voice-core.js` 与 `snowluma-conn.js` 是**独立工具也在用的单一实现**。**目录里只应有 `.js`**：曾经的 `bridge.js.bak-*` 会污染全局搜索并看起来像 module，2026-09-20 已移出（见下） |
+| `src/` | **桥接内核**：主程序、DSH 客户端、三个 MCP server、黑话/表情/语音共享库 | 不能动。`bridge.js` 是主程序（约 602KB / 10,935 行）；`voice-core.js` 与 `snowluma-conn.js` 是**独立工具也在用的单一实现**。目录以 `.js` 为主，另有 `dsh-auto-route.mjs` / `dsh-dispatch.mjs` / `dsh-dispatch-files.mjs` / `state-acl.mjs`；`bridge.js` 超过 512KiB 不进代码索引，历史 `.bak-*` 不入库 |
 | `scripts/` | 调试 / 测试 / 一次性运维脚本（见第二节命名约定） | 测试脚本不能删；`cleanup-*` / `fix-*` / `patch-*` / `diag-*` 多为历史遗留 |
-| `dsh/` | 要装进 DSH 的东西：`agent-presets/qq-chat`、`agent-presets/qq-chat-v2`（preset 的**权威源**，含工具白名单 `qq-tool-restrict.mjs` 的 re-export 壳）。DSH 0.1.7 起 preset 以 bundle patch 形式安装，patch 由 `scripts/build-agent-preset-patches.mjs` 从这里的源生成到 `plugins/qq-agent-presets/presets/` | 改 preset 会影响所有人设行为；改完必须重新生成 patch |
+| `dsh/` | 要装进 DSH 的东西：`agent-presets/qq-chat-v2`、`agent-presets/qq-chat-v2-owner`（preset 的**权威源**，含工具白名单 `qq-tool-restrict.mjs` 的 re-export 壳）。DSH 0.1.7 起 preset 以 bundle patch 形式安装，patch 由 `scripts/build-agent-preset-patches.mjs` 从这里的源生成到 `plugins/qq-agent-presets/presets/` | 改 preset 会影响所有人设行为；改完必须重新生成 patch |
 | `plugins/` | DSH 插件：`qq-mode-console`（暴露 `qq-mode` 设置命名空间；**只有 host 半**，浏览器 UI 卡片未实现）、`qq-agent-presets`（生成两个 preset 行 + 携带唯一的 `qq-tool-restrict` 权威实现） | 改了要重装/重启 DSH |
 | `roles/` | 人格卡（共 5 个 .md：小鲸鱼 / 傲娇助手 / 游戏懂哥 / 肉便器 / README）：控制台「人格与角色」页可编辑，保存即生效 | 用户内容，别乱动 |
 | `public/` | 浏览器静态资源：`console.html`（桥接自带控制台，127.0.0.1:3100） | 目录里只应有这一个文件；历史备份 `console.html.bak` 已移出仓库 |
-| `roles/` | 人格卡（`小鲸鱼.md` / `傲娇助手.md` / `README.md`）：控制台「人格与角色」页可编辑，保存即生效 | 用户内容，别乱动 |
 | `assets/` | 仓库用图片等资源（`deepseek娘.png`；`project-intro.mp4` 已改为 Release 附件、不入库） | 别加体积大的二进制 |
 | `audio/` | **语音库**（用户的真实音频）。桥接的 AI 语音工具只能发这里的文件；独立 `voice-tool` 默认也指向这里 | **用户文件，绝不删除/移动** |
 | `state/` | **运行时数据**（会话映射、模式、角色、黑话库、日志、锁、令牌）。`.gitignore` 排除 | **用户数据，绝不删除/移动** |
@@ -54,29 +53,35 @@ DSH/                         ← 工作区根（不是仓库根）
 | `probe-020-protocol.mjs` / `probe-020-settings.mjs` | 0.2.0 版探针：前者采样 `session/control` baseline、`session/projections`、`session/follow`、`$events`、`session/cancel` 的**原始帧结构**；后者列 settings 命名空间并**幂等写回**验证 `qq-mode` 可写。控制台「改模式不生效」时的第一手诊断 | 保留（`npm run probe:protocol` / `probe:settings`） |
 | `scan-dsh-tool-names.mjs` + `dsh-tool-names.mjs` | **工具名对账**：从已安装的 DSH 包里抽真实工具名，与 QQ 守卫的 restrict 名单双向求差（防拼错假名静默失效 / 防新版本新增能力漏隐藏）。抽取实现只有 `dsh-tool-names.mjs` 一份，`test-preset-local-tools.mjs` 与 `scan-dsh-tool-names.mjs` 共用 | 保留（每次升级 DSH 后跑一次） |
 | `probe-snowluma-heartbeat.mjs` | 只读探针：连 SnowLuma 的 OneBot WS，等一个 `meta_event/heartbeat`，打印载荷里的 `status.online` / **`status.good`**。桥接的上游健康主信号就是这个字段——它存不存在、拼写对不对只能拿**真实运行时**验证（SDK 不校验 data 载荷，取错字段不会报错）。不发消息、不建会话 | 保留（`npm run probe:heartbeat`） |
-| `voice-tool-locator.mjs` | 「发语音」独立工具（在仓库上一级 `../voice-tool/`）的位置解析 + 「它不在本仓库」时的统一跳过口径；支持 `QQ_BRIDGE_VOICE_TOOL_DIR` 覆盖 | 保留（被 6 个测试引用） |
+| `voice-tool-locator.mjs` | 「发语音」独立工具（在仓库上一级 `../voice-tool/`）的位置解析 + 「它不在本仓库」时的统一跳过口径；支持 `QQ_BRIDGE_VOICE_TOOL_DIR` 覆盖 | 保留（被 8 个测试引用） |
 | `audit-bridge-harness.mjs` | 虚拟网关 + 沙箱化的桥接行为审计脚手架（被 `test-audit-bridge.mjs` 使用） | 保留 |
 | `harden-state-acl.mjs` | 收紧 `state/` 目录权限（Windows 上 `mode 0o600` 是空操作，必须动 ACL）。直接试 → 失败提权重试 → 仍失败则打印可复制命令；**任何路径都以 0 退出，绝不阻断启动**。被 `start.bat` 调用 | 保留（`start.bat` 依赖） |
 | `diagnose-acl.mjs` | 只读盘点：列出仓库里所有被**切断 ACL 继承**的路径，分「有意收紧（`state/`、`config.json`）」与「非预期收紧」两类，并对后者打印恢复继承的命令。背景见 [guides/SECURITY_BASELINE.md](guides/SECURITY_BASELINE.md) §2.6：DSH 沙箱的写权限只靠继承下发能力 SID，切断继承 ⇒ 沙箱里写不进去。**必须在无沙箱终端跑**（沙箱禁止以管道 stdio 拉起 icacls） | 保留（`npm run diagnose:acl`） |
 | `dsh-modules.mjs` | 小工具：按路径加载 DSH 安装内的模块 | 保留 |
 | `check-onebot-status.mjs` | 手工排查：查 OneBot 连通性 | 保留（运维常用） |
 | `patch-snowluma-sdk.mjs` | 修复 SnowLuma SDK 的 ESM 打包问题 | `postinstall` 依赖 |
-| `CONSOLE-UI-TESTING.md` | 已移到 [guides/CONSOLE-UI-TESTING.md](guides/CONSOLE-UI-TESTING.md) | — |
 
 ---
 
 ## 三、`docs/` 结构
 
 ```
-docs/                     # 本机实际结构（2026-12-02 核实）
+docs/                     # 本机实际结构（2026-12-19 核实）
 ├── README.md             # 文档索引  ← 先看这个
 ├── FOLDER_MAP.md         # 本文件
-├── config-reference.md   # 配置项全解
+├── config-reference.md   # 配置项字段说明（已脱敏，不含真实值）
 ├── MODELS-INVENTORY.md   # 本地模型清单
 ├── DRAW-SDXL.md          # 光辉/SDXL 主力线
 ├── DRAW-QWEN21.md        # 千问写实线
-├── DRAW-EXPLICIT.md      # 特写/私处/真实素材重绘
+├── DRAW-EXPLICIT.md      # 特写/真实素材重绘（历史记录）
 ├── DRAW-REFS.md          # 参考图库 refs.py
+├── AGENTS-archive-2026-12-19.md  # 精简前的 AGENTS 归档
+├── audit-fixes-2026-12-19.md     # 2026-12-19 缺陷修复与验收
+├── functional-audit-2026-12-12.md            # 21 项原始核查
+├── functional-audit-regression-2026-12-12.md # 修复与验收
+├── functional-audit-live-2026-12-12.md       # 重载与实机补测
+├── refactor-defects.md          # 重构缺陷与性能基线
+├── refactor-regression-index.md # 回归用例索引
 └── guides/               # 安装、适配、运维与测试
 ```
 
@@ -86,9 +91,10 @@ docs/                     # 本机实际结构（2026-12-02 核实）
 
 ## 四、测试入口
 
-- `npm run test:audit` 运行离线回归。
-- `npm run test:video` 验证视频链接处理。
-- `npm run test:console-ui` 验证控制台。对照预览使用 `scripts/fixtures/console.before.html`。
+- `node scripts/test-all.mjs` 运行全部 offline 离线回归（子进程强制 `QQ_BRIDGE_TEST_LIVE=0`）。
+- `node scripts/test-all.mjs --online` 额外跑可能联网的只读用例；`--live` 需同时设置 `QQ_BRIDGE_TEST_LIVE=1` 才会读写真实服务状态。
+- `node scripts/test-all.mjs --list` 查看各用例层级与跳过统计。
+- `npm run test:audit`、`npm run test:video`、`npm run test:console-ui` 分别跑独立审计子集/视频链路/控制台回归；对照预览使用 `scripts/fixtures/console.before.html`。
 - `npm run verify:adaptation` 检查已安装 DSH 的适配情况。
 
 ---

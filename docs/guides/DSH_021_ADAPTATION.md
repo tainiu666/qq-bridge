@@ -1,4 +1,6 @@
-# DSH 0.2.1 适配记录（qq-bridge v0.2.1-r1）
+# DSH 0.2.1 适配记录（qq-bridge v0.2.1-r1 · 历史快照）
+
+> 本文记录适配当时的版本与预设；当前版本以 `package.json` 为准（`v0.2.1-r2`），一代 `qq-chat` 预设已于 2026-12-06 删除，现行预设为 `qq-chat-v2` / `qq-chat-v2-owner`。
 
 > **本文的边界**：只记录**为适配 DSH 0.2.1-rc.2 而做的改动**。每一条给出四件事：
 > 现象 / 为什么必须改 / 证据 / 怎么验证。
@@ -93,7 +95,7 @@ QQ 侧的现象就是"发消息没反应"，而桥接日志里只有一行 `AI �
 
 删掉两个 preset 的 persona `suffix`（并在注释里写明为什么不能再写 `{{cwd}}`）：
 
-- `dsh/agent-presets/qq-chat/agent.cordis.yml`
+- `dsh/agent-presets/qq-chat/agent.cordis.yml`（一代预设已于 2026-12-06 删除）
 - `dsh/agent-presets/qq-chat-v2/agent.cordis.yml`
 
 然后 `node scripts/build-agent-preset-patches.mjs` 重新生成
@@ -214,7 +216,7 @@ node scripts/verify-dsh-021-adaptation.mjs       # 75 通过 0 失败
 | `test:setup-idempotent` / `test:preset-prompt` / `test:reply-wait` | 通过 / 12 通过 / 10 通过 |
 | `test:hardening` / `test:issues` / `test:audit-regressions` | 全部通过 |
 | `test:audit` | 35/35 脚本通过 |
-| 两个 preset 的实际挂载 | `qq-chat`、`qq-chat-v2` 均成功 |
+| 两个 preset 的实际挂载（当时） | `qq-chat`、`qq-chat-v2` 均成功（一代已删） |
 
 ---
 

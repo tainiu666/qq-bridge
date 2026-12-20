@@ -173,7 +173,7 @@ Harness 对 `0bfbf6d9`、`598fca80`、`da4ad309`、`f68f7d21`、`46b0c59e`、`a8
 
 基准和回归用例复现了成功发送后的重复提交。`recordSentMessagesV2` 先保存最近消息和唤醒状态，路由随后又保存发送时间与动作计数。
 
-`npm run bench:bridge` 执行 `scripts/bench-bridge-latency.mjs`，每个场景预热 5 批，测量 30 批。普通聊天从 `handleIncoming` 收件到模拟回复，串行 30 条，使用合成的 DSH 事件。二代群聊从本机 HTTP 请求 `/api/socialV2/send-message` 到读完响应，同群和跨群各 120 条。夹具预置 12 个会话，每个 100 条历史，关闭发送节流，四路并发，模拟 4 ms 网关回执。队列等待从最外层入队计至操作开始。事件循环采样分辨率为 1 ms。
+`node scripts/bench-bridge-latency.mjs` 执行性能基线，每个场景预热 5 批，测量 30 批。普通聊天从 `handleIncoming` 收件到模拟回复，串行 30 条，使用合成的 DSH 事件。二代群聊从本机 HTTP 请求 `/api/socialV2/send-message` 到读完响应，同群和跨群各 120 条。夹具预置 12 个会话，每个 100 条历史，关闭发送节流，四路并发，模拟 4 ms 网关回执。队列等待从最外层入队计至操作开始。事件循环采样分辨率为 1 ms。
 
 首次先旧后新各跑 3 轮，同群发送 P95 从 36.91 升至 38.37 ms，普通聊天也从 9.70 升至 15.56 ms。为减少机器负载和运行顺序的影响，追加 6 对交替测试，奇数轮旧版先跑，偶数轮新版先跑。逐文件比对每份快照的 165 个文件，仅 `src/bridge.js`、`src/console/group-send.js`、`src/group-history.js`、`src/group-state.js` 有差异。表内为交替测试各轮统计值的中位数，耗时单位为毫秒。写盘次数统计 `social-v2.json` 成功原子写入的次数，原有快照判重会跳过相同内容。
 
@@ -229,7 +229,7 @@ Harness 对 `0bfbf6d9`、`598fca80`、`da4ad309`、`f68f7d21`、`46b0c59e`、`a8
 | `npm run test:audit` | 64/64 个脚本正常退出 |
 | `npm test` | 9/9 个脚本正常退出 |
 | `npm run test:console-ui` | 54/54 项，48 次模拟写入 |
-| `npm run check:console` | 前端源码与产物一致 |
+| `node scripts/build-console.mjs --check` | 前端源码与产物一致 |
 
 本机使用 Node v26.14.0 和仓库内的 FFmpeg、ffprobe。测试前后比对 461 个源码、脚本、依赖清单及产物文件的内容摘要，全部一致。日志保存在 `.tmp/r40-20261216-integrated-{regressions,audit,default,ui,build}.log`。
 

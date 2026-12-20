@@ -13,8 +13,8 @@
 
 ## allow
 
--  — 允许的群号白名单　当前值：[780075412]
--  — 允许私聊的 QQ 号白名单　当前值：[2861213709]
+-  — 允许的群号白名单　当前值：<占位符，见本地 config.json>
+-  — 允许私聊的 QQ 号白名单　当前值：<占位符，见本地 config.json>
 
 ## allowAllWhenEmpty
 
@@ -26,7 +26,7 @@
 
 ## consoleToken
 
--  — 控制台访问令牌（改完要重启；留空则自动生成并存入 state/console-token）　当前值："e2807fc0c6ec2267dc0ed3d37cd19cbba7079050b24c8fc9"
+-  — 控制台访问令牌（改完要重启；留空则自动生成并存入 state/console-token）　当前值：<占位符，见本地 config.json>
 
 ## deny
 
@@ -38,7 +38,7 @@
 -  — 是否允许非本机地址访问桥接（安全项，建议 false）　当前值：false
 -  — 令牌放在哪个请求头　当前值："authorization"
 -  — 令牌前缀，Bearer 表示 "Bearer <token>"　当前值："Bearer"
--  — 调 DSH 接口的令牌；留空则由握手流程自动获取　当前值：""
+-  — 调 DSH 接口的令牌；留空则由握手流程自动获取　当前值：<占位符，见本地 config.json>
 -  — DSH 桌面版地址。端口每次启动可能变，由 guard 自动改写，不要手填　当前值："http://127.0.0.1:2487"
 -  — 上下文超过多少 token 自动归档旧会话重建；20 万=200000，0=关闭　当前值：200000
 -  — QQ 会话使用的模型 id　当前值："opencode-go/deepseek-v4.1-flash"
@@ -51,7 +51,7 @@
 
 ## ownerQQ
 
--  — 主人（你）的 QQ 号；判断「是不是主人」全靠它　当前值：2861213709
+-  — 主人（你）的 QQ 号；判断「是不是主人」全靠它　当前值：<占位符，见本地 config.json>
 
 ## pricing
 
@@ -95,13 +95,13 @@
 
 ## snowluma
 
--  — OneBot HTTP 接口的 access token　当前值："1m64vvh3GoWn3r-1lNxDT6XwsKKUv_GYymGAKHoASmQ"
+-  — OneBot HTTP 接口的 access token　当前值：<占位符，见本地 config.json>
 -  — 是否跟随自动探测到的端口改连　当前值：false
 -  — SnowLuma 安装目录　当前值："E:/SnowLuma"
 -  — OneBot HTTP 接口地址（发消息/查资料）　当前值："http://127.0.0.1:3000"
 -  — SnowLuma 启动器路径（需要自动拉起时用）　当前值："E:/SnowLuma/launcher.bat"
 -  — 多久收不到事件就告警，600000=10 分钟　当前值：600000
--  — WebSocket 鉴权 token　当前值："f6f20b5193df78ab7d1ad8e2f2cd3f34cf85619544dde22fadac43c75c2
+-  — WebSocket 鉴权 token　当前值：<占位符，见本地 config.json>
 -  — OneBot WebSocket 地址（事件推送）　当前值："ws://127.0.0.1:3001"
 
 ## social
@@ -262,7 +262,7 @@
 -  — 默认音量倍率　当前值：1
 -  — 语音文件目录（相对项目根）　当前值："audio"
 -  — 语音条总开关　当前值：true
--  — ffmpeg 可执行文件路径（转码/抽帧用）　当前值："E:/ffmpeg/ffmpeg.exe"
+-  — ffmpeg 可执行文件路径（转码/抽帧用）　当前值：<占位符，见本地 config.json>
 -  — 语音消息转文字（听懂别人发的语音）开关　当前值：true
 -  — 识别语言，auto=自动判断　当前值："auto"
 -  — 识别超时，25000=25 秒　当前值：25000

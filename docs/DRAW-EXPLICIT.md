@@ -2,7 +2,7 @@
 
 > 当前的成人向绘图范围和检查方法见 [成年角色插画](DRAW-SDXL.md#成年角色插画)。下文为早期试验记录，不作为运行期指令。当前工具不从评级或特写推断身体部位、衣物或附加模型。
 
-> 本文命令里的 `$PY` 指本机 Python：先执行 `PY="C:/Users/TaiNiu/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/python.exe"` 再跑下面命令，别直接复制 `$PY` 当命令。
+> 本文命令里的 `$PY` 指本机 Python 解释器：先按环境设置 `PY=python`（或你的解释器路径）再跑下面命令，别直接复制 `$PY` 当命令。
 
 ## 怎么读这本
 
@@ -104,7 +104,7 @@ $PY tools/comfy_flow.py draw --base qwen21 --neg-preset real --size 896x1216 --u
 **流程**：
 
 ```bash
-E:/ffmpeg/ffmpeg.exe -ss 198.0 -i <视频> -frames:v 1 -q:v 1 -y refs/pick/frame.jpg   # 或直接拿图片
+tools/ffmpeg/ffmpeg.exe -ss 198.0 -i <视频> -frames:v 1 -q:v 1 -y refs/pick/frame.jpg   # 或直接拿图片
 # 裁掉水印/道具/服装（PIL crop，先 read_image 看清构图再定框）
 $PY tools/comfy_flow.py draw --base qwen21 --image refs/pick/xxx.jpg --edit-mode restyle \
   --neg-preset real --prompt "写实摄影，…" --check
@@ -147,7 +147,7 @@ $PY tools/comfy_flow.py draw --base qwen21 --neg-preset real --size 896x1216 --u
 
 | 部位 | 症状 | 解法 |
 |---|---|---|
-| 脚趾 | 画面边缘低分辨率区，趾头必糊成一块 | 构图切掉脚最省事；或把 `--size` 拉大（千问上限 2048 长边）。**千问不挂 hires**，传了会被忽略 |
+| 脚趾 | 画面边缘低分辨率区，趾头必糊成一块 | 构图切掉脚最省事；或把 `--size` 拉大（千问当前上限 4096 长边）。**千问现在也可传 hires**（默认仍不用） |
 | 手指 | 指节糊、指缝粘连，五指勉强可数 | 改姿势让手被遮挡/出画（撑在身后、抱膝内侧）；挂 SDXL 手部 LoRA 在 qwen 上无效 |
 | 画面边缘 | 边框处的肢体细节一律掉档 | 重要部位（脸、手、裆）全部放画面中央 |
 

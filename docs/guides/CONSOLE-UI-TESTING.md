@@ -4,9 +4,9 @@
 
 ## 构建完整控制台
 
-在 `src/console-ui/` 下维护源码。`index.html` 决定样式和页面片段顺序，`main.js` 装配各功能模块并启动页面。安装开发依赖后运行 `npm run build:console`，把生成的 `public/console.html` 和源码一起提交。桥接与离线预览都直接读取这一个页面。
+在 `src/console-ui/` 下维护源码。`index.html` 决定样式和页面片段顺序，`main.js` 装配各功能模块并启动页面。安装开发依赖后运行 `node scripts/build-console.mjs`，把生成的 `public/console.html` 和源码一起提交。桥接与离线预览都直接读取这一个页面。
 
-运行 `npm run check:console` 可只读核对产物。`node scripts/test-console-static.mjs` 也会执行一致性检查。
+运行 `node scripts/build-console.mjs --check` 可只读核对产物。`node scripts/test-console-static.mjs` 也会执行一致性检查。
 
 ## 启动预览
 
