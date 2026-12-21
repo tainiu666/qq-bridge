@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { corruptStoredSession } from '../src/message-turns.js';
 import { NodeApiClient, unwrap } from '../src/dsh-client.js';
 import { probeDshBaseUrl } from '../src/dsh-endpoint.js';
 import { discoverSnowLumaConnection } from '../src/snowluma-conn.js';
@@ -146,7 +147,7 @@ try {
     const restores = [];
     const originalModel = { provider: 'desktop-provider', model: 'desktop-model', reasoningEffort: 'high' };
     const context = {
-      modelAppliedSessions: new Map(), modelSelectionEpoch: 1,
+      modelAppliedSessions: new Map(), modelSelectionEpoch: 1, corruptStoredSession,
       cfg: { dsh: { provider: 'fixture-provider', model: 'fixture-model', reasoningEffort: 'max' } },
       REASONING_EFFORT_DEFAULT: 'max', unwrap, log() {}, sleep: async () => {},
       readDshDefaultModel: async () => originalModel,

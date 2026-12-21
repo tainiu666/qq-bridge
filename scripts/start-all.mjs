@@ -9,6 +9,8 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {operate,acknowledge,currentOperation,atomic} from './ops-control.mjs';
+import { requestDesktop,desktopPid,bridgeReady } from './dsh-supervisor.mjs';
 import { guardAlreadyRunning } from '../guard.mjs';
 import {
   runStartLifecycle,
@@ -59,11 +61,12 @@ function isOpen(port, host = '127.0.0.1', timeout = 700) {
   });
 }
 
+let cancelled=()=>false;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // 立即检查 + 定时轮询都复用纯模块；入口保留 waitPort 签名，供静态口径检查与真实等待。
 function waitPort(port, ms = 30000, step = 800) {
-  return waitForPort({ port, timeoutMs: ms, intervalMs: step, isOpen, sleep, now: Date.now });
+  return waitForPort({ port, timeoutMs: ms, intervalMs: step, isOpen: p=>cancelled()||isOpen(p), sleep, now: Date.now });
 }
 
 const waiters = {
@@ -73,7 +76,13 @@ const waiters = {
   comfyUi: () => waitPort(START_PORTS.comfyUi, START_WAITS.comfyUi.timeoutMs, START_WAITS.comfyUi.stepMs),
 };
 
-await runStartLifecycle({
+// 守护是唯一桌面启动者，显式启动可解除上次正常退出留下的暂停。
+async function start(ctx,nested=false){
+  cancelled=ctx.cancelled;
+  requestDesktop(ROOT);
+  const result=await runStartLifecycle({
+  cancelled,onStage:(name,status)=>ctx.update('starting','启动阶段 '+name+' · '+status),
+  supervisedDesktop:true, independentWatchers:true,
   root: ROOT,
   nodeExe: NODE,
   config: localConfig,
@@ -89,3 +98,34 @@ await runStartLifecycle({
   waiters,
   sleep,
 });
+
+  atomic(ROOT,'ops-start.json',{attempt:ctx.attempt,at:Date.now(),...result});
+  if(cancelled()||result.cancelled)return {result:'failed',detail:'启动已取消，转入关闭'};
+  if(nested)return {result:'ok',detail:'交由重启编排统一验收'};
+  ctx.update('verifying','核对桥接、账号、守护与 DSH 接口');
+  const end=Date.now()+90000;
+  let count=0;
+  while(!cancelled()&&Date.now()<end&&count<2){
+    const ok=await desktopPid().catch(()=>0)>0&&await bridgeReady(ROOT,bridgePort);
+    count=ok?count+1:0;
+    if(count<2)await sleep(1200);
+  }
+  if(cancelled())return {result:'failed',detail:'启动已取消，转入关闭'};
+  const missing=[];
+  for(const [name,port] of [['桥接',bridgePort],['SnowLuma',5099],['QQ HTTP',3000],['QQ WS',3001],['画图',8188]]){
+    if(!await isOpen(port))missing.push(name);
+  }
+  if(!guardAlreadyRunning())missing.push('看门狗');
+  const failed=missing.some(x=>['桥接','SnowLuma','看门狗'].includes(x));
+  if(count<2)missing.push('DSH');
+  return {result:failed?'failed':missing.length?'degraded':'ok',detail:missing.length?'未就绪：'+missing.join('、'):'启动完成，服务已就绪'};
+}
+const parent=process.argv.find(a=>a.startsWith('--parent-operation='))?.split('=')[1];
+if(parent){
+  const owner=currentOperation(ROOT);
+  if(!owner?.running||owner.pid!==process.ppid||owner.attempt!==parent||!['restart','restartFull'].includes(owner.action))throw Error('重启执行权已失效');
+  const result=await start({attempt:parent,cancelled:()=>!currentOperation(ROOT)?.running||currentOperation(ROOT)?.attempt!==parent,update:()=>{}},true);
+  if(result.result!=='ok')process.exitCode=1;
+}else{
+  process.exitCode=await operate(ROOT,'start',process.argv.find(a=>a.startsWith('--attempt='))?.slice(10),start,acknowledge);
+}

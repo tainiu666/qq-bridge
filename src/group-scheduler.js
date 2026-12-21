@@ -4,7 +4,40 @@ import { unreadMessagesV2, readThroughSeqV2 } from './group-history.js';
 
 const { wakeReasonWithSeq, wakeReasonBase, isDirectedWakeReason, isTimerWakeReason, wakeReasonSeq, wakePriority: wakePriorityV2 } = groupWakePolicy;
 
+/** 主动检查的调度间隔：保留默认 30~90 分钟、最小 60 秒，并读取调用时的热更配置。 */
+export function computeProactiveCheckDelayV2({ proactive = {}, random = Math.random, boundedTimerDelay } = {}) {
+  const min = boundedTimerDelay(Number(proactive.checkIntervalMinMs) || 1800000, 1800000, 60000);
+  const max = boundedTimerDelay(Number(proactive.checkIntervalMaxMs) || 5400000, 5400000, min);
+  return boundedTimerDelay(Math.floor(min + random() * (max - min)), min, 60000);
+}
+
+/** 主动搭话的当前概率与空闲判定：保留默认概率 0.4、15 分钟空闲门槛及各项衰减因子。 */
+export function computeProactiveCheckChanceV2({
+  proactive = {}, st, key, now = Date.now(), emotionInitiative = () => 0.5
+} = {}) {
+  const idleThreshold = Number(proactive.idleThresholdMs) || 15 * 60 * 1000;
+  const idle = now - (st.lastIncomingAt || 0);
+  const probBase = Number(proactive.probability);
+  let prob = Math.min(1, Math.max(0, Number.isFinite(probBase) ? probBase : 0.4));
+  // 两槽的「想说但没说」都算：主动搭话没有指定槽，哪一槽憋着话都说明她想开口。
+  const pendingThoughts = ['owner', 'guest'].reduce((n, scopeName) => {
+    const list = memoryBucketOf(st, scopeName).pendingThoughts;
+    return n + (Array.isArray(list) ? list.filter((t) => t && (!t.expiresAt || now < Number(t.expiresAt))).length : 0);
+  }, 0);
+  // 仅调节原有主动窗口，不新增触发器或绕过冷却。
+  prob = Math.min(1, prob * (0.5 + emotionInitiative(key, st.recentMessages?.findLast((m) => !m.isSelf && !m.recalled)?.userId)));
+  if (pendingThoughts > 0) prob = Math.min(1, prob * 1.4);
+  if (st.lastAiReplyAt && now - Number(st.lastAiReplyAt) < 30 * 60 * 1000) prob *= 0.5;
+  const hour = new Date(now).getHours();
+  if (hour >= 23 || hour < 8) prob *= 0.3;
+  const recent = Array.isArray(st.recentMessages) ? st.recentMessages : [];
+  const aiCount = recent.filter((m) => m && m.isSelf && now - Number(m.time || 0) < 60 * 60 * 1000).length;
+  if (aiCount >= 5) prob *= 0.3;
+  return { prob, idle, idleThreshold };
+}
+
 export function createGroupScheduler({
+  emotionInitiative = () => 0.5,
   cfg, socialV2, getMode, getSocialV2State, saveSocialV2State, ensureWakeableV2,
   isSessionAllowedInCurrentMode, v2ToolEnabled, isConversationBusyV2, busyReasonV2, scopeOwnerFor,
   beforeWake, sendWakePromptV2, boundedTimerDelay, log, setTimeout, clearTimeout, random = Math.random
@@ -376,34 +409,36 @@ export function createGroupScheduler({
     if (!isSessionAllowedInCurrentMode(key)) return;
     const st = getSocialV2State(key);
     if (st.proactiveTimer) return;
-    const p = cfg.socialV2?.proactive ?? {};
-    const min = boundedTimerDelay(Number(p.checkIntervalMinMs) || 1800000, 1800000, 60000);
-    const max = boundedTimerDelay(Number(p.checkIntervalMaxMs) || 5400000, 5400000, min);
-    const delay = boundedTimerDelay(Math.floor(min + random() * (max - min)), min, 60000);
-    st.proactiveTimer = setTimeout(() => {
+    const delay = computeProactiveCheckDelayV2({
+      proactive: cfg.socialV2?.proactive ?? {},
+      random,
+      boundedTimerDelay
+    });
+    let timer;
+    timer = setTimeout(() => {
+      // 旧定时器/已取消的定时器不能清掉后来新排的定时器，也不能借回调复活已删除或已替换的会话。
+      if (st.proactiveTimer !== timer) return;
       st.proactiveTimer = null;
+      if (!socialV2.conversations || socialV2.conversations.get(key) !== st) return;
+      // 定时器到点时重新检查开关、暂停、模式与权限；热更关闭后不再触发也不再续排。
+      if (cfg.socialV2?.proactive?.enabled === false) return;
+      if (socialV2.paused || getMode() !== 'reserved2') return;
+      if (!isSessionAllowedInCurrentMode(key)) return;
       ensureWakeableV2(st, { key });
-      const idleThreshold = Number(p.idleThresholdMs) || 15 * 60 * 1000;
-      const idle = Date.now() - (st.lastIncomingAt || 0);
-      const probBase = Number(p.probability);
-      let prob = Math.min(1, Math.max(0, Number.isFinite(probBase) ? probBase : 0.4));
-      // 两槽的「想说但没说」都算：主动搭话没有指定槽，哪一槽憋着话都说明她想开口。
-      const pendingThoughts = ['owner', 'guest'].reduce((n, scopeName) => {
-        const list = memoryBucketOf(st, scopeName).pendingThoughts;
-        return n + (Array.isArray(list) ? list.filter((t) => t && (!t.expiresAt || Date.now() < Number(t.expiresAt))).length : 0);
-      }, 0);
-      if (pendingThoughts > 0) prob = Math.min(1, prob * 1.4);
-      if (st.lastAiReplyAt && Date.now() - Number(st.lastAiReplyAt) < 30 * 60 * 1000) prob *= 0.5;
-      const hour = new Date().getHours();
-      if (hour >= 23 || hour < 8) prob *= 0.3;
-      const recent = Array.isArray(st.recentMessages) ? st.recentMessages : [];
-      const aiCount = recent.filter((m) => m && m.isSelf && Date.now() - Number(m.time || 0) < 60 * 60 * 1000).length;
-      if (aiCount >= 5) prob *= 0.3;
+      if (!socialV2.conversations || socialV2.conversations.get(key) !== st) return;
+      const { prob, idle, idleThreshold } = computeProactiveCheckChanceV2({
+        proactive: cfg.socialV2?.proactive ?? {},
+        st,
+        key,
+        now: Date.now(),
+        emotionInitiative
+      });
       if (idle >= idleThreshold && random() < prob && !isConversationBusyV2(key, st)) {
         void sendWakePromptV2(key, 'proactiveCheck').catch((error) => log(`[reserved2] proactive 唤醒异常 ${key}:`, error?.message ?? error));
       }
       scheduleProactiveCheckV2(key);
     }, delay);
+    st.proactiveTimer = timer;
     st.proactiveTimer.unref?.();
     log(`[reserved2] 已安排主动机会检查 ${key}，约 ${Math.round(delay / 60000)}min 后`);
   }

@@ -19,7 +19,7 @@ import net from 'node:net';
 import http from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { safeFetchRawToFile } from './safe-fetch.js';
-import { waitDevtoolsTarget } from './devtools-probe.js';
+import { waitDevtoolsUrl } from './devtools-probe.js';
 
 export const DYX_SITE = 'https://dyxhsdownloader.com/';
 
@@ -120,7 +120,7 @@ async function withBrowser(opts, fn) {
   };
   try {
     child = spawn(chromePath, args, { windowsHide: false, stdio: ['ignore', 'ignore', 'ignore'] });
-    const wsUrl = await waitDevtoolsTarget(port, Date.now() + 25000, { probeTimeoutMs: 1500, intervalMs: 250, emptyValue: '' });
+    const wsUrl = await waitDevtoolsUrl(port, Date.now() + 25000, { probeTimeoutMs: 1500, intervalMs: 250, emptyValue: '' });
     if (!wsUrl) return { ok: false, error: 'DevTools 未就绪（Chrome 起不来）' };
     const WS = globalThis.WebSocket;
     if (typeof WS !== 'function') return { ok: false, error: '当前 Node 没有 WebSocket' };

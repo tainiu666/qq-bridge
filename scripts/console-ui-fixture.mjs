@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Offline console preview. No production modules, credentials, state, or network clients are loaded. */
 import http from 'node:http';
+import { readEmotionSettings } from '../src/console/emotion-settings.js';
 import { readFile } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -607,6 +608,29 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
           case '/api/socialV2/activity': return json({ ok: true, paused: state.paused });
           case '/api/socialV2/tool-log': return json({ ok: true, entries: state.toolLog });
           case '/api/socialV2/moods': return json({ ok: true, enabled: true, at: Date.now(), groups: [] });
+          case '/api/socialV2/emotion-v3': {
+            const settings = readEmotionSettings({});
+            const key = 'group:123456789';
+            const at = Date.now();
+            const person = (userId,name,affinity,grudge) => ({
+              userId,name,affinity,grudge,history:[{at,affinity,grudge,trust:53,intimacy:43,reason:'谢谢'}],
+              growth:{stage:'熟悉',days:9,timeline:[{at,stage:'熟悉',reason:'稳定互动'}]},personal:{mood:settings.baseline},
+              plan:{moodValues:settings.baseline,compound:'小得意',mood:'开心',reasons:['收到感谢'],initiative:0.6,voiceProfile:'daily'},episodes:[],
+              relation:'普通',gainToday:2.5,interactions:12,lastAt:at,recentStrikes:1,
+              bond:{trust:53,familiarity:71,intimacy:43,comfort:62,respect:74,disappointment:25,
+                memories:[{at,type:'conflict',resolved:false,summary:'<b>冲突</b>'}]}
+            });
+            const mood = {label:'平静',valence:0.2};
+            return json({ok:true,key,health:{writable:true,entries:12,replayable:9},groups:[key,'group:987654321'],settings,at,label:'平静',valence:0.2,
+              mood:{...settings.baseline,joy:0.5},history:[{at:at-120000,valence:0.1},{at,valence:0.2}],
+              members:[person('553001','蓝湾',67,0),person('553002','白港',-26,4)],
+              events:[
+                {kind:'reply',channel:'voice',seq:12,at,audience:'owner',voice:mood,plan:{voiceProfile:'sweet'},actual:{profile:'sweet',channel:'voice',confirmed:true}},
+                {id:21,seq:12,at,kind:'incoming',trace:{sourceWeight:1,reason:'分句判断'},sender:{name:'阿明'},userId:'553001',reason:'分句判断',
+                  confidence:0.88,legacy:'夸奖',current:'无',delta:0,correctable:true,replayable:true,
+                  before:mood,after:mood,addressed:'self',events:[{label:'被道谢',weight:0.72,fatigue:1}]}
+              ]});
+          }
           case '/api/socialV2/relations': return json({ ok: true, at: Date.now(), groups: [], key: null, enabled: true, dailyGainCap: 8, strongThreshold: 6, members: [] });
           case '/api/socialV2/feedback': return json({ ok: true, entries: state.feedback });
           case '/api/socialV2/memory': return json({ ok: true, raw: { activeTopics: [{ text: '周末的阅读计划', pendingQuestion: '有没有推荐的书？' }], pendingThoughts: [{ text: '分享一张风景照片', motivation: '轻松交流' }], memberImpressions: { 演示群友: { traits: ['友善', '喜欢技术'], interactionCount: 6 } } } });

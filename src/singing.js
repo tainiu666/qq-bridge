@@ -1,4 +1,11 @@
-import crypto from 'node:crypto';
+import { mixSong } from './song-mix.js';
+import { separateSong } from './song-separate.js';
+import { songConverter } from './song-convert.js';
+import { assessSong, chooseSongTake } from './song-takes.js';
+import { songStages, pitchStage } from './song-stages.js';
+import { planSongPitch } from './song-pitch.js';
+import { repairSong } from './song-repair.js';
+import { speakerSimilarityEres } from './voice-worker.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,7 +36,7 @@ const SVC_DEFAULTS = {
  * @returns {{dir:string, python:string, script:string, checkpoint:string, config:string}}
  */
 export function svcPaths(cfg = {}) {
-  const pick = (key, envName) => String(cfg[key] || process.env[envName] || SVC_DEFAULTS[key]);
+  const pick = (key, envName) => String(cfg[key] || process.env[envName] || SVC_DEFAULTS[key[3].toLowerCase() + key.slice(4)]);
   return {
     dir: pick('svcDir', 'SING_SVC_DIR'),
     python: pick('svcPython', 'SING_SVC_PY'),
@@ -305,20 +312,6 @@ function probeSeconds(file) {
   });
 }
 
-/** 读音频平均电平（dBFS）。volumedetect 把结果打在 stderr 上；解析不到返回 NaN。 */
-function meanVolumeDb(file) {
-  return new Promise((resolve) => {
-    const child = spawn(FFMPEG, ['-hide_banner', '-i', file, '-af', 'volumedetect', '-f', 'null', '-'], { windowsHide: true });
-    let err = '';
-    child.stderr.on('data', (b) => { err += String(b); });
-    child.on('close', () => {
-      const m = err.match(/mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/);
-      resolve(m ? Number(m[1]) : NaN);
-    });
-    child.on('error', () => resolve(NaN));
-  });
-}
-
 /** 读音频的中位基频（只算发声帧）；失败返回 0。用于把原唱音域对齐到她的嗓子。 */
 export async function medianF0(file, root, python, execute = run) {
   try {
@@ -534,6 +527,14 @@ async function singSongCore(root, opts, started, onWorkDir) {
     }
   } catch { /* workRoot 读不了就算了 */ }
 
+  const stage = songStages(root, onLog);
+  const fetchTrack = async (url, get) => {
+    const targets = { audio: path.join(work, 'download.wav') };
+    const result = await stage('source', { url, maxSeconds, day: Math.floor(Date.now() / 86400000) }, [], targets,
+      async () => ({ audio: await get() }));
+    return result.audio;
+  };
+
   // 1) 拿到输入音频：链接直接用；不是链接就先当本机路径认，认不到再当歌名去搜
   let input = null;
   let sourceUrl = /^https?:\/\//i.test(rawSource) ? rawSource : '';
@@ -551,9 +552,12 @@ async function singSongCore(root, opts, started, onWorkDir) {
       const direct = path.join(work, 'direct.wav');
       const takeDirect = async (h) => {
         onLog('[sing] 拉官方音源 ' + h.provider + ' · ' + h.title + ' - ' + h.artist);
-        await downloadDirectAudio({ url: h.url, headers: h.headers, out: direct, maxSeconds: maxSeconds + 60, onLog });
+        input = await fetchTrack(h.url, async () => {
+          await downloadDirectAudio({ url: h.url, headers: h.headers, out: direct, maxSeconds: maxSeconds + 60, onLog });
+          return direct;
+        });
         sourceMeta = h;
-        input = direct;
+
       };
       const hit = await resolveSongSource(rawSource, { onLog, root });
       if (hit && !hit.fallback) {
@@ -573,7 +577,7 @@ async function singSongCore(root, opts, started, onWorkDir) {
   }
   if (!input && sourceUrl) {
     onLog('[sing] 下载音源 ' + sourceUrl.slice(0, 100));
-    input = await downloadSongAudio(sourceUrl, work, { onLog });
+    input = await fetchTrack(sourceUrl, () => downloadSongAudio(sourceUrl, work, { onLog }));
   }
   const srcSeconds = await probeSeconds(input);
   onLog('[sing] 素材 ' + path.basename(input) + '，' + srcSeconds + 's');
@@ -591,35 +595,10 @@ async function singSongCore(root, opts, started, onWorkDir) {
   // 先抢显存：ComfyUI 常驻能占掉 7/8GB，不腾出来 demucs 和 SVC 都会 OOM。
   await freeComfyMemory(onLog);
   if (wantSeparate) {
-    const sepc = path.join(work, 'sep');
-    // htdemucs_ft 是微调版，人声轨迹更干净（气声/齿音粘连更少）；权重 84MB 首次现下，
-    // 下不动或跑挂就退回 htdemucs，不能让整首歌唱挂掉。
-    const sepModels = ['htdemucs_ft', 'htdemucs'];
-    let sep = '';
-    const gpuEnv = { ...process.env, CUDA_VISIBLE_DEVICES: '0', TORCH_HOME: process.env.TORCH_HOME || path.join(os.homedir(), '.cache', 'torch') };
-    let sepOk = false;
-    let usedModel = '';
-    for (const model of sepModels) {
-      const cand = path.join(sepc, model, 'cut', 'vocals.wav');
-      onLog('[sing] 分离人声（demucs·' + model + '·cuda）');
-      try {
-        await run(GSV_PY, ['-m', 'demucs.separate', '--two-stems', 'vocals', '-n', model, '-j', '1', '-o', sepc, '-d', 'cuda', cut],
-          { onLog, timeoutMs: 1800000, env: gpuEnv });
-        if (fs.existsSync(cand) && fs.statSync(cand).size > 10000) {
-          sepOk = true; usedModel = model; sep = cand;
-          onLog('[sing] demucs 完成（' + model + '）');
-          break;
-        }
-      } catch (e) {
-        onLog('[sing] ' + model + ' 失败：' + String(e?.message ?? e).slice(0, 140));
-      }
-    }
-    if (sepOk) {
-      vocal = sep;
-      const instRaw = path.join(sepc, usedModel, 'cut', 'no_vocals.wav');
-      if (fs.existsSync(instRaw) && fs.statSync(instRaw).size > 10000) inst = instRaw;
-      else onLog('[sing] 没拿到伴奏轨（no_vocals），成品将只有人声');
-    } else onLog('[sing] 人声分离没出结果，直接用原音');
+    const stems = await stage('demucs', { models: ['htdemucs_ft', 'htdemucs'] }, [cut, path.join(root, 'src/song-separate.js')],
+      { vocal: path.join(work, 'vocals.wav'), inst: path.join(work, 'bed.wav') },
+      () => separateSong({ cut, work, run, GSV_PY, onLog }));
+    ({ vocal, inst } = stems);
   }
 
   // 3.5) 跳过前奏/开嗓空白：从第一声人声开始，别让她前面干等一片静音
@@ -641,13 +620,11 @@ async function singSongCore(root, opts, started, onWorkDir) {
     onLog('[sing] 跳过前奏 ' + offset.toFixed(1) + 's，取 ' + take.toFixed(1) + 's 人声');
   }
 
-  // 4) 换成她的嗓子，唱完先自审；不满意就克隆原唱音色重唱一遍
-  const ref = resolveVoiceRef(root, voiceName);
-  const herVoiceName = path.basename(path.dirname(ref));
+  const baseRef = resolveVoiceRef(root, voiceName);
+  const herVoiceName = path.basename(path.dirname(baseRef));
   const singCfg = readSingingConfig(root);
   const wantReview = opts.review !== false && singCfg.review !== false;
-  const minScore = Number(opts.reviewMinScore || singCfg.minScore || 78);
-  const autoClone = opts.autoCloneOriginal !== false && singCfg.autoCloneOriginal !== false;
+  const minScore = Math.max(1, Math.min(100, Number(opts.reviewMinScore) || Number(singCfg.minScore) || 78));
 
   // 唱转参数可配：以前全部写死（30 步 / cfg 0.7），没法按歌调。
   // config.socialV2.singing.diffusionSteps / inferenceCfgRate / autoPitch 可覆盖。
@@ -660,65 +637,14 @@ async function singSongCore(root, opts, started, onWorkDir) {
   const svcReady = assertSvcReady(svc, root);
   onLog('[sing] 唱转引擎 ' + svc.dir + ' · ' + path.basename(svcReady.ckpt));
 
-  // 唱转缓存：同一段人声 + 同一个音色参考 + 同一组参数，结果直接复用。
-  // 以前重复点同一首歌要重新 demucs + 唱转，白烧 3~6 分钟 GPU。
-  const svcCacheDir = path.join(root, 'state', 'sing-cache');
-  fs.mkdirSync(svcCacheDir, { recursive: true });
-  const fileHash = (f) => {
-    try { return crypto.createHash('md5').update(fs.readFileSync(f)).digest('hex').slice(0, 12); } catch { return 'x'; }
-  };
-  const vocalHash = fileHash(vocal);
-
   let inferenceMs = 0;
-  const svcOnce = async (refPath, tag, semi = 0) => {
-    const dir = path.join(work, 'out-' + tag);
-    fs.mkdirSync(dir, { recursive: true });
-    const cacheKey = 'vc-' + [vocalHash, fileHash(refPath), svcSteps, svcCfgRate, semi].join('-') + '.wav';
-    const cachedFile = path.join(svcCacheDir, cacheKey);
-    if (fs.existsSync(cachedFile) && fs.statSync(cachedFile).size > 20000) {
-      const copy = path.join(dir, 'cached.wav');
-      fs.copyFileSync(cachedFile, copy);
-      onLog('[sing] 唱转命中缓存（' + tag + '），跳过 GPU');
-      return copy;
-    }
-    const svcArgs = [svcReady.script, vocal, refPath, dir, '--checkpoint', svcReady.ckpt, '--config', svcReady.cfgFile,
-      '--diffusion-steps', String(svcSteps), '--inference-cfg-rate', String(svcCfgRate)];
-    if (semi) svcArgs.push('--semi-tone-shift', String(semi));
-    const inferenceStart = performance.now();
-    const res = await run(svc.python, svcArgs, {
-      cwd: svc.dir,
-      timeoutMs: 2400000,
-      env: { ...process.env, CUDA_VISIBLE_DEVICES: '0', PYTORCH_CUDA_ALLOC_CONF: 'max_split_size_mb:512', PYTHONUNBUFFERED: '1' },
-      onLog,
-      forwardOutput: true
-    });
-    inferenceMs += performance.now() - inferenceStart;
-    const file = newestFile(dir, '.wav');
-    if (!file) throw new Error('唱转没产出文件（' + tag + '）：' + res.tail.slice(-4).join(' | '));
-    try { fs.copyFileSync(file, cachedFile); } catch { /* 缓存写不进去不影响交付 */ }
-    return file;
-  };
-
-  // 音域匹配：seed-vc 直接照原唱音高换音色，她的嗓子够不到就会发虚/破音。
-  // 量出双方中位 f0，差几个半音就移几个，最多 ±5（再多就不像原曲了）。
-  let pitchShift = 0;
-  if (autoPitch) {
-    try {
-      const [vf, hf] = await Promise.all([medianF0(vocal, root, svc.python), medianF0(ref, root, svc.python)]);
-      if (vf > 50 && hf > 50) {
-        // 她的 ref 是「说话」中位 f0，比唱歌时高一点，乘 0.9 估成唱歌音域；
-        // 而且移调超过 ±2 半音整首歌的调就变了（+5 等于升纯四度），宁可不动。
-        const maxSemi = Math.max(0, Math.min(4, Number(singCfg.autoPitchMaxSemi) || 3));
-        const target = hf * 0.9;
-        const want = Math.round(12 * Math.log2(target / vf));
-        pitchShift = Math.max(-maxSemi, Math.min(maxSemi, want));
-        if (pitchShift) onLog('[sing] 音域匹配：原唱 ' + Math.round(vf) + 'Hz → 她约 ' + Math.round(target) + 'Hz，移调 ' + pitchShift + ' 半音（上限 ±' + maxSemi + '）');
-        else onLog('[sing] 音域匹配：音域接近，不移调（原唱 ' + Math.round(vf) + 'Hz / 她约 ' + Math.round(target) + 'Hz）');
-      } else onLog('[sing] 未取得有效的原唱或参考音高，跳过自动移调');
-    } catch (error) {
-      onLog('[sing] 音域匹配跳过：' + String(error?.message ?? error).slice(0, 100));
-    }
-  }
+  const convert = songConverter({ work, svc, svcReady, svcSteps, cfgRate: svcCfgRate, run, onLog,
+    stage, newestFile, recordTime: ms => { inferenceMs += ms; } });
+  const maxSemi = Math.min(4, Math.max(0, Number(singCfg.autoPitchMaxSemi ?? 3) || 0));
+  const { ref, pitchShift, range } = await pitchStage(stage, planSongPitch, {
+    root, python: svc.python, vocal, ref: baseRef, maxSemi, autoPitch,
+    style: opts.style || singCfg.style || '', onLog
+  }, work);
 
   // 【2026-12-01 修·跑调根因】音域匹配原来只把 --semi-tone-shift 给了唱转，伴奏轨原封不动，
   // 于是「人声升 3 半音、伴奏还是原调」，混出来整首跑调。
@@ -740,89 +666,49 @@ async function singSongCore(root, opts, started, onWorkDir) {
   }
 
   onLog('[sing] 唱转 → ' + herVoiceName + '（' + path.basename(ref) + '，' + svcSteps + ' 步 / cfg ' + svcCfgRate + '）');
-  let produced = await svcOnce(ref, 'her', pitchShift);
-  let voiceUsed = herVoiceName;
-  let attempts = 1;
-  let review = null;
-  if (wantReview) {
-    review = await reviewSinging({ root, reference: vocal, generated: produced, inst, minScore, segments: singCfg.reviewSegments, onLog });
-  }
-
-  // 审不过 → 从原唱干轨里挑一段干净的当目标音色，重唱一遍再评分，两版取高分。
-  // 这一步就是「唱得不好就直接克隆原唱音色」：旋律和吐字完全沿用原唱干轨，
-  // 只把音色参考换成原唱本人，seed-vc 会贴得比任何外部音色都紧。
-  // 首唱（默认音色）没过线 → 换原唱音色重唱再核验。
-  // 审核没跑起来（ok:false）也算「没通过」，同样走原唱音色兜底，否则等于没有核验。
-  // 长歌不重唱：两次唱转会顶到 MCP 宿主 725s 的硬上限，被掐掉时连错误文本都读不到。
-  const autoCloneMaxSec = Math.max(60, Number(singCfg.autoCloneMaxSeconds) || 180);
-  const vocalSec = await probeSeconds(vocal);
-  const longSong = vocalSec > autoCloneMaxSec;
-  if (wantReview && autoClone && review && (review.ok === false || review.pass === false)) {
-    if (longSong) {
-      onLog('[sing] 人声 ' + Math.round(vocalSec) + 's 超过自动重唱上限 ' + autoCloneMaxSec + 's，跳过原唱音色重唱（两遍会超宿主 725s 上限），直接交付首唱');
-    } else {
-    onLog('[sing] 首唱' + (review.ok ? ' ' + review.score + ' 分（' + review.verdict + '）没过 ' + minScore + ' 分线' : '审核没跑起来') + '，换原唱音色重唱再核验');
-    let cloneRef = '';
-    try { cloneRef = await pickOriginalTimbreRef(vocal, work); } catch (error) {
-      onLog('[sing] 取原唱音色参考失败：' + String(error?.message ?? error).slice(0, 120));
-    }
-    if (cloneRef) {
-      attempts = 2;
-      const second = await svcOnce(cloneRef, 'orig', pitchShift);
-      const review2 = await reviewSinging({ root, reference: vocal, generated: second, inst, minScore, segments: singCfg.reviewSegments, onLog });
-      if (review2.ok && Number(review2.score) > Number(review.score || 0)) {
-        produced = second;
-        review = review2;
-        voiceUsed = '原唱克隆';
-        onLog('[sing] 原唱音色版更好（' + review2.score + ' 分），用这一版');
-      } else {
-        onLog('[sing] 原唱音色版没更好（' + (review2.ok ? review2.score : review2.error) + '），保留原版');
-        review.retry = review2.ok ? { score: review2.score, verdict: review2.verdict, notes: review2.notes } : { error: review2.error };
-      }
-    }
-    }
-  }
-
-  // 4.5) 人声精修 + 混回伴奏
-  // 以前成品是「干人声」：没有伴奏、没有去齿音、没有压缩和空间感，听着又干又刺。
-  // 现在人声走 de-esser → 轻压缩 → 短混响，再和伴奏按 0dB / -4dB 混合。
-  {
-    const polished = path.join(work, 'vocal-polish.wav');
-    // adeclick 压掉 SVC 采样突变（自检里那 0.3% 的「爆音/咔哒」就是它），
-    // 其余是去齿音 → 轻压缩 → 一点点房间感 → 限幅。
-    // 2026-11-23 加强：去齿音更狠一点（i 0.35→0.45）、挖掉 320Hz 的闷、加一层轻降噪压 SVC 底噪。
-    const vChain = 'adeclick,afftdn=nr=6:nf=-55,highpass=f=70,deesser=i=0.45,equalizer=f=320:width_type=o:width=1.2:g=-1.2,acompressor=threshold=0.12:ratio=2:attack=12:release=220,aecho=0.7:0.6:28:0.12,alimiter=limit=0.97';
+  const initial = await convert(vocal, ref, 'her', pitchShift);
+  const retryCfg = svcCfgRate >= 0.75 ? svcCfgRate - 0.08 : svcCfgRate + 0.08;
+  const duration = await probeSeconds(vocal);
+  const short = duration > 0 && duration <= (Number(singCfg.autoCloneMaxSeconds) || 180);
+  const budget = () => performance.now() - started < 540000;
+  let originalRef;
+  async function audit(generated, kind) {
+    if (!wantReview) return null;
+    const result = await reviewSinging({ root, reference: vocal, generated, inst, minScore, segments: singCfg.reviewSegments, onLog });
+    if (!result.ok) return result;
+    const sample = path.join(work, 'check-' + (kind || 'first') + '.wav');
+    let similarity = null;
     try {
-      await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-i', produced, '-af', vChain, '-ar', '44100', '-ac', '2', polished]);
-    } catch (error) {
-      onLog('[sing] 人声精修失败（用原轨）：' + String(error?.message ?? error).slice(0, 100));
-      fs.copyFileSync(produced, polished);
-    }
-    if (inst) {
-      const mixed = path.join(work, 'mixed.wav');
-      try {
-        // 混音规则：伴奏保持原电平（那是原曲已经混好的配乐，不该被压），把人声提到伴奏上方 1dB。
-        // 早先按「伴奏压到人声 -4dB」做过，结果音乐被砍 16dB，听上去像清唱加了个远处的收音机。
-        const [vDb, iDb] = await Promise.all([meanVolumeDb(polished), meanVolumeDb(inst)]);
-        const vocalGain = Number.isFinite(vDb) && Number.isFinite(iDb) ? Math.max(-12, Math.min(18, (iDb - 1) - vDb)) : 6;
-        // 侧链压缩：拿人声当 key 去压伴奏，唱到哪伴就退一点，咬字不会被糊住。
-        // normalize=0 保持绝对电平，避免 amix 默认把两轨各砍 6dB。
-        const useSidechain = singCfg.sidechain !== false;
-        const mixChain = useSidechain
-          ? '[0:a]volume=' + vocalGain.toFixed(2) + 'dB[lead];[1:a]asplit=2[bed][key];[bed][key]sidechaincompress=threshold=0.05:ratio=3.5:attack=6:release=220[duck];[lead][duck]amix=inputs=2:normalize=0:duration=longest[out]'
-          : '[0:a]volume=' + vocalGain.toFixed(2) + 'dB[lead];[lead][1:a]amix=inputs=2:normalize=0:duration=first[out]';
-        await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-i', polished, '-i', inst,
-          '-filter_complex', mixChain,
-          '-map', '[out]', '-ar', '44100', '-ac', '2', mixed]);
-        produced = mixed;
-        onLog('[sing] 混回伴奏（人声 ' + vDb.toFixed(1) + 'dB → 提到 ' + (vDb + vocalGain).toFixed(1) + 'dB，伴奏 ' + iDb.toFixed(1) + 'dB 原样保留' + (useSidechain ? '，侧链压缩开' : '') + '）');
-      } catch (error) {
-        onLog('[sing] 混伴奏失败（只发人声）：' + String(error?.message ?? error).slice(0, 120));
-      }
-    } else {
-      produced = polished;
-    }
+      await run(FFMPEG, ['-y', '-loglevel', 'error', '-ss', String(Math.max(0, duration / 3 - 4)), '-i', generated,
+        '-t', '15', '-af', 'silenceremove=start_periods=1:start_threshold=-48dB', '-ar', '16000', '-ac', '1', sample]);
+      const sim = await speakerSimilarityEres(kind === 'original' ? originalRef : ref, [sample], { root, pythonPath: GSV_PY });
+      if (sim.ok) similarity = sim.scores?.[0]?.score ?? null;
+      else onLog('[sing] 声纹不可用：' + sim.reason);
+    } catch (error) { onLog('[sing] 声纹复核失败：' + error.message); }
+    const verdict = assessSong(result, similarity, { minScore, pitchShift, minSpeakerSim: Number(singCfg.minSpeakerSim) || 0.35 });
+    onLog('[sing] 目标声纹 ' + similarity + '，综合审核' + (verdict.pass ? '通过' : '未过'));
+    return verdict;
   }
+  const { produced: lead, review, attempts, voice: voiceUsed } = await chooseSongTake({
+    initial, audit, voice: herVoiceName, onLog,
+    repair: () => budget() && singCfg.localRepair !== false && repairSong({
+      root, python: svc.python, vocal, generated: initial, work, pitchShift, onLog,
+      convert: (input, tag) => convert(input, ref, 'local-' + tag, pitchShift, retryCfg)
+    }),
+    retry: () => short && budget() && convert(vocal, ref, 'retry', pitchShift, retryCfg),
+    original: opts.autoCloneOriginal === true && short && (async () => {
+      if (!budget()) return null;
+      originalRef = await pickOriginalTimbreRef(vocal, work);
+      return originalRef && convert(vocal, originalRef, 'orig', pitchShift);
+    })
+  });
+  const sidechain = singCfg.sidechain !== false;
+  const mix = await stage('mix', { sidechain, bed: !!inst }, [lead, inst, path.join(root, 'src/song-mix.js')].filter(Boolean),
+    { audio: path.join(work, 'mix-cache.wav') }, async () => {
+      const audio = await mixSong({ work, produced: lead, inst, sidechain, run, FFMPEG, onLog });
+      return inst && path.basename(audio) !== 'mixed.wav' ? { fallback: audio } : { audio };
+    });
+  const produced = mix.audio || mix.fallback;
 
   // 5) 落到语音库，等她用 qq_send_voice 发
   const libDir = path.resolve(root, 'audio');
@@ -849,7 +735,7 @@ async function singSongCore(root, opts, started, onWorkDir) {
     }
   } catch {}
   if (tempVoiceRemoved) onLog('[sing] 已清理临时音色 ' + tempVoiceRemoved + ' 个（原唱音色不留在音色库）');
-  else onLog('[sing] 原唱音色为临时参考，已随工作目录删除，音色库无新增');
+  else if (originalRef) onLog('[sing] 原唱临时参考已清理');
 
   const brief = reviewBrief(review);
   const sourceInfo = sourceMeta
@@ -860,7 +746,7 @@ async function singSongCore(root, opts, started, onWorkDir) {
   const inferenceSeconds = Math.round(inferenceMs) / 1000;
   const label = output.segments.length ? output.segments.length + ' 段' : output.name;
   onLog(`[sing] 完成 ${label}（${output.seconds}s，${Math.round(output.bytes / 1024)}KB，总耗时 ${costSeconds}s，推理 ${inferenceSeconds}s）`);
-  return { ok: true, ...output, costSeconds, inferenceSeconds, voice: voiceUsed, attempts, review: brief, source: sourceInfo, pitchShift, tempVoiceRemoved };
+  return { ok: true, ...output, costSeconds, inferenceSeconds, voice: voiceUsed, attempts, review: brief, source: sourceInfo, pitchShift, range, tempVoiceRemoved };
 }
 
 export async function exportSongAudio(input, libDir, base, { maxSeconds, segmentSeconds, split }) {
@@ -894,7 +780,7 @@ export async function exportSongAudio(input, libDir, base, { maxSeconds, segment
 
 /**
  * 读 singing 相关配置（config.json 里 socialV2.singing，没有就走默认值）。
- * 支持：review（要不要审）、minScore（及格线）、autoCloneOriginal（审不过要不要克隆原唱音色）、
+ * 支持：review（要不要审）、minScore（及格线）、localRepair（局部重唱）、
  *       reviewSegments（抽样段数）。
  * @param {string} root
  */

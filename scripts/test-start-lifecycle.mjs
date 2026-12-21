@@ -101,7 +101,7 @@ function makeHarness(options = {}) {
     if (args[0] === paths.comfyCtl) return 'comfy-ctl';
     if (args[0] === paths.loraWatch) return 'lora-watch';
     if (args[0] === paths.refsWatch) return 'refs-watch';
-    if (cmd === paths.dshExe) return 'DSH';
+    if (path.basename(cmd) === 'explorer.exe') return 'DSH';
     return 'unknown';
   };
   const execFileSync = (file, args, opts) => {
@@ -307,7 +307,7 @@ await test('所有服务按原顺序拉起，命令参数与日志保持', async
     '启动 comfy-ctl pid=6002',
     '启动 lora-watch pid=6003',
     '参考索引监听：tools/refs_watch.py 不存在，跳过',
-    'DSH 已拉起（窗口出现要几秒；它起来后会自动把 MCP 子进程一起带起来）',
+    'DSH 已请求启动，尚未确认就绪',
     '启动 DSH pid=6004',
     '桥接控制台已监听（4321）',
     'ComfyUI 就绪（8188）',
@@ -316,22 +316,22 @@ await test('所有服务按原顺序拉起，命令参数与日志保持', async
 
   const spawns = eventsOf(h, 'spawn');
   assert.deepEqual(spawns.map((e) => e.label), ['QQ.exe', 'hide-console-task', 'comfy-ctl', 'lora-watch', 'DSH']);
-  assert.equal(eventsOf(h, 'unref').length, 5, '每个 detached 子进程都要 unref');
+  assert.equal(eventsOf(h, 'unref').length, 5, '每个后台子进程都要 unref');
   assert.deepEqual(spawns[0].args, []);
   assert.equal(spawns[0].cmd, h.paths.qqExe);
-  assert.deepEqual(spawns[0].opts, { cwd: path.dirname(h.paths.qqExe), windowsHide: true, stdio: 'ignore', detached: true });
+  assert.deepEqual(spawns[0].opts, { cwd: path.dirname(h.paths.qqExe), windowsHide: true, stdio: 'ignore', detached: process.platform !== 'win32' });
   assert.equal(spawns[1].cmd, 'schtasks.exe');
   assert.deepEqual(spawns[1].args, ['/run', '/tn', 'QQBridge-HideConsole']);
-  assert.deepEqual(spawns[1].opts, { cwd: FIXTURE_ROOT, windowsHide: true, stdio: 'ignore', detached: true });
+  assert.deepEqual(spawns[1].opts, { cwd: FIXTURE_ROOT, windowsHide: true, stdio: 'ignore', detached: process.platform !== 'win32' });
   assert.equal(spawns[2].cmd, h.paths.pythonw);
   assert.deepEqual(spawns[2].args, [h.paths.comfyCtl, 'daemon', '--idle', '300', '--floor', '2500']);
-  assert.deepEqual(spawns[2].opts, { cwd: FIXTURE_ROOT, windowsHide: true, stdio: 'ignore', detached: true });
+  assert.deepEqual(spawns[2].opts, { cwd: FIXTURE_ROOT, windowsHide: true, stdio: 'ignore', detached: process.platform !== 'win32' });
   assert.equal(spawns[3].cmd, h.paths.ttsPythonw);
   assert.deepEqual(spawns[3].args, [h.paths.loraWatch]);
-  assert.deepEqual(spawns[3].opts, { cwd: FIXTURE_ROOT, windowsHide: true, stdio: 'ignore', detached: true });
-  assert.equal(spawns[4].cmd, h.paths.dshExe);
-  assert.deepEqual(spawns[4].args, []);
-  assert.deepEqual(spawns[4].opts, { cwd: path.dirname(h.paths.dshExe), windowsHide: true, stdio: 'ignore', detached: true });
+  assert.deepEqual(spawns[3].opts, { cwd: FIXTURE_ROOT, windowsHide: true, stdio: 'ignore', detached: process.platform !== 'win32' });
+  assert.equal(path.basename(spawns[4].cmd), 'explorer.exe');
+  assert.deepEqual(spawns[4].args, ['shell:AppsFolder\\com.deepseek.dsh']);
+  assert.deepEqual(spawns[4].opts, { cwd: path.dirname(spawns[4].cmd), windowsHide: true, stdio: 'ignore', detached: process.platform !== 'win32' });
 
   const consoles = eventsOf(h, 'console');
   assert.deepEqual(consoles.map((e) => e.label), ['SnowLuma', 'guard.mjs']);
@@ -515,7 +515,7 @@ await test('refs_watch.py 存在时用与 lora_watch 相同解释器常驻拉起
   const refsSpawn = refsSpawns[0];
   assert.equal(refsSpawn.cmd, h.paths.ttsPythonw);
   assert.deepEqual(refsSpawn.args, [h.paths.refsWatch]);
-  assert.deepEqual(refsSpawn.opts, { cwd: FIXTURE_ROOT, windowsHide: true, stdio: 'ignore', detached: true });
+  assert.deepEqual(refsSpawn.opts, { cwd: FIXTURE_ROOT, windowsHide: true, stdio: 'ignore', detached: process.platform !== 'win32' });
   assert.ok(h.logs.includes('启动 refs-watch pid=6004'));
   assert.equal(result.stages.refsWatch.status, 'started');
   const refsPs = eventsOf(h, 'ps').filter((e) => e.key === 'refs');
@@ -529,7 +529,7 @@ await test('refs_watch.py 存在时用与 lora_watch 相同解释器常驻拉起
   const loraAt = actions.indexOf('spawn:lora-watch');
   assert.deepEqual(actions.slice(loraAt, loraAt + 4), ['spawn:lora-watch', 'ps:refs', 'spawn:refs-watch', 'ps:dsh']);
   assert.deepEqual(eventsOf(h, 'spawn').map((e) => e.label), ['QQ.exe', 'hide-console-task', 'comfy-ctl', 'lora-watch', 'refs-watch', 'DSH']);
-  assert.equal(eventsOf(h, 'unref').length, 6, '新增常驻进程同样 detached + unref');
+  assert.equal(eventsOf(h, 'unref').length, 6, '新增常驻进程同样 unref');
 });
 await test('refs_watch 已在跑时不重复拉起', async () => {
   const h = makeHarness({
@@ -691,7 +691,7 @@ await test('spawn 同步抛错与异步 error：日志可见且不阻断后续',
   assert.ok(h.logs.includes('启动 comfy-ctl 失败：comfy 异步失败'));
   assert.ok(h.logs.includes('启动 DSH 失败：DSH 同步失败'));
   assert.equal(h.logs.some((line) => line.startsWith('启动 DSH pid=')), false);
-  assert.equal(h.logs.some((line) => line.startsWith('DSH 已拉起')), false);
+  assert.equal(h.logs.some((line) => line.startsWith('DSH 已请求启动')), false);
   assert.ok(h.logs.includes('启动流程结束'));
   assert.equal(result.stages.dsh.status, 'failed');
   assert.equal(result.ready.bridge, true);

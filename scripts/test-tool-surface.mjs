@@ -346,7 +346,8 @@ await test('X 图集指定第 2 段只取该段，重复查询仍标明 QQ 回�
     assert.equal(again.data.videoSkipped, 0);
     assert.equal(again.data.sent, 0);
     assert.equal(wholePost, 0);
-    assert.equal(fetches, 2);
+    assert.equal(again.data.downloaded, 0);
+    assert.equal(fetches, 1, '该位次回执未确认，重复请求不能再次下载');
     assert.equal(fs.existsSync(first.data.items[0].path), true);
   }, {}, {
     validateFetchUrl: async () => {},

@@ -146,7 +146,11 @@ export function registerGroupStickerRoutes(on, deps) {
     if (reservedAt === false) return;
     try {
       const audience = resolveReplyAudienceV2(key, { atUserId, replyToMessageId: actualReplyToMessageId, quotedUserId: quotedInfo?.userId, targetSeq: body.targetSeq });
-      const sent = await sendStickerV2(key, stickerId, { replyToMessageId: actualReplyToMessageId, atUserId });
+      if (deps.mediaBlocked?.(key,'sticker',audience,true)) {
+        refundSendQuota(st,reservedAt,1);
+        return sendJson({ok:false,error:'对方已拒绝表情包，请使用文字'},409);
+      }
+      const sent = await sendStickerV2(key, stickerId, { audience, replyToMessageId: actualReplyToMessageId, atUserId });
       emotionReplay.reply(key, audience, 'sticker');
       const label = sent.entry?.desc || sent.entry?.localNote || '表情包';
       const text = `[表情包:${label}]`;

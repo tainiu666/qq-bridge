@@ -40,7 +40,7 @@ const JOBS = [
 function chromeCount() {
   try {
     const out = execFileSync('pwsh', ['-NoProfile', '-Command',
-      '(Get-Process -Name chrome -ErrorAction SilentlyContinue | Measure-Object).Count'], { encoding: 'utf8' })
+      '(Get-Process -Name chrome -ErrorAction SilentlyContinue | Measure-Object).Count'], { windowsHide: true, encoding: 'utf8' })
     return Number(String(out).trim()) || 0
   } catch { return 0 }
 }
@@ -48,7 +48,7 @@ function chromeCount() {
 function killChrome() {
   try {
     spawnSync('pwsh', ['-NoProfile', '-Command',
-      'Get-Process -Name chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue'], { encoding: 'utf8' })
+      'Get-Process -Name chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue'], { windowsHide: true, encoding: 'utf8' })
   } catch {}
 }
 

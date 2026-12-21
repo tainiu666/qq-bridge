@@ -510,9 +510,12 @@ test('AI 发送：成功路径、参数映射、动态情绪回调与降级告�
   ]]);
   assert.equal(callCount(h, 'synthesizeVoiceForV2'), 0);
   assert.deepEqual(h.calls.resolveVoicePathForV2, [['a.wav']]);
+  const beforePosting = h.calls.sendVoiceForV2[0][2].beforePosting;
+  assert.equal(typeof beforePosting, 'function');
+  assert.doesNotThrow(beforePosting);
   assert.deepEqual(h.calls.sendVoiceForV2, [[
     'group:123', 'a.wav',
-    { label: 'hello', verify: true, readback: true, audio: { volume: 0.8, normalize: true, loudness: -2 } }
+    { beforePosting, label: 'hello', verify: true, readback: true, audio: { volume: 0.8, normalize: true, loudness: -2 } }
   ]]);
   assert.deepEqual(h.calls.emotionReplayReply, [['group:123', audience, 'voice', null]]);
 
@@ -522,8 +525,10 @@ test('AI 发送：成功路径、参数映射、动态情绪回调与降级告�
   // 默认参数：label 空、verify undefined、readback false、audio null
   const r2 = await h.dispatch({ method: 'POST', url: '/api/socialV2/send-voice', body: { key: 'group:123', token: 'good-token', voice: 'b.wav' } });
   assert.equal(r2.status, 200);
+  const secondGuard = h.calls.sendVoiceForV2[1][2].beforePosting;
+  assert.equal(typeof secondGuard, 'function');
   assert.deepEqual(h.calls.sendVoiceForV2[1], [
-    'group:123', 'b.wav', { label: '', verify: undefined, readback: false, audio: null }
+    'group:123', 'b.wav', { beforePosting: secondGuard, label: '', verify: undefined, readback: false, audio: null }
   ]);
   assert.equal(replaced.length, 1);
   assert.deepEqual(replaced[0], ['group:123', { key: 'group:123', targetSeq: undefined, atUserId: undefined, replyToMessageId: undefined, resolved: true }, 'voice', null]);
@@ -696,7 +701,9 @@ test('AI 发送：TTS 合成、dryRun、路径解析与发送错误', async () =
   assert.deepEqual(r.json.warnings, ['orig-warn', '音色克隆失败，这条是 edge 通用音色：clone-fail']);
   assert.equal(h.calls.sendVoiceForV2[0][0], 'group:123');
   assert.equal(h.calls.sendVoiceForV2[0][1], 'tts/3.wav');
-  assert.deepEqual(h.calls.sendVoiceForV2[0][2], { label: '', verify: undefined, readback: false, audio: null });
+  const { beforePosting, ...voiceOptions } = h.calls.sendVoiceForV2[0][2];
+  assert.equal(typeof beforePosting, 'function');
+  assert.deepEqual(voiceOptions, { label: '', verify: undefined, readback: false, audio: null });
   const audience = { key: 'group:123', targetSeq: undefined, atUserId: undefined, replyToMessageId: undefined, resolved: true };
   assert.deepEqual(h.calls.emotionReplayReply[0], ['group:123', audience, 'voice', 0.4]);
   assert.ok(h.calls.log.some(call => call[0] === '[tts] 语音已就绪 tts/3.wav'));
@@ -1355,7 +1362,8 @@ test('sing：守卫、参数映射、只生成不发、review 拦截、forceSend
   assert.equal(h.calls.deliverSongV2[0][0], 'group:123');
   assert.deepEqual(h.calls.deliverSongV2[0][1], info);
   assert.equal(typeof h.calls.deliverSongV2[0][2], 'function');
-  const expectedJob = { key: 'group:123', owner: 'owner:group:123', generation: 7 };
+  const expectedJob = { key: 'group:123', owner: 'owner:group:123', generation: 7, mediaKind: 'sing',
+    audience: { key: 'group:123', targetSeq: undefined, atUserId: undefined, replyToMessageId: undefined, resolved: true } };
   assert.deepEqual(h.calls.songTaskAllowed, [[expectedJob]]);
   assert.ok(h.calls.log.some(call => call[0] === '[sing] 已确认 1/1 条语音条'));
 
@@ -1453,7 +1461,7 @@ test('sing：守卫、参数映射、只生成不发、review 拦截、forceSend
   r = await h.dispatch({ method: 'POST', url: '/api/socialV2/sing', body: { source: 's', key: 'group:123' } });
   assert.equal(r.status, 500);
   assert.deepEqual(r.json, { ok: false, error: '唱歌任务已失效' });
-  assert.deepEqual(h.calls.songTaskAllowed, [[{ key: 'group:123', owner: 'owner:group:123', generation: 7 }]]);
+  assert.deepEqual(h.calls.songTaskAllowed, [[expectedJob]]);
   assert.ok(h.calls.log.some(call => call[0] === '[sing] 失败：唱歌任务已失效'));
 
   // singSong 抛错：500 并记失败日志

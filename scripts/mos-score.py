@@ -8,6 +8,7 @@ def score(path):
     y, _ = librosa.load(path, sr=sr, mono=True)
     if y.size < sr // 10:
         return None
+    y = y / max(1.0, float(np.max(np.abs(y))))
     r = dnsmos.run(y, sr, return_df=False, verbose=False)
     if isinstance(r, dict):
         vals = r

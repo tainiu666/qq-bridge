@@ -249,15 +249,16 @@ test('关系：好感一天一封顶，得分天夸才进熟人；骂人掉分�
   const store = emptyEmotionStore();
   const day1 = praiseDay(store, 0);
   assert.ok(day1 > 0, '夸八次当然要涨好感：' + day1);
-  assert.ok(day1 < 20, '现行每日封顶（8）+ 慢增：一天八条进不了熟人档：' + day1);
+  assert.ok(day1 <= 4, '现行每日封顶（4）+ 慢增：一天八条进不了熟人档：' + day1);
   // 同一天再加八条也刷不上去：每日正向封顶已经把今天的额度用完了
   const capped = praiseDay(store, 0);
   assert.ok(capped - day1 < 0.2, '同一天额外的夸奖不该再涨：' + day1 + ' → ' + capped);
   const day2 = praiseDay(store, 1);
   assert.ok(day2 > day1, '换一天封顶重置，好感继续涨：' + day1 + ' → ' + day2);
   const day3 = praiseDay(store, 2);
-  assert.ok(day3 > 20, '分天夸才进熟人档：' + day3);
-  const warm = getRelation(store, CONV, '111', CFG, base + 3 * DAY);
+  assert.ok(day3 > day2 && day3 <= 12, '前三天仍受新上限约束：' + day3);
+  for (let day=3;day<6;day++) praiseDay(store,day);
+  const warm = getRelation(store, CONV, '111', CFG, base + 6 * DAY);
   assert.ok(warm.affinity >= 20);
   assert.equal(warm.label, relationTierOf(warm.affinity).label);
   assert.equal(warm.tier, 'familiar', '该进「挺熟」：' + warm.tier + '/' + warm.affinity);
@@ -988,8 +989,11 @@ test('状态上限：计分窗口有硬顶，UI 事件只留 8 条，过期条�
   // 跳到一天以后：窗口外条目必须全清，不落盘发霉
   const later = obs(store, { text: '你好可爱', addressedToSelf: true, atMs: T0 + 24 * 60 * 60000 });
   const after = store.convs[CONV].fatigue;
-  const totalEv = Object.values(after.ev).reduce((n, v) => n + v.length, 0);
-  assert.ok(totalEv <= 2, '窗口外条目已清掉，实际剩 ' + totalEv);
+  // 正向事件同时保留个人计数和兼容旧版本的汇总计数。
+  assert.ok(after.ev.praise?.length);
+  for (const entries of Object.values(after.ev)) {
+    assert.deepEqual(entries,[T0 + 24 * 60 * 60000], '每个计数只应留下新消息');
+  }
   assert.equal(Object.keys(after.tx).length, 1, 'tx 也只剩这一次的键');
   assert.equal(eventOf(later, 'praise').fatigue, 1);
 });

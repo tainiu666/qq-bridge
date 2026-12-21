@@ -17,6 +17,8 @@ SnowLuma 升级后 index.mjs 会被覆盖，需要重新跑一次。
 import sys, os, shutil, datetime
 
 TARGET = r'E:/SnowLuma/index.mjs'
+if '--target' in sys.argv:
+    TARGET = os.path.abspath(sys.argv[sys.argv.index('--target') + 1])
 OLD = (
     '\t\t\t\tthumbUrl: data.thumb ? String(data.thumb) : void 0\n'
     '\t\t\t};'

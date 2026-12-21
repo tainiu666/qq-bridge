@@ -200,7 +200,7 @@ console.log('## 语音链路三个模块（2026-12-08 从 bridge.js 抽出）');
   // 结构层只钉「导出还在 + bridge 真的在用」，行为由 scripts/test-voice.mjs 覆盖。
   const marks = await import(pathToFileURL(path.join(ROOT, 'src/voice-marks.js')).href);
   ok(typeof marks.parseVoiceMarkers === 'function', 'voice-marks.js 导出 parseVoiceMarkers');
-  ok(JSON.stringify(marks.VOICE_MARK_PROFILES) === JSON.stringify(['daily', 'sweet', 'spicy', 'explain']),
+  ok(JSON.stringify(marks.VOICE_MARK_PROFILES) === JSON.stringify(['daily', 'sweet', 'spicy', 'explain', 'coax', 'sad', 'angry', 'sleepy', 'excited', 'whisper']),
     '音色档白名单与预设一致', String(marks.VOICE_MARK_PROFILES));
   ok(Number(marks.VOICE_MARK_MAX_CHARS) > 0, '标记长度上限已定义', String(marks.VOICE_MARK_MAX_CHARS));
   const ensure = await import(pathToFileURL(path.join(ROOT, 'src/voice-ensure.js')).href);

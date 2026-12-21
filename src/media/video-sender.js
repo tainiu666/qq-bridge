@@ -1,4 +1,5 @@
 import { resolveFfmpeg } from '../ffmpeg-path.js';
+import { checkGroupMedia, inspectAfterRetry } from './video-history.js';
 
 export function createVideoSender(deps) {
   const {
@@ -9,14 +10,15 @@ export function createVideoSender(deps) {
     cfg, ROOT, STATE_DIR, runMediaProcess,
   } = deps;
 
-  async function sendVideoPreviewToQQ(key, buffer, format, status = 'sent') {
+  async function sendVideoPreviewToQQ(key, buffer, format, status = 'sent', onQuiet) {
+    let retried = false;
     try {
-      const messageId = confirmedMessageId(await sendImageToQQ(key, buffer));
+      const messageId = confirmedMessageId(await sendImageToQQ(key, buffer, { onQuiet, onRetry: () => { retried = true; } }));
       if (messageId !== null) return { status, format, messageId };
     } catch (error) {
       if (!looksLikeUnknownSendError(error)) throw error;
     }
-    return { status: 'unconfirmed', format };
+    return { status: 'unconfirmed', format, ...(retried ? { historyRetried: true } : {}) };
   }
 
   /**
@@ -27,7 +29,7 @@ export function createVideoSender(deps) {
    *   · 转换失败（ffmpeg 起不来 / 输入坏 / 真超限）→ failed + 真实原因，**不改发 MP4**；
    *   · QQ 回执未知 → unconfirmed，**不再补发视频或抽帧**，先让人核对群消息。
    */
-  async function sendGifToQQ(key, filePath, { ids, own, gifOpts = {} } = {}) {
+  async function sendGifToQQ(key, filePath, { ids, own, onQuiet, gifOpts = {} } = {}) {
     ensurePendingVideoLoaded();
     const scope0 = canonicalV2Key(key);
     const list = ids || await videoIdsForFile(key, filePath);
@@ -46,30 +48,30 @@ export function createVideoSender(deps) {
         videoDelivery.remember(scope0, gifId, list);
         const buffer = fs.readFileSync(gif.file);
         beforeSubmit();
-        return await sendVideoPreviewToQQ(scope, buffer, 'gif');
+        return await sendVideoPreviewToQQ(scope, buffer, 'gif', 'sent', onQuiet);
       } finally { try { fs.unlinkSync(gif.file); } catch {} }
     }, own, 'gif', gifDeliveryPolicy(options));
   }
 
-  async function sendVideoToQQ(key, filePath, { urls = [], own, asGif = false, gifOpts = {}, requireAudio = false } = {}) {
+  async function sendVideoToQQ(key, filePath, { urls = [], own, asGif = false, onQuiet, gifOpts = {}, requireAudio = false } = {}) {
     ensurePendingVideoLoaded();
     const { ids, duplicate } = await prepareVideoDelivery(key, filePath, urls, own);
     if (duplicate) return duplicate;
     if (asGif || ids.some((id) => String(id).startsWith('x-gif:'))) {
-      return sendGifToQQ(key, filePath, { ids, own, gifOpts });
+      return sendGifToQQ(key, filePath, { ids, own, onQuiet, gifOpts });
     }
     const fileName = path.basename(filePath);
     const isBiliDownload = /^b23_/i.test(fileName) || /^BV[0-9A-Za-z]{8,12}\./i.test(fileName);
     const audioRequired = requireAudio || isBiliDownload || ids.some((id) => String(id).startsWith('bili:'));
-    return sendTrackedVideo(key, ids, (scope, beforeSubmit) => uploadVideoToQQ(scope, filePath, { requireAudio: audioRequired, beforeSubmit }), own);
+    return sendTrackedVideo(key, ids, (scope, beforeSubmit) => uploadVideoToQQ(scope, filePath, { requireAudio: audioRequired, beforeSubmit, onQuiet }), own);
   }
 
-  async function uploadVideoToQQ(key, filePath, { requireAudio = false, beforeSubmit } = {}) {
+  async function uploadVideoToQQ(key, filePath, { requireAudio = false, beforeSubmit, onQuiet } = {}) {
     const sendGuard = captureSendGuard(key, { ai: true });
-    return messageSendQueue.enqueue(key, () => uploadVideoToQQNow(key, filePath, { requireAudio, beforeSubmit }, sendGuard));
+    return messageSendQueue.enqueue(key, () => uploadVideoToQQNow(key, filePath, { requireAudio, beforeSubmit, onQuiet }, sendGuard));
   }
 
-  async function uploadVideoToQQNow(key, filePath, { requireAudio, beforeSubmit }, sendGuard) {
+  async function uploadVideoToQQNow(key, filePath, { requireAudio, beforeSubmit, onQuiet }, sendGuard) {
     sendGuard();
     // 【2026-11-28 修】AV1/VP9/H.265 在电脑 QQ 上只出封面，发之前统一转 H.264
     const origPath = filePath;
@@ -93,20 +95,46 @@ export function createVideoSender(deps) {
     if (thumb) log('[bili] 已附带封面 ' + path.basename(thumb) + '（绕开 SnowLuma 坏掉的解码器）');
     log('[bili] 视频元数据：' + meta.duration + '秒 ' + meta.width + 'x' + meta.height);
     let failure = '';
+    let historyRetry = false;
+    const unknown = { status: 'unconfirmed', format: 'video' };
+    const self = deps.getVideoSelfId?.();
+    function guard() {
+      sendGuard();
+      if (self && deps.getVideoSelfId() !== self) throw new Error('QQ 账号已变化');
+    }
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
-        sendGuard();
+        guard();
+        let started;
         const delivery = await messageTransport.postOneBot(kind, id, [seg], {
           timeoutMs: 180000, info: { kind: 'video', preview: '[视频]' },
           beforeSubmit: () => {
-            sendGuard();
+            guard();
             beforeSubmit?.();
+            started = Date.now();
+            if (historyRetry) unknown.historyRetried = true;
           }
         });
         if (delivery.status === 'unconfirmed') {
           log('[video] QQ 未确认视频送达：' + String(delivery.error || '回执未知').slice(0, 90));
-          return { status: 'unconfirmed', format: 'video' };
+          if (kind === 'group' && attempt === 0) {
+            const check = await checkGroupMedia({ media: 'video', onQuiet, delivery, group: id, self, started, ended: Date.now(),
+              read: deps.readVideoHistory, guard, delay: deps.historyDelay });
+            if (check === 'absent') {
+              log('[video] 两次群历史连续覆盖提交时段且未见本号视频，原格式重试一次');
+              historyRetry = true;
+              continue;
+            }
+            log(check === 'possible' ? '[video] 历史已有本号视频，不重复发' : '[video] 群历史证据不足，不重发');
+          }
+          if (historyRetry && started) {
+            const state = await inspectAfterRetry({ media: 'video', onQuiet, group: id, self, started, ended: Date.now(),
+              read: deps.readVideoHistory, guard, delay: deps.historyDelay });
+            log('[video] 重试后复核：' + state + '，不再重发');
+          }
+          return unknown;
         }
+        if (historyRetry && delivery.status !== 'sent') return unknown;
         if (delivery.status === 'failed') {
           const error = deliveryError(delivery);
           if (definitelyNotSubmitted(delivery.raw)) {
@@ -142,7 +170,7 @@ export function createVideoSender(deps) {
         });
         if (gif.ok) {
           try {
-            return await sendVideoPreviewToQQ(key, fs.readFileSync(gif.file), 'gif', 'fallback');
+            return await sendVideoPreviewToQQ(key, fs.readFileSync(gif.file), 'gif', 'fallback', onQuiet);
           } finally { try { fs.unlinkSync(gif.file); } catch {} }
         }
         log('[video] 转 GIF 未成：' + String(gif.error || '').slice(0, 120));
@@ -181,6 +209,9 @@ export function createVideoSender(deps) {
         for (const frame of framePaths) { try { fs.unlinkSync(frame); } catch {} }
       }
       return { status: 'failed' };
+    } catch (error) {
+      if (historyRetry) return unknown;
+      throw error;
     } finally {
       dropTranscoded();
     }

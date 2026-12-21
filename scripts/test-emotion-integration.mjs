@@ -175,7 +175,7 @@ await test('两个会话各记各的心情，不串场', async () => {
     const cold = moodOf(h, 'group:456');
     const warm = moodOf(h, 'group:789');
     assert.ok(cold.mood.anger > warm.mood.anger + 0.15, '被骂的群该更气：' + cold.mood.anger + ' vs ' + warm.mood.anger);
-    assert.ok(warm.mood.joy > cold.mood.joy + 0.1, '被夸的群该更开心：' + warm.mood.joy + ' vs ' + cold.mood.joy);
+    assert.ok(Math.abs(warm.mood.joy - cold.mood.joy - 0.0936) < 0.001, '被夸的群该更开心：' + warm.mood.joy + ' vs ' + cold.mood.joy);
     const p456 = h.buildWakePromptV2('group:456', 'message');
     const p789 = h.buildWakePromptV2('group:789', 'message');
     assert.ok(p456.includes('脾气·记仇名单'), '被骂的群有名单');

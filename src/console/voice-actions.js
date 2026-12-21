@@ -226,6 +226,8 @@ export function registerVoiceActionRoutes(on, deps) {
     // 合成产物落在语音库 tts/ 子目录里，因此后续的白名单/审计/限流全部照旧生效。
     const audience = resolveReplyAudienceV2(key, { targetSeq: body.targetSeq, atUserId: body.atUserId, replyToMessageId: body.replyToMessageId });
     let ttsRel = '';
+    if (body.send!==false && !body.dryRun && deps.mediaBlocked?.(key,'voice',audience,true))
+      return sendJson({ok:false,error:'对方已拒绝语音，请使用文字'},409);
     let voiceMood = null;
     let ttsDegraded = null;
     if (!body.voice && !body.file && body.text) {
@@ -262,6 +264,7 @@ export function registerVoiceActionRoutes(on, deps) {
         return;
       }
       const sent = await sendVoiceForV2(key, voiceRef, {
+        beforePosting:()=>{ if (deps.mediaBlocked?.(key,'voice',audience)) throw Error('语音授权已失效'); },
         label: body.label ? String(body.label).slice(0, 100) : '',
         verify: body.verify,
         readback: body.readback === true,
@@ -270,7 +273,7 @@ export function registerVoiceActionRoutes(on, deps) {
           ? { volume: body.volume, normalize: body.normalize === true, loudness: body.loudness }
           : null
       });
-      deps.emotionReplay.reply(key, audience, 'voice', voiceMood);
+      if (sent.sendStatus!=='unconfirmed') deps.emotionReplay.reply(key, audience, 'voice', voiceMood);
       sendJson({
         ok: true,
         key,
@@ -543,7 +546,10 @@ export function registerVoiceActionRoutes(on, deps) {
     const originError = body.send === false ? null : v2SessionInterjectionError(req, gv.key, body);
     if (originError) { sendJson({ ok: false, error: originError }, 403); return; }
     const singKey = String(body.key || '').trim();
-    const job = singKey && body.send !== false ? { key: singKey, ...voiceTaskIdentity(singKey) } : null;
+    const audience=singKey && body.send!==false ? resolveReplyAudienceV2(singKey,body) : null;
+    if (audience && deps.mediaBlocked?.(singKey,'sing',audience,true))
+      return sendJson({ok:false,error:'对方已拒绝主动唱歌'},409);
+    const job = singKey && body.send !== false ? { key: singKey,audience,mediaKind:'sing', ...voiceTaskIdentity(singKey) } : null;
     try {
       log('[sing] 开始唱 ' + String(body.source ?? '').slice(0, 120));
       const info = await singSong(ROOT, {
@@ -557,6 +563,7 @@ export function registerVoiceActionRoutes(on, deps) {
         review: body.review,
         reviewMinScore: body.reviewMinScore,
         autoCloneOriginal: body.autoCloneOriginal,
+        ...(typeof body.style === 'string' && body.style.trim() ? { style: body.style.trim() } : {}),
         onLog: (m) => log(m)
       });
       if (body.send === false) { sendJson(info); return; }

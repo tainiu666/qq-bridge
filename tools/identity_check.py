@@ -39,6 +39,7 @@
 不写 state、不联网、不生成图片。
 """
 import argparse
+import functools
 import contextlib
 import glob
 import importlib.util
@@ -417,7 +418,8 @@ def _resolve_feature_dir():
     return None, '未找到本地 CLIP/DINO 权重目录（可设 QQB_CLIP_DIR 或放入 models/clip 等）'
 
 
-def _transformers_similarity(im_a, im_b, model_dir):
+@functools.lru_cache(maxsize=1)
+def _feature_encoder(model_dir, version):
     os.environ.setdefault('HF_HUB_OFFLINE', '1')
     os.environ.setdefault('TRANSFORMERS_OFFLINE', '1')
     os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
@@ -452,7 +454,25 @@ def _transformers_similarity(im_a, im_b, model_dir):
                 return f[0].detach().cpu().numpy().astype(np.float64)
             kind = 'clip' if 'clip' in mtype else 'dino'
         model.eval()
-        fa, fb = feat(im_a), feat(im_b)
+        return feat, kind
+
+
+@functools.lru_cache(maxsize=24)
+def _vector(model_dir, version, pixels):
+    feat, kind = _feature_encoder(model_dir, version)
+    return feat(Image.frombytes("RGB", *pixels)), kind
+
+
+def _transformers_similarity(im_a, im_b, model_dir):
+    # Preserve crop aspect ratio for the model processor, cache repeated references.
+    version = tuple((f, os.stat(os.path.join(model_dir, f)).st_mtime_ns)
+                    for f in sorted(os.listdir(model_dir)) if f.endswith((".json",".safetensors",".bin")))
+    def feature(im):
+        im = im.convert("RGB")
+        im.thumbnail((512,512))
+        return _vector(model_dir, version, (im.size, im.tobytes()))
+    fa,kind = feature(im_a)
+    fb,_ = feature(im_b)
     na, nb = float(np.linalg.norm(fa)), float(np.linalg.norm(fb))
     if na < 1e-9 or nb < 1e-9:
         return None, kind
@@ -478,6 +498,9 @@ def classify_verdict(identity, backend='classic_cv'):
 def compute_identity(src_im, gen_im, crop_src, crop_gen):
     """按 insightface > transformers CLIP/DINO > classic_cv 选后端，返回 (backend, score, metrics, notes)。"""
     notes = []
+    if os.environ.get("QQB_IDENTITY_BACKEND") == "classic_cv":
+        score, comps = classic_identity(crop_src, crop_gen)
+        return 'classic_cv', score, comps, ['显式使用 classic_cv']
     root, name, why = _insightface_ready()
     if root:
         try:

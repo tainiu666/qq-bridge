@@ -117,25 +117,91 @@ const ACT = {
   start: { tip: '正在请求启动…', done: '已发送启动指令，可在启动日志查看进度' },
   stop: {
     tip: '正在请求关闭…', done: '已发送关闭指令', label: '关闭全部',
-    confirm: '将停止桥接与配套服务，保留 QQ 客户端。'
+    confirm: '将停止桥接与配套服务，保留 QQ 客户端与 DSH。'
+  },
+  restartFull: {
+    tip: '正在请求完整重启…', done: '完整重启已提交，请查看进度', label: '完整重启',
+    confirm: '将关闭并重新启动 DeepSeek Harness、桥接和配套服务。所有正在执行的 DSH 任务都会中断，请先保存工作。只想恢复连接时请选择安全重启。'
   },
   restart: {
     tip: '正在请求安全重启…', done: '已发送重启指令，可在总览查看进度', label: '安全重启',
-    confirm: '将停止桥接与配套服务，等端口释放后依次启动和检查。预计需要 1–4 分钟，保留 DSH 和当前会话。'
+    confirm: '将停止桥接与配套服务，等端口释放后依次启动和检查。预计需要 1–4 分钟，保留运行中的 DSH，未运行时自动补拉，并核对接口就绪。'
+  },
+  dshStart: {
+    tip: '正在请求启动 DSH…', done: '启动 DSH 已提交，请查看操作进度', label: '启动 DSH',
+    confirm: '将启动 DeepSeek Harness 服务；未就绪时由守护按退避自动重试。'
+  },
+  dshRestart: {
+    tip: '正在请求重启 DSH…', done: '重启 DSH 已提交，请查看操作进度', label: '重启 DSH',
+    confirm: '将单独重启 DeepSeek Harness，请先保存工作。检测到任务占用或无法确认时会取消操作。'
+  },
+  dshPause: {
+    tip: '正在请求暂停 DSH 守护…', done: '暂停 DSH 守护已提交，请查看操作进度', label: '暂停守护',
+    confirm: '将暂停 DSH 自动守护，不再自动拉起异常退出的 DSH（不会立即停止当前进程）。'
+  },
+  dshResume: {
+    tip: '正在请求恢复 DSH 守护…', done: '恢复 DSH 守护已提交，请查看操作进度', label: '恢复守护',
+    confirm: '将恢复 DSH 自动守护；DSH 未运行时守护会自动拉起。'
   }
 };
 
 let busy = false;
+function savePendingOperation() {
+  try {
+    if (pendingOperation) sessionStorage.setItem('qqb-operation-pending', JSON.stringify(pendingOperation));
+    else sessionStorage.removeItem('qqb-operation-pending');
+  } catch {}
+}
+function loadPendingOperation() {
+  try {
+    const raw = sessionStorage.getItem('qqb-operation-pending');
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (!p || typeof p !== 'object' || !p.action || !Number.isFinite(Number(p.since))) return null;
+    return { attempt: String(p.attempt || ''), action: String(p.action), since: Number(p.since) };
+  } catch { return null; }
+}
+pendingOperation = loadPendingOperation();
+function rememberOperationAttempt(attempt, action) {
+  pendingOperation = { attempt: String(attempt || ''), action: String(action || ''), since: Date.now() };
+  savePendingOperation();
+}
+function actionLockState(ctx) {
+  const c = ctx && typeof ctx === 'object' ? ctx : {};
+  const op = c.operation && typeof c.operation === 'object' ? c.operation : null;
+  const pending = c.pending && typeof c.pending === 'object' ? c.pending : null;
+  const now = Number.isFinite(c.now) ? c.now : Date.now();
+  const wait = operationWaitState(op, pending, now);
+  const running = Boolean(op && op.running);
+  const base = Boolean(c.busy || c.restartRunning || running || wait.waiting);
+  const allowStop = Boolean(running && op && op.action === 'start' && !c.busy && !c.restartRunning);
+  return { base: base, allowStop: allowStop, waiting: wait.waiting, timedOut: wait.timedOut };
+}
+function isActionLocked(action, ctx) {
+  const state = actionLockState(ctx);
+  if (action === 'stop' && state.allowStop) return false;
+  return state.base;
+}
+function currentActionContext() {
+  return {
+    busy: busy,
+    restartRunning: restartRunning,
+    operation: lastRenderedState ? lastRenderedState.operation : null,
+    pending: pendingOperation,
+    now: Date.now()
+  };
+}
 function syncActions() {
+  const ctx = currentActionContext();
   for (const button of document.querySelectorAll('.actions button')) {
-    button.disabled = busy || restartRunning;
+    button.disabled = isActionLocked(button.dataset.action || '', ctx);
   }
 }
 function confirmAction(action, meta) {
   const dialog = $('#confirmAct');
   dialog.returnValue = '';
   dialog.dataset.action = action;
-  $('#confirmTitle').textContent = '确定' + meta.label + '服务？';
+  $('#confirmTitle').textContent = '确定' + meta.label + (/(DSH|守护)$/.test(meta.label) ? '？' : '服务？');
   $('#confirmDescription').textContent = meta.confirm;
   $('#acceptAct').textContent = meta.label;
   dialog.showModal();
@@ -143,6 +209,56 @@ function confirmAction(action, meta) {
     dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
   });
 }
+
+// 桌面启动凭据只用于打开完整控制台，不授予启停权限。
+const launchReady = (async () => {
+  if (!location.hash.startsWith('#launch=')) {
+    try { return sessionStorage.getItem('fullConsoleSession'); } catch { return null; }
+  }
+  const proof = location.hash.slice(8);
+  history.replaceState(null, '', location.pathname);
+  if (!/^[a-f0-9]{64}$/.test(proof)) return null;
+  try {
+    const { session } = await consoleRequest('/api/launch', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-launch-proof': proof }, body: '{}'
+    });
+    try { sessionStorage.setItem('fullConsoleSession', session); } catch {}
+    return session;
+  } catch { return null; }
+})();
+
+let openingFull = false;
+$('#fullConsole').onclick = async event => {
+  event.preventDefault();
+  if (openingFull) return;
+  openingFull = true;
+  const link = event.currentTarget;
+  const tab = window.open('about:blank', '_blank');
+  if (tab) tab.opener = null;
+  let target = link.href;
+  try {
+    const session = await launchReady;
+    let token;
+    try { token = localStorage.getItem('consoleToken'); } catch {}
+    if (session || token) {
+      const headers = { 'content-type': 'application/json' };
+      if (session) headers['x-launch-session'] = session;
+      if (token) headers['x-console-token'] = token;
+      const { port, code } = await consoleRequest('/api/full-console', { method: 'POST', headers, body: '{}' });
+      if (Number.isInteger(port) && /^[a-f0-9]{64}$/.test(code)) {
+        target = 'http://127.0.0.1:' + port + '/#desktop=' + code;
+      }
+    }
+  } catch (error) {
+    if (error.status !== 401) {
+      tab?.close();
+      toast(error.message, 6000);
+      return;
+    }
+  } finally { openingFull = false; }
+  if (tab) tab.location.replace(target);
+  else location.assign(target);
+};
 
 async function actionRequest(action) {
   let token = '';
@@ -162,33 +278,48 @@ async function actionRequest(action) {
   }
 }
 async function act(action) {
-  if (busy || restartRunning || $('#confirmAct').open) return;
+  if ($('#confirmAct').open) return;
   const meta = ACT[action];
+  if (!meta) return;
+  if (isActionLocked(action, currentActionContext())) return;
   if (meta.confirm && !await confirmAction(action, meta)) return;
-  if (restartRunning) return toast('安全重启正在进行');
+  if (busy || restartRunning) return;
   busy = true;
   syncActions();
   toast(meta.tip, 90000);
   try {
-  const d = await actionRequest(action);
-    // 记住本次重启的 attempt：页面只显示与它对应的那一轮报告，不把上一轮历史报告当本次结果
-    if (action === 'restart' && d.ok && d.attempt) {
-      rememberRestartAttempt(d.attempt);
-      renderRestart(null);
+    const d = await actionRequest(action);
+    // 所有动作都带 attempt：只认本次提交对应的 operation，旧报告不会被当成本次结果
+    if (d && d.ok) {
+      rememberOperationAttempt(d.attempt || '', action);
+      if ((action === 'restart' || action === 'restartFull') && d.attempt) {
+        rememberRestartAttempt(d.attempt);
+        renderRestart(null);
+      }
+    } else {
+      pendingOperation = null;
+      savePendingOperation();
     }
-    toast(d.ok ? meta.done : ('失败：' + (d.error || d.output)), d.ok ? 5000 : 7000);
+    renderOperation(lastRenderedState ? lastRenderedState.operation : null);
+    const reason = d && (d.error || d.output) ? (d.error || d.output) : '服务端未返回原因';
+    toast(d && d.ok ? meta.done : ('失败：' + reason), d && d.ok ? 5000 : 7000);
   } catch (e) {
-    toast('指令发送失败：' + e.message, 7000);
+    toast('指令发送失败：' + (e && e.message ? e.message : String(e)), 7000);
   } finally {
     busy = false;
     syncActions();
-    setTimeout(() => { void refresh(true); }, 1200);
+    setTimeout(() => { void refresh(true); }, 900);
   }
 }
 
 $('#btnStart').onclick = () => act('start');
 $('#btnStop').onclick = () => act('stop');
+$('#btnRestartFull').onclick = () => act('restartFull');
 $('#btnRestart').onclick = () => act('restart');
+$('#btnDshStart').onclick = () => act('dshStart');
+$('#btnDshRestart').onclick = () => act('dshRestart');
+$('#btnDshPause').onclick = () => act('dshPause');
+$('#btnDshResume').onclick = () => act('dshResume');
 // 2026-12-08：轮询改成「有界退避 + 自调度」。
 // 正常前台 5 秒、后台 15 秒；连续失败按 2→4→8→16→30 秒退避，恢复后立刻回到 5 秒。
 let refreshTimer = null;
@@ -236,4 +367,31 @@ $('#btnPause').onclick = () => {
 };
 
 $('#btnRetry').onclick = () => { void manualRefresh(); };
+
+function resyncWaiting() {
+  if (pendingOperation && lastRenderedState && !operationMatches(lastRenderedState.operation, pendingOperation)) {
+    pendingOperation = { attempt: pendingOperation.attempt, action: pendingOperation.action, since: Date.now() };
+    savePendingOperation();
+  }
+  if (pendingRestartAttempt) {
+    pendingRestartSince = Date.now();
+    try { sessionStorage.setItem('qqb-restart-since', String(pendingRestartSince)); } catch {}
+  }
+  if (lastRenderedState) {
+    renderDsh(lastRenderedState);
+    renderOperation(lastRenderedState.operation);
+    renderRestart(lastRenderedState.restart);
+  }
+  syncActions();
+  void manualRefresh();
+}
+$('#opResync').onclick = () => resyncWaiting();
+$('#rsResync').onclick = () => resyncWaiting();
+setInterval(() => {
+  if (!lastRenderedState) return;
+  renderDsh(lastRenderedState);
+  renderOperation(lastRenderedState.operation);
+  tickRestartWait(lastRenderedState.restart);
+  syncActions();
+}, 1000);
 void refresh();

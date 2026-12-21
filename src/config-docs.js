@@ -225,7 +225,7 @@ export const CONFIG_DOCS = {
   'socialV2.voice.loudness': '响度归一化档位 normal/loud/quiet',
   'socialV2.voice.ffmpegPath': 'ffmpeg 可执行文件路径（转码/抽帧用）',
   'socialV2.voice.autoReadback': '发完语音是否回读确认（QQ 侧验证真的发出去了）',
-  'socialV2.voice.tts.profiles': '情绪/风格档位表（daily/sweet/spicy/explain 各自覆盖采样参数、可选 voice 换嗓子）；[voice:sweet:...] 这类标记按它生效',
+  'socialV2.voice.tts.profiles': '情绪/风格档位表（daily/sweet/spicy/explain/coax/sad/angry/sleepy/excited/whisper 各自覆盖采样参数、可选 voice 换嗓子）；[voice:sweet:...] 这类标记按它生效',
   'socialV2.voice.tts.enabled': '语音合成总开关',
   'socialV2.voice.tts.script': 'Windows 内置 TTS 脚本路径（兜底嗓子）',
   'socialV2.voice.tts.voiceMatch': '兜底 TTS 匹配的语言区域',

@@ -160,3 +160,5 @@ $PY tools/comfy_flow.py draw --base qwen21 \
 - 身份对照同样适用于千问改图：`$PY tools/qa.py <图> --identity-src <原角色图> --min-identity 0.78 --json`（MCP `identity_src` / `min_identity`，`comfy_check` 也可传）。不给 `--min-identity` 只报告，给了后低于阈值或算不出分判 FAIL；默认 `classic_cv` 是弱指标，别当锁脸硬证据。
 - 保真关新增 `histogram_similarity` / `phash_similarity` / `edge_structure` 与比例差提示（原 SSIM 字段与阈值不变）；细节见 `DRAW-SDXL.md` 的「身份关与保真辅助」。
 - QA 常驻 worker、配方 v2+lint、云端兜底图质检均对千问路线生效；`draft_variants` 只支持 hq2（光辉），照旧用 `--base qwen21` 时会被忽略并提示。
+
+千问文生图也可以传 visual_target，用一句英文概括画面目标，查看回执 ART 中的审美、图文相似度和手部复核提示。实际提示词仍用中文。复杂画面先用 brief 和 preview_prompt 检查。编辑与锁词不自动扩写。draft_only、finish_strength 仅适用光辉 hq2，千问直出后看图复核。

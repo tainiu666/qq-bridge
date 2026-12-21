@@ -539,3 +539,47 @@ details[open] > :not(summary), dialog[open], [data-view]:not([hidden]) { animati
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+.actions { flex-wrap: wrap; }
+@media (max-width:640px) {
+  .actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .actions button { min-height:40px; }
+}
+
+/* 运维系统 V2：操作进度与独立 DSH 守护区 */
+.operation { margin-top: var(--gap); padding: 16px var(--pad); }
+.operation .op-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.operation h2 { font-size: 16px; display: flex; align-items: center; gap: 8px; }
+.operation h2 .ico { color: var(--accent); }
+.op-progress { height: 6px; margin: 12px 0 10px; border-radius: 9px; background: var(--line); overflow: hidden; }
+.op-progress > div { width: 0; height: 100%; border-radius: 9px; background: var(--accent); transition: width .35s; }
+.op-progress > div[data-tone=ok] { background: var(--ok); }
+.op-progress > div[data-tone=bad] { background: var(--bad); }
+.op-progress > div[data-tone=warn] { background: var(--warn); }
+#opDetail { font-weight: 550; overflow-wrap: anywhere; }
+#opMeta { margin-top: 4px; font-size: 13px; overflow-wrap: anywhere; }
+.op-foot { display: flex; justify-content: flex-end; margin-top: 6px; }
+.dsh { margin-top: var(--gap); padding: 18px var(--pad); --color: light-dark(#3479f4, #75acff); }
+.dsh-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.dsh-head h2 { font-size: 17px; display: flex; align-items: center; gap: 8px; }
+.dsh-head h2 .ico { color: var(--color); }
+.dsh-detail { margin-top: 6px; color: var(--secondary); font-size: 13px; overflow-wrap: anywhere; }
+.dsh-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin: 14px 0 0; }
+.dsh-grid > div { background: var(--soft); border: 1px solid var(--line); border-radius: 11px; padding: 9px 12px; min-width: 0; }
+.dsh-grid dt { color: var(--muted); font-size: 12px; }
+.dsh-grid dd { margin: 3px 0 0; font-weight: 600; overflow-wrap: anywhere; }
+#dshLastError[data-tone=bad] { color: var(--bad); }
+.dsh-actions.actions { margin-top: 16px; gap: 10px; }
+.dsh .actions button { color: var(--accent); background: var(--soft); border: 1px solid var(--line); box-shadow: none; }
+.dsh .actions button:hover:not(:disabled) { background: var(--active); }
+.dsh .actions button:focus-visible { outline-color: var(--accent); }
+.report-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+@media (max-width: 850px) {
+  .dsh { padding: 14px; }
+  .dsh-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .dsh .actions button { font-size: 13px; }
+  .operation { padding: 14px; }
+}
+@media (max-width: 370px) {
+  .dsh-grid { grid-template-columns: minmax(0, 1fr); }
+}

@@ -19,7 +19,7 @@ async function withMcp(config, run) {
   const client = new Client({ name: 'offline-delivery-test', version: '1.0.0' });
   try {
     await fs.mkdir(src);
-    for (const file of ['mcp-snowluma-safe.js', 'sensitive.js', 'qq-model-view.js', 'meme-wiki.js', 'social-tool-flags.js', 'video-clip.js', 'ffmpeg-run.js', 'share-card.js']) {
+    for (const file of ['mcp-snowluma-safe.js', 'mcp-qq-arguments.js', 'sensitive.js', 'qq-model-view.js', 'meme-wiki.js', 'social-tool-flags.js', 'video-clip.js', 'ffmpeg-run.js', 'share-card.js']) {
       await fs.copyFile(path.join(root, 'src', file), path.join(src, file));
     }
     await fs.writeFile(path.join(fixture, 'config.json'), JSON.stringify(config));

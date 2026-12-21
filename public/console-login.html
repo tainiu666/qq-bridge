@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登录 · QQ 桥接控制台</title>
+<style>
+  :root { color-scheme:light dark; font:15px/1.6 system-ui,sans-serif; background:light-dark(#f5f7fc,#101521); color:light-dark(#202839,#ebeff8) }
+  body { margin:0; min-height:100dvh; display:grid; place-items:center }
+  main { width:min(360px,80vw); padding:clamp(18px,4vw,32px); border-radius:18px; background:light-dark(white,#1c2332); box-shadow:0 12px 48px #14285314 }
+  h1 { font-size:22px; margin:0 0 16px }
+  p { margin:8px 0 16px; font-size:14px; color:light-dark(#52617b,#bbc6df) }
+  #token,button { box-sizing:border-box; width:100%; font:inherit; padding:10px 12px; border-radius:9px }
+  #token { margin:6px 0 10px; border:1px solid #8594ac }
+  button { margin-top:16px; color:white; background:#345cd4; border:none; cursor:pointer }
+  button:disabled { opacity:.65 }
+  input { accent-color:#345cd4; vertical-align:middle }
+  code { overflow-wrap:anywhere }
+  #message.error { color:light-dark(#b52939,#ffabb0) }
+</style>
+<main>
+  <h1>QQ 桥接控制台</h1>
+  <p id="message" role="status">正在验证登录状态…</p>
+  <form hidden>
+    <label for="token">访问令牌</label>
+    <input id="token" type="password" required autocomplete="current-password" spellcheck="false">
+    <label><input type="checkbox" checked id="remember"> 在此浏览器记住令牌</label>
+    <button>登录</button>
+    <p>令牌在 <code>config.json</code> 的 <code>consoleToken</code> 中。未配置时，请查看 <code>state/console-token</code>。</p>
+  </form>
+</main>
+<script>
+(async () => {
+  const form = document.querySelector('form');
+  const input = document.querySelector('#token');
+  const remember = document.querySelector('#remember');
+  const message = document.querySelector('#message');
+  const button = document.querySelector('button');
+  const invalidLink = new URLSearchParams(location.search).has('token');
+  if (invalidLink) history.replaceState(null, '', '/' + location.hash);
+
+  function showForm(error) {
+    message.textContent = error || '从桌面「小肥鱼控制台」点击「完整控制台」即可自动登录，也可以在这里输入令牌。';
+    message.classList.toggle('error', Boolean(error));
+    form.hidden = false;
+    button.disabled = false;
+    input.disabled = false;
+    input.focus();
+    input.select();
+  }
+
+  async function login(token) {
+    if (button.disabled) return;
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(token)) return showForm('请检查令牌是否完整。');
+    button.disabled = input.disabled = true;
+    message.className = '';
+    message.textContent = '正在验证令牌…';
+    let html;
+    try {
+      const response = await fetch('/', {
+        headers: { 'x-console-token': token }, cache: 'no-store',
+        redirect: 'error', signal: AbortSignal.timeout(10000)
+      });
+      if (response.status === 401) return showForm('令牌无效或已更换，请重新输入。');
+      if (!response.ok || !response.headers.get('content-type')?.startsWith('text/html')) {
+        return showForm('控制台暂时不可用，请稍后重试。');
+      }
+      html = await response.text();
+    } catch {
+      return showForm('连接失败，请确认桥接正在运行后重试。');
+    }
+    // 仅装载同源根路由通过鉴权返回的控制台。禁用存储时只在本页使用。
+    window.__qqConsoleToken = token;
+    try {
+      if (remember.checked) localStorage.setItem('consoleToken', token);
+      else localStorage.removeItem('consoleToken');
+      if (remember.checked) window.__qqConsoleToken = '';
+    } catch {}
+    document.open();
+    document.write(html);
+    document.close();
+  }
+
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    void login(input.value.trim());
+  });
+  let saved;
+  try { saved = localStorage.getItem('consoleToken'); } catch {}
+  if (location.hash.startsWith('#desktop=')) {
+    const code = location.hash.slice('#desktop='.length);
+    history.replaceState(null, '', '/');
+    try {
+      if (/^[a-f0-9]{64}$/.test(code)) {
+        const response = await fetch('/api/console/desktop-login/redeem', {
+          method: 'POST', headers: { 'content-type': 'application/json', 'x-console-login': code },
+          body: '{}', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000)
+        });
+        if (response.ok) return login((await response.json()).token);
+      }
+    } catch {}
+    if (!saved) return showForm('登录码失效，请回到小肥鱼控制台重新点击「完整控制台」。');
+  }
+  if (saved) await login(saved);
+  else showForm(invalidLink ? '链接中的令牌无效，请重新输入。' : '');
+})();
+</script>
+</html>

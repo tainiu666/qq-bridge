@@ -102,15 +102,11 @@ export function detectTargeting(rawText, opts = {}) {
 }
 // 管理员哄她（抱抱/亲亲/消气/原谅/算了）：一出这几句，名单里的人气就消下去
 const SOOTHE_WORDS = [
-  '消气', '消消气', '别气', '不气', '别生气', '原谅', '算了', '翻篇',
+  '消气', '消消气', '别气', '不气', '别生气', '不要生气', '不要气', '不许生气', '不生气', '莫生气',
+  '别不开心', '不要不开心', '别难过', '不要难过', '别伤心', '不要伤心', '别哭', '不要哭',
+  '原谅', '放过', '算了', '翻篇',
   '抱抱', '抱一下', '抱一个', '抱紧', '抱抱你', '亲亲', '亲一下', '亲一口',
   '摸摸头', '哄你', '放过他', '放过她', '放他一马', '放她一马'
-];
-// 「原谅 王五」「放过王五」这种点名赦免
-const SOOTHE_TARGET_PATTERNS = [
-  /原谅[\s:：]*([^\s，,。.！!？?]{1,12})/,
-  /放过[\s:：]*([^\s，,。.！!？?]{1,12})/,
-  /别气[\s:：]*([^\s，,。.！!？?]{1,12})的/
 ];
 
 // 软化：一次 -1 分（扣到 0 为止）
@@ -152,23 +148,163 @@ export function detectDisrespect(rawText) {
   return { weight, hits: [...strong, ...mild, ...(secondPersonEval ? ['第二人称骂'] : []), ...(shutUp ? ['剥夺说话权'] : [])], soften };
 }
 
+// 哄人词的语境校验：引号/转述、疑问、否定拒绝、任务取消都不算哄。
+function sootheQuoteRanges(text) {
+  const ranges = [];
+  const re = /[“"「『‘']([^”"」』’']{0,80})[”"」』’']/g;
+  let m;
+  while ((m = re.exec(text))) ranges.push([m.index, m.index + m[0].length]);
+  return ranges;
+}
+
+function inSootheQuote(text, idx, ranges) {
+  if (ranges.some(([a, b]) => idx >= a && idx < b)) return true;
+  const before = text.slice(0, idx);
+  const opens = (before.match(/[“「『‘]/g) || []).length;
+  const closes = (before.match(/[”」』’]/g) || []).length;
+  if (opens > closes) return true;
+  return ((before.match(/"/g) || []).length % 2) === 1;
+}
+
+function sootheClauseBounds(text, idx) {
+  const delims = '，,。.！!？?；;~～\n\r';
+  let start = idx;
+  while (start > 0 && !delims.includes(text[start - 1])) start -= 1;
+  let end = idx;
+  while (end < text.length && !delims.includes(text[end])) end += 1;
+  return { start, end, delim: end < text.length ? text[end] : '' };
+}
+
+function isSootheReported(text, idx) {
+  let s = idx;
+  while (s > 0 && !'。！!？?\n\r'.includes(text[s - 1])) s -= 1;
+  const before = text.slice(s, idx);
+  if (/(?:听说|据说|传言|转述|引用|原话|据报道|据.{0,4}说|新闻报道|报道称|有人说|据称)\s*(?:他|她|它|他们|她们|别人|有人|朋友|网友|对方|人家)?\s*[，,：:]?\s*(?:要|会|想|能)?\s*$/.test(before)) return true;
+  if (/(?:他|她|它|他们|她们|别人|有人|朋友|同事|同学|网友|群里|对方|人家|大家|我|你|妳|咱|俺)(?:刚才|刚刚|之前|以前|还|一直|都)?(?:说|讲|问|喊|叫|骂|回复|评论|写道|写着|表示|声称|提到|提及|问过|说过)(?:过)?\s*[，,：:]?\s*(?:要|会|想|能|可以)?\s*$/.test(before)) return true;
+  if (/[“"「『‘']\s*$/.test(before) && /(?:说|讲|问|喊|叫|骂|回复|评论|写道|写着|表示|声称|提到|提及|转述|引用|原话|听说|据说)/.test(before)) return true;
+  return false;
+}
+
+function isSootheComfortWord(word) {
+  return /(?:气|难过|伤心|不开心|哭)/.test(word);
+}
+
+function isSootheNegated(before) {
+  const b = String(before || '').trim();
+  if (!b) return false;
+  if (/(?:别|不要|不许|不准|不用|甭|少)(?:再)?(?:跟我|和我|对我)?(?:说|讲|提|谈)(?:什么|这个|那个)?$/.test(b)) return true;
+  if (/(?:不|没|别|不要|不许)(?:是|在)?(?:说|讲|提)(?:过)?(?:要|会|想|能)?$/.test(b)) return true;
+  return /(?:(?<![特区级类告性个识])别|不要|不许|不准|不用|甭|(?<![要就还])不|没|没有|不想|不会|不能|不可以|不愿|拒绝|懒得|没法|没办法|不打算|没打算|才不|绝不|休想|别想)(?:再|去|要|会|想|能|可以|愿意|打算|轻易|随便|这么|那么|这|那|他|她|你|妳|我|们|的|人|是|说|讲|提|谈|真的|真|\s)*$/.test(b);
+}
+
+function isSootheQuestion(text, bounds, word) {
+  const clause = text.slice(bounds.start, bounds.end).trim();
+  const comfort = isSootheComfortWord(word);
+  const tagComfort = comfort && /(?:好吗|行吗|好不好|行不行|可以吗|成吗|对吗|对吧|是吧)[？?]?$/.test(clause)
+    && !/(?:原谅|抱抱|亲亲|亲一下|亲一口|算了|放过)/.test(clause);
+  const hasQuestion = bounds.delim === '?' || bounds.delim === '？'
+    || /(?:吗|麼|么)(?:[？?]|$|[，,。！!；;])/.test(clause)
+    || /(?:是否|是不是|能不能|可不可以|要不要|会不会|愿不愿意|行不行|好不好|怎么|为什么|为啥|难道|哪里|哪个|谁|什么|多少|多久|几时|何时|行吗|成吗|对吗|可以吗)/.test(clause);
+  if (!hasQuestion) return false;
+  return !tagComfort;
+}
+
+function isSootheTaskCancel(text, idx, bounds, word) {
+  if (word !== '算了') return false;
+  const clause = text.slice(bounds.start, bounds.end).trim().replace(/[吧啊呀嘛哦呗的啦\s]+$/g, '');
+  if (!/^算了(?:了)?(?:算了(?:了)?)*$/.test(clause)) return true;
+  const after = text.slice(idx + word.length).replace(/^[吧啊呀嘛哦呗了的啦\s]+/, '');
+  return /^(?:[，,。.！!；;~～\s]*)(?:今天|明天|现在|这次|这个|那个|那|就|先|暂时|还是)*\s*(?:不|别|不要|不许|不用|甭|停止|取消|算了)/.test(after);
+}
+
+function isSootheOccurrenceValid(text, idx, word, ranges) {
+  if (inSootheQuote(text, idx, ranges)) return false;
+  if (isSootheReported(text, idx)) return false;
+  const bounds = sootheClauseBounds(text, idx);
+  if (isSootheQuestion(text, bounds, word)) return false;
+  if (isSootheTaskCancel(text, idx, bounds, word)) return false;
+  const before = text.slice(bounds.start, idx);
+  const comfort = isSootheComfortWord(word);
+  const leadingNeg = /^(?:别|不要|不许|不准|不用|甭|不|莫)/.test(word);
+  if (!(comfort && leadingNeg) && isSootheNegated(before)) return false;
+  const after = text.slice(idx + word.length);
+  if (comfort && /^[我俺]/.test(after)) return false;
+  if (/^(?:个屁|个鬼|才怪|是不可能的|不可能|想都别想|个锤子)/.test(after)) return false;
+  if (/(?:个屁|个鬼|才怪|个锤子)[！!。.~～\s]*$/.test(after)) return false;
+  return true;
+}
+
+function extractSootheTarget(text, valid) {
+  const patterns = [
+    { word: '原谅', re: /^原谅[\s:：]*([^\s，,。.！!？?]+)/ },
+    { word: '放过', re: /^放过[\s:：]*([^\s，,。.！!？?]+)/ },
+    { word: '别气', re: /^别气[\s:：]*([^\s，,。.！!？?]+)的/ }
+  ];
+  for (const { word, re } of patterns) {
+    for (const occ of valid) {
+      if (occ.word !== word) continue;
+      const m = re.exec(text.slice(occ.idx));
+      if (m && m[1]) return m[1].trim().replace(/[吧啊呀嘛哦呗了的]+$/, '');
+    }
+  }
+  return '';
+}
+
 /**
  * 判断管理员这句话是不是在哄她（抱一下/说别气了/点名原谅）。
+ * 否定拒绝、疑问、转述/引号、任务取消的「算了」都不算；正向的「不要生气」仍算。
  * @returns {{soothe:boolean, words:string[], target:string}}
  */
 export function detectSoothe(rawText) {
   const text = String(rawText ?? '');
-  if (!text) return { soothe: false, words: [], target: '' };
+  if (!text.trim()) return { soothe: false, words: [], target: '' };
   const low = text.toLowerCase();
-  const words = SOOTHE_WORDS.filter((w) => low.includes(w.toLowerCase()));
-  let target = '';
-  if (words.length) {
-    for (const re of SOOTHE_TARGET_PATTERNS) {
-      const m = re.exec(text);
-      if (m && m[1]) { target = m[1].trim().replace(/[吧啊呀嘛哦呗了的]+$/, ''); break; }
+  const ranges = sootheQuoteRanges(text);
+  const valid = [];
+  for (const w of SOOTHE_WORDS) {
+    const wlow = w.toLowerCase();
+    let pos = 0;
+    while ((pos = low.indexOf(wlow, pos)) !== -1) {
+      const idx = pos;
+      pos += Math.max(1, wlow.length);
+      if (isSootheOccurrenceValid(text, idx, w, ranges)) {
+        valid.push({ word: w, idx });
+        break;
+      }
     }
   }
+  const words = valid.map((v) => v.word);
+  const target = words.length ? extractSootheTarget(text, valid) : '';
   return { soothe: words.length > 0, words, target };
+}
+
+// 安抚可以与拒绝赦免同句出现。拒绝赦免优先，避免改动全群记仇。
+// 「不是让你/叫你原谅X」「别原谅X」是否决赦免，不是哄人指令。
+const REJECT_FORGIVE_RE = /(?:不是|并非|别|不要|不许|不准|不用|甭|没让|没叫|不让你|不叫你|别让你|别叫你|不是让|不是叫)(?:你|我|他|她|再|去|要|让|叫|跟|对|们|这么|那么|这|那|\s){0,6}(?:原谅|放过)/;
+// 只说了「算了」但后面接着别的事（帮我画画/我去睡了），是结束话题，不是哄她。
+function isSighThenOtherTopic(text, verdict) {
+  if (verdict.target) return false;
+  if (!verdict.words.includes('算了')) return false;
+  if (verdict.words.some((w) => w !== '算了')) return false;
+  const rest = text.replace(/算了/g, '').replace(/[了吧啊呀嘛哦呗的啦，,。.！!？?；;~～\s]/g, '');
+  return rest.length > 0;
+}
+export function ownerIntervention(text) {
+  const raw = String(text ?? '');
+  if (!raw.trim() || raw.trimStart().startsWith('/')) return undefined;
+  if (REJECT_FORGIVE_RE.test(raw)) {
+    // 只有独立、明确点名的肯定分句能覆盖前句否定。
+    const clauses=raw.split(/[，,。；;！!]/).map(x=>x.trim());
+    const last=clauses.at(-1);
+    if (clauses.length<2 || !/^(?:原谅|放过)\s*\d{1,20}[吧啊呀了]?$/.test(last)) return undefined;
+    return ownerIntervention(last);
+  }
+  const verdict = detectSoothe(raw);
+  if (!verdict.soothe) return undefined;
+  if ((verdict.words.includes('原谅') || verdict.words.includes('放过')) && !verdict.target) return undefined;
+  if (!verdict.target && /原谅|放过/.test(raw) && !verdict.words.includes('原谅')) return undefined;
+  if (isSighThenOtherTopic(raw, verdict)) return undefined;
+  return { target: verdict.target || '' };
 }
 
 export function normalizeAttitude(raw) {

@@ -1,5 +1,7 @@
 // 后端的 computeServiceHealth 同时提供四项状态与整页结论。
 const healthLabels = {
+  guard:['守护','正常','异常'],
+  supervisor:['DSH 守护','正常','异常'],
   bridge: ['桥接', '可达', '无响应'],
   dsh: ['DSH', '就绪', '未就绪'],
   snowluma: ['SnowLuma', '已连接', '未连接'],
@@ -8,14 +10,14 @@ const healthLabels = {
 
 function showSummary(health) {
   const tone = health?.tone || 'warn';
-  const symbol = { ok: 'check', warn: 'help', bad: 'error' }[tone];
+  const symbol = { ok: 'check', warn: 'help', bad: 'error', unknown:'pause' }[tone];
   $('#summary').dataset.tone = tone;
   $('#dotOverall').textContent = symbol;
   const title = $('#txtOverall');
   const text = health?.text || '状态更新失败';
   if (title.textContent !== text) title.textContent = text;
-  const line = health ? health.items.map(({ id, state }) => {
-    const [name, good, bad] = healthLabels[id];
+  const line = health?.overall==='stopped'?esc(health.detail):health ? health.items.map(({ id, state }) => {
+    const [name, good, bad] = healthLabels[id] || ['服务','正常','异常'];
     const value = state === 'ok' ? good : state === 'bad' ? bad : '未知';
     return `<span class="signal ${state}"><i></i>${name}${/[a-z]$/i.test(name) ? ' ' : ''}${value}</span>`;
   }).join('') : '等待恢复，读数以更新时间为准';
@@ -207,7 +209,7 @@ function renderServices(s, keys) {
     fish === 'ok' ? keys.account : fish, 'HTTP 3000 / WS 3001 · ' + account);
   const bridge = { ok: 'HTTP 可达', bad: '无响应', unknown: '未知' }[keys.bridge];
   update('bridge', bridge, keys.bridge === 'ok' ? keys.dsh : keys.bridge,
-    [bridgePort, dsh, mode && '模式 ' + mode, error].filter(Boolean).join(' · '));
+    [bridgePort, dsh, Date.now()-s.desktop?.at<45000 && s.desktop.status!=='ready' && s.desktop.detail, mode && '模式 ' + mode, error].filter(Boolean).join(' · '));
   function optional(id, online, label, info) {
     if (online == null) return update(id, '未知', 'unknown', info);
     update(id, online ? label : '按需待命', online ? 'ok' : 'idle', info);
@@ -237,9 +239,200 @@ function renderServices(s, keys) {
   update('hider', count(proc.hider, ' 个'), proc.hider ? 'ok' : 'warn', '负责隐藏 SnowLuma 控制台窗口');
 }
 
+// ── 运维系统 V2：DSH 守护与操作进度 ──────────────────────────────
+let lastRenderedState = null;
+let pendingOperation = null;
+
+function fmtWhen(v) {
+  if (!Number.isFinite(v) || v <= 0) return '—';
+  try { return new Date(v).toLocaleString('zh-CN', { hour12: false }); } catch { return '—'; }
+}
+
+function fmtCountdown(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '即将重试';
+  const total = Math.ceil(ms / 1000);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return m > 0 ? m + ' 分 ' + s + ' 秒后重试' : s + ' 秒后重试';
+}
+
+function dshView(desktop, now) {
+  const d = desktop && typeof desktop === 'object' ? desktop : null;
+  const src = d || {};
+  const raw = String(src.status || '').toLowerCase();
+  const labels = {
+    waiting:'等待接口',backoff:'退避等待',orphan:'残留辅助进程',stale:'守护未更新',ready: '运行中', running: '运行中', ok: '运行中', healthy: '运行中',
+    starting: '启动中', restarting: '重启中', stopping: '停止中',
+    stopped: '已停止', offline: '已停止', exited: '已停止',
+    error: '异常', failed: '异常', crashed: '异常', paused: '已暂停'
+  };
+  const tones = {
+    waiting:'warn',backoff:'warn',orphan:'bad',stale:'warn',ready: 'ok', running: 'ok', ok: 'ok', healthy: 'ok',
+    error: 'bad', failed: 'bad', crashed: 'bad',
+    starting: 'warn', restarting: 'warn', stopping: 'warn', paused: 'warn'
+  };
+  const paused = src.paused === true;
+  const known = Object.hasOwn(labels, raw);
+  const pid = Number.isFinite(src.pid) && src.pid > 0 ? String(src.pid) : '—';
+  const port = Number.isFinite(src.port) && src.port > 0 ? String(src.port) : '—';
+  const nextRetryAt = Number(src.nextRetryAt);
+  const busy = src.busy === 0 ? '空闲' : (Number.isFinite(src.busy) ? src.busy + ' 个任务占用' : '—');
+  return {
+    tone: paused ? 'warn' : (tones[raw] || 'idle'),
+    label: paused ? '已暂停' : (known ? labels[raw] : (raw ? raw : '未知')),
+    detail: src.detail ? String(src.detail) : (d ? '暂无补充说明' : '暂未收到 DSH 守护状态'),
+    pid: pid,
+    port: port,
+    endpoint: port !== '—' ? 'http://127.0.0.1:' + port : '—',
+    guard: paused ? '已暂停' : raw==='stale'||!raw?'未确认':'自动守护中',
+    lastStart: fmtWhen(Number(src.lastStartAt)),
+    lastError: src.lastError ? String(src.lastError) : '无',
+    lastErrorTone: src.lastError ? 'bad' : '',
+    recoveries: Number.isFinite(src.recoveries) ? String(src.recoveries) : '—',
+    attempts: Number.isFinite(src.attempts) ? String(src.attempts) : '—',
+    countdown: paused ? '已暂停' : (Number.isFinite(nextRetryAt) && nextRetryAt > 0 ? fmtCountdown(nextRetryAt - now) : '—'),
+    busy: busy,
+    at: fmtClock(Number(src.at))
+  };
+}
+
+const operationLabels = {
+  start: '启动全部', stop: '关闭全部', restart: '安全重启', restartFull: '完整重启',
+  dshStart: '启动 DSH', dshRestart: '重启 DSH', dshPause: '暂停 DSH 守护', dshResume: '恢复 DSH 守护'
+};
+const operationPhases = {
+  pausing:'等待暂停', init: '准备', baseline: '记录基线', queued: '排队中', preparing: '准备中',
+  starting: '正在启动', stopping: '正在停止', restarting: '正在重启',
+  releasing: '等待端口释放', launching: '正在拉起', verifying: '正在校验',
+  waiting: '等待就绪', running: '执行中', cancelling: '正在取消',
+  cancelled: '已取消', done: '已完成'
+};
+function operationTimeout(action) {
+  return action === 'restart' || action === 'restartFull' ? 300000 : 120000;
+}
+function operationActionLabel(action) {
+  return operationLabels[action] || action || '操作';
+}
+function operationPhaseLabel(phase) {
+  return operationPhases[phase] || phase || '—';
+}
+function operationMatches(op, pending) {
+  if (!pending) return Boolean(op);
+  if (!op || typeof op !== 'object') return false;
+  if (pending.attempt && op.attempt && String(op.attempt) === String(pending.attempt)) return true;
+  if (!pending.attempt || !op.attempt) {
+    return String(op.action || '') === String(pending.action || '') &&
+      Number(op.startedAt || 0) >= Number(pending.since || 0) - 1000;
+  }
+  return false;
+}
+function operationWaitState(op, pending, now) {
+  const timeoutMs = operationTimeout(pending && pending.action);
+  if (!pending) return { matched: Boolean(op), waiting: false, pending: false, timedOut: false, timeoutMs: timeoutMs, elapsed: 0 };
+  if (operationMatches(op, pending)) return { matched: true, waiting: false, pending: false, timedOut: false, timeoutMs: timeoutMs, elapsed: 0 };
+  const elapsed = Math.max(0, Number(now || 0) - Number(pending.since || 0));
+  const timedOut = elapsed > timeoutMs;
+  return { matched: false, waiting: !timedOut, pending: true, timedOut: timedOut, timeoutMs: timeoutMs, elapsed: elapsed };
+}
+function operationView(op, pending, now) {
+  const src = op && typeof op === 'object' ? op : null;
+  const wait = operationWaitState(src, pending, now);
+  if (!src && !pending) return { visible: false, waiting: false, timedOut: false, matched: false };
+  if (!wait.matched) {
+    const action = pending ? pending.action : '';
+    return {
+      visible: true, waiting: !wait.timedOut, timedOut: wait.timedOut, matched: false, running: true,
+      tone: wait.timedOut ? 'bad' : 'active',
+      actionLabel: operationActionLabel(action),
+      phaseLabel: wait.timedOut ? '等待超时' : '等待本次操作报告…',
+      resultLabel: wait.timedOut ? '等待超时' : '等待报告',
+      detail: wait.timedOut ? '等待超时，请点击重新同步获取最新状态。' : '操作已提交，等待服务端回报实际进度…',
+      meta: '本次请求' + (pending && pending.attempt ? ' ' + pending.attempt : '') + ' · 已等待 ' + fmtDur(wait.elapsed),
+      progress: 20, resync: wait.timedOut, attempt: pending && pending.attempt ? pending.attempt : ''
+    };
+  }
+  const actionLabel = operationActionLabel(src.action);
+  const running = src.running === true;
+  const result = ['ok', 'failed', 'degraded'].includes(src.result) ? src.result : '';
+  const resultLabel = running ? '进行中' : result === 'ok' ? '成功' : result === 'failed' ? '失败' : result === 'degraded' ? '部分降级' : '结果未知';
+  const tone = running ? 'active' : result === 'ok' ? 'ok' : result === 'failed' ? 'bad' : result === 'degraded' ? 'warn' : 'idle';
+  const started = Number(src.startedAt);
+  const finished = Number(src.finishedAt);
+  const hasStart = Number.isFinite(started) && started > 0;
+  const hasFinish = Number.isFinite(finished) && finished > 0;
+  const elapsed = hasStart ? Math.max(0, (hasFinish ? finished : now) - started) : null;
+  const stale = running && elapsed != null && elapsed > wait.timeoutMs;
+  const phaseOrder = ['queued', 'preparing', 'starting', 'stopping', 'restarting', 'releasing', 'launching', 'verifying', 'waiting', 'running'];
+  const phaseIndex = phaseOrder.indexOf(String(src.phase || ''));
+  const progress = running ? (phaseIndex >= 0 ? 30 + Math.min(60, phaseIndex * 7) : 50) : 100;
+  const meta = [
+    src.attempt ? '编号 ' + src.attempt : '',
+    hasStart ? '开始 ' + fmtClock(started) : '',
+    hasFinish ? '结束 ' + fmtClock(finished) : '',
+    elapsed != null ? '耗时 ' + fmtDur(elapsed) : ''
+  ].filter(Boolean).join(' · ');
+  return {
+    visible: true, waiting: false, timedOut: stale, matched: true, running: running,
+    tone: stale ? 'bad' : tone, actionLabel: actionLabel,
+    phaseLabel: stale ? '执行超时' : operationPhaseLabel(src.phase),
+    resultLabel: stale ? '超时' : resultLabel,
+    detail: src.detail ? String(src.detail) : (running ? '操作执行中…' : (result === 'ok' ? '操作已完成' : result === 'failed' ? '操作失败' : result === 'degraded' ? '操作部分降级' : '暂无详情')),
+    meta: meta, progress: progress, resync: stale, attempt: src.attempt ? String(src.attempt) : ''
+  };
+}
+
+function renderDsh(s) {
+  const panel = $('#dshPanel');
+  if (!panel) return;
+  const desktop = s && s.desktop && typeof s.desktop === 'object' ? s.desktop : null;
+  const v = dshView(desktop, Date.now());
+  const status = $('#dshStatus');
+  status.textContent = v.label;
+  status.dataset.tone = v.tone;
+  $('#dshDetail').textContent = v.detail;
+  $('#dshPid').textContent = v.pid;
+  $('#dshEndpoint').textContent = s.bridge?.dshReady===true?'已连接':s.bridge?.dshReady===false?'未连接':'未知';
+  $('#dshEndpoint').title=v.endpoint;
+  $('#dshPort').textContent = v.port;
+  $('#dshGuard').textContent = v.guard;
+  $('#dshLastStart').textContent = v.lastStart;
+  const err = $('#dshLastError');
+  err.textContent = v.lastError;
+  err.dataset.tone = v.lastErrorTone;
+  $('#dshRecoveries').textContent = v.recoveries;
+  $('#dshCountdown').textContent = v.countdown;
+  $('#dshBusy').textContent = v.busy;
+  $('#dshAttempts').textContent = v.attempts;
+}
+
+function renderOperation(op) {
+  const panel = $('#operationPanel');
+  if (!panel) return;
+  const v = operationView(op, pendingOperation, Date.now());
+  panel.hidden = !v.visible;
+  if (!v.visible) return;
+  setHtml('#opPill', statusTag(v.resultLabel, v.tone));
+  $('#opTitle').textContent = '操作进度 · ' + v.actionLabel + (v.waiting ? ' · 等待报告' : '');
+  $('#opDetail').textContent = v.detail;
+  $('#opMeta').textContent = v.meta;
+  const bar = $('#opBar');
+  bar.style.width = v.progress + '%';
+  bar.dataset.tone = v.tone;
+  panel.dataset.tone = v.tone;
+  const resync = $('#opResync');
+  if (resync) resync.hidden = !v.resync;
+  if (pendingOperation && v.matched && !v.running) {
+    pendingOperation = null;
+    savePendingOperation();
+  }
+}
+
 function render(s) {
   if (!s.at || !s.bridge) throw new Error('缺少控制台状态数据');
+  lastRenderedState = s;
   const health = computeServiceHealth(s);
+  renderDsh(s);
+  renderOperation(s.operation);
   renderServices(s, health.keys);
   renderMetrics(s);
   renderChecks(s.selfcheck);

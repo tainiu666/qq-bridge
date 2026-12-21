@@ -1,3 +1,6 @@
+import { isCjkLikeChar as isRoleCjkLikeChar } from './group-send-policy.js';
+import { truncateText } from './md-to-plain.js';
+
 // 人格卡（roles/<名称>.md）的解析与「按仿真模式取用」。
 //
 // 为什么要分模式：
@@ -106,3 +109,143 @@ export function roleCharStats(text) {
 // 一代仿真遗留指令：未加模式标记时，这些行在二代下会被兜底过滤。
 // 正确做法是给所在小节加上 〔一代〕 标记。
 export const GEN1_ROLE_LINE_RE = /\[SILENT\]|空格分隔|按空格|用空格|空格分句|空格代表|自动转发|回复会自动|输出\s*\[SILENT\]/i;
+
+// ── 精简逻辑（从 bridge.js 抽出，供两种仿真模式共用）────────────────────────
+// 一代/二代切换时，桥接原来在 currentRoleHintV2 里自己逐行过滤一代指令、改写示例空格；
+// 这段逻辑挪到本模块，保证「按模式选小节 → 过滤一代指令 → 分场景去重 → 按预算精简」只有一份实现。
+
+const ROLE_IDENTITY_HEADING_RE = /你是谁|身份|人设|角色设定|角色定位|名字|设定/;
+const ROLE_BOUNDARY_LINE_RE = /边界|底线|硬约束|禁止|不要|不能|不可以|绝不|不许|不得|尺度|原则|限制|分寸/;
+
+/** 只用于二代角色卡「回复示例」节：把示例里用于分条的中文空格改写成中文逗号。 */
+export function convertRoleExampleSpacesToComma(line) {
+  const chars = Array.from(String(line ?? ''));
+  const NO_REPLACE = new Set(['/', '\\', '(', ')', '[', ']', '{', '}', '"', "'", '<', '>', '|', '&', '=', ':', ';', ',', '.', '。', '，', '、', '-', '*', '•', '·', '>', '#']);
+  let out = '';
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    if (ch === ' ' || ch === '\t') {
+      const prev = chars[i - 1];
+      const next = chars[i + 1];
+      const prevCjk = !!prev && isRoleCjkLikeChar(prev);
+      const nextCjk = !!next && isRoleCjkLikeChar(next);
+      const prevBlocked = !!prev && NO_REPLACE.has(prev);
+      const nextBlocked = !!next && NO_REPLACE.has(next);
+      if ((prevCjk || nextCjk) && !prevBlocked && !nextBlocked) {
+        out += '，';
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** 二代兜底：过滤未标记的一代专用指令行；回复示例节保留示例但把空格分条改写成逗号。 */
+export function filterGen1RoleText(text) {
+  const lines = String(text ?? '').split('\n');
+  const kept = [];
+  let inExampleSection = false;
+  for (const line of lines) {
+    if (/^##\s*.*回复示例/.test(line)) {
+      inExampleSection = true;
+      kept.push(line.replace(/（空格代表前后分两条消息回答）/, '（示例中已用逗号表示停顿；想分多条请用数组）'));
+      continue;
+    }
+    if (inExampleSection && /^##\s/.test(line)) inExampleSection = false;
+    if (inExampleSection) {
+      kept.push(convertRoleExampleSpacesToComma(line));
+    } else if (!GEN1_ROLE_LINE_RE.test(line)) {
+      kept.push(line);
+    }
+  }
+  return kept.join('\n');
+}
+
+/** 分场景去重：每个标题小节（一个场景）内部重复行只留第一次，跨小节重复保留。 */
+export function dedupeRoleLines(text) {
+  const out = [];
+  let seen = new Set();
+  for (const line of String(text ?? '').split('\n')) {
+    if (/^#{1,6}\s/.test(line)) {
+      seen = new Set();
+      out.push(line);
+      continue;
+    }
+    const key = line.trim();
+    if (!key) { out.push(line); continue; }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function splitRoleBlocks(text) {
+  const blocks = [];
+  let cur = { heading: '', lines: [] };
+  for (const line of String(text ?? '').split('\n')) {
+    if (/^#{1,6}\s/.test(line)) {
+      if (cur.heading || cur.lines.length) blocks.push(cur);
+      cur = { heading: line, lines: [] };
+    } else {
+      cur.lines.push(line);
+    }
+  }
+  if (cur.heading || cur.lines.length) blocks.push(cur);
+  return blocks;
+}
+
+/**
+ * 按上限精简角色文本：
+ *   · 没超上限的短卡原样返回（身份与边界一个字都不动）；
+ *   · 超上限时按整节取舍，优先保住身份节与边界节/边界行，其余节按原顺序填充预算；
+ *   · 输出保持原文顺序，不把某一行截成半句（单节超预算且是唯一可选时才按字符截断）。
+ */
+export function trimRoleCardText(text, maxChars) {
+  const source = String(text ?? '');
+  const max = Number(maxChars);
+  if (!Number.isFinite(max) || max <= 0 || source.length <= max) return source;
+  const blocks = splitRoleBlocks(source);
+  const blockText = (b) => [b.heading, ...b.lines].filter((l) => l !== '').join('\n');
+  const ranked = blocks.map((b, index) => {
+    const body = [b.heading, ...b.lines].join('\n');
+    const identity = ROLE_IDENTITY_HEADING_RE.test(b.heading);
+    const boundary = ROLE_BOUNDARY_LINE_RE.test(b.heading) || b.lines.some((l) => ROLE_BOUNDARY_LINE_RE.test(l));
+    return { b, index, body, priority: identity ? 3 : boundary ? 2 : 1 };
+  });
+  const order = [...ranked].sort((a, b) => b.priority - a.priority || a.index - b.index);
+  const chosen = new Set();
+  let used = 0;
+  for (const item of order) {
+    const len = item.body.length + (chosen.size ? 1 : 0);
+    if (used + len <= max) {
+      chosen.add(item.index);
+      used += len;
+    } else if (item.priority === 3 && chosen.size === 0) {
+      // 身份节本身超预算：至少保留它的开头，避免角色卡完全失去身份。
+      const sliced = truncateText(item.body, max).trimEnd();
+      if (sliced) return sliced;
+    }
+  }
+  if (!chosen.size) return truncateText(source, max);
+  return ranked
+    .filter((item) => chosen.has(item.index))
+    .map((item) => blockText(item.b))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * 桥接注入角色卡的统一入口：按模式选小节 → （二代）过滤一代指令 → 分场景去重 → 按上限精简。
+ * @param {'v1'|'v2'} mode
+ * @param {number} [maxChars] 不传/非正数表示不截断
+ */
+export function buildRoleHintText(text, mode, maxChars = Infinity) {
+  let out = selectRoleText(text, mode);
+  if (!out) return '';
+  if (mode !== 'v1') out = filterGen1RoleText(out);
+  out = dedupeRoleLines(out).replace(/\n{3,}/g, '\n\n').trim();
+  return trimRoleCardText(out, maxChars);
+}

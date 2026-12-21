@@ -113,7 +113,7 @@ function loadRules() {
 /** 收集候选文件：git 已跟踪 + 未跟踪但未被 ignore 的。git 不可用时退化为目录遍历。 */
 function listFiles() {
   const git = (a) => {
-    const res = spawnSync('git', a, { cwd: ROOT, encoding: 'utf8', timeout: 60000 });
+    const res = spawnSync('git', a, { windowsHide: true, cwd: ROOT, encoding: 'utf8', timeout: 60000 });
     if (res.error || res.status !== 0) return null;
     return (res.stdout ?? '').split('\n').map((s) => s.trim()).filter(Boolean);
   };
@@ -350,7 +350,7 @@ const HISTORY_MAX_BLOB_BYTES = 8 * 1024 * 1024;
 function commitsForBlob(oid) {
   try {
     const res = spawnSync('git', ['log', '--all', '--find-object', oid, '--format=%h', '--max-count=3'],
-      { cwd: ROOT, encoding: 'utf8', timeout: 30000 });
+      { windowsHide: true, cwd: ROOT, encoding: 'utf8', timeout: 30000 });
     if (res.error || res.status !== 0) return '';
     return (res.stdout ?? '').split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 3).join(',');
   } catch {
@@ -367,7 +367,7 @@ function commitsForBlob(oid) {
  */
 function scanHistory() {
   const revs = spawnSync('git', ['-c', 'core.quotepath=false', 'rev-list', '--all', '--objects'],
-    { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 128 * 1024 * 1024 });
+    { windowsHide: true, cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 128 * 1024 * 1024 });
   if (revs.error || revs.status !== 0 || !(revs.stdout ?? '').trim()) {
     console.error('[privacy-scan] ❌ 历史扫描失败：拿不到 git 对象列表');
     findings.push({ kind: 'history', rule: '历史扫描没有执行', file: '(git rev-list)', masked: '' });
@@ -376,7 +376,7 @@ function scanHistory() {
 
   // 对象清单 → 只要 blob，并按 oid 去重（同一内容出现在多个提交里只扫一次）。
   const typed = spawnSync('git', ['cat-file', '--batch-check=%(objectname) %(objecttype) %(rest)'],
-    { cwd: ROOT, encoding: 'utf8', input: revs.stdout, timeout: 120000, maxBuffer: 128 * 1024 * 1024 });
+    { windowsHide: true, cwd: ROOT, encoding: 'utf8', input: revs.stdout, timeout: 120000, maxBuffer: 128 * 1024 * 1024 });
   if (typed.error || typed.status !== 0) {
     console.error('[privacy-scan] ❌ 历史扫描失败：无法识别 git 对象类型');
     findings.push({ kind: 'history', rule: '历史扫描没有执行', file: '(git cat-file)', masked: '' });
@@ -398,7 +398,7 @@ function scanHistory() {
   if (!blobs.size) return;
 
   const batch = spawnSync('git', ['cat-file', '--batch'],
-    { cwd: ROOT, input: `${[...blobs.keys()].join('\n')}\n`, timeout: 300000, maxBuffer: 256 * 1024 * 1024 });
+    { windowsHide: true, cwd: ROOT, input: `${[...blobs.keys()].join('\n')}\n`, timeout: 300000, maxBuffer: 256 * 1024 * 1024 });
   if (batch.error || batch.status !== 0 || !batch.stdout) {
     console.error('[privacy-scan] ❌ 历史扫描失败：无法读取历史文件内容');
     findings.push({ kind: 'history', rule: '历史扫描没有执行', file: '(git cat-file --batch)', masked: '' });
@@ -464,7 +464,7 @@ function scanHistory() {
 
   // 提交信息同样是公开内容（`git log` 直接可见），一并扫描。
   const log = spawnSync('git', ['--no-pager', 'log', '--all', '--format=%h%x09%B%x00'],
-    { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
+    { windowsHide: true, cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
   if (!log.error && log.status === 0) {
     for (const record of (log.stdout ?? '').split('\u0000')) {
       const tab = record.indexOf('\t');

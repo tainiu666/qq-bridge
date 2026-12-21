@@ -8,11 +8,11 @@ const port = server.address().port;
 const base = 'http://127.0.0.1:' + port;
 try {
   // 错误令牌/无令牌都必须被拦下，且请求不能走到真正执行 stop/start/restart 的分支
-  for (const headers of [
+  for (const action of ['start','stop','restart','restartFull','dshPause','dshStart','dshRestart','dshResume']) for (const headers of [
     { 'content-type': 'application/json' },
     { 'content-type': 'application/json', 'x-console-token': 'wrong-token' },
   ]) {
-    const r = await fetch(base + '/api/action', { method: 'POST', headers: { ...headers, origin: base }, body: JSON.stringify({ action: 'stop' }) });
+    const r = await fetch(base + '/api/action', { method: 'POST', headers: { ...headers, origin: base }, body: JSON.stringify({ action }) });
     const body = await r.json();
     assert.ok([401, 503].includes(r.status), '动作接口必须要求有效控制台令牌，实际 ' + r.status);
     assert.equal(body.ok, false);

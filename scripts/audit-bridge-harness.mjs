@@ -20,6 +20,7 @@ import * as safeFetch from '../src/safe-fetch.js';
 import * as mediaNormalize from '../src/media-normalize.js';
 import * as forward from '../src/forward.js';
 import * as slang from '../src/slang-learner.js';
+import * as chatRelevance from '../src/chat-relevance.js';
 import * as sticker from '../src/sticker-lib.js';
 import * as modelPrices from '../src/model-prices.js';
 import * as tokenLedger from '../src/token-ledger.js';
@@ -28,6 +29,7 @@ import * as voiceLib from '../src/send-voice-lib.js';
 // import 了 @deepseek-ai/dsh-host-apiproxy），所以它们必须在下面「离线依赖引导」之后动态加载 ——
 // 否则没装 node_modules 的机器上整份夹具在链接期就崩，四个集成测试全红。
 import * as roleCard from '../src/role-card.js';
+import * as socialReplyPolicy from '../src/social-reply-policy.js';
 import * as stateAcl from '../src/state-acl.mjs';
 import { persistSnowLumaEndpoint, persistToken } from '../src/snowluma-conn.js';
 import * as attitude from '../src/attitude.js';
@@ -72,6 +74,8 @@ import { isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } 
 // 所以下面要整份命名空间注入，不能只平铺导出的函数名。
 import * as groupMemoryPolicy from '../src/group-memory.js';
 import * as groupWakePolicy from '../src/group-wake.js';
+// 会话创建协调器（纯模块）：bridge.js 的 ensureSession 靠它合并同代并发并丢弃过期会话。
+import * as sessionCreation from '../src/session-creation.js';
 
 // ── 离线依赖引导 ────────────────────────────────────────────────────────────
 // 夹具要加载**真实的** bridge 依赖（preset-prompt / dsh-client / build-agent-preset-patches），
@@ -272,6 +276,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   const presetPrompt = fixture.presetPrompt;
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-audit-bridge-'));
   fs.mkdirSync(path.join(temp, 'src'));
+  fs.mkdirSync(path.join(temp, 'public'));
+  fs.copyFileSync(new URL('../public/console-login.html',import.meta.url),path.join(temp,'public','console-login.html'));
   fs.mkdirSync(path.join(temp, 'state'));
   fs.mkdirSync(path.join(temp, 'tools', 'ffmpeg'), { recursive: true });
   fs.writeFileSync(path.join(temp, 'tools', 'ffmpeg', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'), 'fixture');
@@ -492,8 +498,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // 注：recordSentMessagesV2 在上面（getSocialV2State 那行）早就导出了；noteSelfSpoke /
     // observe / snapshotOf / describeEmotion 属于 emotion 模块，测试直接 import '../src/emotion.js'。
     emotionStore, saveEmotionStore, emotionCfgOf,
-    recordEmotionV2, sootheEmotionV2, formatEmotionV2, emotionVoiceBiasV2,
-    noteInboundSenderV2, resolveReplyAudienceV2, emotionReplay,
+    recordEmotionV2, formatEmotionV2, emotionVoiceBiasV2,
+    noteInboundSenderV2, resolveReplyAudienceV2, emotionReplay, mediaBlocked,
     setMode(value) { currentMode = value; modeKnown = true; },
     setReady(value) { dshReady = value; },
     setPresets(value) { dshPresetIds = value; dshDefaultPreset = 'standard'; },
@@ -547,8 +553,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // 需要验证自愈逻辑的用例可以用 globals 覆盖它。
     discoverDshBaseUrl: async () => null,
     resolveInstalledPreset, synchronizePreset, renderPatch, persistSnowLumaEndpoint, persistToken,
-    ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker,
-    ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...roleCard, ...attitude,
+    ...markdown, ...sensitive, ...wait, ...safeFetch, ...forward, ...slang, ...sticker, ...chatRelevance,
+    ...modelPrices, ...tokenLedger, ...voiceLib, ...stateAcl, ...presetPrompt, ...roleCard, ...socialReplyPolicy, ...attitude,
     ...emotion, createEmotionReplay,
     // douyin 的 makePlayCache 在 bridge.js 模块级就要用（建播放地址缓存），不在 main() 里：
     // 少这一行不是某个用例失败，是整份 harness 在 bridge 顶层就挂，全部集成测试跟着红。
@@ -606,7 +612,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     ...videoDelivery, ...videoClip, isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS,
     // bridge.js 里这两处是命名空间导入：平铺注入只能提供函数名，命名空间对象本身必须单独给，
     // 否则 VM 里首个 groupMemoryPolicy.xxx / groupWakePolicy.xxx 就是 ReferenceError。
-    groupMemoryPolicy, groupWakePolicy,
+    groupMemoryPolicy, groupWakePolicy, ...sessionCreation,
     // GPU / 克隆服务生命周期在这里**必须是桩**：真跑 ensureCloneService 会拉起 voice-tool
     // 的克隆服务、占显存，reconcileVoiceState 还会扫端口读生产 state。要验证唤醒/退租逻辑
     // 的用例用 globals 覆盖这几个名字即可（globals 展开在最后）。

@@ -1,11 +1,11 @@
 (function () {
-  // 如果通过 ?token= 进入（控制台启用鉴权时根路径会重定向带 token），存到 localStorage
+  // 登录页通过请求头验证后交接令牌。兼容旧版带令牌的直达链接。
   const qs = new URLSearchParams(location.search);
   const token = qs.get('token');
-  let initialToken = '';
+  let initialToken = window.__qqConsoleToken || '';
   if (token) {
     history.replaceState({}, '', location.pathname + location.hash);
-    try { localStorage.setItem('consoleToken', token); }
+    try { localStorage.setItem('consoleToken', token); initialToken = ''; }
     catch { initialToken = token; }
   }
   window.__qqConsoleToken = initialToken;

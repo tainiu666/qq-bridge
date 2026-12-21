@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decayedScore } from '../src/attitude.js';
+import { BOND_KEYS, BOND_BASELINE, normalizeBond } from '../src/emotion/bonds.js';
 import { decayedAffinity, normalizeEmotionConfig, normalizeEmotionStore } from '../src/emotion.js';
 
 const SELF_FILE = fileURLToPath(import.meta.url);
@@ -90,7 +91,10 @@ export function pruneEmotionStore(store, cfg, nowMs) {
     // 记仇用独立衰减钟；老记录没有 scoreAt 时回落到 lastAt。
     const scoreAt = entry.scoreAt ?? entry.lastAt;
     const grudge = decayedScore(entry.score, scoreAt, now, c.grudge.decayDays);
-    const keep = Math.abs(affinity) >= AFFINITY_RELEVANT || grudge >= GRUDGE_RELEVANT;
+    const bond = entry.bond && normalizeBond(entry.bond, now);
+    const meaningful = entry.episodes?.items?.length || bond && (bond.memories.length > 0 ||
+      BOND_KEYS.some(k => Math.abs(bond[k] - BOND_BASELINE[k]) >= AFFINITY_RELEVANT));
+    const keep = meaningful || Math.abs(affinity) >= AFFINITY_RELEVANT || grudge >= GRUDGE_RELEVANT;
     if (!keep) {
       delete store.users[key];
       droppedUsers += 1;

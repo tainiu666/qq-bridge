@@ -246,12 +246,27 @@ function Open-Console {
         return $false
       }
     } else {
-      Start-Process -FilePath $script:Url | Out-Null
+      $target = $script:Url
+      try {
+        # A single-use proof of local launch. Only its digest goes to disk.
+        $bytes = New-Object byte[] 32
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        $rng.GetBytes($bytes)
+        $rng.Dispose()
+        $proof = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $digest = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+        $sha.Dispose()
+        $proofPath = Join-Path $script:WorkDir 'state\console-launch.sha256'
+        [IO.File]::WriteAllText($proofPath, $digest)
+        $target += '#launch=' + $proof
+      } catch { Add-Diag 'launch proof unavailable; using normal login' }
+      Start-Process -FilePath $target -ErrorAction Stop | Out-Null
     }
     Add-Diag ('opened ' + $script:Url)
     return $true
   } catch {
-    Add-Diag ('open failed: ' + $_.Exception.Message)
+    Add-Diag 'open failed'
     return $false
   }
 }

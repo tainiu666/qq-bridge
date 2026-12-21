@@ -8,6 +8,7 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 import { z } from 'zod';
 import * as socialToolFlags from '../src/social-tool-flags.js';
+import * as qqArguments from '../src/mcp-qq-arguments.js';
 import { VIDEO_CLIP_LIMITS } from '../src/video-clip.js';
 
 /** 剥掉不可信数据外壳，取回里面的 JSON（外壳格式与 mcp-snowluma-safe 一致）。 */
@@ -243,6 +244,7 @@ function loadSnowlumaTools(fetchImpl, fixtureConfig = null, httpImpl = null, fix
     path,
     fs: modeAwareFs,
     ...socialToolFlags,
+    ...qqArguments,
     VIDEO_CLIP_LIMITS,
     SENSITIVE_RE: { test: () => false },
     serializeModelData: (value) => JSON.stringify(value),

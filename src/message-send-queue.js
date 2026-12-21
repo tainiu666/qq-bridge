@@ -1,11 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { defaultQueueMetrics } from './queue-metrics.js';
 
 /**
  * Keeps one promise tail per canonical conversation key.
  * A batch owns its conversation until it settles. Awaited child sends reuse
  * that slot. Background workers must start outside the batch via runDetached.
  */
-export function createMessageSendQueue({ keyOf = key => String(key ?? '') } = {}) {
+export function createMessageSendQueue({ keyOf = key => String(key ?? ''), metrics = defaultQueueMetrics } = {}) {
   const tails = new Map();
   const activeConversation = new AsyncLocalStorage();
 
@@ -39,11 +40,19 @@ export function createMessageSendQueue({ keyOf = key => String(key ?? '') } = {}
   function enqueue(key, operation) {
     const canonical = canonicalKey(key);
     if (owns(canonical)) return Promise.resolve().then(operation);
+    const handle = metrics.enqueue('message-send');
     const run = () => {
+      const execution = metrics.start(handle);
       const owner = { key: canonical, active: true };
       return activeConversation.run(owner, async () => {
-        try { return await operation(); }
-        finally { owner.active = false; }
+        try {
+          const value = await operation();
+          metrics.finish(execution, 'success');
+          return value;
+        } catch (error) {
+          metrics.finish(execution, 'failure');
+          throw error;
+        } finally { owner.active = false; }
       });
     };
     const result = current(key).then(run);

@@ -319,7 +319,7 @@ ok('冷启动与重连不依赖群内新消息', /restoreVoiceOutboxWhenReady\(\
 ok('潜水下载后立即进入发送流程', ['bili','dyx'].every(lane => workers.includes("await sendReadyVideo(key, '" + lane + "', r, delivery)")));
 ok('过期队列会丢弃且留下日志', /待发视频过期丢弃/.test(outbox));
 ok('两个下载入口接入同一调度器', ['bili', 'dyx'].every(lane => bridge.includes("downloads.start(key, '" + lane + "'")));
-ok('成品交接与下载快照共用 v3 文件', outbox.includes('downloads.detach(key, lane)')
+ok('成品交接与下载快照共用 v3 文件', outbox.includes('downloads.detach(key, lane, delivery)')
   && outbox.includes('downloads.snapshot()') && outbox.includes('version: 3, items, links, active'));
 ok('重启恢复只重新排队活动下载，QQ 已发送或未确认记录会阻止恢复',
   /restoreActiveVideoLinks\(data\?\.active/.test(outbox)

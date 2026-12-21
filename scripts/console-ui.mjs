@@ -12,8 +12,8 @@ import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
-import { timingSafeEqual } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { voiceWatchdogSettings } from '../src/voice-ensure.js';
 
@@ -41,8 +41,8 @@ let READY_AT = 0;
 // 控制台自己不参与重启（7799 不在 stop-all 的杀名单里，也不该在）。
 const RESTART_REPORT = path.join(ROOT, 'state', 'restart-all.json');
 const RESTART_LOCK = path.join(ROOT, 'state', 'restart-all.lock');
-// 告诉编排器"这次是 7799 点的"：计划任务的 Action 固定，报告里的 trigger 不会自己变。
-const RESTART_TRIGGER_HINT = path.join(ROOT, 'state', 'restart-trigger.json');
+import {actions,launchAction,currentOperation} from './ops-control.mjs';
+import {taskCount} from './ops-worker.mjs';
 const RESTART_STALE_MS = 15 * 60 * 1000;
 
 // 关心的端口：键是给人看的名字
@@ -144,6 +144,16 @@ function computeServiceHealth(state) {
     { id: 'snowluma', label: 'SnowLuma 连接', state: tri(connected), value: connected },
     { id: 'account', label: '账号在线', state: tri(accountOnline), value: accountOnline }
   ];
+  const guard=s.procs?.guard;
+  const desk=s.desktop;
+  if(reachable===true && Number.isInteger(guard)){
+    items.push({id:'guard',label:'单实例守护',state:tri(guard===1),value:guard});
+    if(desk){
+      const fresh=Number.isFinite(desk.at)&&Date.now()-desk.at<45000;
+      const active=fresh&&desk.status==='ready'&&desk.pid>0;
+      items.push({id:'supervisor',label:desk.paused?'自动拉起暂停':!fresh?'桌面守护状态过期':'桌面守护',state:desk.paused?'unknown':tri(active),value:active});
+    }
+  }
   const keys = {};
   for (const it of items) keys[it.id] = it.state;
   const badItems = items.filter((i) => i.state === 'bad');
@@ -159,7 +169,13 @@ function computeServiceHealth(state) {
   let tone = 'ok';
   let text = '全部正常';
   let detail = '桥接可达 · DSH 已就绪 · SnowLuma 已连接且账号在线';
-  if (badItems.length) {
+  const intentional = s.operation?.action==='stop'&&s.operation.result==='ok'&&!s.operation.running
+    && reachable===false&&procs.guard===0&&procs.bridge===0;
+  if (intentional) {
+    overall='stopped';tone='unknown';text='已关闭';detail='已按要求停止桥接与守护，QQ 与 DSH 独立运行';
+  } else if (s.operation?.running) {
+    overall='running';tone='warn';text='操作中';detail=s.operation.detail;
+  } else if (badItems.length) {
     overall = 'bad';
     tone = 'bad';
     text = allDown ? '全部停着' : '有异常';
@@ -341,8 +357,8 @@ async function collectState(cfg, consoleToken) {
   const [portStates, tasks, procCounts, procStart, bridgeStatus, selfcheck, gpu] = await Promise.all([
     Promise.all(portsToProbe.map((p) => probePort(p))),
     psJson("Get-ScheduledTask | Where-Object { $_.TaskName -like 'QQBridge-*' -or $_.TaskName -eq 'QQBridge-HideConsole' } | ForEach-Object { @{ name = $_.TaskName; state = $_.State.ToString() } } | ConvertTo-Json -Compress"),
-    psJson(`$roles = @{ bridge='src\\\\bridge\\.js'; guard='guard\\.mjs'; api='api_v2\\.py'; idle='gsv-idle\\.mjs'; snowluma='index[.]mjs'; hider='hide-console-watch\\.ps1'; qq='QQNT|\\\\\\\\QQ\\.exe' }; $out = @{}; foreach ($k in $roles.Keys) { $out[$k] = @(Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -match $roles[$k] -or $_.ExecutablePath -match $roles[$k]) -and $_.CommandLine -notmatch 'Get-CimInstance' }).Count }; $out | ConvertTo-Json -Compress`),
-    psJson(`$roles = @{ bridge='src\\\\bridge\\.js'; guard='guard\\.mjs'; api='api_v2\\.py'; idle='gsv-idle\\.mjs'; snowluma='index[.]mjs'; hider='hide-console-watch\\.ps1'; qq='QQNT|\\\\\\\\QQ\\.exe' }; $out = @{}; foreach ($k in $roles.Keys) { $p = @(Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -match $roles[$k] -or $_.ExecutablePath -match $roles[$k]) -and $_.CommandLine -notmatch 'Get-CimInstance' } | Sort-Object CreationDate | Select-Object -First 1); if ($p.Count -gt 0) { $out[$k] = @{ pid = $p[0].ProcessId; startedAt = $p[0].CreationDate.ToUniversalTime().ToString('o') } } }; $out | ConvertTo-Json -Compress`),
+    psJson(`$roles = @{ bridge='src\\\\bridge\\.js'; guard='guard\\.mjs'; api='api_v2\\.py'; idle='gsv-idle\\.mjs'; snowluma='index[.]mjs'; hider='hide-console-watch\\.ps1'; qq='QQNT|\\\\\\\\QQ\\.exe' }; $out = @{}; foreach ($k in $roles.Keys) { $out[$k] = @(Get-CimInstance Win32_Process | Where-Object { ($k -ne 'guard' -or $_.Name -eq 'node.exe') -and ($_.CommandLine -match $roles[$k] -or $_.ExecutablePath -match $roles[$k]) -and $_.CommandLine -notmatch 'Get-CimInstance' }).Count }; $out | ConvertTo-Json -Compress`),
+    psJson(`$roles = @{ bridge='src\\\\bridge\\.js'; guard='guard\\.mjs'; api='api_v2\\.py'; idle='gsv-idle\\.mjs'; snowluma='index[.]mjs'; hider='hide-console-watch\\.ps1'; qq='QQNT|\\\\\\\\QQ\\.exe' }; $out = @{}; foreach ($k in $roles.Keys) { $p = @(Get-CimInstance Win32_Process | Where-Object { ($k -ne 'guard' -or $_.Name -eq 'node.exe') -and ($_.CommandLine -match $roles[$k] -or $_.ExecutablePath -match $roles[$k]) -and $_.CommandLine -notmatch 'Get-CimInstance' } | Sort-Object CreationDate | Select-Object -First 1); if ($p.Count -gt 0) { $out[$k] = @{ pid = $p[0].ProcessId; startedAt = $p[0].CreationDate.ToUniversalTime().ToString('o') } } }; $out | ConvertTo-Json -Compress`),
     fetchJsonCached(bridgeBase + '/api/status', { 'x-console-token': consoleToken }, 2500, 4000),
     fetchJsonCached(bridgeBase + '/api/selfcheck', { 'x-console-token': consoleToken }, 6000, 30000),
     getVram()
@@ -396,6 +412,10 @@ async function collectState(cfg, consoleToken) {
     ? true
     : (snowConnected === false || accountOnline === false ? false : null);
 
+  const desktop=readJson(path.join(ROOT,'state','dsh-supervisor.json'))||{};
+  if(procCounts?.guard===0||!desktop.at||Date.now()-desktop.at>45000){
+    Object.assign(desktop,{status:'stale',paused:false,pid:null,nextRetryAt:null,detail:'守护未运行或状态过期，等待新的心跳'});
+  }
   const tasksList = Array.isArray(tasks) ? tasks : (tasks ? [tasks] : []);
   const ports = portStates.map((p) => ({
     ...p,
@@ -448,24 +468,17 @@ async function collectState(cfg, consoleToken) {
       snowlumaGood
     },
     selfcheck: Array.isArray(selfcheck.data) ? selfcheck.data : (selfcheck.data?.checks || []),
+    operation: currentOperation(ROOT),
+    desktop: {...desktop,
+      port:bridgeData?.boot?.dshPort??null,busy:await taskCount(bridgeData?.boot?.dshPort,cfg)},
     restart: restartState()
   };
 }
 
-const runTask = (name) => new Promise((resolve) => {
-  // 动作失败必须变成一条可读的 {ok:false,error}，而不是 500。
-  // 页面上的 toast 就是靠这个字段告诉人「到底哪一步没成」。
-  try {
-    execFile('schtasks.exe', ['/run', '/tn', name], { timeout: 20000, windowsHide: true },
-      (error, stdout, stderr) => resolve({
-        ok: !error, name,
-        output: String(stdout || stderr || '').trim().slice(0, 300),
-        error: error ? (error.message || '') : ''
-      }));
-  } catch (e) {
-    resolve({ ok: false, name, output: '', error: e?.message || String(e) });
-  }
-});
+// 7799 直接交给独立工作进程，收到互斥锁持有者确认后才提示已受理。
+export function fullRestart(attempt,launch=spawn) {
+  return launchAction(ROOT,'restartFull',attempt,launch);
+}
 
 // 【2026-12-08 优化】只读文件尾部，不再整份读进来。
 // 原来每次刷新都把整个日志读进内存再 split，bridge-stdout.log 已经 2.4MB、
@@ -568,6 +581,23 @@ const tailLazyLog = (rel, n = 8) => tailFile(rel, n * 8)
   .filter((l) => !/^(INFO|WARNING|ERROR|DEBUG):/.test(String(l).trim()))
   .slice(-n);
 
+const launchSessions = new Map();
+function consumeLaunchProof(proof, token) {
+  if (!/^[a-f0-9]{64}$/.test(proof)) return null;
+  const file = path.join(ROOT, 'state', 'console-launch.sha256');
+  try {
+    const age = Date.now() - fs.statSync(file).mtimeMs;
+    if (age < -1000 || age > 30000) return null;
+    const digest = createHash('sha256').update(Buffer.from(proof, 'hex')).digest('hex');
+    if (fs.readFileSync(file, 'utf8') !== digest) return null;
+    fs.unlinkSync(file);
+  } catch { return null; }
+  const session = randomBytes(32).toString('hex');
+  if (launchSessions.size >= 16) launchSessions.delete(launchSessions.keys().next().value);
+  launchSessions.set(session, { token, until: Date.now() + 8 * 3600000 });
+  return session;
+}
+
 const server = http.createServer(async (req, res) => {
   const send = (code, body, type = 'application/json; charset=utf-8') => {
     res.writeHead(code, {
@@ -621,6 +651,32 @@ const server = http.createServer(async (req, res) => {
     }
     const cfg = readJson(path.join(ROOT, 'config.json'), {});
     const consoleToken = consoleTokenFor(cfg || {});
+    if (req.method === 'POST' && ['/api/launch', '/api/full-console'].includes(url.pathname)) {
+      if (!consoleToken || req.headers.origin !== 'http://' + host || req.headers['content-type'] !== 'application/json') {
+        return send(403, '{"ok":false}');
+      }
+      if (url.pathname === '/api/launch') {
+        const session = consumeLaunchProof(req.headers['x-launch-proof'] || '', consoleToken);
+        return session ? send(200, JSON.stringify({ session })) : send(401, '{"ok":false}');
+      }
+      const grant = launchSessions.get(req.headers['x-launch-session']);
+      const supplied = Buffer.from(req.headers['x-console-token'] || '');
+      const expected = Buffer.from(consoleToken);
+      if (!(grant && grant.until > Date.now() && grant.token === consoleToken)
+          && !(supplied.length === expected.length && timingSafeEqual(supplied, expected))) {
+        return send(401, '{"ok":false}');
+      }
+      const bridgePort = bridgePortFromConfig(cfg || {});
+      try {
+        const response = await fetch('http://127.0.0.1:' + bridgePort + '/api/console/desktop-login', {
+          method: 'POST', headers: { 'x-console-token': consoleToken, 'content-type': 'application/json' },
+          body: '{}', redirect: 'error', signal: AbortSignal.timeout(4000)
+        });
+        const code = response.ok && (await response.json()).code;
+        if (/^[a-f0-9]{64}$/.test(code)) return send(200, JSON.stringify({ code, port: bridgePort }));
+      } catch {}
+      return send(503, JSON.stringify({ error: '完整控制台暂时不可用，请确认桥接已启动。' }));
+    }
     // 【2026-11-29 主人要求】取消控制台访问令牌锁：本机回环访问不再校验 x-console-token。
     // consoleToken 仍保留，collectState 用它去访问 bridge 的 /api/status。
     if (req.method === 'GET' && url.pathname === '/api/state') {
@@ -644,7 +700,20 @@ const server = http.createServer(async (req, res) => {
         // 快捷方式点下去没反应、或者 7799 起不来，这里能直接看到失败原因。
         launcher: tailFile('state/start-console.log', 16),
         bridge: tailFile('state/bridge.log', 10),
-        stop: tailFile('state/stop-all.log'),
+        operations: tailFile('state/ops-history.jsonl',40).flatMap(line=>{
+          try{
+            const o=JSON.parse(line);
+            const title={start:'启动',stop:'关闭',restart:'安全重启',restartFull:'完整重启',dshStart:'启动 DSH',dshPause:'暂停守护',dshResume:'恢复守护',dshRestart:'重启 DSH'}[o.action];
+            return [new Date(o.finishedAt).toLocaleString('sv-SE')+'  '+title+'  '+o.detail+'  '+((o.finishedAt-o.startedAt)/1000).toFixed(1)+' 秒'];
+          }catch{return []}
+        }),
+        desktop: tailFile('state/guard.log',150).filter(line=>line.includes('[DSH]')).slice(-30),
+        stop: tailFile('state/ops-stop.log',30).flatMap(line=>{
+          try{
+            const o=JSON.parse(line);
+            return [new Date(o.at).toLocaleString('sv-SE')+'  '+(o.dshOnly?'单独关闭 DSH':o.withDsh?'服务与 DSH':'服务')+'  已停止 '+o.stopped+' 个进程，剩余 '+(o.remaining+o.dshRemaining)+' 个'];
+          }catch{return []}
+        }),
         restart: tailFile('state/restart-all.log', 16),
         // 语音按需链路的两本账：管家几点收回的、合成前何时唤醒的（2026-12-02 加）
         // 【2026-12-08】旧管家 gsv-idle.mjs 已退役（回收搬进桥接 + guard 看门狗），
@@ -700,19 +769,11 @@ const server = http.createServer(async (req, res) => {
       }
       let action = '';
       try { action = JSON.parse(body || '{}').action; } catch {}
-      if (action === 'start') return send(200, JSON.stringify(await runTask('QQBridge-Start')));
-      if (action === 'stop') return send(200, JSON.stringify(await runTask('QQBridge-Stop')));
-      // 重启走计划任务：它由任务调度服务直接创建进程，不在本控制台的进程树里，
-      // 所以 stop-all 把我们之外的东西全杀掉时，重启流程照样能跑完。
-      if (action === 'restart') {
-        // 本次尝试 id 一起写进 trigger.json：编排器把它带进报告，页面只认这一轮，
-        // 不会刚点完就显示上一次的「已结束」。attempt 也回给页面（同一个值）。
-        const attempt = newAttemptId();
-        try {
-          fs.writeFileSync(RESTART_TRIGGER_HINT, JSON.stringify({ trigger: 'console', attempt, at: Date.now() }), 'utf8');
-        } catch {}
-        const result = await runTask('QQBridge-Restart');
-        return send(200, JSON.stringify({ ...result, attempt }));
+      if(actions.includes(action)){
+        if(restartState().running)return send(409,JSON.stringify({ok:false,error:'重启流程正在运行'}));
+        if(ROOT!==path.resolve(SCRIPT_DIR,'..'))return send(503,JSON.stringify({ok:false,error:'隔离控制台不执行正式动作'}));
+        const result=await launchAction(ROOT,action,newAttemptId());
+        return send(result.ok?200:result.busy?409:500,JSON.stringify(result));
       }
       return send(400, JSON.stringify({ ok: false, error: '未知动作' }));
     }

@@ -22,6 +22,10 @@
  * 退出码：0 全绿 / 1 有关键服务失败 / 2 降级（非关键服务没起来）/ 3 已在重启中
  */
 import net from 'node:net';
+import {operate,acknowledge} from './ops-control.mjs';
+import {desktopPid} from './dsh-supervisor.mjs';
+let operation;
+const phaseText={baseline:'记录基线',stopping:'关闭服务',releasing:'核对端口释放',launching:'启动服务',verifying:'检查服务就绪',done:'验收完成'};
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync, execFile, execFileSync } from 'node:child_process';
@@ -74,7 +78,8 @@ const LOCK_PATH = path.join(STATE_DIR, stateStem + '.lock');
 // 2026-11-17：DSH 是 AI 宿主本体，重启它 = 杀掉当前 AI 会话（正在跟你说话的这个）。
 // 所以默认不碰它：routine 重启只重画图/桥接那套，要连 DSH 一起重启必须显式 --with-dsh。
 const WITH_DSH = argv.includes('--with-dsh');
-const activeServices = () => (WITH_DSH ? SERVICES : SERVICES.filter((s) => s.key !== 'dsh'));
+// 预演保留停止目标清单；正式重启两种模式都验收 DSH。
+const activeServices = () => (!DRY_RUN || WITH_DSH ? SERVICES : SERVICES.filter((s) => s.key !== 'dsh'));
 // 计划任务的 Action 是固定的（wscript → restart-all.mjs --trigger=task），单看 argv
 // 分不清这次是控制台 7799、桥接 3100 页面，还是有人手敲的。发起方在 /run 之前把
 // 真实来源写进 state/restart-trigger.json，编排器启动时认领一次就删掉；
@@ -164,6 +169,8 @@ function readLaunchFile(filePath = LAUNCH_PATH) {
 const cliTrigger = argv.find((a) => a.startsWith('--trigger='))?.slice('--trigger='.length) || 'cli';
 // 预演即使指定 --trigger=task 也要为正式计划任务保留来源和 attempt。
 const TRIGGER = DRY_RUN ? cliTrigger : resolveTrigger(cliTrigger);
+const fullAttempt = TRIGGER==='console' && !DRY_RUN
+  ? reportAttemptOf({attempt:argv.find(a=>a.startsWith('--attempt='))?.slice(10)}) : null;
 
 // ── 时间参数 ────────────────────────────────────────────────────────────────────
 // 停止脚本自身最多跑这么久（它内部连杀 3 轮、每轮 sleep 0.9s，正常 10 秒内结束）
@@ -211,8 +218,8 @@ export const SERVICES = [
   { key: 'hider', label: '藏黑框', probe: 'proc', pattern: 'hide-console-watch\\.ps1', timeoutMs: 20_000, severity: 'info', slowAfterMs: 12_000 },
   // 2026-11-17 新增：本地画图引擎。只影响出图，不影响聊天，所以 degraded。
   { key: 'comfyui', label: 'ComfyUI 画图', probe: 'port', port: 8188, timeoutMs: 150_000, severity: 'degraded', slowAfterMs: 90_000 },
-  // DSH 只在 --with-dsh 时纳入（重启它会杀掉当前 AI 会话）。默认整条跳过，见下方 DSH_INCLUDED。
-  { key: 'dsh', label: 'DSH 宿主', probe: 'proc', pattern: 'DeepSeek Harness\\.exe', timeoutMs: 60_000, severity: 'degraded', slowAfterMs: 30_000 },
+  // 仅完整重启停止宿主，两个入口均要求桌面进程和桥接就绪。
+  { key: 'dsh', label: 'DSH 宿主', probe: 'proc', pattern: 'DeepSeek Harness\\.exe', timeoutMs: 180_000, severity: 'degraded', slowAfterMs: 60_000 },
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -320,8 +327,9 @@ const report = {
   //   为什么：3100 页面拿 attempt 对齐本轮，旧报告的 result 不会再被当成本次结果，
   //   也就不会出现"刚点完就显示上一轮已结束/全部正常"。
   //   schema 仍是 1：纯增量字段，旧客户端只读旧字段，完全兼容。
-  attempt: reportAttemptOf(RESOLVED_HINT),
+  attempt: fullAttempt || reportAttemptOf(RESOLVED_HINT),
   trigger: TRIGGER,
+  dshMode: WITH_DSH ? 'restart' : 'preserve',
   dryRun: DRY_RUN,
   startedAt: new Date().toISOString(),
   finishedAt: null,
@@ -341,6 +349,7 @@ function writeReport() {
 }
 
 function setPhase(phase, extra = {}) {
+  operation?.update(phase, phaseText[phase]||phase);
   report.phase = phase;
   Object.assign(report, extra);
   writeReport();
@@ -372,7 +381,12 @@ export function formatServiceLine(svc) {
   return parts.join(' · ');
 }
 
-function serviceReady(svc) {
+async function serviceReady(svc) {
+  if (svc.key==='dsh') {
+    const {desktopPid,bridgeReady}=await import('./dsh-supervisor.mjs');
+    try {return await desktopPid()>0 && await bridgeReady(ROOT,bridgePort);}
+    catch {return false;}
+  }
   return svc.probe === 'port' ? isOpen(svc.port) : psCount(svc.pattern, true) > 0;
 }
 
@@ -384,8 +398,10 @@ export async function verifyServiceStart(svc, {
     return { start: 'skipped', readyInMs: null, detail: '按需唤醒，跳过预热检查' };
   }
   const began = now();
+  let consecutive=0;
   while (now() - began < svc.timeoutMs) {
-    if (await probe(svc)) {
+    consecutive=await probe(svc) ? consecutive+1 : 0;
+    if (consecutive>=(svc.key==='dsh'?2:1)) {
       const readyInMs = now() - began;
       const slow = Number.isFinite(svc.slowAfterMs) && readyInMs > svc.slowAfterMs;
       return {
@@ -395,7 +411,7 @@ export async function verifyServiceStart(svc, {
     }
     await wait(svc.probe === 'port' ? 900 : 1500);
   }
-  const reason = svc.probe === 'port' ? `没监听 ${svc.port}` : '没看到进程';
+  const reason = svc.key==='dsh' ? '桌面进程或桥接接口未持续就绪' : svc.probe === 'port' ? `没监听 ${svc.port}` : '没看到进程';
   return { start: 'failed', readyInMs: now() - began, detail: `${(svc.timeoutMs / 1000).toFixed(0)}s 内${reason}` };
 }
 
@@ -420,7 +436,7 @@ async function run() {
   }
 
   try {
-    log(`===== 安全重启开始（trigger=${TRIGGER}${DRY_RUN ? '，dry-run' : ''}，attempt=${report.attempt ?? '无'}）=====`);
+    log(`===== ${WITH_DSH?"完整":"安全"}重启开始（trigger=${TRIGGER}${DRY_RUN ? '，dry-run' : ''}，attempt=${report.attempt ?? '无'}）=====`);
 
     // 【本次新增】先看计划任务下发回执：连任务都没拉起来，这一轮其实没发生。
     //   立刻收尾成 failed + 写明原因，比让页面一直转圈"永远等本轮"清楚得多。
@@ -438,6 +454,7 @@ async function run() {
 
     // B) 基线：先看清"现在谁在跑"，停完才知道哪些本来就该关着的
     report.baseline = await Promise.all(STOP_PORTS.map(async (p) => ({ port: p, open: await isOpen(p) })));
+    if(!DRY_RUN)report.dshBefore=await desktopPid().catch(()=>null);
     setPhase('baseline');
     log(`基线：${report.baseline.map((b) => `${b.port}=${b.open ? '开' : '关'}`).join(' ')}`);
 
@@ -445,7 +462,7 @@ async function run() {
     setPhase('stopping');
     log(DRY_RUN ? '执行 stop-all.ps1 -DryRun（只看目标，不动进程）' : '执行 stop-all.ps1');
     const stopRun = await runFile(PS_EXE,
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', STOP_SCRIPT, ...(DRY_RUN ? ['-DryRun'] : []), ...(WITH_DSH ? ['-WithDsh'] : [])],
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', STOP_SCRIPT, '-Managed', ...(DRY_RUN ? ['-DryRun'] : []), ...(WITH_DSH ? ['-WithDsh'] : [])],
       STOP_TIMEOUT_MS);
     report.stopScript = {
       ok: stopRun.ok, timedOut: stopRun.timedOut,
@@ -477,7 +494,7 @@ async function run() {
     let stopVerified = stopRun.ok;
     if (!release.ok || !stopVerified) {
       const stillOpen = release.ports.filter((p) => p.open).map((p) => p.port);
-      const retry = await runFile(PS_EXE, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', STOP_SCRIPT, ...(WITH_DSH ? ['-WithDsh'] : [])], STOP_TIMEOUT_MS);
+      const retry = await runFile(PS_EXE, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', STOP_SCRIPT, '-Managed', ...(WITH_DSH ? ['-WithDsh'] : [])], STOP_TIMEOUT_MS);
       stopVerified = retry.ok;
       report.stopScript.retry = { ok: retry.ok, error: retry.error || retry.stderr.trim().slice(0, 400) || '' };
       if (stillOpen.length) {
@@ -493,8 +510,11 @@ async function run() {
     const wasForced = (port) => report.forced.includes(port);
     const closedOf = (port) => !finalStates.find((s) => s.port === port)?.open;
     const occupiedPorts = new Set(finalStates.filter((p) => p.open).map((p) => p.port));
+    report.dshStopped=await desktopPid().catch(()=>null);
+    if(WITH_DSH && report.dshStopped!==0)stopVerified=false;
     report.services = activeServices().map((s) => {
       const base = { key: s.key, label: s.label, port: s.port ?? null, severity: s.severity, start: 'pending' };
+      if (s.key==='dsh') return {...base,stop:WITH_DSH?(report.dshStopped!==0?'timeout':report.dshBefore===0?'was-down':'closed'):(report.dshBefore===0?'was-down':report.dshBefore>0&&report.dshStopped===report.dshBefore?'preserved':'unknown')};
       if (s.probe !== 'port') return { ...base, stop: 'n/a' };
       const stop = !closedOf(s.port) ? 'timeout' : !baselineOf(s.port) ? 'was-down' : wasForced(s.port) ? 'forced' : 'closed';
       return { ...base, stop };
@@ -521,11 +541,11 @@ async function run() {
     if (lockVerdict && lockVerdict.state === 'stale') {
       report.warnings.push('清掉了残留桥接锁 pid=' + lockVerdict.pid + '（' + lockVerdict.reason + '）');
     }
-    let child = null;
+    let child = null,startCompletion;
     try {
-      child = spawn(NODE, [START_SCRIPT], { cwd: ROOT, windowsHide: true, stdio: 'ignore', detached: true });
+      child = spawn(NODE, [START_SCRIPT,'--parent-operation='+operation.attempt], { cwd: ROOT, windowsHide: true, stdio: 'ignore', detached: process.platform !== 'win32' });
       await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
-      child.unref();
+      startCompletion = new Promise(resolve=>child.once('exit',code=>resolve(code)));
       report.startScript = { ok: true, pid: child.pid ?? null, script: path.relative(ROOT, START_SCRIPT) };
       log(`已触发 start-all.mjs（pid=${child.pid ?? '?'}），进入探活`);
     } catch (e) {
@@ -548,8 +568,21 @@ async function run() {
       return { ...entry, ...probe.value };
     });
 
+    if(startCompletion){
+      report.startScript.exitCode=await startCompletion;
+      if(report.startScript.exitCode!==0)report.warnings.push('启动编排未正常完成');
+    }
+    report.dshAfter=await desktopPid().catch(()=>null);
+    const desktop=report.services.find(s=>s.key==='dsh');
+    if (desktop && desktop.start!=='failed' && !await serviceReady(desktop)) {
+      desktop.start='failed';
+      desktop.detail='收尾复查时 DSH 已离线';
+    }
+    if (desktop?.start==='failed') report.warnings.push('DSH 未就绪，检查守护日志及桌面程序');
+
     // H) 收尾
-    const result = classifyResult(report.services);
+    if(desktop)desktop.detail=[desktop.detail,'PID '+(report.dshBefore??'?')+' → '+(report.dshAfter??'?')].filter(Boolean).join(' · ');
+    const result = !report.startScript.ok||report.startScript.exitCode!==0?'failed':classifyResult(report.services);
     const qqUp = (psCount('QQ') > 0);
     if (!qqUp) report.warnings.push('QQ.exe 没在跑：3000/3001 不会开，SnowLuma 也挂不上账号');
     setPhase('done', {
@@ -557,7 +590,7 @@ async function run() {
       finishedAt: new Date().toISOString(),
       durationMs: Date.now() - Date.parse(report.startedAt)
     });
-    log(`===== 安全重启结束：${result}（${(report.durationMs / 1000).toFixed(1)}s）=====`);
+    log(`===== ${WITH_DSH?"完整":"安全"}重启结束：${result}（${(report.durationMs / 1000).toFixed(1)}s）=====`);
     for (const line of report.services) log(` • ${formatServiceLine(line)}`);
     for (const w of report.warnings) log(` ! ${w}`);
     emit(report);
@@ -616,7 +649,15 @@ const invokedDirectly = (() => {
 })();
 
 if (invokedDirectly) {
-  run().then((code) => process.exit(code)).catch((e) => {
+  const execute=async()=>{
+    if(DRY_RUN)return run();
+    return operate(ROOT,WITH_DSH?'restartFull':'restart',report.attempt,async ctx=>{
+      operation=ctx;
+      const code=await run();
+      return {result:report.result||'failed',detail:['全部服务通过验收','关键服务失败','部分服务降级','已有重启任务'][code]||'检查重启报告'};
+    },acknowledge);
+  };
+  execute().then((code) => process.exit(code)).catch((e) => {
     console.error(e?.stack ?? e);
     process.exit(1);
   });

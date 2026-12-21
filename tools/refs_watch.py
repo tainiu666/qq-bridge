@@ -234,7 +234,7 @@ def sync_commands(root):
 def run_cmd(argv, env, cwd, timeout):
     t0 = time.time()
     try:
-        p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True,
+        p = subprocess.run(argv, cwd=cwd, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout)
         return p.returncode, (p.stdout or "") + (p.stderr or ""), time.time() - t0
     except subprocess.TimeoutExpired:

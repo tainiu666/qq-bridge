@@ -32,7 +32,7 @@ SR = 32000
 
 def load(path):
     cmd = [FFMPEG, '-v', 'error', '-i', path, '-f', 's16le', '-ac', '1', '-ar', str(SR), '-']
-    raw = subprocess.run(cmd, capture_output=True, check=False).stdout
+    raw = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, check=False).stdout
     if not raw:
         return None
     return np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768.0
@@ -166,7 +166,7 @@ def main():
     save(tmp, out)
     final = args.out or args.src.replace('.wav', '-breath.wav')
     af = 'highpass=f=90,acompressor=threshold=0.09:ratio=3:attack=6:release=180,alimiter=limit=0.96'
-    subprocess.run([FFMPEG, '-v', 'error', '-y', '-i', tmp, '-af', af, final], check=False)
+    subprocess.run([FFMPEG, '-v', 'error', '-y', '-i', tmp, '-af', af, final], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
     try:
         os.unlink(tmp)
     except OSError:

@@ -2,7 +2,7 @@
 #
 # 为什么需要：学嗓子 / 合成语音的「像不像」以前只能靠静音比例、时长这些间接指标猜。
 # 这里用魔搭的 CAM++（campplus_cn_common.bin，28MB）+ funasr 自带的 CAMPPlus 结构，
-# 权重能 strict=False 零缺失加载（实测 missing 0 / unexpected 0）。
+# 权重能 strict=True 完整加载（实测 missing 0 / unexpected 0）。
 #
 # 用法：python voice-sim.py --ref a.wav --gen b.wav [--gen c.wav ...]
 # 输出：{"ok":true,"ref":"a.wav","scores":[{"gen":"b.wav","score":0.83}]}
@@ -25,6 +25,7 @@ from funasr.models.campplus.model import CAMPPlus
 
 DEFAULT_BIN_CANDIDATES = [
     os.environ.get('CAMPPLUS_MODEL', ''),
+    os.path.join(os.environ.get('SING_SVC_DIR') or 'F:/tts/seed-vc-main', 'checkpoints', 'campplus_cn_common.bin'),
     os.path.expanduser('~/.cache/modelscope/models/iic--speech_campplus_sv_zh-cn_16k-common/snapshots/*/campplus_cn_common.bin'),
     os.path.expanduser('~/.cache/modelscope/models/damo--speech_campplus_sv_zh-cn_16k-common/snapshots/*/campplus_cn_common.bin'),
 ]
@@ -49,9 +50,9 @@ def load_model():
     path = find_model()
     if not path:
         raise FileNotFoundError('找不到 campplus_cn_common.bin（可用 CAMPPLUS_MODEL 指定）')
-    sd = torch.load(path, map_location='cpu', weights_only=False)
+    sd = torch.load(path, map_location='cpu', weights_only=True)
     m = CAMPPlus(feat_dim=80, embedding_size=192)
-    m.load_state_dict(sd, strict=False)
+    m.load_state_dict(sd, strict=True)
     m.eval()
     _cache['m'] = m
     return m

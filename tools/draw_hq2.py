@@ -18,6 +18,7 @@
 输出：打印最终图片绝对路径。
 """
 import argparse
+import draw_selection
 import json
 import math
 import os
@@ -251,6 +252,9 @@ def run(a):
     with draw_lease("hq2", max(0.0, a.deadline - time.monotonic()), timing=timing,
                     deadline=a.deadline):
         graph, save_id = build_graph(a)
+        import draw_batch
+        seeds = getattr(a, "batch_seeds", None)
+        save_ids = draw_batch.expand(graph, save_id, seeds) if seeds else [save_id]
         if time.monotonic() >= a.deadline:
             raise RuntimeError("准备耗时超出限制，尚未提交绘图任务。")
         client = "draw-hq2-%d" % random.randint(1000, 9999)
@@ -275,31 +279,28 @@ def run(a):
             job_written = bool(append_job({
                 "id": job_id, "prompt_id": pid, "pid": os.getpid(), "at": jobs_now_ms(),
                 "engine": "hq2", "base": "illustrious",
-                "out_dir": os.path.abspath(a.out_dir), "save_ids": [save_id],
-                "status": "submitted", "seed": a.seed,
+                "out_dir": os.path.abspath(a.out_dir), "save_ids": save_ids, "seeds": seeds,
+                "status": "submitted", "seed": a.seed, "draft": getattr(a, "is_draft", False),
             }))
         except Exception as _je:
             print("[台账] 写入失败（不影响出图）：%s" % _je, file=sys.stderr)
         timing["job_id"] = job_id
         timing["prompt_id"] = pid
         try:
-            images, status = wait_for_images(http_json, pid, [save_id], a.deadline)
+            warm = None
+            if seeds or getattr(a, "visual_target", None) or getattr(a, "is_draft", False):
+                from draw_residency import reuse_plan
+                timing["reuse"] = reuse_plan(SERVER, graph, timeout=.5)
+                warm = draw_batch.warm_cpu(timing["reuse"])
+            images, status = wait_for_images(http_json, pid, save_ids, a.deadline, **({"strict_batch": True} if seeds else {}))
+            if warm:
+                warm.join(timeout=max(0, a.deadline-time.monotonic()))
             os.makedirs(a.out_dir, exist_ok=True)
             saved = []
-            for im in images:
-                q = urllib.parse.urlencode({
-                    "filename": im.get("filename", ""),
-                    "subfolder": im.get("subfolder", ""),
-                    "type": im.get("type", "output"),
-                })
-                with urllib.request.urlopen(SERVER + "/view?" + q, timeout=120) as resp:
-                    data = resp.read()
-                base = os.path.basename(im.get("filename", "out.png"))
-                dest = os.path.join(a.out_dir, base if not os.path.exists(os.path.join(a.out_dir, base))
-                                    else "%s-%d%s" % (os.path.splitext(base)[0], int(time.time()) % 100000,
-                                                      os.path.splitext(base)[1]))
-                with open(dest, "wb") as f:
-                    f.write(data)
+            for index, im in enumerate(images):
+                from draw_jobs import download_image
+                dest = download_image(SERVER, im, a.out_dir, timeout=min(120, max(1, a.deadline-time.monotonic())))
+                byte_count = os.path.getsize(dest)
                 # 2026-12-01：把生成参数写进 PNG 文本块，自检才能判断「hires 有没有缩水」
                 # （锯齿是分辨率相关的阶梯，纯像素统计测不出来，只能靠参数兜底）
                 try:
@@ -319,15 +320,16 @@ def run(a):
                     info.add_text("dsh_hires", "none" if a.no_hires else
                                   "%s:%s:%s" % (a.hires_scale, a.hires_denoise, a.hires_steps))
                     info.add_text("dsh_upscale", "none" if (a.no_upscale or not a.upscale) else str(a.upscale_model))
-                    info.add_text("dsh_seed", str(a.seed))
+                    info.add_text("dsh_seed", str(seeds[index] if seeds else a.seed))
                     info.add_text("dsh_loras", lora_desc)
                     _img0.save(dest, pnginfo=info, compress_level=2)   # 内存里的副本写回，避开 Windows 文件锁
                 except Exception as _e:
                     print("元数据写入失败（不影响出图）：%s" % _e, file=sys.stderr)
-                saved.append((dest, len(data)))
+                saved.append((dest, byte_count))
         except BaseException as _e:
             msg = str(_e) or _e.__class__.__name__
-            st_draw = "timeout" if ("超时" in msg or "timeout" in msg.casefold()) else "failed"
+            from draw_jobs import classify_job_error
+            st_draw = classify_job_error(_e)
             if job_written:
                 try:
                     update_job(job_id, status=st_draw, finished_at=jobs_now_ms(), error=msg[:300])
@@ -356,6 +358,8 @@ def run(a):
         timing["job_id"] = job_id
         timing["prompt_id"] = pid
         timing["reconciled"] = reconciled
+        if seeds:
+            return dict(files=[item[0] for item in saved], timing=timing)
         started = time.monotonic()
         result = fish_score(dest, a.check_style) if a.check else None
         if a.check:
@@ -473,7 +477,7 @@ def draft_time_ok(remaining_s, elapsed_s):
 
 
 def prepare_drafts(a, run_fn=None, score_fn=None, cleanup_fn=None, rng=None, clock=None, log=None):
-    """低成本试稿并选最优 seed；异常/超时只减少试稿数，不抛错；结束时恢复参数并删试稿文件。"""
+    """按种子评估试稿，回执不确定时停止提交，结束时恢复参数并清理本地试稿。"""
     requested = int(getattr(a, "draft_variants", 1) or 1)
     orig_seed = getattr(a, "seed", None)
     info = {"variants": 0, "chosen_seed": orig_seed, "scores": []}
@@ -492,14 +496,20 @@ def prepare_drafts(a, run_fn=None, score_fn=None, cleanup_fn=None, rng=None, clo
         except (TypeError, ValueError):
             orig_deadline = now() + 600.0
     configured = min(requested, DRAFT_MAX_VARIANTS)
+    if getattr(a, "auto_budget", False):
+        configured = min(configured, draw_selection.budget(a, SERVER))
+        if configured < 2:
+            return dict(info, budget=configured)
     seeds = draft_seeds_for(orig_seed, configured, rng)
     variants = []
     draft_files = []
+    sheet = None
     last_elapsed = None
     try:
+        a.is_draft = True
         a.no_hires = True
         try:
-            a.steps = min(int(saved.get("steps", 12) or 12), 12)
+            a.steps = min(int(saved.get("steps", 12) or 12), getattr(a, "draft_steps", 12))
         except (TypeError, ValueError):
             a.steps = 12
         a.face = False
@@ -509,26 +519,44 @@ def prepare_drafts(a, run_fn=None, score_fn=None, cleanup_fn=None, rng=None, clo
         base_tag = saved.get("tag") or "hq2"
         a.tag = str(base_tag) if str(base_tag).endswith("_draft") else str(base_tag) + "_draft"
         a.check = True
+        batch = None
+        if run_fn is None and len(seeds) > 1 and not getattr(a, "serial_drafts", False) and orig_deadline-now() > 5:
+            from copy import copy
+            job = copy(a)
+            job.seed, job.batch_seeds = seeds[0], seeds
+            if not getattr(a, "draft_only", False):
+                job.deadline = now() + (orig_deadline-now()) * .70
+            try:
+                batch = runner(job)
+            except Exception as exc:
+                raise SystemExit("批量试稿中断，先核对任务台账，未提交定稿：" + str(exc)) from exc
+            draft_files.extend(batch["files"])
+            if len(set(draft_files)) != len(seeds):
+                raise SystemExit("试稿文件与种子不匹配")
         for idx, seed in enumerate(seeds):
             remaining = float(orig_deadline) - float(now())
-            if remaining <= 0:
+            if not batch and remaining <= 0:
                 break
-            if idx == 0 and remaining <= 5.0:
+            if not batch and idx == 0 and remaining <= 5.0:
                 say("[试稿] 剩余时间 %.1f 秒，跳过试稿直接定稿" % remaining)
                 break
-            if idx > 0 and not draft_time_ok(remaining, last_elapsed if last_elapsed is not None else 0.0):
+            if not batch and idx > 0 and not draft_time_ok(remaining, last_elapsed if last_elapsed is not None else 0.0):
                 say("[试稿] 时间预算不足，减少试稿数：已跑 %d/%d" % (len(variants), configured))
                 break
             a.seed = seed
             a.deadline = min(float(orig_deadline), float(now()) + max(8.0, remaining * 0.35))
             started = now()
             try:
-                res = runner(a)
+                res = {"path": draft_files[idx]} if batch else runner(a)
             except (Exception, SystemExit) as exc:
                 elapsed = max(0.0, float(now()) - float(started))
                 last_elapsed = elapsed
                 msg = str(exc) or exc.__class__.__name__
                 say("[试稿 %d/%d] seed=%s 失败（%s），按缺失分回退" % (idx + 1, configured, seed, msg[:160]))
+                if run_fn is None:
+                    from draw_jobs import classify_job_error
+                    if classify_job_error(exc) == "timeout" or "没拿到 prompt_id" in msg:
+                        raise SystemExit("试稿回执未确认，请先对账，未继续提交：" + msg[:260])
                 variants.append({"seed": seed, "score": None, "path": None})
                 if float(now()) >= float(orig_deadline) or "超时" in msg or "timeout" in msg.casefold():
                     break
@@ -548,17 +576,37 @@ def prepare_drafts(a, run_fn=None, score_fn=None, cleanup_fn=None, rng=None, clo
                     say("[试稿 %d/%d] seed=%s 评分异常：%s" % (idx + 1, configured, seed, str(exc)[:120]))
                     score = None
             valid = _valid_draft_score(score)
-            variants.append({"seed": seed, "score": valid, "path": path})
+            item = {"seed": seed, "score": valid, "path": path}
+            if path and valid is not None and getattr(a, "multidimensional", False):
+                try:
+                    item["review"] = draw_selection.evaluate(path, valid, a)
+                except Exception as exc:
+                    item["error"] = str(exc)[:160]
+                    say("多维评估失败，回退技术分：" + item["error"])
+            variants.append(item)
             say("[试稿 %d/%d] seed=%s score=%s" % (idx + 1, configured, seed,
                                                     ("%.1f" % valid) if valid is not None else "缺失"))
             elapsed = max(0.0, float(now()) - float(started))
             last_elapsed = elapsed
-            if len(variants) < len(seeds):
+            if not batch and len(variants) < len(seeds):
                 remaining = float(orig_deadline) - float(now())
                 if not draft_time_ok(remaining, elapsed):
                     say("[试稿] 时间预算不足，减少试稿数：已跑 %d/%d" % (len(variants), configured))
                     break
+        if getattr(a, "draft_only", False):
+            from draft_sheet import make_sheet
+            eligible = [v for v in variants if v.get("path") and "review" in v
+                        and not v["review"]["reject"]]
+            for item in eligible:
+                hands = item["review"].get("hands", {})
+                item["handBoxes"] = hands.get("boxes") or hands.get("wrist_crops", [])
+            if eligible:
+                sheet = dict(path=str(make_sheet(eligible, a.out_dir)),
+                             seeds={chr(65+i): v["seed"] for i,v in enumerate(eligible)})
+                sheet["hand_colors"] = {chr(65+i): colors for i,v in enumerate(eligible)
+                    if (colors := v["review"].get("hands", {}).get("center_colors"))}
     finally:
+        a.is_draft = False
         for name in DRAFT_RESTORE_ATTRS:
             if name in saved:
                 setattr(a, name, saved[name])
@@ -575,12 +623,25 @@ def prepare_drafts(a, run_fn=None, score_fn=None, cleanup_fn=None, rng=None, clo
                 removed = []
             say("[试稿] 已清理 %d 张试稿文件" % (len(removed or [])))
     best = pick_best_draft(variants)
+    reviewed = [v["review"] for v in variants if "review" in v]
+    ranked = draw_selection.ordered(variants) if reviewed else []
+    if ranked:
+        best = {"seed": ranked[0]}
     if variants and best.get("seed") is not None:
         a.seed = best["seed"]
         info = {"variants": len(variants), "chosen_seed": best["seed"],
                 "scores": [_valid_draft_score(v.get("score")) for v in variants]}
     else:
         info = {"variants": len(variants), "chosen_seed": orig_seed, "scores": []}
+    if batch:
+        info["batch"] = batch["timing"]
+    if sheet:
+        info["sheet"] = sheet
+    if reviewed:
+        info.update(ranked=ranked, reviews=reviewed, all_rejected=not ranked)
+    errors = [v["error"] for v in variants if "error" in v]
+    if errors:
+        info["errors"] = errors
     return info
 
 def main():
@@ -657,6 +718,9 @@ def main():
                     help="自检不合格也保留成图（默认删除，避免废图流出去）")
     ap.add_argument("--check-style", choices=("auto", *CHECK_STYLES), default="auto")
     ap.add_argument("--retry", type=int, default=3, help="含首张的总尝试次数（默认 3）")
+    ap.add_argument("--serial-drafts", action="store_true")
+    ap.add_argument("--draft-steps", type=int, default=12, choices=(12, 20))
+    ap.add_argument("--repair-first", action="store_true")
     ap.add_argument("--draft-variants", type=int, default=1, choices=range(1, 7), metavar="N",
                     help="正式生成前做 N 张低成本试稿并选技术分最高的 seed（1=关闭，范围 1..6）")
     ap.add_argument("--retry-on-quality-failure", action="store_true", help="允许固定种子首张技术分不足时换种子")
@@ -664,7 +728,25 @@ def main():
     ap.add_argument("--character-identity", action="store_true", help="按单人角色卡补缺失的外观词，不补原服装")
     ap.add_argument("--remove-outfit", action="store_true", help="已核实成年、明确全裸的单人插画，按卡排除原服装")
 
+    ap.add_argument("--draft-only", action="store_true", help="仅返回选图拼版，不生成定稿")
+    ap.add_argument("--visual-target", default="", help="简短英文画面目标，用于 CLIP 对照")
+    ap.add_argument("--finish-strength", type=float, default=0)
+    ap.add_argument("--rank-ref", dest="rank_refs", action="append", default=[])
+    ap.add_argument("--pose-ref")
+    ap.add_argument("--auto-budget", action="store_true")
+    ap.add_argument("--repair-regions", help="JSON 像素框列表或 auto")
+    ap.set_defaults(multidimensional=True)
     a = ap.parse_args()
+    if not 0 <= a.finish_strength <= 1:
+        ap.error("增强强度范围 0–1")
+    if a.finish_strength or a.visual_target:
+        a.check = True
+    if a.repair_first:
+        a.check = True
+    if a.draft_only and (a.draft_variants < 2):
+        ap.error("仅试稿需要至少两张候选")
+    if len(a.rank_refs) > 4:
+        ap.error("最多使用四个角色参考")
     if a.timeout is None:
         a.timeout = 600 if a.no_hires else 655
     a.deadline = time.monotonic() + a.timeout
@@ -686,6 +768,7 @@ def main():
     # 剥掉压制色情的私处负词
     a.negative = strip_genital_neg(a.negative)
     a.out_dir = os.path.abspath(a.out_dir)
+    original_seed = a.seed
     draft_info = None
     if a.draft_variants > 1 and not getattr(a, "dry_run", False):
         try:
@@ -693,18 +776,92 @@ def main():
         except Exception as exc:
             print("[试稿] 异常，跳过试稿：%s" % exc, file=sys.stderr)
             draft_info = None
+    if draft_info and draft_info.get("all_rejected"):
+        raise SystemExit("试稿均被质检拒绝，未提交定稿：" + json.dumps(draft_info, ensure_ascii=False))
+    if a.draft_only:
+        if not draft_info or not draft_info.get("sheet"):
+            raise SystemExit("无可审片的试稿，未提交定稿")
+        import base64
+        preview = None
+        if a.preview:
+            sheet_path = draft_info["sheet"].pop("path")
+            try:
+                with open(sheet_path, "rb") as f:
+                    preview = base64.b64encode(f.read()).decode("ascii")
+            finally:
+                os.unlink(sheet_path)
+        print(json.dumps(dict(draft=draft_info, draft_only=True, preview=preview), ensure_ascii=False))
+        return
     scores, timings = [], []
     retry_prompt = RetryPrompt(a.prompt, "illustrious", a.check_style, locked=a.preserve_prompt)
-    for attempt, tries, a.seed in draw_seeds(a):
+    for attempt, tries, a.seed in draw_selection.attempts(a, original_seed, (draft_info or {}).get("ranked", [])):
         attempt_started = time.monotonic()
         try:
             result = run(a)
         except RuntimeError as e:
             raise SystemExit(str(e))
+        priority = (a.repair_first and not a.repair_regions and a.check and not result["passed"]
+                    and result.get("check") is not None)
+        if (a.repair_regions or priority) and attempt == 1:
+            import draw_repair
+            from qa import expected_faces
+            path = result["path"]
+            reason = "未检出可安全局修的区域"
+            if priority:
+                from repair_priority import plan_repair
+                from PIL import Image
+                people = expected_faces(path)
+                boxes = draw_repair.suggest_regions(path, people=1, defects_only=True) if people == 1 else []
+                with Image.open(path) as img:
+                    plan = plan_repair(boxes, img.size, a.deadline-time.monotonic(),
+                                       people=people, issues=result["issues"])
+                regions, reason = plan["regions"], plan["reason"]
+            else:
+                regions = (draw_repair.suggest_regions(path, people=expected_faces(path) or 1, defects_only=True)
+                           if a.repair_regions == "auto" else draw_selection.regions(a.repair_regions, path))
+            repair = (draw_repair.repair(path, regions, a.prompt, a.negative, a.seed,
+                      a.ckpt, a.out_dir, a.deadline) if regions else
+                      dict(path=path, accepted=False, reason=reason))
+            result["repair"] = repair
+            if not repair["accepted"] and any(t in repair["reason"] for t in ("修复失败", "超时", "没有产出")):
+                result["repair_unconfirmed"] = True
+                result["issues"].append("局修未完成，先核对任务台账。")
+            if repair["accepted"]:
+                fixed = repair["path"]
+                checked = fish_score(fixed, a.check_style)
+                if checked and checked[0] >= max(PASS_SCORE, result.get("check") or 0):
+                    result.update(path=fixed, files=[fixed], check=checked[0], check_report=checked[1],
+                                  passed=True, issues=checked[1].get("issues", []))
+                else:
+                    repair.update(accepted=False, reason="复核技术分未通过", path=path)
+        if a.finish_strength and result.get("passed"):
+            try:
+                from draw_finish import finish
+                info = finish(result["path"], strength=a.finish_strength)
+                result["finish"] = info
+                if info["accepted"]:
+                    checked = fish_score(info["path"], a.check_style)
+                    if checked and checked[0] >= result["check"]:
+                        info["original"] = result["path"]
+                        result.update(path=info["path"], files=[info["path"]], check=checked[0],
+                                      check_report=checked[1], issues=checked[1].get("issues", []))
+                    else:
+                        info.update(accepted=False, reason="增强后复核未通过")
+            except Exception as exc:
+                result["finish"] = dict(accepted=False, reason=str(exc)[:140])
+        if (a.visual_target or a.finish_strength or (draft_info and draft_info.get("reviews"))) and a.check and result.get("passed"):
+            try:
+                review = draw_selection.evaluate(result["path"], result["check"], a)
+                result["final_review"] = review
+                if review["reject"]:
+                    result["passed"] = False
+                    result["issues"].extend(review["reasons"])
+            except Exception as exc:
+                result["issues"].append("多维复核不可用：" + str(exc)[:160])
         scores.append(result.get("check"))
         timings.append(result.pop("timing", {}))
         result.update(tries=attempt, scores=scores, timings=timings, **retry_prompt.receipt())
-        if not a.check or result["passed"] or result["check"] is None:
+        if not a.check or result["passed"] or result["check"] is None or a.repair_regions or result.get("repair_unconfirmed"):
             break
         if attempt < tries:
             if not retry_fits(a.deadline, attempt_started):
@@ -725,10 +882,9 @@ def main():
     failed = a.check and not result["passed"]
     if failed:
         result["passed"] = False
-        print("技术自检失败（%.1f < %.0f），不发"
-              % (result["check"] if result["check"] is not None else 0.0, PASS_SCORE),
+        print("成图复核失败，不发：" + str(result["issues"]),
               file=sys.stderr)
-        if not a.keep_failed:
+        if not a.keep_failed and not a.repair_regions and not result.get("repair_unconfirmed"):
             removed = cleanup_candidates(result.get("files") or [result["path"]], False)
             if removed:
                 result["deleted"] = True

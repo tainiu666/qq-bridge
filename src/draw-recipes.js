@@ -9,7 +9,7 @@ export const DRAW_RECIPE_LIMIT = 32;
 export const DRAW_RECIPE_LORA_LIMIT = 16;
 
 const COPY_FIELDS = [
-  'engine', 'base', 'negative', 'loras', 'size', 'width', 'height', 'steps', 'cfg',
+  'engine', 'base', 'ckpt', 'negative', 'loras', 'size', 'width', 'height', 'steps', 'cfg',
   'sampler', 'scheduler', 'hires', 'upscale', 'upscale_model', 'face', 'face_denoise',
   'hand', 'hand_denoise', 'quality', 'check_style', 'no_makeup', 'no_extra_ears', 'spatial', 'character_identity',
 ];
@@ -18,7 +18,7 @@ const META_FIELDS = ['id', 'name', 'version', 'createdAt', 'updatedAt', 'uses', 
 const KNOWN_FIELDS = new Set([...META_FIELDS, ...COPY_FIELDS]);
 
 const STRING_FIELDS = {
-  engine: 20, base: 40, negative: 2400, size: 20, sampler: 40, scheduler: 40,
+  engine: 20, base: 40, ckpt: 240, negative: 2400, size: 20, sampler: 40, scheduler: 40,
   upscale_model: 160, quality: 20, check_style: 20,
 };
 const BOOLEAN_FIELDS = ['face', 'hand', 'no_makeup', 'no_extra_ears', 'character_identity'];

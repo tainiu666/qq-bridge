@@ -99,7 +99,7 @@ function prepareRestartFixture(fixtureRoot) {
   const scripts = path.join(fixtureRoot, 'scripts');
   fs.mkdirSync(scripts, { recursive: true });
   assertInsideTmpRoot(scripts, '夹具 scripts');
-  for (const file of ['restart-all.mjs', 'restart-control.mjs', 'start-lifecycle.mjs', 'stop-all.ps1', 'stop-targets.ps1', 'stop-bridge-instance.mjs']) {
+  for (const file of ['restart-all.mjs', 'restart-control.mjs', 'start-lifecycle.mjs', 'dsh-supervisor.mjs', 'ops-control.mjs', 'stop-all.ps1', 'stop-targets.ps1', 'stop-bridge-instance.mjs']) {
     fs.copyFileSync(path.join(ROOT, 'scripts', file), path.join(scripts, file));
   }
   return scripts;
@@ -529,12 +529,12 @@ console.log('## 取锁失败/竞争路径（注入假 fs）');
 {
   const fakeLock = '/fake/restart-all.lock';
   const mkdir = () => {};
-  // 非 EEXIST 写失败：降级继续且日志保留旧文案
+  // 锁写入异常时必须停止
   const logs = [];
   const nonEexist = spyFs({ mkdirSync: mkdir, writeFileSync: () => { throw errWithCode('permission denied', 'EACCES'); } });
   const res = acquireLock({ lockPath: fakeLock, stateDir: '/fake', pid: 1, trigger: 'x', now: () => 10, fs: nonEexist.fs, alive: () => false, log: (m) => logs.push(m) });
-  eq(res, { ok: true, degraded: true }, '非 EEXIST 写失败 → 降级继续');
-  eq(logs, ['取锁失败（EACCES），继续执行（并发保护降级）'], '降级日志与旧实现一致');
+  eq(res, { ok: false, holder:null, reason:'取锁失败（EACCES），停止执行' }, '锁不可写拒绝操作');
+  eq(logs, ['取锁失败（EACCES），停止执行'], '降级日志与旧实现一致');
   eq(nonEexist.calls.filter((c) => c[0] === 'writeFileSync').length, 1, '降级时只尝试写一次');
   // 写锁必须用 wx 独占创建
   const wxWrites = [];
@@ -595,8 +595,8 @@ console.log('## 取锁失败/竞争路径（注入假 fs）');
   const mkdirFailLogs = [];
   const mkdirFail = spyFs({ mkdirSync: () => { throw errWithCode('mkdir denied', 'EACCES'); }, writeFileSync: () => { throw errWithCode('no dir', 'ENOENT'); } });
   const mkdirRes = acquireLock({ lockPath: '/no/dir/restart-all.lock', stateDir: '/no/dir', pid: 2, trigger: 'x', now: () => 100, fs: mkdirFail.fs, log: (m) => mkdirFailLogs.push(m) });
-  eq(mkdirRes, { ok: true, degraded: true }, 'mkdir 失败不中断，写失败降级继续');
-  eq(mkdirFailLogs, ['取锁失败（ENOENT），继续执行（并发保护降级）'], 'mkdir 失败后写失败的日志准确');
+  eq(mkdirRes, { ok: false, holder:null, reason:'取锁失败（ENOENT），停止执行' }, '目录不可用拒绝操作');
+  eq(mkdirFailLogs, ['取锁失败（ENOENT），停止执行'], 'mkdir 失败后写失败的日志准确');
 }
 
 console.log('## 报告原子写/读（真实临时目录 + 注入假 fs 故障）');
@@ -730,7 +730,8 @@ function Get-CimInstance {
     [pscustomobject]@{ ProcessId = 8104; Name = 'python.exe'; ExecutablePath = 'C:\Foreign\python.exe'; CommandLine = 'C:\Foreign\python.exe api_v2.py' }
     [pscustomobject]@{ ProcessId = 8105; Name = 'node.exe'; CommandLine = 'node.exe E:\foreign\src\bridge.js' }
     [pscustomobject]@{ ProcessId = 8106; Name = 'node.exe'; CommandLine = ('node.exe "{0}\scripts\restart-all.mjs"' -f $project) }
-    [pscustomobject]@{ ProcessId = 8107; Name = 'DeepSeek Harness.exe'; CommandLine = '"DeepSeek Harness.exe"' }
+    [pscustomobject]@{ ProcessId = 8199; SessionId = -1; Name = 'DeepSeek Harness.exe'; CommandLine = '"DeepSeek Harness.exe"' }
+    [pscustomobject]@{ ProcessId = 8107; SessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId; Name = 'DeepSeek Harness.exe'; CommandLine = '"DeepSeek Harness.exe"' }
     [pscustomobject]@{ ProcessId = 8108; Name = 'cmd.exe'; CommandLine = ('cmd.exe /c ""{0}\start.bat""' -f $project) }
     [pscustomobject]@{ ProcessId = 8109; Name = 'python.exe'; ExecutablePath = 'F:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe'; CommandLine = '"F:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe" -s ComfyUI\main.py' }
     [pscustomobject]@{ ProcessId = 8110; Name = 'python.exe'; ExecutablePath = 'F:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\standalone-env\python.exe'; CommandLine = '"F:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Scripts\python.exe" -s ComfyUI\main.py' }
@@ -770,6 +771,7 @@ if ($ListComfy) { & (Join-Path $PSScriptRoot 'stop-all.ps1') -ComfyOnly -ListTar
     try {
       const port = listener.address().port;
       const restartPath = path.join(blockedScripts, 'restart-all.mjs');
+      fs.writeFileSync(path.join(blockedScripts,'dsh-supervisor.mjs'),'export async function desktopPid(){return 0} export function desktopActivation(){}');
       const original = loadText(restartPath);
       let patched = original.replace(/export const STOP_PORTS = [^;]+;/, 'export const STOP_PORTS = [' + port + '];');
       patched = patched.replace('export const RELEASE_WAIT_MS = 45_000;', 'export const RELEASE_WAIT_MS = 60;');

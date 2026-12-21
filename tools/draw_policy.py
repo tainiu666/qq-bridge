@@ -124,7 +124,7 @@ def retry_fits(deadline, started):
     return deadline - now > now - started
 
 
-def wait_for_images(read_history, pid, save_ids, deadline):
+def wait_for_images(read_history, pid, save_ids, deadline, *, strict_batch=False):
     """Poll only the accepted job. A dropped history response never resubmits it."""
     while True:
         remaining = deadline - time.monotonic()
@@ -140,6 +140,11 @@ def wait_for_images(read_history, pid, save_ids, deadline):
         if status.get("status_str") == "error":
             raise RuntimeError("ComfyUI 执行失败：" + json.dumps(status, ensure_ascii=False)[:900])
         outputs = entry.get("outputs") or {}
+        if strict_batch and any(len(outputs.get(k, {}).get("images") or []) != 1 for k in save_ids):
+            if status.get("completed"):
+                raise RuntimeError("试稿输出不完整，无法对应种子")
+            time.sleep(min(.5, max(0, deadline - time.monotonic())))
+            continue
         images = [img for key in save_ids for img in (outputs.get(key, {}).get("images") or [])]
         if images:
             return images, status

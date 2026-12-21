@@ -57,7 +57,10 @@ import fs from 'node:fs';
   assert.ok(batText.includes('node "%~dp0src\\bridge.js"'), 'start.bat 必须用绝对路径启动 bridge');
   assert.ok(batText.indexOf('harden-state-acl.mjs') < batText.indexOf('node "%~dp0src\\bridge.js"'), 'ACL 助手必须先于桥接启动');
   const restartText = fs.readFileSync(path.join(root, 'restart.bat'), 'latin1');
-  assert.ok(restartText.includes('start "" cmd /c "%~dp0start.bat"'), 'restart.bat 必须用绝对路径启动守护窗口');
+  assert.ok(restartText.includes('wscript.exe //B //Nologo "%~dp0scripts\\run-hidden.vbs" "%~dp0start.bat"'),
+    'restart.bat 必须用绝对路径调用隐藏启动器和 start.bat');
+  const hidden = fs.readFileSync(path.join(root, 'scripts', 'run-hidden.vbs'), 'utf8');
+  assert.ok(hidden.includes('sh.Run cmd, 0, False'), '守护进程应在后台启动');
   console.log('state ACL hardening: helper is non-blocking, recursion-guarded, and wired into start.bat');
 }
 

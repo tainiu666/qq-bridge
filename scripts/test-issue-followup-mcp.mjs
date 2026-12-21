@@ -13,6 +13,7 @@ import { McpServer as RealMcpServer } from '@modelcontextprotocol/sdk/server/mcp
 import { z } from 'zod';
 import { compactModelMessage, serializeModelData } from '../src/qq-model-view.js';
 import * as socialToolFlags from '../src/social-tool-flags.js';
+import * as qqArguments from '../src/mcp-qq-arguments.js';
 import { VIDEO_CLIP_LIMITS } from '../src/video-clip.js';
 import { fixtureHttp } from './mcp-http-fixture.mjs';
 import { sessionBindingDenial, SESSION_UNAVAILABLE, QQ_PUBLIC_READ_TOOLS } from '../plugins/qq-agent-presets/qq-self-key.mjs';
@@ -38,6 +39,7 @@ function loadTools({ selfKey = 'group:123', respond = () => Response.json({ ok: 
   };
   const request = async (url, init) => { calls.push({ url, init }); return respond(url, init); };
   vm.runInNewContext(source, {
+    ...qqArguments,
     McpServer, StdioServerTransport: class {}, z, path, fs: fixtureFs,
     URL, URLSearchParams, AbortSignal, Buffer, setTimeout, clearTimeout,
     process: { env: { QQ_BRIDGE_SELF_KEY: selfKey }, argv: [], cwd: () => '/fixture' },

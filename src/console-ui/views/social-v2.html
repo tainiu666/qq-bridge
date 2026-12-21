@@ -1,29 +1,3 @@
-<section id="section-mood-list" data-page="social-v2" class="card span-all" aria-labelledby="moodListTitle">
-  <div class="mood-list-heading">
-    <h2 id="moodListTitle">群聊心情</h2>
-    <button id="moodListRefresh" class="small" type="button">刷新</button>
-  </div>
-  <p id="moodListStatus" class="meta mood-list-status" role="status"></p>
-  <div id="moodListRows"></div>
-</section>
-<section id="section-relation-list" data-page="social-v2" class="card span-all" aria-labelledby="relationListTitle">
-  <details id="relationListPanel" class="relation-panel">
-    <summary><h2 id="relationListTitle">群友关系</h2></summary>
-    <div class="relation-controls">
-      <label for="relationListGroup">群聊</label>
-      <select id="relationListGroup"><option value="">选择群聊</option></select>
-      <input id="relationListSearch" type="search" aria-label="搜索群友" placeholder="搜索昵称或 QQ 号">
-      <select id="relationListSort" aria-label="排序方式">
-        <option value="affinity">好感优先</option>
-        <option value="grudge">记仇优先</option>
-        <option value="recent">最近记账</option>
-      </select>
-      <button id="relationListRefresh" class="small" type="button">刷新</button>
-    </div>
-    <p id="relationListStatus" class="meta mood-list-status" role="status"></p>
-    <div id="relationListRows"></div>
-  </details>
-</section>
 <section id="section-social-v2" data-page="social-v2" class="card span-all">
       <h2>二代仿真模式（reserved2）控制台</h2>
       <div class="meta">配置保存后写入 config.json 并热更新；工具开关决定 AI 能调用哪些工具。已接入开关的工具在<b>重启 DSH 后</b>会从工具清单里彻底消失（少一份 schema 就少一份每次请求的 token）；发送类等跨模式共用的工具只在调用时被桥接拒绝，清单不变。需要刷新清单时可运行 <code>scripts/restart-all-with-dsh-hidden.vbs</code>，这会中断当前 DSH 会话。</div>
@@ -341,23 +315,6 @@
       </div>
       <pre id="v2StateOutput">（空）</pre>
       <pre id="v2AllStatesOutput" style="margin-top:6px">（全部会话状态：空）</pre>
-    </div></details>
-<details id="emotionReplayPanel" class="settings-group"><summary>群聊情绪回放</summary><div class="settings-content">
-      <div class="row">
-        <label for="emotionReplayGroup">群聊</label>
-        <select id="emotionReplayGroup"><option value="">选择群聊</option></select>
-        <button id="emotionReplayRefresh" class="small" type="button">刷新</button>
-        <label for="emotionReplayGain">试算灵敏度</label>
-        <input id="emotionReplayGain" type="number" min="0.2" max="3" step="0.1" placeholder="当前值" style="width:7em">
-        <label for="emotionReplayWindow">试算窗口</label>
-        <select id="emotionReplayWindow">
-          <option value="">当前计分窗口</option>
-          <option value="recent-eight">旧窗口（最近八条）</option>
-        </select>
-      </div>
-      <p class="meta" id="emotionReplayStatus" role="status">只记录本次桥接启动后的群聊事件。试算使用当前规则和消息进入前的快照。</p>
-      <div class="tool-log-table" id="emotionReplayRows"></div>
-      <pre id="emotionReplayComparison" aria-live="polite" hidden></pre>
     </div></details>
 <div class="save-bar">      <div class="row" style="margin-top:10px">
         <button id="v2ConfigSave" disabled style="font-weight:bold;padding:8px 16px">保存当前参数（写入 config.json）</button>

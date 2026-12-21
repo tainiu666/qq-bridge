@@ -51,3 +51,9 @@ export async function waitDevtoolsTarget(port, deadline, { probeTimeoutMs = 1500
   }
   return target;
 }
+
+// 页面探测返回整个目标对象，WebSocket 构造器只接收其中的地址。
+export async function waitDevtoolsUrl(port, deadline, opts) {
+  const target = await waitDevtoolsTarget(port, deadline, opts);
+  return typeof target?.webSocketDebuggerUrl === 'string' ? target.webSocketDebuggerUrl : '';
+}

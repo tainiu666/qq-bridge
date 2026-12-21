@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { decodeEntities, stripTags } from '../src/html-text.js';
-import { httpJson, waitDevtoolsTarget } from '../src/devtools-probe.js';
+import { httpJson, waitDevtoolsTarget, waitDevtoolsUrl } from '../src/devtools-probe.js';
 
 let pass = 0;
 let failures = 0;
@@ -95,6 +95,9 @@ await test('waitDevtoolsTarget 轮询到 page 目标并支持空值参数', asyn
   try {
     const target = await waitDevtoolsTarget(port, Date.now() + 2000, { intervalMs: 20, probeTimeoutMs: 300, emptyValue: '' });
     assert.equal(target.webSocketDebuggerUrl, 'ws://127.0.0.1/devtools/page/2');
+    const url = await waitDevtoolsUrl(port, Date.now() + 2000);
+    assert.equal(url, target.webSocketDebuggerUrl);
+    assert.equal(new URL(url).protocol, 'ws:');
     assert.ok(hits >= 2);
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -111,6 +114,7 @@ await test('waitDevtoolsTarget 超时返回调用点指定的空值', async () =
   try {
     assert.equal(await waitDevtoolsTarget(port, Date.now() + 120, { intervalMs: 20, probeTimeoutMs: 200, emptyValue: null }), null);
     assert.equal(await waitDevtoolsTarget(port, Date.now() + 120, { intervalMs: 20, probeTimeoutMs: 200, emptyValue: '' }), '');
+    assert.equal(await waitDevtoolsUrl(port, Date.now() + 120, { intervalMs: 20 }), '');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

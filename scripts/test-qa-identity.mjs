@@ -81,6 +81,7 @@ const envBase = {
   QQB_QA_PICK: PICK_DIR,
   QQB_QA_WORKER: "0",
   QQB_QA_WORKER_FILE: path.join(TMP, "state", "qa-worker.json"),
+  QQB_IDENTITY_BACKEND: "classic_cv",
   QQB_FACE_MODEL: "none",
   QQB_HAND_MODEL: "none",
   COMFY_PY: PY,

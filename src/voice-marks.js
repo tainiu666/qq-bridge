@@ -8,12 +8,12 @@
  * 语法：
  *   [voice:要说的话]            普通
  *   [语音:要说的话]              中文别名
- *   [voice:sweet:要说的话]       指定音色档（daily/sweet/spicy/explain）
+ *   [voice:sweet:要说的话]       指定音色档（daily/sweet/spicy/explain/coax/sad/angry/sleepy/excited/whisper）
  *   [voice:ja:要说的话]          指定语种（zh/ja/en）
  *   [voice:sweet:ja:要说的话]    参数可叠加，顺序不限
  *   [sing:歌名或链接]            唱歌（走单独的串行队列）
  */
-export const VOICE_MARK_PROFILES = ['daily', 'sweet', 'spicy', 'explain'];
+export const VOICE_MARK_PROFILES = ['daily', 'sweet', 'spicy', 'explain', 'coax', 'sad', 'angry', 'sleepy', 'excited', 'whisper'];
 export const VOICE_MARK_LANGS = ['zh', 'ja', 'en'];
 export const VOICE_MARK_MAX_CHARS = 200;
 export const VOICE_MARK_MAX_TEXTS = 2;

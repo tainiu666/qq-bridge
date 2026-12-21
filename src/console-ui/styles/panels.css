@@ -1,65 +1,3 @@
-.mood-list-heading { display:flex; justify-content:space-between; align-items:center; gap:12px; }
-.mood-list-heading h2 { margin:0; }
-.mood-list-status { margin:8px 0 12px; }
-.mood-row { border-top:1px solid var(--border); }
-.mood-row summary {
-  display:grid;
-  grid-template-columns:minmax(10rem,1fr) minmax(8rem,.8fr) minmax(10rem,1fr) auto;
-  align-items:center; gap:16px; padding:12px 4px; cursor:pointer; list-style:none;
-}
-.mood-row summary::-webkit-details-marker { display:none; }
-.mood-row summary:hover { background:var(--surface-hover); }
-.mood-row summary::after { content:"+"; color:var(--muted); padding:0 4px; }
-.mood-row[open] summary::after { content:"−"; }
-.mood-identity,.mood-current { display:grid; gap:4px; min-width:0; }
-.mood-identity strong { overflow-wrap:anywhere; }
-.mood-current strong { color:var(--mood-color,var(--accent-soft-fg)); }
-.mood-row[data-tone="warm"] { --mood-color:var(--ok); }
-.mood-row[data-tone="cold"] { --mood-color:var(--err); }
-.mood-score { display:grid; grid-template-columns:1fr auto; gap:8px; align-items:center; font-variant-numeric:tabular-nums; }
-.mood-meter { position:relative; height:8px; border-radius:12px; background:var(--surface-chip-strong); overflow:hidden; }
-.mood-meter::after { position:absolute; content:""; left:50%; width:1px; height:100%; background:var(--muted); opacity:.55; }
-.mood-meter span { position:absolute; inset-block:0; border-radius:12px; background:var(--mood-color,var(--accent)); }
-.mood-detail { padding:0 4px 16px; }
-.mood-dimensions { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px 18px; margin:10px 0 12px; }
-.mood-dimension { display:grid; grid-template-columns:3em 1fr 2.3em; align-items:center; gap:6px; font-size:13px; font-variant-numeric:tabular-nums; }
-.mood-dimension progress { appearance:none; width:100%; height:7px; border:0; border-radius:8px; overflow:hidden; background:var(--surface-chip-strong); color:var(--accent); }
-.mood-dimension progress::-webkit-progress-bar { background:var(--surface-chip-strong); }
-.mood-dimension progress::-webkit-progress-value { background:var(--accent); border-radius:8px; }
-.mood-dimension progress::-moz-progress-bar { background:var(--accent); border-radius:8px; }
-.mood-detail-footer { display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; }
-@media (max-width:700px) {
-  .mood-row summary { grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:8px 12px; }
-  .mood-score { grid-row:2; grid-column:1 / 3; max-width:16rem; }
-  .mood-row summary::after { grid-row:1 / 3; grid-column:3; }
-  .mood-dimensions { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 12px; }
-}
-@media (max-width:370px) { .mood-dimensions { grid-template-columns:1fr; } }
-.relation-panel > summary { cursor:pointer; }
-.relation-panel > summary h2 { display:inline; }
-.relation-controls {
-  display:grid; grid-template-columns:auto minmax(9rem,auto) minmax(10rem,1fr) minmax(7rem,auto) auto;
-  gap:8px 12px; align-items:center; margin-top:14px;
-}
-.relation-controls > input,.relation-controls > select { width:100%; min-width:0; }
-.relation-row summary { grid-template-columns:minmax(8rem,1.2fr) minmax(7rem,1fr) minmax(7rem,.85fr) auto; }
-.relation-metric { display:grid; gap:5px; min-width:0; }
-.relation-metric .mood-score { grid-area:auto; }
-.relation-grudge-meter::after { display:none; }
-.relation-grudge-meter span { background:var(--err); }
-.relation-facts { display:flex; flex-wrap:wrap; gap:8px 20px; margin:4px 0 0; }
-.relation-facts div { display:grid; gap:2px; }
-.relation-facts dt { color:var(--muted); font-size:13px; }
-.relation-facts dd { margin:0; font-variant-numeric:tabular-nums; }
-@media (max-width:900px) {
-  .relation-controls { grid-template-columns:auto minmax(0,1fr) auto; }
-  #relationListGroup { grid-column:2 / 4; }
-  #relationListSearch { grid-column:1 / 4; }
-  #relationListSort { grid-column:1 / 3; }
-  .relation-row summary { grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; }
-  .relation-row .mood-identity { grid-column:1 / 3; }
-  .relation-row .relation-metric { grid-row:2; }
-}
 /* 群友外号对照表（2026-12-04 加） */
 .ma-scroll { overflow: auto; max-height: 62vh; margin-top: 8px; }
 .ma-table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -269,4 +207,101 @@
   font-size:11px;
   color:var(--warn-fg-strong);
   margin-left:auto
+}
+
+/* 队列监控卡片：紧凑、随主题变量、窄屏自动换行 */
+.queue-card-head {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  margin-bottom:10px
+}
+.queue-card-head h2 {
+  margin:0
+}
+.queue-stale {
+  font-size:11px;
+  padding:2px 8px;
+  border-radius:999px;
+  border:1px solid var(--warn-border);
+  background:var(--warn-bg);
+  color:var(--warn-fg);
+  white-space:nowrap
+}
+.queue-grid {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:12px
+}
+.queue-item {
+  min-width:0;
+  padding:12px 14px;
+  border:1px solid var(--card-border);
+  border-radius:10px;
+  background:var(--surface-subtle)
+}
+.queue-title {
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:8px;
+  margin-bottom:8px;
+  font-size:13px
+}
+.queue-title strong {
+  color:var(--text);
+  font-size:13px;
+  font-weight:600
+}
+.queue-sub {
+  font-size:11px;
+  color:var(--muted-soft)
+}
+.queue-stats {
+  display:grid;
+  grid-template-columns:repeat(5,minmax(0,1fr));
+  gap:8px
+}
+.queue-stat {
+  min-width:0;
+  display:flex;
+  flex-direction:column;
+  gap:2px
+}
+.queue-stat span {
+  font-size:11px;
+  color:var(--muted)
+}
+.queue-stat strong {
+  font-size:17px;
+  line-height:1.35;
+  font-weight:600;
+  font-variant-numeric:tabular-nums;
+  color:var(--text);
+  overflow-wrap:anywhere
+}
+.queue-stat small {
+  font-size:10px;
+  color:var(--muted-soft);
+  min-height:1em
+}
+.queue-stat.queue-err strong {
+  color:var(--err)
+}
+@media (max-width:900px) {
+  .queue-grid {
+    grid-template-columns:minmax(0,1fr)
+  }
+}
+@media (max-width:560px) {
+  .queue-stats {
+    grid-template-columns:repeat(6,minmax(0,1fr))
+  }
+  .queue-stat {
+    grid-column:span 2
+  }
+  .queue-stat:nth-child(n+4) {
+    grid-column:span 3
+  }
 }

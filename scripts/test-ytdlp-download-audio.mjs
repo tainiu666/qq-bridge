@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { downloadBiliVideo } from '../src/bili-video.js';
+import { downloadBiliVideo, qqBiliFormat } from '../src/bili-video.js';
 import { downloadWithYtDlp } from '../src/ytdlp-video.js';
 import { YTDLP_FORMAT_1080P } from '../src/ytdlp-merge.js';
 
@@ -36,6 +36,19 @@ function downloadOutput(args) {
   const template = args[args.indexOf('-o') + 1];
   return template.replace('%(ext)s', 'mp4');
 }
+
+test('QQ 自动回传只在同档且有体积余量时优先 AVC，保留原音轨与选源回退', () => {
+  const audio = { vcodec: 'none', filesize: 100 };
+  const best = { width: 480, height: 852, fps: 30, quality: 32, acodec: 'none', vcodec: 'av01', filesize: 500 };
+  const avc = { ...best, vcodec: 'avc1.64001f', format_id: '30032', filesize: 700 };
+  const pick = (changes, limit = 1300) => qqBiliFormat({ formats: [audio, { ...avc, ...changes }, best] }, limit);
+  assert.equal(pick({}), '30032[vcodec^=avc1][height<=1080]+ba/' + YTDLP_FORMAT_1080P);
+  for (const change of [{ width: 320 }, { fps: 24 }, { quality: 16 }, { dynamic_range: 'HDR10' },
+    { filesize: 1001 }, { filesize: null }, { format_id: '30032/other' }]) {
+    assert.equal(pick(change), YTDLP_FORMAT_1080P);
+  }
+  assert.equal(pick({}, 820), YTDLP_FORMAT_1080P);
+});
 
 test('B站 yt-dlp 参数显式带 ffmpeg、MP4 合并与有界视频优选', async () => {
   const logs = [];

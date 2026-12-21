@@ -63,7 +63,7 @@ def comfy_python():
 
 def run(cmd, timeout=600):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+        r = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True, timeout=timeout,
                            encoding="utf-8", errors="replace")
         return r.returncode, (r.stdout or ""), (r.stderr or "")
     except Exception as e:
@@ -298,8 +298,8 @@ def ensure_worker():
                           stderr=subprocess.DEVNULL, close_fds=True, cwd=ROOT,
                           env=dict(os.environ))
             if os.name == "nt":
-                # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-                kwargs["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000
+                # DETACHED_PROCESS disables CREATE_NO_WINDOW on Windows.
+                kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
             else:
                 kwargs["start_new_session"] = True
             subprocess.Popen(cmd, **kwargs)
@@ -861,6 +861,8 @@ def judge(f, p, want_faces, want_hands, crop=False):
     eyes = []   # 需要人眼确认（技术过关但不给自动放行）
     if any(d.get("code") == "exposure" and d.get("borderline") for d in f.get("diagnostics") or []):
         eyes.append("曝光接近阈值，先按原要求确认主体暗部与亮部仍有细节。")
+    if (f.get("params") or {}).get("dsh_region_patch"):
+        eyes.append("局部修复后须对照原图检查蒙版边缘、角色和接触点。")
     if (f.get("params") or {}).get("dsh_hand_patch"):
         eyes.append("手部局部修复后须重新看 HAND、腕部接缝和接触点，不能沿用原图确认。")
     if p and not p.get("skipped"):
@@ -937,7 +939,7 @@ def judge(f, p, want_faces, want_hands, crop=False):
                          % (len(hands_low), "、".join("%.2f" % float(h.get("conf") or 0)
                                                       for h in hands_low)))
         if 0 < nh <= hand_limit:
-            warns.append("检测到 %d 个高置信度手部候选框，先排除脖颈或脚部误检。**指头几根机器数不了**（本机无手部关键点模型），"
+            warns.append("检测到 %d 个高置信度手部候选框，先排除脖颈或脚部误检。**指头几根机器数不了**（手框和关键点均不能保证手指数量正确），"
                          "必须看拼版 HAND 块逐指数——多一根/粘连都算废图" % nh)
 
         # 预筛的 flags 是「提示」不是判决：脸/手数量结论一律以本函数为准。预筛若没拿到

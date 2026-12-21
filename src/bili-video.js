@@ -158,6 +158,22 @@ export function deadPcdnHost(meta) {
   return hit || '';
 }
 
+// yt-dlp 的 formats 从低到高排列。只为 QQ 自动回传替换同档视频流，音轨仍取 ba。
+export function qqBiliFormat(meta, limit) {
+  const formats = Array.isArray(meta?.formats) ? meta.formats : [];
+  const best = formats.findLast(f => f?.acodec === 'none' && f.height > 0 && f.height <= 1080);
+  if (!/^(av01|av1|hev1|hvc1|hevc)/i.test(best?.vcodec) || !(best.width > 0 && best.fps > 0)) return YTDLP_FORMAT_1080P;
+  const bytes = f => Number(f?.filesize || f?.filesize_approx || f?.tbr * meta.duration * 125);
+  const audio = bytes(formats.findLast(f => f?.vcodec === 'none'));
+  if (!(audio > 0 && bytes(best) > 0)) return YTDLP_FORMAT_1080P;
+  const avc = formats.findLast(f => f?.acodec === 'none' && /^avc1/.test(f.vcodec)
+    && /^[0-9]+(?:-[0-9]+)?$/.test(f.format_id)
+    && f.width === best.width && f.height === best.height && f.fps === best.fps
+    && f.quality === best.quality && f.dynamic_range === best.dynamic_range
+    && bytes(f) > 0 && bytes(f) <= 2 * bytes(best) && bytes(f) + audio <= limit * 0.95);
+  return avc ? `${avc.format_id}[vcodec^=avc1][height<=1080]+ba/${YTDLP_FORMAT_1080P}` : YTDLP_FORMAT_1080P;
+}
+
 function run(cmd, args, { timeoutMs = BILI_LIMITS.timeoutMs } = {}) {
   return new Promise((resolve) => {
     let child;
@@ -187,6 +203,7 @@ export async function downloadBiliVideo(url, {
   referer = 'https://www.bilibili.com/',
   ffmpegPath = '',
   requireAudio = true,
+  preferQqAvc = false,
   log,
   runYtDlp = run,
   runSync = spawnSync,
@@ -336,6 +353,8 @@ export async function downloadBiliVideo(url, {
     ytErr = '直链落在 PCDN 边缘域 ' + pcdn + '（本机不可达）';
     say('[bili] ' + ytErr + '，跳过 yt-dlp 改用站点下载代理');
   } else {
+    const format = preferQqAvc && !section && requireAudio ? qqBiliFormat(meta, byteLimit) : YTDLP_FORMAT_1080P;
+    if (format !== YTDLP_FORMAT_1080P) say('[bili] 同档优先下载 H.264，避免 QQ 上传前转码');
     dl = await runYtDlp(bin, buildYtDlpDownloadArgs({
       prefix,
       commonArgs: [
@@ -344,7 +363,7 @@ export async function downloadBiliVideo(url, {
         '--referer', referer,
         '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
       ],
-      format: YTDLP_FORMAT_1080P,
+      format,
       extraArgs: section ? buildYtDlpSectionArgs(section) : [],
       ffmpegDir,
       output: tpl,

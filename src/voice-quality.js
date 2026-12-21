@@ -406,10 +406,14 @@ async function verifyOnce(root, { refPath, promptText, dir, text, reviewCfg, tts
         onLog('[voice] 回读覆盖率没跑成（本次只看声学自检）：' + String(error?.message ?? error).slice(0, 100));
       }
     }
-    // 声纹比对：合成出来的必须还是这个人的嗓子。实测同人 0.64 / 异人 -0.1，
-    // 阈值 0.35；模型缺失（没下过 campplus）就跳过，不拦链路。
-    const minSim = Number(reviewCfg.minSpeakerSim) > 0 ? Number(reviewCfg.minSpeakerSim) : 0.35;
-    const sim = speakerSimilarity(refPath, [out], { root });
+    const worker = await import('./voice-worker.js');
+    let sim = await worker.speakerSimilarityEres(refPath, [out], { root });
+    let speakerModel = 'eres';
+    if (!sim.ok || !sim.scores.length) {
+      speakerModel = 'cam';
+      sim = await worker.speakerSimilarity(refPath, [out], { root });
+    }
+    const minSim = speakerModel === 'eres' ? Number(reviewCfg.minSpeakerSim) || 0.5 : Number(reviewCfg.minCamSim) || 0.35;
     let similarity = null;
     if (sim.ok && sim.scores.length) {
       similarity = Number(sim.scores[0].score);
@@ -419,7 +423,7 @@ async function verifyOnce(root, { refPath, promptText, dir, text, reviewCfg, tts
     } else {
       onLog('[voice] 声纹比对跳过：' + String(sim.reason || '').slice(0, 100));
     }
-    return { ok: true, review, coverage, similarity };
+    return { ok: true, review, coverage, similarity, speakerModel };
   } finally {
     try { fs.rmSync(out, { force: true }); } catch {}
   }

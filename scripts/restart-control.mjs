@@ -169,9 +169,9 @@ export function acquireLock(options = {}) {
       return { ok: true };
     } catch (error) {
       if (error?.code !== 'EEXIST') {
-        // 锁文件写不进去（权限/只读盘等）不致命：最坏情况退化成并发一次，但要留痕
-        log(`取锁失败（${error?.code ?? error?.message ?? error}），继续执行（并发保护降级）`);
-        return { ok: true, degraded: true };
+        const reason = '取锁失败（' + (error?.code ?? error?.message ?? error) + '），停止执行';
+        log(reason);
+        return { ok: false, holder: null, reason };
       }
     }
     const existing = readLockFile(lockPath, { fs: io });

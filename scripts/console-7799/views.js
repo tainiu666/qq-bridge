@@ -110,13 +110,40 @@ function renderPorts(s) {
 
 // 刷新后继续等待本次重启，收到对应的结束报告才恢复展示历史记录。
 let pendingRestartAttempt = '';
-try { pendingRestartAttempt = sessionStorage.getItem('qqb-restart-attempt') || ''; } catch {}
+let pendingRestartSince = 0;
+try {
+  pendingRestartAttempt = sessionStorage.getItem('qqb-restart-attempt') || '';
+  pendingRestartSince = Number(sessionStorage.getItem('qqb-restart-since')) || 0;
+} catch {}
 function rememberRestartAttempt(id) {
   pendingRestartAttempt = id || '';
+  pendingRestartSince = id ? Date.now() : 0;
   try {
-    if (id) sessionStorage.setItem('qqb-restart-attempt', id);
-    else sessionStorage.removeItem('qqb-restart-attempt');
+    if (id) {
+      sessionStorage.setItem('qqb-restart-attempt', id);
+      sessionStorage.setItem('qqb-restart-since', String(pendingRestartSince));
+    } else {
+      sessionStorage.removeItem('qqb-restart-attempt');
+      sessionStorage.removeItem('qqb-restart-since');
+    }
   } catch {}
+}
+const RESTART_REPORT_TIMEOUT_MS = 5 * 60 * 1000;
+function restartWaitState(now) {
+  if (!pendingRestartAttempt) return { waiting: false, timedOut: false, elapsed: 0 };
+  const since = pendingRestartSince || now;
+  const elapsed = Math.max(0, now - since);
+  return { waiting: true, timedOut: elapsed > RESTART_REPORT_TIMEOUT_MS, elapsed: elapsed };
+}
+function tickRestartWait(rs) {
+  if (!pendingRestartAttempt) return;
+  if (currentReport(rs)) return;
+  const wait = restartWaitState(Date.now());
+  setHtml('#rsPill', statusTag(wait.timedOut ? '等待超时' : '等待报告', wait.timedOut ? 'bad' : 'active'));
+  const phase = $('#rsPhase');
+  if (phase) phase.textContent = wait.timedOut ? '等待本次重启报告超时，请点击重新同步' : '等待本次重启报告…';
+  const btn = $('#rsResync');
+  if (btn) btn.hidden = !wait.timedOut;
 }
 function currentReport(rs) {
   if (!pendingRestartAttempt) return rs?.report;
@@ -127,7 +154,7 @@ const phases = { init: '准备', baseline: '记录基线', stopping: '正在停�
   launching: '正在启动', verifying: '检查服务响应', done: '已结束' };
 const results = { ok: '全部正常', degraded: '部分降级', failed: '关键服务失败', busy: '重启中' };
 function stageLabel(value) {
-  const labels = { ready: '已就绪', closed: '已停止', slow: '较慢', forced: '强制关闭', failed: '失败',
+  const labels = { preserved:'保留会话', ready: '已就绪', closed: '已停止', slow: '较慢', forced: '强制关闭', failed: '失败',
     timeout: '超时', 'was-down': '原已停止', pending: '等待中', skipped: '已跳过' };
   const tones = { ready: 'ok', closed: 'ok', slow: 'warn', forced: 'warn', failed: 'bad', timeout: 'bad' };
   return statusTag(labels[value] || value || '—', tones[value]);
@@ -137,6 +164,7 @@ function renderRestart(rs) {
   const section = $('#restartSec');
   const report = currentReport(rs);
   const waiting = Boolean(pendingRestartAttempt && !report);
+  const wait = waiting ? restartWaitState(Date.now()) : { timedOut: false };
   const active = Boolean(rs?.running || waiting);
   const wasActive = section.dataset.active === 'true';
   section.dataset.active = String(active);
@@ -146,14 +174,14 @@ function renderRestart(rs) {
   if (section.hidden) return;
   if (active) section.open = true;
   else if (wasActive) section.open = false;
-  $('#rsTitle').textContent = active ? '安全重启进度' : '最近一次安全重启';
+  $('#rsTitle').textContent = active ? (rs?.report?.dshMode==='restart'?'完整重启进度':'安全重启进度') : (report?.dshMode==='restart'?'最近一次完整重启':'最近一次安全重启');
   const result = report?.result;
   const tone = active ? 'active' : result === 'ok' ? 'ok' : result === 'failed' ? 'bad' : 'warn';
-  const label = waiting ? '等待报告' : active ? '重启中' : results[result] || '结果未知';
-  setHtml('#rsPill', statusTag(label, tone));
+  const label = waiting ? (wait.timedOut ? '等待超时' : '等待报告') : active ? '重启中' : results[result] || '结果未知';
+  setHtml('#rsPill', statusTag(label, wait.timedOut ? 'bad' : tone));
   const time = report?.finishedAt || report?.startedAt;
   $('#rsTime').textContent = time ? new Date(time).toLocaleString('zh-CN', { hour12: false }) : '';
-  $('#rsPhase').textContent = waiting ? '等待本次重启报告…' : phases[report?.phase] || report?.phase || '正在重启';
+  $('#rsPhase').textContent = waiting ? (wait.timedOut ? '等待本次重启报告超时，请点击重新同步' : '等待本次重启报告…') : phases[report?.phase] || report?.phase || '正在重启';
   const notes = [];
   if (waiting) notes.push('本次请求 ' + pendingRestartAttempt);
   if (report) {
@@ -163,6 +191,8 @@ function renderRestart(rs) {
     if (rs.warnings?.length) notes.push(...rs.warnings);
   }
   $('#rsMeta').textContent = notes.join(' · ');
+  const resync = $('#rsResync');
+  if (resync) resync.hidden = !(waiting && wait.timedOut);
   const rows = report?.services || [];
   setHtml('#rsRows', rows.length ? rows.map(r => `<tr>
     <td>${esc(r.label)} ${esc(r.port || '')}</td><td>${stageLabel(r.stop)}</td><td>${stageLabel(r.start)}</td>

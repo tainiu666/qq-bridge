@@ -177,43 +177,139 @@ export function createSlangEntry({ content, meaning = '', usage = '', example = 
   });
 }
 
+// 候选去重键：大小写/全半角/空白差异不算新词；中文不受影响。
+export function normalizeSlangContentKey(value) {
+  return String(value ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function evidenceKey(item) {
+  if (item?.seq != null || item?.messageId != null) return 'id:' + String(item.seq ?? '') + ':' + String(item.messageId ?? '');
+  return [item?.sender ?? '', String(item?.text ?? '').replace(/\s+/g, ' ').trim(), item?.time ?? ''].join('\u0000');
+}
+
+function freshEvidenceCount(current, incoming) {
+  const prevKeys = new Set((Array.isArray(current) ? current : [])
+    .filter((e) => e && typeof e === 'object').map(evidenceKey));
+  const fresh = new Set();
+  for (const item of Array.isArray(incoming) ? incoming : []) {
+    if (!item || typeof item !== 'object') continue;
+    const k = evidenceKey(item);
+    if (prevKeys.has(k) || fresh.has(k)) continue;
+    fresh.add(k);
+  }
+  return fresh.size;
+}
+
 export function upsertSlangEntry(entries, content, patch = {}) {
   const normalizedContent = normalizeSlangEntry({ content }).content;
   if (!normalizedContent) return { entries, entry: null, created: false };
   // 同词在不同群里可能有完全不同的含义与证据。不能合并后再把整个条目改归
   // 最后发言的群，否则前一个群的私有解释会进入后一个群的提示词。
   const scope = normalizeSlangScope(patch.scope);
-  const existing = entries.find((e) => e.content === normalizedContent && normalizeSlangScope(e.scope) === scope);
+  const contentKey = normalizeSlangContentKey(normalizedContent);
+  const existing = entries.find((e) => normalizeSlangContentKey(normalizeSlangEntry({ content: e?.content }).content) === contentKey
+    && normalizeSlangScope(e.scope) === scope);
+  const incomingEvidence = Array.isArray(patch.evidence) ? patch.evidence : [];
+  const increment = patch.countByEvidence === true
+    ? freshEvidenceCount(existing ? existing.evidence : [], incomingEvidence)
+    : (patch.countIncrement === undefined ? 1 : Math.max(0, Number(patch.countIncrement) || 0));
   if (existing) {
+    // 人工纠错（source=manual）、已拒绝项、已确认项不被学习器/AI 的字段覆盖；
+    // 拒绝项整条原样保留，连计数和证据也不动。
+    if (existing.status === SLANG_STATUS.REJECTED) {
+      return { entries, entry: existing, created: false, skipped: 'rejected', previousCount: Number(existing.count) || 0 };
+    }
+    const protectedEntry = existing.source === 'manual' || existing.status === SLANG_STATUS.CONFIRMED;
+    const humanPatch = patch.source === 'manual';
+    const safePatch = protectedEntry && !humanPatch
+      ? Object.fromEntries(Object.entries(patch).filter(([k]) => ['evidence', 'countIncrement', 'countByEvidence', 'scope', 'lastInferenceCount'].includes(k)))
+      : patch;
+    const previousCount = Number(existing.count) || 0;
     const next = normalizeSlangEntry({
       ...existing,
-      ...patch,
-      content: normalizedContent,
+      ...safePatch,
+      content: existing.content || normalizedContent,
       scope,
-      count: (existing.count || 0) + (patch.countIncrement ?? 1),
-      evidence: mergeEvidence(existing.evidence, patch.evidence ?? []),
+      count: previousCount + increment,
+      evidence: mergeEvidence(existing.evidence, incomingEvidence),
       updatedAt: nowIso(),
     });
     const index = entries.indexOf(existing);
     entries[index] = next;
-    return { entries, entry: next, created: false };
+    return { entries, entry: next, created: false, previousCount };
   }
+  // 新条目同样按本次去重后的有效证据条数起算，而不是固定写死 1。
+  const initialCount = Math.max(1, increment);
   const entry = normalizeSlangEntry({
     ...createSlangEntry({ content: normalizedContent, source: 'ai' }),
     ...patch,
     scope,
-    evidence: patch.evidence ?? [],
+    count: initialCount,
+    evidence: incomingEvidence,
   });
   entries.push(entry);
-  return { entries, entry, created: true };
+  return { entries, entry, created: true, previousCount: 0 };
+}
+
+// 用上次计数与当前计数判断是否跨过研究阈值；人工/拒绝/已确认项不排队；
+// lastInferenceCount 之前的阈值视为已研究，不重复排队。
+export function shouldQueueSlangResearch(entry, previousCount = 0, thresholds = [2, 4, 8]) {
+  if (!entry || entry.status !== SLANG_STATUS.CANDIDATE || entry.source === 'manual') return false;
+  const prev = Math.max(0, Number(previousCount) || 0);
+  const cur = Math.max(0, Number(entry.count) || 0);
+  if (cur <= prev) return false;
+  const last = Math.max(0, Number(entry.lastInferenceCount) || 0);
+  const list = (Array.isArray(thresholds) ? thresholds : [2, 4, 8])
+    .map(Number).filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => a - b);
+  return list.some((t) => prev < t && t <= cur && t > last);
+}
+
+// 同一批候选中合并重复词条：保留第一次出现的词形，证据按消息合并（同一条消息只记一次）。
+// source_id 无效（非正整数/越界/对应消息无文本）的候选直接丢弃，不参与计数。
+export function dedupeSlangCandidates(items, messages = [], { key = '' } = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  const groups = new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    const rawContent = String(item?.content ?? '').trim();
+    if (!rawContent) continue;
+    const rawSourceId = String(item?.source_id ?? '').trim();
+    if (!/^\d+$/.test(rawSourceId)) continue;
+    const idx = Number(rawSourceId) - 1;
+    const src = Number.isInteger(idx) && idx >= 0 && idx < list.length ? list[idx] : null;
+    if (!src || typeof src !== 'object') continue;
+    const srcText = String(src.text ?? '').trim();
+    if (!srcText) continue;
+    const content = normalizeSlangEntry({ content: rawContent }).content;
+    if (!content) continue;
+    const contentKey = normalizeSlangContentKey(content);
+    let group = groups.get(contentKey);
+    if (!group) {
+      group = { content, evidence: [], evidenceKeys: new Set(), sourceIds: [] };
+      groups.set(contentKey, group);
+    }
+    group.sourceIds.push(rawSourceId);
+    const ev = { key, sender: src.sender, text: srcText, time: src.time };
+    if (src.seq != null) ev.seq = src.seq;
+    if (src.messageId != null) ev.messageId = src.messageId;
+    const evKey = evidenceKey(ev);
+    if (group.evidenceKeys.has(evKey)) continue;
+    group.evidenceKeys.add(evKey);
+    group.evidence.push(ev);
+  }
+  return [...groups.values()].map((g) => ({
+    content: g.content,
+    evidence: g.evidence.slice(-20),
+    sourceIds: g.sourceIds,
+  }));
 }
 
 export function mergeEvidence(current, incoming) {
-  const seen = new Set(current.map((e) => JSON.stringify(e)));
-  const merged = current.slice();
+  const base = (Array.isArray(current) ? current : []).filter((e) => e && typeof e === 'object');
+  const seen = new Set(base.map(evidenceKey));
+  const merged = base.slice();
   for (const item of Array.isArray(incoming) ? incoming : []) {
     if (!item || typeof item !== 'object') continue;
-    const key = JSON.stringify(item);
+    const key = evidenceKey(item);
     if (seen.has(key)) continue;
     seen.add(key);
     merged.push(item);
@@ -230,13 +326,32 @@ export function mergeEvidence(current, incoming) {
  * 任何群号就能成立的跨会话信息流。省略 `currentKey` 时保持既有行为（全部注入），
  * 这样没做改动的调用方行为不变。
  */
-export function buildSlangContext(entries, max = 8, currentKey = '') {
-  const confirmed = (entries || [])
+// opts.preferredIds：上下文相关性挑出的条目 id（可选，按相关性顺序）。
+// 只在确实命中本会话可见的已确认条目时优先注入；否则保持旧行为。
+export function buildSlangContext(entries, max = 8, currentKey = '', opts = {}) {
+  const limit = Math.max(1, Math.min(30, Number(max) || 8));
+  const visible = (entries || [])
     .filter((e) => e.status === SLANG_STATUS.CONFIRMED && e.content && e.meaning)
     // fail-closed：没有 currentKey 时只放行全局条目，不能因为"不知道是谁"就把别人的私有解释注入。
-    .filter((e) => slangScopeVisible(e.scope, currentKey))
-    .sort((a, b) => (b.count || 0) - (a.count || 0))
-    .slice(0, Math.max(1, Math.min(30, Number(max) || 8)));
+    .filter((e) => slangScopeVisible(e.scope, currentKey));
+  const seenContent = new Set();
+  const deduped = [];
+  for (const e of [...visible].sort((a, b) => (b.count || 0) - (a.count || 0))) {
+    const contentKey = normalizeSlangContentKey(e.content);
+    if (seenContent.has(contentKey)) continue;
+    seenContent.add(contentKey);
+    deduped.push(e);
+  }
+  const preferredIds = Array.isArray(opts?.preferredIds) ? opts.preferredIds.map(String) : [];
+  let preferred = [];
+  if (preferredIds.length) {
+    const byId = new Map(deduped.map((e) => [String(e.id), e]));
+    for (const id of preferredIds) {
+      const hit = byId.get(id);
+      if (hit && !preferred.includes(hit)) preferred.push(hit);
+    }
+  }
+  const confirmed = (preferred.length ? preferred : deduped).slice(0, limit);
   if (!confirmed.length) return '';
   const lines = confirmed.map((e) => {
     const clean = (s) => escapeLearnerText(String(s ?? '').replace(/\[CQ:/gi, '[CQ：'));

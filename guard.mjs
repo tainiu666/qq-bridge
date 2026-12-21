@@ -4,13 +4,19 @@
 //   2. 保持桥接进程（node src/bridge.js）存活：退出就重拉
 //   3. 端口变了就重启桥接，让它连到新的 DSH
 // 日志：state/guard.log
+import { desktopGuard } from './scripts/dsh-supervisor.mjs'
 import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { backupLocalFile } from './src/local-backup.js'
 import { isBridgeProcess, windowsProcess } from './scripts/stop-bridge-instance.mjs'
-import { acquireGuardLock, guardAlreadyRunning as guardLockAlreadyRunning } from './src/guard-instance.js'
+import {
+  acquireGuardLockAtomic,
+  createFsGuardLockIo,
+  guardAlreadyRunning as guardLockAlreadyRunning,
+  reassertGuardLock
+} from './src/guard-instance.js'
 import {
   bridgeAlreadyRunning as detectBridgeAlreadyRunning,
   createBridgeLifecycle
@@ -76,18 +82,45 @@ function log(msg) {
   try { process.stdout.write(line) } catch {}
 }
 
-// 单实例：锁的解析与归属校验在 src/guard-instance.js（纯模块，可离线单测）；
-// 这里只注入真实的文件读写、进程查询、日志和退出，启动与守护运行顺序保持不变。
+// 单实例：锁的原子互斥、残留/坏锁回收、PID 复用判定都在 src/guard-instance.js（可离线单测）；
+// 这里只注入真实文件系统、本项目根目录、进程查询、日志和退出。
+// 启动用独占创建（O_EXCL）拿锁；任何 IO 失败直接抛错终止启动，绝不在锁状态不明时放第二个实例进来。
+const GUARD_LOCK_IO = createFsGuardLockIo()
+let guardLockToken = null
 function acquire() {
-  acquireGuardLock({
-    readLock: () => fs.readFileSync(LOCK, 'utf8'),
-    writeLock: (rawLock) => fs.writeFileSync(LOCK, rawLock),
+  const result = acquireGuardLockAtomic({
+    lockPath: LOCK,
     pid: process.pid,
     root: ROOT,
     queryProcess: windowsProcess,
     log,
-    exit: (code) => process.exit(code)
+    exit: (code) => process.exit(code),
+    io: GUARD_LOCK_IO
   })
+  if (result?.acquired) guardLockToken = result.token
+  return result
+}
+
+// 运行期每轮 tick 复核锁仍属于本实例：锁丢了就原子重取；被别的活 guard 接管就退出；
+// 读不了/写不了/无法确认时停止守护（退出码 1），宁可停也不允许出现两个 guard 并发。
+function maintainGuardLock() {
+  try {
+    const result = reassertGuardLock({
+      lockPath: LOCK,
+      pid: process.pid,
+      token: guardLockToken,
+      root: ROOT,
+      queryProcess: windowsProcess,
+      log,
+      exit: (code) => process.exit(code),
+      io: GUARD_LOCK_IO
+    })
+    if (result?.owned && result.token) guardLockToken = result.token
+    return result
+  } catch (error) {
+    log('守护锁校验/重取失败，停止守护以避免并发：' + (error?.message ?? error))
+    process.exit(1)
+  }
 }
 
 export function guardAlreadyRunning() {
@@ -470,7 +503,10 @@ let ticking = false
 async function tick() {
   if (ticking) return
   ticking = true
-  try { ensureComfy(); await bridgeLifecycle.pollDsh(); ttsWatchdog() }
+  try {
+    maintainGuardLock()
+    ensureComfy(); await bridgeLifecycle.pollDsh(); ttsWatchdog()
+  }
   finally { ticking = false }
 }
 
@@ -483,6 +519,10 @@ if (path.resolve(process.argv[1] ?? '') === path.resolve(fileURLToPath(import.me
   fs.mkdirSync(STATE, { recursive: true })
   acquire()
   log('守护启动')
+  const supervise=desktopGuard(ROOT,readConfig,log)
+  const checkDesktop=()=>supervise().catch(e=>log('[DSH] 检查失败：'+e.message))
+  setInterval(checkDesktop,10000)
+  checkDesktop()
   setInterval(() => { tick().catch((e) => log('tick 出错: ' + e.message)) }, 15000)
   tick().catch((e) => log('首次 tick 出错: ' + e.message))
   process.on('SIGINT', () => { stopChildOnExit('SIGINT'); process.exit(0) })

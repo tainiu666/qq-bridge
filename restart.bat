@@ -9,5 +9,8 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-start "" cmd /c "%~dp0start.bat"
-echo Guard window started.
+setlocal
+set "QQB_BACKGROUND_START=1"
+wscript.exe //B //Nologo "%~dp0scripts\run-hidden.vbs" "%~dp0start.bat"
+if errorlevel 1 exit /b 1
+echo Background guard requested.

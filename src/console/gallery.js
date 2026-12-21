@@ -1,3 +1,5 @@
+import { videoSourceId } from '../video-delivery.js';
+
 // POST /api/media/gallery：图集批量抓取、X 指定视频位次/原生 GIF 判别与图集续发账本。
 // 鉴权、Host/CSRF、工具开关与只读保护由桥接在 routes.dispatch 之前统一完成；
 // 这里只保留接口自身的 reserved2 / agent token 校验，依赖全部由桥接注册时注入。
@@ -27,12 +29,27 @@ export function registerGalleryRoutes(on, deps = {}) {
     const gMaxImage = Number(body?.maxImageMB) ? Number(body.maxImageMB) * 1024 * 1024 : undefined;
     const gMaxVideo = Number(body?.maxVideoMB) ? Number(body.maxVideoMB) * 1024 * 1024 : undefined;
     const selectedX = isXStatusLinkV2(gTarget) && xVideoNumber(gTarget) > 0;
+    // 仅对同会话、同位次的单视频提前返回。混合帖仍须处理其余图片。
+    function unconfirmedVideo() {
+      if (body?.send === false || !isXStatusLinkV2(gTarget)) return false;
+      const id = videoSourceId(gTarget);
+      return !!id && videoDelivery.lookup?.(canonicalV2Key(key), [id])?.status === 'unconfirmed';
+    }
+    function reportUnconfirmed() {
+      log('[gallery] 同一视频上次 QQ 回执未确认，未重新提交');
+      sendJson({ ok: true, sent: 0, found: 1, downloaded: 0, skipped: 0, videoSkipped: 0,
+        videoUnconfirmed: 1, albumSkipped: 0, albumUnconfirmed: 0, failed: [] });
+    }
+    if (selectedX && unconfirmedVideo()) return reportUnconfirmed();
     let got;
     let multiVideoPost = false;
     if (!selectedX && deps.getXMediaViaFx && isXStatusLinkV2(gTarget)) {
       try {
         const probe = await deps.getXMediaViaFx(gTarget, { timeoutMs: 12000 });
         const videos = probe?.videos || [];
+        if (probe?.kind === 'video' && videos.length === 1 && !probe.photos?.length && unconfirmedVideo()) {
+          return reportUnconfirmed();
+        }
         multiVideoPost = videos.length > 1;
         const limit = Math.max(1, Math.min(20, Math.floor(gLimit)));
         const urls = (probe?.photos || []).map(p => p.url);
@@ -121,7 +138,16 @@ export function registerGalleryRoutes(on, deps = {}) {
         log('[gallery] ego 回落异常：' + String(e?.message ?? e).slice(0, 120));
       }
     }
-    if (!got.ok) { log('[gallery] 抓取失败 ' + gTarget.slice(0, 100) + '：' + got.error); sendJson({ ok: false, error: got.error, total: got.total }, 502); return; }
+    if (!got.ok) {
+      log('[gallery] 抓取失败 ' + gTarget.slice(0, 100) + '：' + got.error);
+      if (unconfirmedVideo()) {
+        sendJson({ ok: false, videoUnconfirmed: 1, sent: 0, total: got.total,
+          error: '这次未取到媒体。上次视频的 QQ 回执未确认，本次未重发，请先核对群消息。' }, 502, { safeError: true });
+        return;
+      }
+      sendJson({ ok: false, error: got.error, total: got.total }, 502);
+      return;
+    }
     if (body?.send === false) {
       sendJson({ ok: true, sent: 0, found: got.total, downloaded: got.items.length, skipped: got.skipped,
         items: got.items.map((item) => ({ path: item.file, kind: item.kind, bytes: item.bytes })) });
@@ -175,7 +201,8 @@ export function registerGalleryRoutes(on, deps = {}) {
       const sum = videoDelivery.albumSummary(gScope, gAlbumId);
       videoDelivery.albumBegin(gScope, gAlbumId, { total: Math.max(sum.total, got.items.length - videoCount) });
     }
-    log(`[gallery] ${gTarget.slice(0, 80)} → 抓 ${got.total} 项，发 ${gSent}/${got.items.length}（跳过 ${got.skipped}，图集已发 ${albumSkipped} 张跳过，回执未确认 ${albumUnconfirmed}）`);
+    log(`[gallery] ${gTarget.slice(0, 80)} → 抓 ${got.total} 项，发 ${gSent}/${got.items.length}（跳过 ${got.skipped}，图集已发 ${albumSkipped} 张跳过，回执未确认 ${albumUnconfirmed + videoUnconfirmed}）`
+      + ` 视频跳过 ${videoSkipped}，视频未确认 ${videoUnconfirmed}，图片未确认 ${albumUnconfirmed}，失败 ${gFailed.length}`);
     // ok 要把「只有图片回执未确认」也算成有结果：否则 MCP 会走全失败文案，
     // 而图很可能已经在群里，用户被告知失败就会再发一遍。
     sendJson({ ok: gSent + videoSkipped + videoUnconfirmed + albumSkipped + albumUnconfirmed > 0, sent: gSent, found: got.total, downloaded: got.items.length,

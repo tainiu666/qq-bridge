@@ -22,7 +22,7 @@ SR = 32000
 
 def load(path):
     cmd = [FFMPEG, '-v', 'error', '-i', path, '-f', 's16le', '-ac', '1', '-ar', str(SR), '-']
-    raw = subprocess.run(cmd, capture_output=True, check=False).stdout
+    raw = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, check=False).stdout
     if not raw:
         return None
     return np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768.0
@@ -221,7 +221,7 @@ def finalize(x, out, breath, wet, loudnorm, bright=False, bright_gain=1.5):
         af.append('alimiter=limit=0.95')
     try:
         if af:
-            subprocess.run([FFMPEG, '-v', 'error', '-y', '-i', tmp, '-af', ','.join(af), '-ar', '32000', '-ac', '1', '-c:a', 'pcm_s16le', out], check=True)
+            subprocess.run([FFMPEG, '-v', 'error', '-y', '-i', tmp, '-af', ','.join(af), '-ar', '32000', '-ac', '1', '-c:a', 'pcm_s16le', out], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
         else:
             os.replace(tmp, out)
     finally:

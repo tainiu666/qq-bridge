@@ -1,6 +1,6 @@
 import { focusSession, refreshSessions, refreshPending } from './sessions.js';
 import { loadVoiceLibrary } from './voice.js';
-import { refreshMoodList, refreshRelationList, relationPanel } from './relations.js';
+import { openEmotionCenter } from './relations.js';
 import { refreshV2Activity } from './social-config.js';
 import { setSlangTab, refreshSlang } from './slang.js';
 import { refreshUsageChart, refreshUsage, refreshUsageRecent } from './usage.js';
@@ -15,6 +15,7 @@ const consolePages = {
   overview: ['运行总览', '让每一次连接，都自然发生。', '掌握桥接状态，轻松管理你的 QQ 智能伙伴。'],
   sessions: ['会话与审批', '让每一段对话，都有迹可循。', '查看 QQ 与 DSH 的会话映射，以及等待你回复的审批和提问。'],
   persona: ['人格与角色', '给你的伙伴，一点独特个性。', '选择已有角色，或用自己的语言写下新的性格与表达方式。'],
+  emotion: ['情绪中心', '情绪中心', '查看群聊心情和成员关系，回放互动，调整大肥鱼的反应。'],
   'social-v2': ['二代仿真', '自主参与，恰到好处。', '管理 AI 的工具、唤醒与发言节奏。展开需要调整的分组，修改后保存参数。'],
   slang: ['黑话词库', '读懂群聊里的，言外之意。', '从候选到确认，让 AI 逐渐熟悉大家的表达习惯。'],
   memewiki: ['梗词库', '每个梗，都有出处。', '本地 SQLite 词库（state/memewiki/memes.db）：搜索、新增、改别名，另附「她查不到的词」补库清单。'],
@@ -53,9 +54,9 @@ function setConsolePage(page, { updateHash = true, focus = false, target = '', d
   // 语音库按需加载：进入二代仿真页时才探测（避免每次开控制台都压网关）。
   if (page === 'social-v2') {
     void loadVoiceLibrary();
-    void refreshMoodList();
-    if (relationPanel.open) void refreshRelationList();
+
   }
+  if (page === 'emotion') void openEmotionCenter();
   renderNavAll();
   void refreshPageData(page, deliveryFilter);
   if (focus) {
@@ -140,6 +141,13 @@ const searchResults = document.getElementById('searchResults');
 const featureIndex = [];
 document.querySelectorAll('section[data-page]').forEach(section => {
   const page = section.dataset.page;
+  if (page === 'emotion') {
+    const aliases = {mood:'群聊心情',relations:'好感 记仇 原谅 关系重置',memory:'冲突 和解',events:'情绪回放 纠正',simulate:'试算',settings:'灵敏度 半衰期'};
+    section.querySelectorAll('[data-pane]').forEach(target => featureIndex.push({
+      page, target, label:target.textContent, alias:aliases[target.dataset.pane]
+    }));
+    return;
+  }
   featureIndex.push({ page, label: section.querySelector('h2').textContent, target: section });
   section.querySelectorAll('details.settings-group>summary,input,textarea,select').forEach(el => {
     let label = el.tagName === 'SUMMARY' ? el.textContent : (el.getAttribute('aria-label') || el.labels?.[0]?.textContent || el.placeholder);
@@ -177,6 +185,7 @@ searchInput.addEventListener('input', () => {
     button.append(title,caption);
     button.addEventListener('click', () => {
       setConsolePage(entry.page, { deliveryFilter: entry.deliveryFilter });
+      if (entry.page === 'emotion') entry.target.click();
       let ancestor = entry.target.closest('details');
       while (ancestor) { ancestor.open = true; ancestor = ancestor.parentElement.closest('details'); }
       if (entry.target.closest('.slang-panel')) {

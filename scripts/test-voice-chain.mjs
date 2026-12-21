@@ -13,7 +13,8 @@ test('唱歌：异步接受、损坏和缺 ID 都待核对，明确拒绝和合�
   assert.equal(songReceiptPending({ status: 'failed', retcode: 100 }), false);
   assert.equal(songReceiptPending({ status: 'ok', retcode: 0, data: { message_id: 0 } }), false);
   assert.match(songReviewWarning({ review: { ok: true, pass: false, score: 44 } }), /44/);
-  assert.equal(songReviewWarning({ review: { ok: true, pass: false, score: 45 } }), '');
+  assert.match(songReviewWarning({ review: { ok: true, pass: false, score: 45 } }), /45/);
+  assert.equal(songReviewWarning({ review: { ok: true, pass: true, score: 78 } }), '');
 });
 
 test('唱歌：只按确认回执扣一次额度，超时和缺回执不重发', async () => {
@@ -66,7 +67,7 @@ test('唱歌：清空使在途和待唱任务失效，审核失败后仍串行�
     render: async source => {
       rendered.push(source);
       if (source === 'old') { started.resolve(); await release.promise; }
-      return { name: source, review: { ok: source !== 'bad' } };
+      return { name: source, review: { ok: source !== 'bad', pass: true, score: 90 } };
     },
     deliver: async (_, info) => {
       sent.push(info.name);

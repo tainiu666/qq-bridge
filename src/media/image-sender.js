@@ -1,8 +1,10 @@
+import { checkGroupMedia, inspectAfterRetry } from './video-history.js';
+
 /**
  * QQ 发图：发前按尺寸/体积分级降档，再经发送队列与 transport 投递。
  *
  * 原语义自 src/bridge.js 提取：校验时点（入队时捕获发送闸门、真正发送前校验、
- * 缩图后再校验一次）、像素与降档策略、回执未知不重发、临时文件清理均保持不变。
+ * 缩图后再校验一次）。群图集和 GIF 仅在两次历史核对确认缺失时重试。
  */
 
 export function createImageSender({
@@ -19,6 +21,7 @@ export function createImageSender({
   bot,
   SEND_TIMEOUT_MS,
   deliveryError,
+  getVideoSelfId, readVideoHistory, historyDelay, recentOutboundMessageIds,
 }) {
   // ── 发图前统一过尺寸：QQ 上传超大分辨率的图会静默失败（不回 message_id，报 no message receipt）。
   // 实测 1899×2847 / 465KB 的 JPG 发不出去，缩到长边 1600（154KB）立刻成功；1080×1619 原样能发。
@@ -133,12 +136,13 @@ export function createImageSender({
     }
   }
 
-  function sendImageToQQ(key, buffer) {
-    const assertAllowed = captureSendGuard(key, { ai: true });
-    return messageSendQueue.enqueue(key, () => sendImageToQQNow(key, buffer, assertAllowed));
+  function sendImageToQQ(key, buffer, options = {}) {
+    const guard = captureSendGuard(key, { ai: true });
+    const assertAllowed=()=>{ guard(); options.checkMedia?.(); };
+    return messageSendQueue.enqueue(key, () => sendImageToQQNow(key, buffer, assertAllowed, options));
   }
 
-  async function sendImageToQQNow(key, buffer, assertAllowed) {
+  async function sendImageToQQNow(key, buffer, assertAllowed, { gallery = false, onQuiet, onRetry, checkMedia }) {
     const m = /^(group|private):(\d+)$/.exec(normalizeConvKeyInput(key));
     if (!m) throw new Error('会话 key 格式应为 group:群号 或 private:QQ号');
     // 2026-11-05 审计修复：发图以前完全绕过暂停闸门（文字停了图还在发）。
@@ -147,8 +151,50 @@ export function createImageSender({
     const finalBuf = await shrinkImageForQQ(buffer);
     assertAllowed();
     const seg = { type: 'image', data: { file: 'base64://' + finalBuf.toString('base64') } };
-    const delivery = await messageTransport.sendSdk(bot, m[1], m[2], [seg], { timeoutMs: SEND_TIMEOUT_MS, label: 'QQ 发送图片', info: { kind: 'image', preview: '[图片]' } });
+    const gif = /^GIF8[79]a$/.test(buffer.toString('ascii', 0, 6));
+    const self = m[1] === 'group' && (gallery || gif) && getVideoSelfId?.();
+    const guard = () => {
+      assertAllowed();
+      if (self !== getVideoSelfId()) throw new Error('QQ 账号已变化');
+    };
+    const opts = { timeoutMs: SEND_TIMEOUT_MS, label: 'QQ 发送图片', info: { kind: 'image', preview: '[图片]' } };
+    let started, priorImages;
+    if (checkMedia) opts.beforeSubmit=assertAllowed;
+    if (self) opts.beforeSubmit = () => {
+      guard();
+      started = Date.now();
+      // 只排除本次提交前本群已有确切回执的图片，避免连发时上一张挡住下一张。
+      priorImages = new Set((recentOutboundMessageIds?.(m[0], 40) ?? [])
+        .filter(r => r.kind === 'image' && r.at >= started - 10000 && r.at <= started)
+        .map(r => String(r.messageId)));
+    };
+    const submit = () => messageTransport.sendSdk(bot, m[1], m[2], [seg], opts);
+    const delivery = await submit();
     if (delivery.status === 'unconfirmed') {
+      if (self) {
+        const check = await checkGroupMedia({ media: 'image', onQuiet, delivery, group: m[2], self, started,
+          ended: Date.now(), priorImages, read: readVideoHistory, guard, delay: historyDelay });
+        log('[发图] ' + (gif ? 'GIF' : '图集') + ' 群历史核对结果 ' + check);
+        if (check === 'absent') {
+          try {
+            guard();
+            opts.beforeSubmit = () => {
+              guard();
+              started = Date.now();
+              onRetry?.();
+            };
+            const retry = await submit();
+            if (retry.status === 'sent') return retry.data;
+            if (retry.status === 'unconfirmed') {
+              const state = await inspectAfterRetry({ media: 'image', onQuiet: gallery ? undefined : onQuiet, group: m[2], self, started,
+                ended: Date.now(), priorImages, read: readVideoHistory, guard, delay: historyDelay });
+              log('[发图] 重试后复核：' + state);
+            }
+          } catch { /* 首次提交仍有不确定性，不能让上层再补发。 */ }
+          log('[发图] 单次重试未确认，不再重发');
+          return null;
+        }
+      }
       log('[发图] 没拿到回执/发送后断链，按未知态处理（不重发）：' + String(delivery.error || '回执缺失').slice(0, 90));
       return null;
     }

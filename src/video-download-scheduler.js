@@ -3,7 +3,7 @@ import { VIDEO_DEDUPE_MS, videoSourceId } from './video-delivery.js';
 const VIDEO_FAIL_COOLDOWN_MS = 60 * 1000;
 const MAX_WAITING_LINKS = 16;
 
-// 每个会话按下载通道串行运行。成品交接后不再参与下载恢复，但仍占用通道直到任务退出。
+// 每个会话每通道最多两个任务并行下载，按启动顺序交接。成品交接后不再参与下载恢复，但仍占用通道直到任务退出。
 export function createVideoDownloadScheduler({
   videoDelivery, gifDeliveryPolicy, hasClipIntent, autoMediaAllowed, notifyVideoGate,
   videoPlatformName, savePendingVideoV2, log, getLimits, ttlMs, workers,
@@ -11,7 +11,7 @@ export function createVideoDownloadScheduler({
   const videoLinkPending = new Map();
   const videoLinkActive = new Map();
   const videoLinkDrainTimers = new Map();
-  const busy = new Set();
+  const full = k => (videoLinkActive.get(k)?.length ?? 0) >= 2;
   const videoSenderHits = new Map();
   const recent = { bili: new Map(), dyx: new Map() };
   const videoFailCooldown = new Map();
@@ -27,8 +27,11 @@ export function createVideoDownloadScheduler({
       for (const item of list) links.push(serialize(queueKey, item));
     }
     const active = [];
-    for (const [queueKey, item] of videoLinkActive) {
-      active.push({ ...serialize(queueKey, item), status: item.status });
+    for (const [queueKey, slots] of videoLinkActive) {
+      for (const { item, detached } of slots) {
+        if (detached) continue;
+        active.push({ ...serialize(queueKey, item), status: item.status });
+      }
     }
     return { links, active };
   }
@@ -43,14 +46,15 @@ export function createVideoDownloadScheduler({
   function resume() {
     for (const queueKey of videoLinkPending.keys()) {
       const [key, lane] = queueKey.split('|');
-      if (!videoLinkDrainTimers.has(queueKey) && !busy.has(queueKey) && autoMediaAllowed(key, lane)) {
+      if (!videoLinkDrainTimers.has(queueKey) && !full(queueKey) && autoMediaAllowed(key, lane)) {
         scheduleVideoLinkDrain(key, lane, 25);
       }
     }
   }
 
-  function detach(key, lane) {
-    videoLinkActive.delete(key + '|' + lane);
+  function detach(key, lane, delivery) {
+    const slot = videoLinkActive.get(key + '|' + lane)?.find(s => s.item.delivery === delivery);
+    if (slot) slot.detached = true;
   }
 
   function forget(key, source) {
@@ -206,10 +210,10 @@ export function createVideoDownloadScheduler({
 
   function drainVideoLinkQueue(key, lane) {
     const queueKey = key + '|' + lane;
-    if (busy.has(queueKey) || !autoMediaAllowed(key, lane)) return;
+    if (full(queueKey) || !autoMediaAllowed(key, lane)) return;
     let next;
-    while ((next = videoLinkShift(key, lane))) {
-      if (start(key, lane, next.url, next.senderId, next.asGif, next)) return;
+    while (!full(queueKey) && (next = videoLinkShift(key, lane))) {
+      if (start(key, lane, next.url, next.senderId, next.asGif, next)) continue;
       if (videoLinkPending.get(queueKey)?.includes(next)) return;
       videoDelivery.release(next.delivery);
       savePendingVideoV2();
@@ -220,7 +224,7 @@ export function createVideoDownloadScheduler({
     const queueKey = key + '|' + lane;
     const source = videoSourceId(url);
     // 恢复定时器尚未触发时，也让队列中最早有额度的任务先启动。
-    if (!queuedItem && videoLinkPending.has(queueKey) && !busy.has(queueKey)) {
+    if (!queuedItem && videoLinkPending.has(queueKey) && !full(queueKey)) {
       drainVideoLinkQueue(key, lane);
     }
     const jobId = key + '|' + (source || url) + (asGif ? '|gif' : '');
@@ -255,7 +259,7 @@ export function createVideoDownloadScheduler({
       return false;
     }
     if (hasClipIntent(key, [source])) return false;
-    if (busy.has(queueKey)) {
+    if (full(queueKey)) {
       videoLinkPush(key, lane, url, senderId, asGif, queuedItem);
       return false;
     }
@@ -293,22 +297,41 @@ export function createVideoDownloadScheduler({
       return false;
     }
     const item = { url, senderId, asGif, at: queuedItem?.at ?? now, delivery, status: 'processing', completed: queuedItem?.completed };
-    busy.add(queueKey);
-    videoLinkActive.set(queueKey, item);
+    const slots = videoLinkActive.get(queueKey) ?? [];
+    const turn = slots.at(-1)?.done;
+    const { promise: done, resolve } = Promise.withResolvers();
+    const slot = { item, done, detached: false };
+    slots.push(slot);
+    videoLinkActive.set(queueKey, slots);
     savePendingVideoV2();
     void execute();
     return true;
 
+    // 图集和浏览器任务尚无成品可交接。等待期间暂停时放回队首，保留原到达时间。
+    function deferIfPaused() {
+      if (autoMediaAllowed(key, lane)) return false;
+      rollbackQuota();
+      cache.delete(jobId);
+      if (!hasClipIntent(key, delivery.ids) && videoDelivery.update(delivery, 'queued', item.asGif ? 'gif' : 'video')) {
+        videoLinkPending.set(queueKey, [item, ...(videoLinkPending.get(queueKey) || [])]);
+      }
+      return true;
+    }
+
     async function execute() {
       try {
-        await workers[lane]({ key, item, source, claimResolved, fail, forgetRecent: () => cache.delete(jobId) });
+        await workers[lane]({ key, item, turn, deferIfPaused, source, claimResolved, fail, forgetRecent: () => cache.delete(jobId) });
       } catch (error) {
         fail();
         log('[video] 下载任务异常：' + (error?.message ?? error));
       } finally {
+        // 提前失败或去重退出也不能让第三项越过第一项。
+        if (turn) await turn;
+        slots.shift();
+        if (!slots.length) videoLinkActive.delete(queueKey);
+        resolve();
         if (delivery.status !== 'queued') videoDelivery.release(delivery);
-        if (videoLinkActive.delete(queueKey)) savePendingVideoV2();
-        busy.delete(queueKey);
+        if (!slot.detached) savePendingVideoV2();
         drainVideoLinkQueue(key, lane);
       }
     }

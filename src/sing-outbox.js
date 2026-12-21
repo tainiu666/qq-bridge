@@ -11,8 +11,8 @@ export function songReviewWarning({ review } = {}) {
   if (review?.ok === false) {
     return '没发出去：这轮自审没跑起来（' + String(review.error || '审核脚本异常').slice(0, 80) + '），无法确认唱得怎么样。';
   }
-  if (review?.ok && review.pass === false && Number(review.score) < 45) {
-    return '没发出去：审核只有 ' + review.score + ' 分，' + (review.notes?.[0] || '唱转没成形') + '。';
+  if (review && (review.ok !== true || review.pass !== true || !Number.isFinite(review.score) || review.score < (review.minScore ?? 78))) {
+    return '没发出去：审核未通过，' + (review.score ?? '未知') + ' 分，' + (review.notes?.[0] || '唱转没成形') + '。';
   }
   return '';
 }

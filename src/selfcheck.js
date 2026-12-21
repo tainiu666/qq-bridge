@@ -18,11 +18,16 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { listProfiles } from './voice-clone.js';
 import { svcPaths } from './singing.js';
+import { createSelfcheckMetrics } from './selfcheck-metrics.js';
 
 const DEFAULT_COMFY = 'http://127.0.0.1:8188';
 const DEFAULT_GSV_URL = 'http://127.0.0.1:15080/tts';
 const DEFAULT_GSV_PY = 'F:/tts/gsv/Scripts/python.exe';
 const DEFAULT_FFMPEG = FFMPEG_PROJECT_EXE;
+
+// 进程内有界聚合统计：只保存固定标识、数字与固定建议文案，
+// 不保存 detail/hint/路径/报错原文；默认跨调用保留，便于观察连续异常。
+const defaultSelfcheckMetrics = createSelfcheckMetrics();
 
 /** 带超时的 fetch：探针绝不能把整张报告拖住。 */
 async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
@@ -84,7 +89,10 @@ function diskOf(p) {
  * @param {object} [options.runtime] 运行时状态（dshReady / snowluma），由 bridge 传入。
  * @returns {Promise<object>} 结构化报告。
  */
-export async function runSelfcheck({ root, cfg = {}, runtime = {} } = {}) {
+export async function runSelfcheck({ root, cfg = {}, runtime = {}, metrics = defaultSelfcheckMetrics } = {}) {
+  const activeMetrics = metrics && typeof metrics.startRun === 'function' ? metrics : defaultSelfcheckMetrics;
+  const clock = typeof activeMetrics.now === 'function' ? () => activeMetrics.now() : Date.now;
+  const runMetrics = activeMetrics.startRun();
   const comfyBase = String(cfg?.imageGen?.comfyuiBaseURL || DEFAULT_COMFY).replace(/\/+$/, '');
   const gsvUrl = String(cfg?.socialV2?.voice?.tts?.cloneUrl || DEFAULT_GSV_URL);
   const gsvPython = String(cfg?.socialV2?.voice?.tts?.pythonPath || DEFAULT_GSV_PY);
@@ -97,6 +105,7 @@ export async function runSelfcheck({ root, cfg = {}, runtime = {} } = {}) {
 
   // ── 出图：ComfyUI 活着没、队列堵没堵 ────────────────────────────────
   const comfy = { id: 'comfyui', label: '出图 ComfyUI', ok: false, detail: '', hint: '' };
+  const comfyStartedAt = clock();
   try {
     const started = Date.now();
     const stats = await fetchWithTimeout(`${comfyBase}/system_stats`, {}, 6000);
@@ -123,9 +132,11 @@ export async function runSelfcheck({ root, cfg = {}, runtime = {} } = {}) {
     comfy.hint = 'ComfyUI 没起来或端口变了：本地出图会全挂，可先改用 provider=dashscope 出图，再让人把 ComfyUI 拉起来';
   }
   checks.push(comfy);
+  runMetrics.record(comfy.id, clock() - comfyStartedAt, comfy.ok);
 
   // ── 语音克隆服务 ─────────────────────────────────────────────────
   const gsv = { id: 'gsv', label: '语音克隆 GSV', ok: false, detail: '', hint: '' };
+  const gsvStartedAt = clock();
   let probeUrl;
   try {
     probeUrl = new URL(gsvUrl);
@@ -158,34 +169,43 @@ export async function runSelfcheck({ root, cfg = {}, runtime = {} } = {}) {
   }
   if (!gsv.ok && !gsv.hint) gsv.hint = '检查语音配置中的 cloneUrl 及 GPT-SoVITS 服务日志';
   checks.push(gsv);
+  runMetrics.record(gsv.id, clock() - gsvStartedAt, gsv.ok);
 
   // ── 唱歌依赖：ffmpeg / yt-dlp / demucs ───────────────────────────
+  const ffStartedAt = clock();
   const ff = fileCheck(ffmpeg, 'ffmpeg');
-  checks.push({
+  const ffCheck = {
     id: 'ffmpeg',
     label: 'ffmpeg',
     ok: ff.ok,
     detail: ff.detail,
     hint: ff.ok ? '' : '切片、探测时长、转码都靠它；唱歌和语音条会整条挂'
-  });
+  };
+  checks.push(ffCheck);
+  runMetrics.record(ffCheck.id, clock() - ffStartedAt, ffCheck.ok);
 
   const ytdlp = { id: 'ytdlp', label: 'yt-dlp（下载音源）', ok: false, detail: '', hint: '' };
+  const ytdlpStartedAt = clock();
   const ytv = await runCapture(singPy, ['-m', 'yt_dlp', '--version'], 20000);
   ytdlp.ok = ytv.ok;
   ytdlp.detail = ytv.ok ? `版本 ${ytv.out.trim().split(/\r?\n/).pop()}` : `跑不起来：${(ytv.err || ytv.out).trim().slice(0, 120)}`;
   if (!ytdlp.ok) ytdlp.hint = '唱歌没法从链接/歌名拿音源：只能唱语音库里已有的文件';
   checks.push(ytdlp);
+  runMetrics.record(ytdlp.id, clock() - ytdlpStartedAt, ytdlp.ok);
 
   const demucs = { id: 'demucs', label: 'demucs（分离人声）', ok: false, detail: '', hint: '' };
+  const demucsStartedAt = clock();
   const dm = await runCapture(singPy, ['-c', 'import demucs; print(demucs.__version__)'], 25000);
   demucs.ok = dm.ok;
   demucs.detail = dm.ok ? `模块 ${dm.out.trim().split(/\r?\n/).pop()}` : `导不进来：${(dm.err || dm.out).trim().split(/\r?\n/).pop()?.slice(0, 120)}`;
   if (!demucs.ok) demucs.hint = '唱歌会退化成「直接用原音」，伴奏去不掉；separate=false 可绕过';
   checks.push(demucs);
+  runMetrics.record(demucs.id, clock() - demucsStartedAt, demucs.ok);
 
   // ── 唱转引擎（seed-vc）：2026-12-01 加 ───────────────────────────
   // 这一项以前完全没检查：2026-12 磁盘上 seed-vc-main 被整个挪走后，
   // 自检全绿、但一开唱就 spawn ENOENT，日志里只有一行。三件套缺一件都是硬故障。
+  const svcStartedAt = clock();
   const svc = svcPaths((cfg && cfg.socialV2 && cfg.socialV2.singing) || {});
   const svcScriptPath = path.isAbsolute(svc.script) ? svc.script : path.join(svc.dir, svc.script);
   const svcCkptPath = path.isAbsolute(svc.checkpoint) ? svc.checkpoint : path.join(svc.dir, svc.checkpoint);
@@ -196,16 +216,19 @@ export async function runSelfcheck({ root, cfg = {}, runtime = {} } = {}) {
   if (!fs.existsSync(svcCkptPath)) svcMissing.push('唱转权重');
   if (!fs.existsSync(svcConfPath)) svcMissing.push('模型配置');
   const svcOk = svcMissing.length === 0;
-  checks.push({
+  const svcCheck = {
     id: 'svc',
     label: 'seed-vc（唱转引擎）',
     ok: svcOk,
     detail: svcOk ? svc.dir + ' · ' + path.basename(svcCkptPath) : '缺 ' + svcMissing.join('、') + '（' + svc.dir + '）',
     hint: svcOk ? '' : '唱歌会一开就 ENOENT：把 seed-vc 仓库 / checkpoints 权重 / configs 预设放回 ' + svc.dir + '，或在 config.json 的 socialV2.singing.svcDir 指到新位置'
-  });
+  };
+  checks.push(svcCheck);
+  runMetrics.record(svcCheck.id, clock() - svcStartedAt, svcCheck.ok);
 
   // ── 音色库 ───────────────────────────────────────────────────────
   const voices = { id: 'voices', label: '音色库', ok: false, detail: '', hint: '' };
+  const voicesStartedAt = clock();
   try {
     const list = typeof listProfiles === 'function' ? listProfiles(root, activeVoiceRef) : [];
     const activeName = (list.find((x) => x.active) || {}).name || '';
@@ -216,49 +239,62 @@ export async function runSelfcheck({ root, cfg = {}, runtime = {} } = {}) {
     voices.detail = `读不出来：${String(error?.message ?? error).slice(0, 120)}`;
   }
   checks.push(voices);
+  runMetrics.record(voices.id, clock() - voicesStartedAt, voices.ok);
 
   // ── 磁盘 ─────────────────────────────────────────────────────────
+  const diskStartedAt = clock();
   const disk = diskOf(ffmpeg);
   if (disk) {
-    checks.push({
+    const diskCheck = {
       id: 'disk',
       label: '磁盘空间',
       ok: disk.freeGb > 3,
       detail: `剩余 ${disk.freeGb}GB`,
       hint: disk.freeGb > 3 ? '' : '空间不够时出图和下载都会莫名其妙失败'
-    });
+    };
+    checks.push(diskCheck);
+    runMetrics.record(diskCheck.id, clock() - diskStartedAt, diskCheck.ok);
   }
 
   // ── 运行时状态（由 bridge 注入，不重复探测）────────────────────────
   if (runtime.snowluma) {
+    const snowlumaStartedAt = clock();
     const s = runtime.snowluma;
-    checks.push({
+    const snowlumaCheck = {
       id: 'snowluma',
       label: 'QQ 网关 SnowLuma',
       ok: Boolean(s.connected && s.accountOnline && s.good !== false),
       detail: `connected=${s.connected} online=${s.accountOnline} good=${s.good ?? 'unknown'}` + (s.hint ? ` · ${s.hint}` : ''),
       hint: s.good === false ? '网关报告不健康，检查 SnowLuma 的运行状态' : s.connected ? '' : '检查 SnowLuma 的连接状态'
-    });
+    };
+    checks.push(snowlumaCheck);
+    runMetrics.record(snowlumaCheck.id, clock() - snowlumaStartedAt, snowlumaCheck.ok);
   }
   if (runtime.dsh !== undefined) {
-    checks.push({
+    const dshStartedAt = clock();
+    const dshCheck = {
       id: 'dsh',
       label: 'DSH 宿主',
       ok: Boolean(runtime.dsh),
       detail: runtime.dsh ? '就绪' : '未就绪',
       hint: runtime.dsh ? '' : '事件流没接上，出图和说话都不会有结果'
-    });
+    };
+    checks.push(dshCheck);
+    runMetrics.record(dshCheck.id, clock() - dshStartedAt, dshCheck.ok);
   }
 
   const broken = checks.filter((c) => !c.ok);
+  const metricsReport = runMetrics.finish();
   // 顶层刻意不用 `ok`：桥接的 agentApi 见到 body.ok === false 会当成业务失败抛错，
   // 而「某项不通」是自检的正常结论，必须原样交到模型手里。
+  // metrics 为附加字段：只含固定标识、耗时数字与固定建议，不改变原有字段语义。
   return {
     healthy: broken.length === 0,
     at: new Date().toISOString(),
     summary: broken.length === 0
       ? '所有媒体链路都通'
       : `${broken.length}/${checks.length} 项不通：${broken.map((c) => c.label).join('、')}`,
-    checks
+    checks,
+    metrics: metricsReport
   };
 }

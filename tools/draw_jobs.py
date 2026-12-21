@@ -8,15 +8,20 @@
 
 CLI：
   python tools/draw_jobs.py status [--json] [--id JOB] [--pending]
+  python tools/draw_jobs.py pending [--json] [--id JOB]
   python tools/draw_jobs.py reconcile [--comfy-url URL] [--budget-ms 5000] [--json]
 """
 import argparse
 import contextlib
+import errno
+import http.client
 import json
 import os
 import re
+import socket
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -33,8 +38,9 @@ RECONCILE_MAX_JOBS = 20
 PENDING_STATUSES = ('submitted', 'timeout')
 
 _JOB_FIELDS = (
-    'id', 'prompt_id', 'pid', 'at', 'engine', 'base', 'out_dir', 'save_ids',
-    'status', 'files', 'finished_at', 'error', 'seed', 'tag',
+    'id', 'prompt_id', 'pid', 'at', 'engine', 'base', 'out_dir', 'save_ids', 'draft',
+    'status', 'files', 'finished_at', 'error', 'seed', 'seeds', 'tag',
+    'reconcile_at', 'reconcile_tries',
 )
 _PATCH_FIELDS = tuple(f for f in _JOB_FIELDS if f not in ('id', 'pid', 'at'))
 
@@ -238,6 +244,141 @@ def update_job(job_id, file=None, **patch):
     return merged
 
 
+_ERROR_TIMEOUT_MARKERS = (
+    '超时', 'timed out', 'timeout', 'deadline exceeded', '等图超时',
+    '断链', '断开', '链接断开', '下载中断', '读取中断', '网络中断', '连接中断', '连接被重置',
+    'connection reset', 'connection aborted', 'connection refused', 'connection closed',
+    'broken pipe', 'remote end closed', 'remote disconnected', 'incomplete read',
+    'temporarily unavailable', 'service unavailable', 'bad gateway', 'gateway timeout',
+    'eof occurred', 'unexpected eof', 'reset by peer', 'connection lost',
+    'network is unreachable', '网络不可达', '连接失败',
+)
+_ERROR_FAILED_MARKERS = (
+    '执行失败', '执行错误', '执行出错', '跑完了但没出图', '没出图', 'saveimage 没接上',
+    'saveimage没接上', 'execution failed', 'execution error', 'execution_failed',
+    'execution_error', 'prompt_execution_failed',
+    'prompt execution failed', 'invalid prompt', 'validation failed', 'node error',
+    'out of memory', 'cuda out of memory', '工作流执行失败',
+)
+_TRANSIENT_ERRNOS = {
+    v for v in (
+        getattr(errno, 'ETIMEDOUT', None), getattr(errno, 'ECONNRESET', None),
+        getattr(errno, 'ECONNREFUSED', None), getattr(errno, 'ECONNABORTED', None),
+        getattr(errno, 'EPIPE', None), getattr(errno, 'ENETUNREACH', None),
+        getattr(errno, 'EHOSTUNREACH', None), getattr(errno, 'ENETDOWN', None),
+        getattr(errno, 'EHOSTDOWN', None), getattr(errno, 'EAGAIN', None),
+        getattr(errno, 'EWOULDBLOCK', None),
+    ) if v is not None
+}
+
+
+def _exception_chain(exc):
+    seen = set()
+    current = exc
+    for _ in range(8):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        yield current
+        current = getattr(current, '__cause__', None) or getattr(current, '__context__', None)
+
+
+def _is_transient_exception(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        code = getattr(exc, 'code', None)
+        if isinstance(code, int):
+            return code in (408, 425, 429) or 500 <= code <= 599
+        return False
+    if isinstance(exc, (TimeoutError, socket.timeout, socket.gaierror, socket.herror,
+                        ConnectionError, urllib.error.URLError, EOFError,
+                        json.JSONDecodeError, UnicodeDecodeError)):
+        return True
+    if isinstance(exc, http.client.HTTPException):
+        return not isinstance(exc, (http.client.InvalidURL, http.client.UnknownProtocol))
+    if isinstance(exc, OSError):
+        return getattr(exc, 'errno', None) in _TRANSIENT_ERRNOS
+    return False
+
+
+def classify_job_error(exc):
+    """把任务异常归为可恢复的 'timeout' 或明确的 'failed'。
+
+    断链、超时、下载中断、响应截断等瞬时异常归为 timeout，调用方保持 pending
+    等对账恢复；ComfyUI 明确执行失败/跑完没出图等归为 failed。
+    """
+    if exc is None:
+        return 'failed'
+    chain = list(_exception_chain(exc))
+    for item in chain:
+        text = str(item).casefold()
+        if any(marker in text for marker in _ERROR_FAILED_MARKERS):
+            return 'failed'
+    for item in chain:
+        if isinstance(item, urllib.error.HTTPError) and not _is_transient_exception(item):
+            return 'failed'
+    for item in chain:
+        text = str(item).casefold()
+        if any(marker in text for marker in _ERROR_TIMEOUT_MARKERS):
+            return 'timeout'
+        if _is_transient_exception(item):
+            return 'timeout'
+    return 'failed'
+
+
+def _windows_pid_alive(pid):
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return False
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    handle = k32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        # 5=ACCESS_DENIED 说明进程存在但无权查询；87=参数无效通常是不存在
+        return ctypes.get_last_error() == 5
+    try:
+        code = wintypes.DWORD()
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
+
+
+def pid_alive(pid):
+    """判断记录里的 pid 是否仍存活；无法判断时按不存活处理。"""
+    try:
+        if isinstance(pid, bool):
+            return False
+        n = int(str(pid).strip())
+    except (TypeError, ValueError):
+        return False
+    if n <= 0:
+        return False
+    if n == os.getpid():
+        return True
+    if os.name == 'nt':
+        try:
+            return _windows_pid_alive(n)
+        except Exception:
+            return False
+    try:
+        os.kill(n, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return getattr(exc, 'errno', None) == errno.EPERM
+    return True
+
+
 def _http_json(url, timeout):
     req = urllib.request.Request(url, headers={'Accept': 'application/json'})
     with urllib.request.urlopen(req, timeout=max(0.2, float(timeout))) as resp:
@@ -254,8 +395,43 @@ def _safe_name(filename):
     return base
 
 
+def _unique_dst_candidates(directory, base):
+    stem, ext = os.path.splitext(base)
+    k = 0
+    while True:
+        yield os.path.join(directory, base if k == 0 else '%s_%d%s' % (stem, k, ext))
+        k += 1
+
+
+def _place_atomic(tmp_path, out_dir, base):
+    """把完整临时文件原子落到不冲突的最终名，不覆盖已有文件。"""
+    for dst in _unique_dst_candidates(out_dir, base):
+        try:
+            os.link(tmp_path, dst)
+            return dst
+        except FileExistsError:
+            continue
+        except OSError:
+            pass
+        try:
+            fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        try:
+            os.replace(tmp_path, dst)
+        except OSError:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+            raise
+        return dst
+    raise OSError('无法生成唯一文件名：%s' % base)
+
+
 def download_image(comfy_url, img, out_dir, timeout=30.0):
-    """下载单张图到 out_dir，不覆盖已有文件；与 comfy_flow._download 等价的纯标准库实现。"""
+    """下载单张图到 out_dir：先写同目录临时文件再原子落盘，不覆盖已有文件。"""
     q = urllib.parse.urlencode({
         'filename': img.get('filename') or '',
         'subfolder': img.get('subfolder') or '',
@@ -263,21 +439,50 @@ def download_image(comfy_url, img, out_dir, timeout=30.0):
     })
     url = str(comfy_url or DEFAULT_COMFY_URL).rstrip('/') + '/view?' + q
     req = urllib.request.Request(url)
-    with urllib.request.urlopen(req, timeout=max(0.2, float(timeout))) as resp:
-        data = resp.read()
     d = out_dir or str(REPO_ROOT / 'refs' / 'out')
     os.makedirs(d, exist_ok=True)
     base = _safe_name(img.get('filename'))
-    dst = os.path.join(d, base)
-    k = 1
-    while os.path.exists(dst):
-        stem, ext = os.path.splitext(base)
-        dst = os.path.join(d, '%s_%d%s' % (stem, k, ext))
-        k += 1
-    with open(dst, 'wb') as f:
-        f.write(data)
-    return dst
-
+    tmp_path = None
+    try:
+        with urllib.request.urlopen(req, timeout=max(0.2, float(timeout))) as resp:
+            data = resp.read()
+            headers = getattr(resp, 'headers', None)
+            expected = None
+            if headers is not None:
+                try:
+                    raw_len = headers.get('Content-Length')
+                    if raw_len is None:
+                        raw_len = headers.get('content-length')
+                    if raw_len is not None:
+                        expected = int(str(raw_len).strip())
+                except (TypeError, ValueError, AttributeError):
+                    expected = None
+        if not isinstance(data, (bytes, bytearray)):
+            data = bytes(data)
+        if expected is not None and expected >= 0 and len(data) != expected:
+            raise http.client.IncompleteRead(bytes(data), max(0, expected - len(data)))
+        tmp_path = os.path.join(d, '.dl-%d-%s.tmp' % (os.getpid(), uuid.uuid4().hex))
+        with open(tmp_path, 'xb') as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        dst = _place_atomic(tmp_path, d, base)
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        tmp_path = None
+        return dst
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 def stamp_reconciled(path, job):
     """给对账找回的 PNG 补最小元数据；保留 ComfyUI 原有文本块，PIL 不可用时保留原文件。"""
@@ -322,10 +527,13 @@ def _call_download(download, comfy_url, img, out_dir, timeout):
 
 def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
                       fetch=None, download=None, max_jobs=RECONCILE_MAX_JOBS,
-                      stamp=True, monotonic=time.monotonic):
+                      stamp=True, monotonic=time.monotonic, is_pid_alive=None):
     """对 status 为 submitted/timeout 的记录查 ComfyUI /history，已完成则下载并更新为 reconciled。
 
     查询失败、仍在跑、查不到都直接跳过；总耗时受 budget_ms 限制，不影响主流程。
+    活跃进程（pid 仍存活）的任务由原进程收尾，对账直接跳过，避免重复取图。
+    每次尝试会记录 reconcile_at，下次优先处理最久未尝试的任务，避免前 max_jobs 个
+    坏任务长期占位造成饥饿。
     返回 [{job_id, prompt_id, path, files, status:'reconciled'}]。
     """
     jobs_file = resolve_jobs_file(file)
@@ -339,16 +547,46 @@ def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
     results = []
     pending = [j for j in load_jobs(jobs_file)
                if j.get('status') in PENDING_STATUSES and j.get('prompt_id')]
+    pid_check = is_pid_alive or pid_alive
+    candidates = []
+    for idx, job in enumerate(pending):
+        job_pid = job.get('pid')
+        if job_pid not in (None, '', 0, '0'):
+            try:
+                if pid_check(job_pid):
+                    continue
+            except Exception:
+                pass
+        candidates.append((idx, job))
+
+    def _attempt_key(item):
+        idx, job = item
+        try:
+            last = int(job.get('reconcile_at') or 0)
+        except (TypeError, ValueError):
+            last = 0
+        return (last, idx)
+
+    candidates.sort(key=_attempt_key)
     try:
         limit = int(max_jobs)
     except (TypeError, ValueError):
         limit = RECONCILE_MAX_JOBS
     if limit > 0:
-        pending = pending[:limit]
-    for job in pending:
+        candidates = candidates[:limit]
+    for _, job in candidates:
         remaining = deadline - monotonic()
         if remaining <= 0:
             break
+        try:
+            tries = int(job.get('reconcile_tries') or 0) + 1
+        except (TypeError, ValueError):
+            tries = 1
+        try:
+            update_job(job['id'], file=jobs_file, reconcile_at=now_ms(),
+                       reconcile_tries=tries)
+        except Exception:
+            pass
         pid = str(job.get('prompt_id'))
         try:
             if fetch is not None:
@@ -398,13 +636,19 @@ def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
                 continue
             seen.add(key)
             uniq.append(img)
+        seeds = job.get('seeds') if job.get('draft') else None
+        if seeds and (len(uniq) != len(seeds) or len(save_ids) != len(seeds) or
+                      any(len((outputs.get(str(k)) or {}).get('images') or []) != 1 for k in save_ids)):
+            continue  # Never associate a partial batch with the wrong seeds.
         if not uniq:
             continue
         out_dir = job.get('out_dir') or str(REPO_ROOT / 'refs' / 'out')
         downloaded = []
+        complete = True
         for img in uniq:
             remaining = deadline - monotonic()
             if remaining <= 0:
+                complete = False
                 break
             try:
                 if download is not None:
@@ -412,15 +656,19 @@ def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
                 else:
                     path = download_image(base_url, img, out_dir, min(3.0, max(0.2, remaining)))
             except Exception:
+                complete = False
                 continue
             if path:
                 downloaded.append(path)
-        if not downloaded:
+            else:
+                complete = False
+        # 下载中断/部分成功时保持 pending，下次对账还能恢复，避免误标 reconciled 丢图
+        if not downloaded or not complete or len(downloaded) < len(uniq):
             continue
         if stamp:
-            for path in downloaded:
+            for index, path in enumerate(downloaded):
                 try:
-                    stamp_reconciled(path, job)
+                    stamp_reconciled(path, dict(job, seed=seeds[index]) if seeds else job)
                 except Exception:
                     pass
         try:
@@ -437,7 +685,6 @@ def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
         })
     return results
 
-
 def _print_json(payload):
     print(json.dumps(payload, ensure_ascii=False))
 
@@ -452,20 +699,25 @@ def main(argv=None):
     ap.add_argument('--file', default=None, help='台账文件（默认 env QQB_DRAW_JOBS_FILE 或 state/draw-jobs.jsonl）')
     sub = ap.add_subparsers(dest='command')
     p_status = sub.add_parser('status', help='查看任务台账')
+    p_pending = sub.add_parser('pending', help='只查看未完成任务（等同 status --pending）')
+    p_rec = sub.add_parser('reconcile', help='对账 submitted/timeout 任务并下载已完成图片')
+    for parser in (p_status, p_pending, p_rec):
+        parser.add_argument('--file', default=argparse.SUPPRESS, help='台账文件（默认 env QQB_DRAW_JOBS_FILE 或 state/draw-jobs.jsonl）')
     p_status.add_argument('--json', action='store_true')
     p_status.add_argument('--id', default=None)
     p_status.add_argument('--pending', action='store_true')
-    p_rec = sub.add_parser('reconcile', help='对账 submitted/timeout 任务并下载已完成图片')
+    p_pending.add_argument('--json', action='store_true')
+    p_pending.add_argument('--id', default=None)
     p_rec.add_argument('--comfy-url', default=None)
     p_rec.add_argument('--budget-ms', type=int, default=RECONCILE_BUDGET_MS)
     p_rec.add_argument('--json', action='store_true')
     args = ap.parse_args(argv)
     file = resolve_jobs_file(args.file)
-    if args.command == 'status':
+    if args.command in ('status', 'pending'):
         jobs = load_jobs(file)
         if getattr(args, 'id', None):
             jobs = [j for j in jobs if j.get('id') == args.id]
-        if getattr(args, 'pending', False):
+        if args.command == 'pending' or getattr(args, 'pending', False):
             jobs = [j for j in jobs if j.get('status') in PENDING_STATUSES]
         if args.json:
             _print_json({'file': str(file), 'jobs': jobs,

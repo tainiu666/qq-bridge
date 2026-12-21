@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { createConsoleRouter } from '../src/console/router.js';
 import { registerGalleryRoutes } from '../src/console/gallery.js';
-import { createVideoDeliveryTracker } from '../src/video-delivery.js';
+import { createVideoDeliveryTracker, videoSourceId } from '../src/video-delivery.js';
 
 const KEY = 'group:456';
 const IMAGE_URL = 'https://pbs.twimg.com/media/fixture1.jpg';
@@ -419,7 +419,7 @@ test('非 X 图集按内容分流视频与图片：参数、结果计数、逐�
   assert.deepEqual(h.calls.albumSummary, []);
   assert.deepEqual(h.calls.albumBegin, []);
   const expectedLog = '[gallery] ' + OTHER_POST.slice(0, 80) + ' → 抓 7 项，发 3/6（跳过 2，图集已发 0 张跳过，回执未确认 1）';
-  assert.ok(h.logs.includes(expectedLog), h.logs.join('\n'));
+  assert.ok(h.logs.includes(expectedLog + ' 视频跳过 1，视频未确认 0，图片未确认 1，失败 1'), h.logs.join('\n'));
 });
 
 test('X 选中视频位次：fx 选档、tweet_video 判 GIF、单视频带原帖 URL 并回写账本', async () => {
@@ -954,6 +954,27 @@ test('视频投递账本并发认领：同源视频第二请求计 videoSkipped�
   assert.equal(r.body.videoUnconfirmed, 1);
   assert.equal(actualVideoSends, 1);
   assert.equal(h.calls.sendVideoToQQ.length, 3);
+});
+
+test('同群 X 视频未确认时不重新提交，抓取失败仍保留上次回执状态', async () => {
+  const tracker = createVideoDeliveryTracker();
+  const { record } = tracker.claim(KEY, [videoSourceId(X_POST)], 'sending');
+  tracker.finish(record, { status: 'unconfirmed', format: 'video' });
+  const h = createFixture({ videoDelivery: tracker, getXMediaViaFx: async () =>
+    ({ kind: 'video', videos: [{ url: VIDEO_URL }] }) });
+  const r = onlyResponse(await h.dispatch({ body: { key: KEY, url: X_POST } }));
+  assert.equal(r.body.videoUnconfirmed, 1);
+  assert.equal(r.body.sent, 0);
+  assert.equal(h.calls.downloadGalleryUrls.length + h.calls.sendVideoToQQ.length, 0);
+  for (const [key, send] of [[KEY, true], ['group:789', true], [KEY, false]]) {
+    const f = createFixture({ videoDelivery: tracker,
+      fetchGallery: async () => ({ ok: false, error: 'Unavailable' }),
+      xTweetMediaEgo: async () => ({ ok: false }) });
+    const result = onlyResponse(await f.dispatch({ body: { key, url: X_POST, send } }));
+    assert.equal(result.status, 502);
+    assert.equal(result.body.videoUnconfirmed, key === KEY && send ? 1 : undefined);
+    assert.equal(f.calls.sendVideoToQQ.length, 0);
+  }
 });
 
 test('X 多动图直接列全，不依赖 gallery-dl，限制到一项时不占整帖', async () => {

@@ -1,3 +1,5 @@
+import { pickRelevantStickers, formatRelevantStickerHint } from './chat-relevance.js';
+
 export function createGroupWakePrompt(deps) {
   const {
     usesCompactGroupWakeV2, wakeReasonSeq, cfg, scopeOwnerFor, readRoleState, GUEST_ROLE_NAME,
@@ -70,7 +72,12 @@ export function createGroupWakePrompt(deps) {
     const memoryScope = 'guest';
     const slotToken = slotTokenOf(st.agentToken, memoryScope) || st.agentToken;
     const tokenLine = `【会话令牌】${slotToken}（调用二代状态工具时请在参数中带上此令牌）\n\n`;
-    const memoryText = formatMemoryV2(st, memoryScope);
+    // 上下文相关性在记忆渲染前解析：把本轮「当前可回复话题」交给记忆模块，优先召回相关的长期记忆与成员印象。
+    let wakeRelevance = null;
+    try {
+      wakeRelevance = typeof deps.resolveChatRelevance === 'function' ? deps.resolveChatRelevance(key) : null;
+    } catch {}
+    const memoryText = formatMemoryV2(st, memoryScope, { topic: wakeRelevance?.haystack ?? '' });
     // 【单槽 2026-10-29】群聊只有一份记忆、一个人格，不再分管理员/群友两槽。
     const slotLine = '';
     const memoryLine = memoryText ? `${memoryText}\n\n` : '';
@@ -120,13 +127,30 @@ export function createGroupWakePrompt(deps) {
     // 【审批/权限报错不外泄 2026-11-09】桥接已把审批锁在会话内（默认自动拒绝、不发 QQ），
     // 这里堵最后一段：模型自己把「审批被拒 / 无权限 / 工具被拦」复述到群里，同样算泄漏。
     const approvalLine = '【审批与权限报错只在内部消化】工具被审批或权限拦下时就默默换条路；别提「审批」「请求批准」「权限不足」「等管理员点通过」，不复述报错原文，不道歉。实在不行一句「这个我做不了」带过。\n\n';
-    const stickerCfg = cfg.socialV2?.sticker ?? {};
+    const wakeTarget=triggeredSeq ? findV2MessageBySeq(st,triggeredSeq) : null;
+    const stickerCfg = deps.mediaBlocked?.(key,'sticker',wakeTarget) ? {enabled:false} : cfg.socialV2?.sticker ?? {};
     // 收藏表情（QQ 自带）+ 大肥鱼表情包（nekowhale）：前者靠 qq_send_sticker 发，
     // 后者靠正文里的 [sticker:名字]，两条路都写进提示词，模型才知道两种都能用。
+    // 上下文相关性（已在记忆渲染前解析一次）：用本轮当前可回复消息 + 梗百科预查命中挑本会话可见的表情；
+    // 没命中时完全走旧逻辑，保证无命中/开关关闭时提示词逐字不变。
+    let relevantStickerIds = [];
+    if (wakeRelevance && stickerCfg.enabled !== false && stickerCfg.includeInPrompt !== false) {
+      try {
+        relevantStickerIds = pickRelevantStickers(deps.stickerEntries, wakeRelevance, {
+          max: stickerCfg.promptMaxStickers ?? 8, currentKey: key,
+        }).ids;
+      } catch { relevantStickerIds = []; }
+    }
+    const relevantStickerHint = compactGroup && relevantStickerIds.length
+      ? formatRelevantStickerHint(deps.stickerEntries, relevantStickerIds, { currentKey: key })
+      : '';
+    const preferredStickerContext = !compactGroup && relevantStickerIds.length
+      ? buildStickerContext(deps.stickerEntries, stickerCfg.promptMaxStickers ?? 8, key, relevantStickerIds)
+      : '';
     const stickerLine = compactGroup && stickerCfg.enabled !== false
-      ? `${stickerPromptHint()}\n\n`    // 2026-12-05 修复：群聊原来只给一句空话、不给可用清单，模型从不写标记 → 群里零表情
+      ? `${relevantStickerHint ? relevantStickerHint + '\n' : ''}${stickerPromptHint()}\n\n`    // 2026-12-05 修复：群聊原来只给一句空话、不给可用清单，模型从不写标记 → 群里零表情
       : stickerCfg.enabled !== false && stickerCfg.includeInPrompt !== false
-      ? `${buildStickerStrategyHint()}\n${buildStickerContext(deps.stickerEntries, stickerCfg.promptMaxStickers ?? 8, key)}\n${stickerPromptHint()}\n\n`
+      ? `${buildStickerStrategyHint()}\n${preferredStickerContext || buildStickerContext(deps.stickerEntries, stickerCfg.promptMaxStickers ?? 8, key)}\n${stickerPromptHint()}\n\n`
       : stickerCfg.enabled !== false
         ? `${stickerPromptHint()}\n\n`
         : '';
@@ -137,10 +161,10 @@ export function createGroupWakePrompt(deps) {
     // 提示词不能再去教她调 qq_voice_switch / qq_sing_song —— 那是撞空气。
     const agentVoiceTools = voiceEnabled && v2ToolEnabled('sendVoice');
     const waitMessagesEnabled = v2ToolEnabled('waitMessages');
-    const voiceLine = voiceEnabled && !thisRoundWantsVoiceV2(key, triggeredSeq) ? VOICE_HOOK_LINE_V2 : voiceEnabled && compactGroup && agentVoiceTools
+    const voiceLine = deps.mediaBlocked?.(key,'voice',wakeTarget) ? '' : voiceEnabled && !thisRoundWantsVoiceV2(key, triggeredSeq) ? VOICE_HOOK_LINE_V2 : voiceEnabled && compactGroup && agentVoiceTools
       ? '【语音】需要语音时用 [voice:要说的话] 或 qq_send_voice，写成简短口语。换音色用 qq_voice_profiles / qq_voice_switch，唱歌用 qq_sing_song；耗时任务先接一句。\n\n'
       : voiceEnabled && !agentVoiceTools
-      ? '【语音·标记法】（语音工具当前没开，用标记就行）想开口直接写 [voice:要说的话]，一条消息最多两条；指定音色档写 [voice:sweet:...]（daily/sweet/spicy/explain），日语写 [voice:ja:...] 会自动选日语音色。想唱歌写 [sing:歌名或链接]，桥接后台唱完切成每条不超过 60 秒的语音条依次发，开唱前先跟对方说一句「在录了」。他说「发语音/说句话/叫一声/用声音说/让我听听」就真的发一条，别只回文字；撒娇、道晚安、哄人也主动发一条。语音要像刚张嘴：一句话 8~40 字、全口语、至少一个语气词（啊/嘛/啦/呀/哦/诶/哼/呜/欸），句尾别堆整齐句号，允许「…」「～」拖音；不念 emoji/颜文字/数字/英文缩写，不念书面长句。频率克制：普通闲聊十句最多一条。TTS 冷启动要十几秒，语音会晚一点到，别催也别当没发出去。\n\n'
+      ? '【语音·标记法】（语音工具当前没开，用标记就行）想开口直接写 [voice:要说的话]，一条消息最多两条；指定音色档写 [voice:sweet:...]（daily/sweet/spicy/explain/coax/sad/angry/sleepy/excited/whisper），日语写 [voice:ja:...] 会自动选日语音色。想唱歌写 [sing:歌名或链接]，桥接后台唱完切成每条不超过 60 秒的语音条依次发，开唱前先跟对方说一句「在录了」。他说「发语音/说句话/叫一声/用声音说/让我听听」就真的发一条，别只回文字；撒娇、道晚安、哄人也主动发一条。语音要像刚张嘴：一句话 8~40 字、全口语、至少一个语气词（啊/嘛/啦/呀/哦/诶/哼/呜/欸），句尾别堆整齐句号，允许「…」「～」拖音；不念 emoji/颜文字/数字/英文缩写，不念书面长句。频率克制：普通闲聊十句最多一条。TTS 冷启动要十几秒，语音会晚一点到，别催也别当没发出去。\n\n'
       : voiceEnabled
       ? '【语音】你不是只能打字，你有两条路开口：① 正文里直接写 [voice:要说的话]（或 [语音:要说的话]），桥接会用本机中文女声合成一条语音条发出去，方括号标记不会出现在气泡里，一条消息最多带两条语音；② 工具 qq_send_voice 的 text 参数也能现场合成（如果它在你工具面里）。他说「发语音/说句话/叫一声/用声音说/让我听听」就一定要真的发一条语音出来，别只回文字；撒娇、道晚安、哄人也可以主动发一条。语音要像刚张嘴说话：一句话 8~40 字、全用口语词、至少带一个语气词（啊/嘛/啦/呀/哦/诶/哼/呜/欸），句尾不要堆整齐的句号，允许「…」「～」表示拖音；情绪靠词带出来（撒娇就软、开心就快带笑音、生气就短促带「哼」），不要写括号旁白、不要念 emoji/颜文字/数字/英文缩写、不要念书面长句和列表，别把大段话念成播报。想换嗓子：qq_voice_profiles 看你现在有哪些嗓子，qq_voice_switch 换一个（几秒生效，不用重启桥接），qq_voice_learn 传链接或音频文件就能学一个新的；对方说「用谁谁的声音说话」「换个声音」「学一下这个人」就直接办，别说你只有一种声音。想唱歌：qq_sing_song 传歌名或链接或语音库里的文件名，它会换成你的嗓子清唱出来（默认只留人声、去掉伴奏、自动跳过前奏空白，从开口第一句开始），整首唱完会自动切成每条不超过 60 秒的语音条依次发出去，你不用再手动 qq_send_voice；对方说「唱一个/唱首歌/唱完整首/你唱」就直接调用它，传了链接就是整首，别只念歌词糊弄，别自己按 60 秒截断——不填 maxSeconds 就是整首。一首歌要跑几分钟，开唱前先跟对方说一声「在录了」。频率克制：普通闲聊十句里最多一条，不要连着刷。\n\n'
         + '【工具诊断】本地媒体工具报错或有人要求查服务时，用 qq_selfcheck，传当前会话 key 和 token，按返回的检查项说明结果。qq_read_page / qq_watch_video / comfy_draw / comfy_audit 返回错误或空结果时照实说明。只依据真实返回描述内容。'
@@ -187,7 +211,11 @@ export function createGroupWakePrompt(deps) {
     // 时间感放在 base 的最末尾：紧接着就是【唤醒】原因与行动指令，位置最显眼。
     const timeSenseLine = buildTimeSenseLine(st);
     // 心情 + 关系 + 记仇：一个函数出三段（没内容时返回空串，不会往 prompt 里塞空行）。
-    const emotionText = formatEmotionV2(cfg, key, { ownerReply: groupChat && scopeOwner });
+    const triggeredMsg = triggeredSeq ? findV2MessageBySeq(st, triggeredSeq) : null;
+    const emotionText = formatEmotionV2(cfg, key, { ownerReply: groupChat && scopeOwner,
+      targetUserId: triggeredMsg?.userId, text:triggeredMsg?.plain,
+      followUpUserId: groupChat && reasonBase === 'proactiveCheck'
+        ? st.recentMessages?.findLast(m => !m.isSelf && !m.recalled)?.userId : null });
     const emotionLine = emotionText ? `${emotionText}\n\n` : '';
     // 表情包的「临门一脚」：策略段在 prompt 中偏前，长 prompt 里容易被后文冲淡（实测
     // 10-27 之后 [sticker:...] 一次都没再出现过）。这里在【唤醒】之前再压一句最短的行动钩子，
@@ -203,7 +231,6 @@ export function createGroupWakePrompt(deps) {
       : '【收尾·两选一】查看完当前消息后，用 qq_set_wake_config 设置下次唤醒，或用 qq_mark_read 确认已读。\n\n';
     const toolNameLine = '【工具名·逐字复制】MCP 工具名前缀是 mcp__snowluma__（是 luma，不是 luna）；工具名逐字照抄，拼错会被白名单直接拒绝、白烧一轮。\n\n';
     const lookupHint = '';
-    const triggeredMsg = triggeredSeq ? findV2MessageBySeq(st, triggeredSeq) : null;
     const base = toolNameLine + roleLine + identityLine + officialLookLine + tokenLine + initialPromptLine + antiAiLine + pathLine + approvalLine + proactiveLine + stickerLine + voiceLine + replyLine + statusLine + emotionLine + wakeLine + slotLine + memoryLine + memberAliasHintV2(key) + participationLine + preSleepLine + stickerNudge + timeSenseLine + (compactGroup ? '' : lookupHint) + wakeCloseNudge + groupReplyLine;
     // 唤醒原因里的那条消息本身多旧：`atMention@seq194` 这种形态能反查到原消息。
     const triggeredAgo = triggeredMsg ? describeAge(triggeredMsg.time, Date.now()) : '';
@@ -331,9 +358,15 @@ export function createGroupWakePrompt(deps) {
     // 【2026-12-07 加】梗词预查：投递前先看最新一条未读像不像在问梗，命中就取一条词条塞进来。
     // 只读本地词库，不联网、不起进程；长段闲聊直接跳过（memePrefetchText 内部判长度）。
     try {
-      const prefetchState = getSocialV2State(key);
-      const lastIncoming = unreadMessagesV2(prefetchState).at(-1);
-      const memoLine = ['other', 'discussion', 'declined'].includes(lastIncoming?.address) ? '' : memePrefetchText(lastIncoming?.plain ?? lastIncoming?.text);
+      let memoLine = '';
+      const relevance = typeof deps.resolveChatRelevance === 'function' ? deps.resolveChatRelevance(key) : null;
+      if (relevance) {
+        memoLine = relevance.memoText || '';
+      } else {
+        const prefetchState = getSocialV2State(key);
+        const lastIncoming = unreadMessagesV2(prefetchState).at(-1);
+        memoLine = ['other', 'discussion', 'declined'].includes(lastIncoming?.address) ? '' : memePrefetchText(lastIncoming?.plain ?? lastIncoming?.text);
+      }
       if (memoLine) {
         text += '\n\n' + memoLine;
         if (process.env.QQB_MEME_PREFETCH_DEBUG === '1') log('[梗预查] ' + key + ' 命中：' + memoLine.slice(0, 60));

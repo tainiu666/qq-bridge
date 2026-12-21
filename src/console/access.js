@@ -60,6 +60,7 @@ export function registerAccessRoutes(on, deps) {
     cfg.allow = { private: allow.private, groups: allow.groups };
     cfg.deny = { private: deny.private, groups: deny.groups };
     cfg.ownerQQ = ownerQQ;
+    deps.syncOwnerRelation?.();
     reconcileSessionPolicies();
     log(`控制台：白名单已更新（群: ${allow.groups.join(',') || '无'}，私聊: ${allow.private.join(',') || '无'}，管理员: ${ownerQQ ?? '未设置'}）`);
     sendJson({ ok: true, allow, deny, ownerQQ });

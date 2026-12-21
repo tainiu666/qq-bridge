@@ -371,7 +371,7 @@ class Handler(BaseHTTPRequestHandler):
             if boxes:
                 cmd.append(option + ";".join(boxes[:4]))
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
+            r = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True, timeout=300,
                                encoding="utf-8", errors="replace")
             ok = r.returncode == 0 and os.path.exists(out)
             self._send(200, {"ok": True, "sheet": out if ok else None,

@@ -26,6 +26,35 @@
       <div class="module-state" id="pendingListState" role="status" hidden></div>
       <div id="pendingList">加载中…</div>
     </section>
+<section id="section-queue" data-page="overview" class="card span-all" aria-labelledby="queueCardTitle">
+      <div class="queue-card-head">
+        <h2 id="queueCardTitle">队列监控</h2>
+        <span class="queue-stale" id="queueStale" hidden>状态已过期</span>
+      </div>
+      <div class="queue-grid">
+        <div class="queue-item" id="queuePrompt">
+          <div class="queue-title"><strong>消息处理队列</strong><span class="queue-sub">message-prompt</span></div>
+          <div class="queue-stats">
+            <div class="queue-stat"><span>积压</span><strong id="queuePromptBacklog">—</strong></div>
+            <div class="queue-stat"><span>运行</span><strong id="queuePromptRunning">—</strong></div>
+            <div class="queue-stat" id="queuePromptFailedWrap"><span>失败</span><strong id="queuePromptFailed">—</strong></div>
+            <div class="queue-stat"><span>等待 P95</span><strong id="queuePromptWaitP95">暂无</strong><small id="queuePromptWaitSamples"></small></div>
+            <div class="queue-stat"><span>执行 P95</span><strong id="queuePromptExecP95">暂无</strong><small id="queuePromptExecSamples"></small></div>
+          </div>
+        </div>
+        <div class="queue-item" id="queueSend">
+          <div class="queue-title"><strong>消息发送队列</strong><span class="queue-sub">message-send</span></div>
+          <div class="queue-stats">
+            <div class="queue-stat"><span>积压</span><strong id="queueSendBacklog">—</strong></div>
+            <div class="queue-stat"><span>运行</span><strong id="queueSendRunning">—</strong></div>
+            <div class="queue-stat" id="queueSendFailedWrap"><span>失败</span><strong id="queueSendFailed">—</strong></div>
+            <div class="queue-stat"><span>等待 P95</span><strong id="queueSendWaitP95">暂无</strong><small id="queueSendWaitSamples"></small></div>
+            <div class="queue-stat"><span>执行 P95</span><strong id="queueSendExecP95">暂无</strong><small id="queueSendExecSamples"></small></div>
+          </div>
+        </div>
+      </div>
+      <div class="meta" id="queueMetricsHint">等待状态同步</div>
+    </section>
 <section id="section-activity" data-page="overview" class="card">
       <h2>活动日志（最近 100 条）</h2>
       <pre id="activity">（空）</pre>

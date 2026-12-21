@@ -1,3 +1,5 @@
+import { defaultQueueMetrics } from './queue-metrics.js';
+
 export function createMessagePromptQueue(deps) {
   const {
     isSessionAllowedInCurrentMode, socialV2, cfg, releasePendingWakeKey, disarmPendingWakeLease,
@@ -8,6 +10,8 @@ export function createMessagePromptQueue(deps) {
     shouldAuditKey, SENSITIVE_RE, reportTurnFailure, canonicalV2Key, noteModelMessagesV2,
     saveSocialV2State, auditAndSend, mdToPlain, promptQueues,
   } = deps;
+  // 共享队列监测只记录数值聚合，不保存消息或会话标识。
+  const metrics = deps.metrics ?? defaultQueueMetrics;
 
   // 实际的 DSH prompt 投递（不再直接对外暴露，统一走 promptQueues 串行队列）。
   async function deliverPromptNow(key, promptText, opts = {}) {
@@ -151,7 +155,8 @@ export function createMessagePromptQueue(deps) {
         entry = { queue: [], running: false };
         promptQueues.set(qkey, entry);
       }
-      entry.queue.push({ key, promptText, opts, resolve, reject });
+      const queueHandle = metrics.enqueue('message-prompt');
+      entry.queue.push({ key, promptText, opts, resolve, reject, queueHandle });
       processPromptQueue(qkey);
     });
   }
@@ -165,12 +170,17 @@ export function createMessagePromptQueue(deps) {
       return;
     }
     entry.running = true;
+    const execution = item.queueHandle ? metrics.start(item.queueHandle) : null;
+    let outcome = 'success';
     try {
       const result = await deliverPromptNow(item.key ?? qkey, item.promptText, item.opts);
       item.resolve(result);
+      if (result && result.ok === false) outcome = 'failure';
     } catch (error) {
+      outcome = 'failure';
       item.reject(error);
     } finally {
+      if (execution) metrics.finish(execution, outcome);
       entry.running = false;
       if (promptQueues.get(qkey) === entry) {
         if (entry.queue.length) processPromptQueue(qkey);
@@ -190,7 +200,10 @@ export function createMessagePromptQueue(deps) {
     for (const k of targets) {
       const entry = promptQueues.get(k);
       if (!entry) continue;
-      for (const item of entry.queue) item.reject(new Error(errorMsg));
+      for (const item of entry.queue) {
+        if (item.queueHandle) metrics.cancelWaiting(item.queueHandle);
+        item.reject(new Error(errorMsg));
+      }
       entry.queue = [];
       promptQueues.delete(k);
     }
@@ -198,7 +211,10 @@ export function createMessagePromptQueue(deps) {
 
   function drainAllPromptQueues(errorMsg) {
     for (const [, entry] of promptQueues) {
-      for (const item of entry.queue) item.reject(new Error(errorMsg));
+      for (const item of entry.queue) {
+        if (item.queueHandle) metrics.cancelWaiting(item.queueHandle);
+        item.reject(new Error(errorMsg));
+      }
     }
     promptQueues.clear();
   }

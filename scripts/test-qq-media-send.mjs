@@ -396,7 +396,8 @@ try {
     const pending = Promise.withResolvers();
     const notes = [];
     let sends = 0;
-    let fetchPhoto = async () => ({ buffer: Buffer.alloc(1024) });
+    const prefetched = [];
+    let fetchPhoto = async url => { prefetched.push(url); return { buffer: Buffer.alloc(1024) }; };
     const albums = createAlbumDelivery({
       videoDelivery: ledger, canonicalV2Key: key => key, getConfig: () => ({}),
       recordMediaSafe() {}, log() {}, xPhotoOrigUrl: url => url, acceptImageBuffer: () => true,
@@ -416,6 +417,8 @@ try {
     const first = albums.sendXPhotosV2(scope, [...photos, { url: photos[0].url + '?name=large' }], { albumId });
     await new Promise(resolve => setImmediate(resolve));
     eq('提交点已认领图片', ledger.albumStatus(scope, albumId, hash), 'tried');
+    eq('首张等待回执时只预取下一张', prefetched.join(','), photos.slice(0, 2).map(p => p.url).join(','));
+    eq('预取不提前提交', sends, 1);
     const alias = ledger.albumImageHash(scope, albumId, photos[0].url + '.jpg?name=orig');
     eq('图集地址扩展名与查询参数对应同一张图片', alias, albumUrlHash(photos[0].url + '?format=jpg'));
     const concurrent = await albums.sendAlbumImage(scope, albumId, alias, Buffer.alloc(1024));
@@ -527,13 +530,16 @@ try {
       h.setMode('reserved2');
       const a = 'https://bili2233.cn/first';
       const b = 'https://bili2233.cn/second?p=2';
+      const c = 'https://bili2233.cn/third?p=3';
       h.startBiliVideoJob(KEY, a, 123);
       h.startBiliVideoJob(KEY, b, 123, { asGif: true });
+      h.startBiliVideoJob(KEY, c, 123, { asGif: true });
       const pending = JSON.parse(fs.readFileSync(path.join(h.temp, 'state', 'pending-video.json'), 'utf8'));
-      ok('意图随并发队列传递', started.length === 1 && pending.links.some(row => row.url === b && row.asGif === true));
+      ok('意图随并发队列传递', started.length === 2 && pending.active.some(row => row.url === b && row.asGif === true)
+        && pending.links.some(row => row.url === c && row.asGif === true));
       release();
-      for (let i = 0; i < 80 && started.length < 2; i++) await sleep(25);
-      ok('意图随排队续跑传递', JSON.stringify(started) === JSON.stringify([[a, true], [b, false]]), JSON.stringify(started));
+      for (let i = 0; i < 80 && started.length < 3; i++) await sleep(25);
+      ok('意图随排队续跑传递', JSON.stringify(started) === JSON.stringify([[a, true], [b, false], [c, false]]), JSON.stringify(started));
       await sleep(30);
     } finally { release(); await h.close(); }
   }

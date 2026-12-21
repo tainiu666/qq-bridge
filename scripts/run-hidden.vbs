@@ -7,7 +7,9 @@ If WScript.Arguments.Count = 0 Then
 End If
 
 cmd = WScript.Arguments(0)
-sh.CurrentDirectory = "E:\qq-bridge"
+Dim fso
+Set fso = CreateObject("Scripting.FileSystemObject")
+sh.CurrentDirectory = fso.GetParentFolderName(fso.GetParentFolderName(WScript.ScriptFullName))
 
 '' .cmd / .bat cannot be started by CreateProcess directly: wrap with cmd /c
 low = LCase(cmd)

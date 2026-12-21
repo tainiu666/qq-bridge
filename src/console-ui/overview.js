@@ -44,6 +44,67 @@ function renderSnowlumaHealth(sl) {
   el.style.display = '';
 }
 
+// 队列监控：只读 /api/status 已带回的 queueMetrics，不新增请求。
+// 字段缺失（旧版桥接）或空样本（samples=0）时给明确占位，不抛错、不伪造 0。
+const QUEUE_MONITOR_ROWS = [
+  { key: 'message-prompt', prefix: 'queuePrompt' },
+  { key: 'message-send', prefix: 'queueSend' },
+];
+
+function setQueueText(id, text) {
+  const el = document.getElementById(id);
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+function queueCount(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function formatQueueMs(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '暂无';
+  if (value < 1000) return Math.round(value) + ' ms';
+  return (value / 1000).toFixed(2) + ' s';
+}
+
+function renderQueueMetrics(status, options = {}) {
+  const stale = options.stale === true;
+  const staleEl = document.getElementById('queueStale');
+  if (staleEl) staleEl.hidden = !stale;
+  const hint = document.getElementById('queueMetricsHint');
+  const metrics = status && typeof status === 'object' ? status.queueMetrics : null;
+  const queues = metrics && typeof metrics === 'object' && metrics.queues
+    && typeof metrics.queues === 'object' && !Array.isArray(metrics.queues) ? metrics.queues : null;
+  for (const row of QUEUE_MONITOR_ROWS) {
+    const raw = queues ? queues[row.key] : null;
+    const data = raw && typeof raw === 'object' ? raw : null;
+    const backlog = data ? queueCount(data.backlog) : null;
+    const running = data ? queueCount(data.running) : null;
+    const failed = data ? queueCount(data.failed) : null;
+    setQueueText(row.prefix + 'Backlog', backlog === null ? '—' : String(backlog));
+    setQueueText(row.prefix + 'Running', running === null ? '—' : String(running));
+    setQueueText(row.prefix + 'Failed', failed === null ? '—' : String(failed));
+    const failedWrap = document.getElementById(row.prefix + 'FailedWrap');
+    if (failedWrap) failedWrap.classList.toggle('queue-err', failed !== null && failed > 0);
+    for (const [key, suffix] of [['waitingMs', 'Wait'], ['executionMs', 'Exec']]) {
+      const series = data && data[key] && typeof data[key] === 'object' ? data[key] : null;
+      const samples = series ? queueCount(series.samples) : null;
+      const hasSamples = samples !== null && samples > 0;
+      setQueueText(row.prefix + suffix + 'P95', hasSamples ? formatQueueMs(series.p95) : '暂无');
+      setQueueText(row.prefix + suffix + 'Samples', !series ? '' : '样本 ' + (samples === null ? 0 : samples));
+    }
+  }
+  if (!hint) return;
+  if (stale) {
+    hint.textContent = options.hasLast === false
+      ? '尚未成功读取运行状态 · 队列指标未知'
+      : '状态可能已过期 · 上次同步 ' + stampClock(options.at);
+  } else if (!queues) {
+    hint.textContent = '旧版桥接未上报队列指标';
+  } else {
+    hint.textContent = '积压 / 运行 / 失败与 P95 随状态同步更新';
+  }
+}
+
 function showConnectionAlert(kind, message) {
   const alert = document.getElementById('connectionAlert');
   if (!alert) return;
@@ -82,6 +143,7 @@ function applyStatus(status) {
   document.getElementById('roleModeText').textContent = status.roleMode === 'silent' ? '静默' : '正常';
   const modeLabel = status.mode === 'reserved2' ? '二代仿真模式' : status.mode === 'closed-agent' ? '封闭 Agent' : '聊天模式';
   updateOverview(status, modeLabel);
+  renderQueueMetrics(status, { stale: false });
   document.getElementById('activity').textContent = status.activity || '（空）';
   const presetSel = document.getElementById('closedPreset');
   if (presetSel && document.activeElement !== presetSel) presetSel.value = status.closedAgentPreset || '';
@@ -91,6 +153,7 @@ function markStatusStale(error) {
   const mod = consoleRead.status;
   const connection = document.getElementById('statusText');
   const hasLast = !!mod.last;
+  renderQueueMetrics(hasLast ? mod.last : null, { stale: true, hasLast, at: mod.at });
   if (connection) {
     connection.textContent = hasLast ? '状态已过期 · 上次 ' + stampClock(mod.at) : '无法连接桥接服务';
     connection.className = 'status-badge offline';

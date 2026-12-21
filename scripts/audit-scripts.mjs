@@ -58,7 +58,7 @@ function findPython() {
   } catch {}
   cands.push('python', 'python3');
   for (const c of cands) {
-    const r = spawnSync(c, ['--version'], { encoding: 'utf8', timeout: 20000 });
+    const r = spawnSync(c, ['--version'], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
     if (r.status === 0) return c;
   }
   return null;
@@ -81,14 +81,14 @@ let pyCmd = null;
 if (!NO_SYNTAX) {
   for (const f of scriptFiles) {
     if (!CODE_EXT.has(path.extname(f).toLowerCase())) continue;
-    const r = spawnSync(process.execPath, ['--check', f], { encoding: 'utf8', timeout: 30000 });
+    const r = spawnSync(process.execPath, ['--check', f], { windowsHide: true, encoding: 'utf8', timeout: 30000 });
     syntax.push({ file: rel(f), ok: r.status === 0, detail: r.status === 0 ? '' : String(r.stderr || r.stdout).trim().split('\n').slice(0, 3).join(' ') });
   }
   pyCmd = findPython();
   for (const f of scriptFiles) {
     if (path.extname(f).toLowerCase() !== '.py') continue;
     if (!pyCmd) { syntax.push({ file: rel(f), ok: null, detail: '没找到 python，跳过' }); continue; }
-    const r = spawnSync(pyCmd, ['-c', 'import py_compile,sys; py_compile.compile(sys.argv[1], doraise=True)', f], { encoding: 'utf8', timeout: 60000 });
+    const r = spawnSync(pyCmd, ['-c', 'import py_compile,sys; py_compile.compile(sys.argv[1], doraise=True)', f], { windowsHide: true, encoding: 'utf8', timeout: 60000 });
     syntax.push({ file: rel(f), ok: r.status === 0, detail: r.status === 0 ? '' : String(r.stderr || '').trim().split('\n').slice(-3).join(' ') });
   }
 }

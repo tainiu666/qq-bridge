@@ -193,6 +193,11 @@ export function registerFileSendRoutes(on, deps) {
         const gate = await imageQualityGate(abs, buffer, {
           cloudProvenance, cloudHint: cloudRequest, provenanceFile,
         });
+        const generated=gate.allow && gate.code!=='not_generated' && (agentToken || isAgentCall(req));
+        const audience=generated ? deps.resolveReplyAudienceV2?.(key,body) : null;
+        if (generated && deps.mediaBlocked?.(key,'art',audience,true)) {
+          return sendJson({ok:false,error:'对方已拒绝主动发送画作'},409);
+        }
         if (gate.cloud) {
           log(`[发图] 云端来源 ${gate.provenance}（why=${gate.why || '-'}）${key} ${path.basename(abs)} allow=${gate.allow}`);
         }
@@ -207,7 +212,9 @@ export function registerFileSendRoutes(on, deps) {
           return;
         }
         let receipt = null;
-        try { receipt = await sendImageToQQ(key, buffer); }
+        try { receipt = await sendImageToQQ(key, buffer, {checkMedia:()=>{
+          if (generated && deps.mediaBlocked?.(key,'art',audience)) throw Error('绘图授权已失效');
+        }}); }
         catch (sendError) {
           recordMediaSafe({ scope: key, status: 'failed', mediaType: 'image', note: '发送失败（未重发）' });
           throw sendError;

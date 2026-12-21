@@ -31,7 +31,7 @@ SR = 32000
 
 def load(path):
     cmd = [FFMPEG, '-v', 'error', '-i', path, '-f', 's16le', '-ac', '1', '-ar', str(SR), '-']
-    raw = subprocess.run(cmd, capture_output=True, check=False).stdout
+    raw = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, check=False).stdout
     if not raw:
         return None
     return np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768.0
@@ -157,7 +157,7 @@ def main():
     final = args.out or args.src.replace('.wav', '-wet.wav')
     # 只做轻高通（去掉闷的低频），不上压缩：水声本来就是瞬态，压了就糊
     af = 'highpass=f=120'
-    subprocess.run([FFMPEG, '-v', 'error', '-y', '-i', tmp, '-af', af, final], check=False)
+    subprocess.run([FFMPEG, '-v', 'error', '-y', '-i', tmp, '-af', af, final], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
     try:
         os.unlink(tmp)
     except OSError:

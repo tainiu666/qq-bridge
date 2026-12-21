@@ -34,7 +34,7 @@ SR = 32000
 
 def load_any(path):
     cmd = [FFMPEG, '-v', 'error', '-i', path, '-f', 's16le', '-ac', '1', '-ar', str(SR), '-']
-    raw = subprocess.run(cmd, capture_output=True, check=False).stdout
+    raw = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, check=False).stdout
     if not raw:
         return None
     return np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768.0

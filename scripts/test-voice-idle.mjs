@@ -445,7 +445,20 @@ test('合成：等待期间租约让出 → 正常拉起（续租才不会被误
   assert.match(String(err && err.message), /没起来/);
 });
 
-test('合成：等待 ComfyUI 时开始唱歌 → 拒绝拉起 TTS', async () => {
+// 冷启动分支也会读 gsv-lazy.lock，不能让本机合成任务影响离线断言。
+async function isolatedCloneService(context) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-voice-reuse-'));
+  context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'src'));
+  const target = path.join(dir, 'src', 'voice-ensure.mjs');
+  fs.copyFileSync(path.join(ROOT, 'src', 'voice-ensure.js'), target);
+  const voice = await import(pathToFileURL(target).href);
+  context.after(() => voice.cancelVoiceIdleStop());
+  return voice;
+}
+
+test('合成：等待 ComfyUI 时开始唱歌 → 拒绝拉起 TTS', async (context) => {
+  const { ensureCloneService } = await isolatedCloneService(context);
   let lease = null;
   let spawned = 0;
   await assert.rejects(ensureCloneService({ cloneUrl: 'http://127.0.0.1:15999/tts' }, {
@@ -494,13 +507,7 @@ test('短句补热：没有运行中的语音服务就停止，不申请租约�
 });
 
 test('连续语音：预热完成后重复使用已监听的 TTS，不换音色，不抢占唱歌', async (context) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-voice-reuse-'));
-  context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(dir, 'src'));
-  const target = path.join(dir, 'src', 'voice-ensure.mjs');
-  fs.copyFileSync(path.join(ROOT, 'src', 'voice-ensure.js'), target);
-  const voice = await import(pathToFileURL(target).href);
-  context.after(() => voice.cancelVoiceIdleStop());
+  const voice = await isolatedCloneService(context);
   let running = false;
   let starts = 0;
   const opts = {

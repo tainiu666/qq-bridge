@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 //
 // 这个环节存在的意义：模型听不到音频，提示词写「先自己听一下」只是空话。
 // 把「听」变成可量化分数之后，singing.js 才有办法判断「这一遍要不要发」
-// 以及「是不是该换成原唱音色重唱」。
+// 以及「是否需要同音色局部重唱」。
 
 const REVIEW_PY = process.env.SING_REVIEW_PY || process.env.SING_DEMUCS_PY || 'F:/tts/gsv/Scripts/python.exe';
 

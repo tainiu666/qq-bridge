@@ -1,3 +1,4 @@
+import { speakerBaseline } from './voice-reference.js';
 // 克隆音色库：列清单 / 切嗓子 / 从链接或本地文件学一个新嗓子。
 // 设计意图：桥接的 ttsCfg() 每轮都读内存里的 cfg，所以「切嗓子」= 改 cfg + 回写 config.json，
 // 不需要重启桥接；「学嗓子」= 下载→选段→(可选)人声分离→转写→装进 state/voices/<名字>/。
@@ -8,6 +9,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { resolveYtDlp, ytdlpArgv } from './voice-core.js';
 import { REF_ENCODE_FILTER, fitPromptToAudio, gradeReference, verifyReferenceBySynth } from './voice-quality.js';
+import { analyzePcm, selectReferenceWindows, buildQualityMeta } from './voice-sample.js';
 
 export const VOICES_DIR_REL = 'state/voices';
 const FFMPEG = resolveFfmpeg();
@@ -123,6 +125,41 @@ function pickSeconds(txt) {
   return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
 }
 
+// 离线声学风险：把素材解成 16k 单声道 s16le，按 ASR 句切 PCM 交给 voice-sample 分析。
+// 任何一步失败都只留日志，句子上不挂 acoustic → 选段按「未知」处理，不硬判。
+async function decodePcmForRisks(media, work) {
+  const pcmPath = path.join(work, 'pcm16k-' + Date.now().toString(36) + '.raw');
+  try {
+    await spawnRun(FFMPEG, ['-y', '-v', 'error', '-i', media, '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', '-acodec', 'pcm_s16le', pcmPath], { timeoutMs: 300000 });
+    const buf = fs.readFileSync(pcmPath);
+    return buf.length >= 6400 ? { buf, sampleRate: 16000 } : null;
+  } finally {
+    try { fs.rmSync(pcmPath, { force: true }); } catch {}
+  }
+}
+
+async function attachSentenceAcoustics(media, lines, work, onLog) {
+  try {
+    const pcm = await decodePcmForRisks(media, work);
+    if (!pcm) { onLog('[voice] 声学风险分析跳过：解码结果为空'); return; }
+    const sr = pcm.sampleRate;
+    const totalSamples = Math.floor(pcm.buf.length / 2);
+    let done = 0;
+    for (const line of lines) {
+      const a = Math.max(0, Math.floor((Number(line.s) || 0) * sr));
+      const b = Math.min(totalSamples, Math.ceil((Number(line.e) || 0) * sr));
+      if (b - a < Math.round(sr * 0.3)) continue;
+      const res = analyzePcm(pcm.buf.subarray(a * 2, b * 2), { sampleRate: sr });
+      if (!res.ok) continue;
+      line.acoustic = { risks: res.risks, proxy: res.proxy, metrics: res.metrics };
+      done += 1;
+    }
+    onLog('[voice] 声学风险分析完成：' + done + '/' + lines.length + ' 段');
+  } catch (e) {
+    onLog('[voice] 声学风险分析失败（不影响选段，风险标未知）：' + String(e?.message ?? e).slice(0, 120));
+  }
+}
+
 // 在一段转写里挑「最适合当参考音」的窗口：5~9.5 秒、句间停顿 <= 0.7 秒、每秒字数最多。
 export function pickBestWindow(sentences) {
   const list = (Array.isArray(sentences) ? sentences : []).filter((s) => s && Number(s.e) > Number(s.s) && String(s.t || '').trim());
@@ -151,48 +188,16 @@ export function pickBestWindow(sentences) {
 }
 
 /**
- * 新版参考段选择：一次给出最多 max 个窗口，第 1 个当 ref，其余当 aux1/aux2。
+ * 新版参考段选择（旧接口保留）：一次给出最多 max 个窗口，第 1 个当 ref，其余当 aux1/aux2。
  *
- * 旧版只按「每秒字数最多」挑一段，容易选到语速飙车、句尾被切碎的段；
- * 而且永远只取一段——GPT-SoVITS 只有一段参考时，音色和气息都容易飘。
- * 这里改成：
- *   - 语速目标 3.6 字/秒（直播正常说话），偏离扣分
- *   - 时长目标 7.5 秒（5~9.5 秒内越接近越好）
- *   - 与已选段相差至少 12 秒，避免三段是同一句话
+ * 语速目标 3.6 字/秒、时长目标 7.5 秒、间隔至少 minSpacingSec 的规则不变；
+ * 具体打分、背景噪声/削波/混响/多人声风险筛选与主辅一致性择优放在 voice-sample.js：
+ *   - 句中带 spk / speaker 标签时按标签查多人声，否则用嵌入或声纹代理（f0/过零率/高低频比）
+ *   - 句中带 acoustic（learnVoiceInto 用 ffmpeg 解码后分析）时叠加声学风险
+ *   - 没有任何分析数据时退化为旧排序，不因「未知」硬筛
  */
-export function pickReferenceWindows(sentences, { max = 3, minSpacingSec = 12 } = {}) {
-  const list = (Array.isArray(sentences) ? sentences : []).filter((s) => s && Number(s.e) > Number(s.s) && String(s.t || '').trim());
-  const cands = [];
-  for (let i = 0; i < list.length; i += 1) {
-    let text = '';
-    for (let j = i; j < list.length && j < i + 4; j += 1) {
-      if (j > i && Number(list[j].s) - Number(list[j - 1].e) > 0.7) break;
-      text += String(list[j].t);
-      const dur = Number(list[j].e) - Number(list[i].s);
-      if (dur < 5) continue;
-      if (dur > 9.5) break;
-      const chars = text.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '').length;
-      if (chars < 8) continue;
-      const rate = chars / dur;
-      const rateScore = 1 - Math.min(1, Math.abs(rate - 3.6) / 3);
-      const durScore = 1 - Math.min(1, Math.abs(dur - 7.5) / 3.5);
-      cands.push({ s: Number(list[i].s), e: Number(list[j].e), dur, text, rate, score: rateScore * 0.55 + durScore * 0.45 });
-    }
-  }
-  cands.sort((a, b) => b.score - a.score || b.rate - a.rate);
-  const picked = [];
-  const spacing = Number(minSpacingSec) > 0 ? Number(minSpacingSec) : 12;
-  for (const c of cands) {
-    if (picked.some((p) => Math.abs(p.s - c.s) < spacing)) continue;
-    picked.push(c);
-    if (picked.length >= max) break;
-  }
-  if (!picked.length && list.length) {
-    const s = Number(list[0].s);
-    const e = Math.min(s + 8, Number(list[list.length - 1].e));
-    picked.push({ s, e, dur: e - s, text: list.map((x) => x.t).join(''), rate: 0, score: 0 });
-  }
-  return picked;
+export function pickReferenceWindows(sentences, { max = 3, minSpacingSec = 12, ...rest } = {}) {
+  return selectReferenceWindows(sentences, { max, minSpacingSec, ...rest });
 }
 
 // 常驻转写服务：funasr 每次重开进程都要重载模型（约 30s），学嗓子时复用同一条进程即可秒出结果。
@@ -449,6 +454,7 @@ async function learnVoiceInto(root, { name, src, onLog, pipeTimeoutMs, separate 
   if (total > 18) {
     onLog('[voice] 素材先转写挑段（最多 3 段参考）');
     const lines = await asr(root, media, path.join(work, 'asr.json'), { sentence: true, onLog });
+    await attachSentenceAcoustics(media, lines, work, onLog);
     const spacing = Math.max(5, Math.min(12, total / 4));
     const picked = pickReferenceWindows(lines, { max: 3, minSpacingSec: spacing });
     if (!picked.length) throw new Error('挑不出可用的人声片段（可能没有清晰说话）');
@@ -456,12 +462,20 @@ async function learnVoiceInto(root, { name, src, onLog, pipeTimeoutMs, separate 
       const w = picked[i];
       const out = path.join(work, 'ref-' + i + '.wav');
       await spawnRun(FFMPEG, ['-y', '-ss', String(Math.max(0, w.s - 0.15)), '-to', String(w.e + 0.15), '-i', media, '-ac', '1', '-ar', '32000', out], { timeoutMs: 180000 });
-      windows.push({ file: out, text: String(w.text || '').slice(0, 60), s: w.s, e: w.e, dur: w.dur });
-      onLog('[voice] 参考段 ' + (i + 1) + '：' + w.s.toFixed(2) + '-' + w.e.toFixed(2) + 's（' + w.dur.toFixed(1) + ' 秒，语速 ' + w.rate.toFixed(1) + ' 字/秒）');
+      windows.push({ file: out, text: String(w.text || '').slice(0, 60), s: w.s, e: w.e, dur: w.dur, rate: w.rate, role: w.role, score: w.score, baseScore: w.baseScore, risks: w.risks, flags: w.flags || [] });
+      const worst = w.role === 'ref' && w.flags && w.flags.length ? '｜标记 ' + w.flags.join(',') : '';
+      onLog('[voice] 参考段 ' + (i + 1) + (w.role ? '（' + w.role + '）' : '') + '：' + w.s.toFixed(2) + '-' + w.e.toFixed(2) + 's（' + w.dur.toFixed(1) + ' 秒，语速 ' + w.rate.toFixed(1) + ' 字/秒）' + worst);
     }
     prompt = windows[0].text;
   } else {
-    windows.push({ file: media, text: '', s: 0, e: total, dur: total });
+    let risks = null;
+    try {
+      const pcm = await decodePcmForRisks(media, work);
+      if (pcm) { const res = analyzePcm(pcm.buf, { sampleRate: pcm.sampleRate }); if (res.ok) risks = res.risks; }
+    } catch (e) {
+      onLog('[voice] 整段声学风险分析失败（风险标未知）：' + String(e?.message ?? e).slice(0, 120));
+    }
+    windows.push({ file: media, text: '', s: 0, e: total, dur: total, rate: null, role: 'ref', score: null, baseScore: null, risks, flags: ['single-window'] });
   }
 
   if (separate) {
@@ -597,6 +611,7 @@ async function learnVoiceInto(root, { name, src, onLog, pipeTimeoutMs, separate 
   }
   // 写音色元数据：参考音语速 vs 该嗓子在 speed=1 时的实际语速。
   // 合成时按 refCps/genCps 把 speed_factor 校准到参考音，让「说话的节奏」也像。
+  let sampleMetaOut = null;
   try {
     const graded = gradeReference(outRef, { root, ffmpegPath: FFMPEG });
     const chars = String(prompt || '').replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '').length;
@@ -609,7 +624,23 @@ async function learnVoiceInto(root, { name, src, onLog, pipeTimeoutMs, separate 
       ? Math.round((oks.reduce((s, a) => s + Number(a.review.metrics.chars) / Number(a.review.metrics.speech), 0) / oks.length) * 100) / 100
       : null;
     const speedScale = refCps && genCps ? Math.max(0.85, Math.min(1.2, Math.round((refCps / genCps) * 1000) / 1000)) : null;
-    const meta = { name, createdAt: Date.now(), prompt, refCps, genCps, speedScale, quality: graded ? { score: graded.score, speechSeconds: graded.metrics.speechSeconds, speechRatio: graded.metrics.speechRatio } : null, verify: { tries: (verifyInfo?.attempts || []).length } };
+    const createdAt = Date.now();
+    // 选段质量元数据：每段角色/分数/风险等级与理由。旧字段 quality.score/speechSeconds/speechRatio 原样保留。
+    const sampleMeta = buildQualityMeta({
+      name, source: isUrl ? 'url' : 'file', createdAt,
+      windows: windows.map((w) => ({ role: w.role || 'ref', s: w.s, e: w.e, dur: w.dur, rate: w.rate, score: w.score, baseScore: w.baseScore, risks: w.risks || null, flags: w.flags || [] })),
+      refQuality: graded, verify: verifyInfo
+    });
+    sampleMetaOut = sampleMeta;
+    const quality = {
+      ...(graded ? { score: graded.score, speechSeconds: graded.metrics.speechSeconds, speechRatio: graded.metrics.speechRatio, verdict: graded.verdict } : {}),
+      worstRisk: sampleMeta.summary.worstRisk, risks: sampleMeta.risks, flags: sampleMeta.summary.flags, sample: sampleMeta
+    };
+    const references = {};
+    for (const [i, file] of [[1, outAux1], [2, outAux2]]) {
+      if (windows[i] && fs.existsSync(file)) references[path.basename(file)] = { cps: windows[i].rate };
+    }
+    const meta = { name, createdAt, prompt, references, speakerBaseline: speakerBaseline(verifyInfo?.attempts), refCps, genCps, speedScale, quality, verify: { tries: (verifyInfo?.attempts || []).length } };
     fs.writeFileSync(path.join(outDir, 'ref.json'), JSON.stringify(meta, null, 2), 'utf8');
     if (speedScale) onLog('[voice] 语速基准：参考 ' + refCps + ' 字/秒，合成 ' + genCps + ' 字/秒 → speed×' + speedScale);
   } catch (error) { onLog('[voice] 写 ref.json 失败（不影响安装）：' + String(error?.message ?? error).slice(0, 100)); }
@@ -618,5 +649,5 @@ async function learnVoiceInto(root, { name, src, onLog, pipeTimeoutMs, separate 
   fs.writeFileSync(path.join(outDir, 'ref.txt'), prompt, 'utf8');
   const seconds = await probeSeconds(outRef);
   // work/ 的清理由 learnAndInstall 的 finally 统一做（成功/失败一视同仁），这里不再重复删。
-  return { name, bytes: size, seconds: Math.round(seconds * 10) / 10, prompt, source: isUrl ? 'url' : 'file', aux: (fs.existsSync(outAux1) ? 1 : 0) + (fs.existsSync(outAux2) ? 1 : 0) };
+  return { name, bytes: size, seconds: Math.round(seconds * 10) / 10, prompt, source: isUrl ? 'url' : 'file', aux: (fs.existsSync(outAux1) ? 1 : 0) + (fs.existsSync(outAux2) ? 1 : 0), roles: windows.map((w) => w.role || 'ref'), worstRisk: sampleMetaOut?.summary?.worstRisk ?? 'unknown' };
 }

@@ -221,9 +221,15 @@ function job(url, extra = {}) {
   return { key, url, lane: url === bili ? 'bili' : 'dyx', at: Date.now() - 1000, ids: [videoSourceId(url)], ...extra };
 }
 test('网关上传后未返回群消息回执，明确提示去重时长，重贴、换 GIF 或重启都不会补发', async t => {
-  let attempts = 0;
+  let attempts = 0, historyReads = 0;
   const { h, requests, gifs, idle } = await fixture(t, { globals: {
     fetch: async (_url, init) => {
+      if (String(_url).endsWith('/get_group_msg_history')) {
+        historyReads++;
+        return { ok: true, status: 200, json: async () => ({
+          status: 'ok', retcode: 0, data: { messages: [] }
+        }) };
+      }
       const { message } = JSON.parse(init.body);
       assert.equal(message[0].type, 'video');
       attempts++;
@@ -239,6 +245,7 @@ test('网关上传后未返回群消息回执，明确提示去重时长，重�
   }, h.cfg);
   await submit(801, bili);
   await until(() => attempts && idle());
+  assert.equal(historyReads, 1);
   const ids = [videoSourceId(bili)];
   assert.equal(h.videoDelivery.lookup(key, ids)?.status, 'unconfirmed');
   await submit(802, bili);
@@ -434,13 +441,106 @@ test('一个人限频不阻塞其他群员的已排队任务', async t => {
   assert.deepEqual(disk().links.map(v => v.url), [bili + 'a']);
 });
 
+test('同群两条 B 站并行，逆序下载仍按顺序提交，交接不清掉另一条，重启只恢复未提交项', async t => {
+  const slow = Promise.withResolvers(), receipt = Promise.withResolvers();
+  const started = [], posted = [];
+  const { h, disk, idle } = await fixture(t, { globals: {
+    downloadBiliVideo: async (url, { dir }) => {
+      const n = started.push(url);
+      if (n === 1) await slow.promise;
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, n + '.mp4');
+      fs.writeFileSync(file, Buffer.alloc(9000, n));
+      return { ok: true, sourceUrl: url, file, bytes: 9000 };
+    },
+    fetch: async (_, init) => {
+      posted.push(path.basename(JSON.parse(init.body).message[0].data.file));
+      if (posted.length === 1) await receipt.promise;
+      return { ok: true, json: async () => ({ status: 'ok', retcode: 0, data: { message_id: posted.length } }) };
+    },
+  } });
+  const urls = [firstPart, secondPart, bili];
+  for (const url of urls) h.startBiliVideoJob(key, url, 123);
+  await sleep(40);
+  assert.deepEqual(started, urls.slice(0, 2));
+  assert.deepEqual(posted, []);
+  assert.deepEqual(disk().active.map(j => j.url), started);
+  slow.resolve();
+  await until(() => posted.length === 1);
+  const saved = disk();
+  assert.deepEqual(saved.active.map(j => j.url), [secondPart]);
+  assert.equal(saved.items[0].status, 'sending');
+  receipt.resolve();
+  await until(idle);
+  assert.deepEqual(posted, ['1.mp4', '2.mp4', '3.mp4']);
+  const restarted = await fixture(t, { pending: saved });
+  restarted.h.resumeVideoWorkV2();
+  await until(() => restarted.requests.length === 2 && restarted.idle());
+  assert.deepEqual(restarted.requests, [secondPart, bili]);
+});
+
+test('同群 X 后一条 GIF 先下载完成，前一条失败后继续投递', async t => {
+  const slow = Promise.withResolvers();
+  const calls = [];
+  const { h, gifs, idle } = await fixture(t, { globals: {
+    getXMediaViaFx: async url => ({ kind: 'video', videos: [{ type: 'gif',
+      url: 'https://video.twimg.com/tweet_video/' + (url === x ? 'slow' : 'fast') + '.mp4' }] }),
+    safeFetchRawBuffer: async url => {
+      calls.push(url);
+      if (url.includes('slow')) { await slow.promise; throw Error('fixture'); }
+      return { buffer: movie };
+    },
+    downloadWithYtDlp: async () => ({ ok: false, stage: 'limit', error: 'fixture' }),
+  } });
+  h.startDyxVideoJob(key, x, 123);
+  h.startDyxVideoJob(key, x.replace('/2', '/3'), 123);
+  await until(() => calls.length === 2);
+  await sleep(25);
+  assert.equal(gifs.length, 0);
+  slow.resolve();
+  await until(idle);
+  assert.equal(gifs.length, 1);
+});
+
+test('并行探测后暂停，后续 X 图集保留在队首，恢复时不重复扣额度', async t => {
+  const slow = Promise.withResolvers();
+  const post = x.split('/video/')[0];
+  let probes = 0;
+  const { h, disk, idle, videos } = await fixture(t, { globals: {
+    getXMediaViaFx: async url => {
+      if (url === post) {
+        probes++;
+        return { ok: true, kind: 'photos', photos: [{ url: 'https://pbs.twimg.com/media/test.jpg' }] };
+      }
+      await slow.promise;
+      return { kind: 'video', videos: [{ url: 'https://video.twimg.com/ext_tw_video/123/a.mp4' }] };
+    },
+  } });
+  h.cfg.socialV2.biliVideo.senderMaxPer10min = 2;
+  h.startDyxVideoJob(key, x, 123);
+  h.startDyxVideoJob(key, post, 123, { asGif: true });
+  await until(() => probes === 1);
+  h.socialV2.paused = true;
+  slow.resolve();
+  await until(() => !disk().active.length);
+  assert.deepEqual(disk().links.map(j => j.url), [post]);
+  assert.equal(videos.length, 0);
+  assert.equal(h.calls.sent.length, 0);
+  h.socialV2.paused = false;
+  h.resumeVideoWorkV2();
+  await until(() => idle() && h.calls.sent.length > 0);
+  assert.equal(probes, 1, '恢复时复用 X 探测缓存');
+  assert.match(h.calls.sent[0].message, /没有可转 GIF 的视频/);
+  assert.equal(videos.length, 1);
+});
+
 test('队列满时保留先排好的 16 条，拒绝新链接', async t => {
   const { h, disk, videos, idle } = await fixture(t);
   h.cfg.socialV2.biliVideo.senderMaxPer10min = 20;
-  const urls = Array.from({ length: 18 }, (_, i) => bili + i);
+  const urls = Array.from({ length: 19 }, (_, i) => bili + i);
   for (const url of urls) h.startBiliVideoJob(key, url, 123);
-  assert.deepEqual(disk().links.map(v => v.url), urls.slice(1, 17));
-  await until(() => videos.length === 17 && idle());
+  assert.deepEqual(disk().links.map(v => v.url), urls.slice(2, 18));
+  await until(() => videos.length === 18 && idle());
 });
 
 test('同一小程序在群聊和私聊各回传一次，卡片标题不触发转 GIF', async t => {
@@ -892,6 +992,33 @@ for (const broken of [0, 3]) {
     }
   });
 }
+
+test('X 单档四项跳过 HEAD，断线只重试下载一次，403 不重试', async t => {
+  const urls = [1,2,3,4].map(i => 'https://video.twimg.com/ext_tw_video/' + i + '/a.mp4');
+  const attempts = [0,0,0,0];
+  let heads = 0, sends = 0;
+  const { h, idle } = await fixture(t, { globals: {
+    getXMediaViaFx: async () => ({ kind: 'video', videos: urls.map(url => ({ url })) }),
+    safeFetchRawBuffer: async (url, max, opts) => {
+      const i = urls.indexOf(url);
+      attempts[i]++;
+      if (i === 2) throw Error('抓取失败：HTTP 403');
+      if (i === 3 || (i === 0 && attempts[i] === 1)) throw Error('Client network socket disconnected before secure TLS connection was established');
+      if (i === 0) assert.ok(opts.timeoutMs > 0 && opts.timeoutMs <= 10000);
+      return { buffer: Buffer.concat([movie, Buffer.from([i])]) };
+    },
+    fetch: async (_, init) => {
+      if (init.method === 'HEAD') { heads++; return { ok: false }; }
+      if (JSON.parse(init.body).message?.[0]?.type === 'video') sends++;
+      return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: { message_id: 88 } }) };
+    },
+  } });
+  await incomingText(h, x.split('/video/')[0]);
+  await until(() => idle());
+  assert.deepEqual(attempts, [2,1,1,2]);
+  assert.equal(heads, 0);
+  assert.equal(sends, 2);
+});
 
 test('恢复多动图跳过已交接的项，同一链接再次出现只提交一次', async t => {
   const post = x.split('/video/')[0];

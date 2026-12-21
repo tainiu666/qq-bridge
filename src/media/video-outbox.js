@@ -336,7 +336,24 @@ export function createVideoOutbox(deps) {
       dropPendingLinkSources(key, [blockedSource]);
       return { sendStatus: 'failed', sent: false, error: '同源视频正在执行裁剪请求' };
     }
-    const result = await sendVideoToQQ(key, item.file, { own: delivery, asGif, requireAudio: item.requireAudio === true });
+    let noticeStarted = false;
+    let finalNoticeStarted = false;
+    const retryNotice = media => media + '已重试一次，仍无法确认送达。请先核对群消息，我不会再重发。';
+    const onQuiet = async (media, stage) => {
+      const label = media === 'image' ? '动图' : '视频';
+      if (stage === 'afterRetry') {
+        if (finalNoticeStarted) return false;
+        finalNoticeStarted = true;
+        const suffix = noticeStarted ? '' : VIDEO_DEDUPE_MS / 60000 + ' 分钟内会自动去重。';
+        await sendToQQ(key, retryNotice(label) + suffix, { ai: true });
+        return true;
+      }
+      if (noticeStarted) return;
+      noticeStarted = true;
+      log('[video] 群内暂无后续消息，提前发送原有回执提示，再核对两次');
+      await sendToQQ(key, 'QQ 没给' + label + '回执。只有群记录能确认缺失时才会重试一次，无法确认就不重发。' + VIDEO_DEDUPE_MS / 60000 + ' 分钟内会自动去重。', { ai: true });
+    };
+    const result = await sendVideoToQQ(key, item.file, { own: delivery, onQuiet, asGif, requireAudio: item.requireAudio === true });
     if (result.sent) {
       appendActivity(key + ' [video] 已发出 ' + result.format + ' ' + String(item.title || '').slice(0, 40));
       biliNoteIntroV2(key, { ...item, kind: result.format === 'video' ? 'video' : 'preview' });
@@ -348,9 +365,13 @@ export function createVideoOutbox(deps) {
       log('[video] ' + key + ' 回执未确认，保持原格式不补发：' + String(result.note || '').slice(0, 80));
       const media = result.format === 'gif' ? '动图' : result.format === 'frames' ? '视频预览' : '视频';
       const chat = key.startsWith('group:') ? '群消息' : '聊天记录';
-      const notice = `QQ 没给${media}回执，可能已经发出。请先核对${chat}，我不会自动重发。`
-        + `${VIDEO_DEDUPE_MS / 60000} 分钟内重贴同一链接会被跳过，确认没收到请等这段时间过后再发。`;
-      await sendToQQ(key, notice, { ai: true }).catch(() => {});
+      const notice = delivery?.historyRetried
+        ? retryNotice(media)
+        : `QQ 没给${media}回执，可能已经发出。请先核对${chat}，我不会自动重发。`;
+      if (!finalNoticeStarted && (!noticeStarted || delivery?.historyRetried)) {
+        const text = noticeStarted ? notice : notice + `${VIDEO_DEDUPE_MS / 60000} 分钟内重贴同一链接会被跳过，确认没收到请等这段时间过后再发。`;
+        await sendToQQ(key, text, { ai: true }).catch(() => {});
+      }
     } else if (result.sendStatus === 'failed') {
       if (item.parentSource) downloads.forget(key, item.parentSource);
       for (const source of delivery.ids) {
@@ -376,7 +397,7 @@ export function createVideoOutbox(deps) {
     // 下载任务和成品在同一次落盘中交接，重启时只会恢复其中一份。
     // 多媒体帖仍有后续任务，当前项和父任务进度一起落盘。
     if (batch) batch.item.completed.push(batch.id);
-    else downloads.detach(key, lane);
+    else downloads.detach(key, lane, delivery);
     const { file, title, uploader, durationSec, asGif, requireAudio, sourcePlatform } = item;
     biliQueuePush(key, { lane, file, title, uploader, durationSec, parentSource: batch?.source, asGif: asGif === true, requireAudio: requireAudio === true,
       sourcePlatform: sourcePlatform === 'bili' ? 'bili' : '', at: Date.now(), ids: [queueId, ...record.ids.filter((id) => id !== queueId)], delivery: record });

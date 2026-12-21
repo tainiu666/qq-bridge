@@ -26,6 +26,7 @@ import { VIDEO_CLIP_LIMITS } from './video-clip.js';
 // 2026-12-07 起不再依赖第三方插件 dsh-memewiki —— 那个插件换机后没装过，
 // 而提示词还在教她调 search_meme_wiki，等于每次查梗都撞一次 unknown tool。
 import { addMemeWiki, countMemeWiki, ensureMemeWikiDb, logMemeMiss, searchMemeWiki } from './meme-wiki.js';
+import { ArgumentNormalizationError, canonicalKey, normalizeToolArguments, normalizeWakeArguments, prepareToolInputSchema, TOOL_ARGUMENT_ALIASES } from './mcp-qq-arguments.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -48,14 +49,6 @@ const NO_SELF_KEY_TOOLS = new Set(['qq_asmr_search', 'qq_asmr_tracks', 'qq_asmr_
 /** 所有「非当前会话」的拒绝共用同一句文案：不可区分，避免群号枚举 oracle。 */
 const SELF_KEY_DENIAL = '该会话不可用';
 
-/** 归一化会话 key（与桥接 canonicalKey 同口径：去掉前导零、校验正整数）。 */
-function canonicalKey(value) {
-  const m = /^(group|private):(\d{1,20})$/.exec(String(value ?? '').trim());
-  if (!m) return '';
-  const id = Number(m[2]);
-  if (!Number.isSafeInteger(id) || id <= 0) return '';
-  return `${m[1]}:${id}`;
-}
 
 /**
  * 校验一次带 key 的调用是否指向当前会话。
@@ -510,55 +503,8 @@ const TOOL_CONFIG_FLAGS = {
   qq_recall_message: 'recallMessage',
 };
 const disabledTools = [];
-// 别名必须同时出现在 schema 与规范化入口中，否则 Zod 会先把它丢弃。
-// 只兼容已有的等价参数，不把消息里的空格解释成分条。
-const TOOL_ARGUMENT_ALIASES = {
-  qq_send_message: { key: ['target'], messages: ['message', 'text', 'content'] },
-  qq_get_message_detail: { key: ['target'] }
-};
-
-function foldArgumentAliases(args, aliases, required = new Set()) {
-  const next = { ...args };
-  for (const [canonical, alternatives] of Object.entries(aliases)) {
-    const supplied = [canonical, ...alternatives].filter((field) => args[field] !== undefined);
-    if (!supplied.length) {
-      if (required.has(canonical)) throw new Error(`缺少参数 ${canonical}（也可使用 ${alternatives.join('/')}）`);
-      continue;
-    }
-    const comparable = (value) => canonical === 'key' ? (canonicalKey(value) || String(value)) : JSON.stringify(value);
-    if (supplied.some((field) => comparable(args[field]) !== comparable(args[supplied[0]]))) {
-      throw new Error(`参数 ${canonical} 与其别名 ${alternatives.join('/')} 冲突，请只传一种写法`);
-    }
-    next[canonical] = canonical === 'key' ? (canonicalKey(args[supplied[0]]) || args[supplied[0]]) : args[supplied[0]];
-    for (const field of alternatives) delete next[field];
-  }
-  return next;
-}
-
-function normalizeWakeArguments(config) {
-  const next = { ...config };
-  if (next.mode !== undefined) {
-    const mode = String(next.mode).trim().toLowerCase();
-    if (['diving', 'silent', 'quiet', 'sleep', 'normal', '潜水', '安静', '正常'].includes(mode)) next.mode = 'diving';
-    else if (['active', 'chat', 'talking', '活跃'].includes(mode)) next.mode = 'active';
-    else throw new Error('mode 无效：请使用 diving（潜水/安静）或 active（活跃）');
-  }
-  if (next.triggers) {
-    const triggers = { ...next.triggers };
-    for (const field of ['keywords', 'keyword']) {
-      if (triggers[field] === undefined) continue;
-      if (typeof triggers[field] === 'boolean') {
-        throw new Error('keyword/keywords 需要关键词字符串或数组；不能用布尔值开启，保留原关键词时请省略该字段');
-      }
-      triggers[field] = (Array.isArray(triggers[field]) ? triggers[field] : triggers[field].split(/[,，、\s]+/))
-        .map((value) => String(value).trim()).filter(Boolean);
-    }
-    next.triggers = foldArgumentAliases(triggers, {
-      atMention: ['at'], nameMention: ['name'], keywords: ['keyword'], probability: ['prob']
-    });
-  }
-  return next;
-}
+// 参数别名归并、唤醒配置标准化与注册期 schema 扩写已抽到 mcp-qq-arguments.js（独立可离线测试）；
+// 这里只保留注册接入，别名表与归并逻辑不在本文件重复实现。
 
 {
   const registerTool = server.registerTool.bind(server);
@@ -579,18 +525,15 @@ function normalizeWakeArguments(config) {
     // 「该不该校验」等于让攻击者自己选考卷。
     const schema = rest.length >= 2 ? rest[rest.length - 2] : undefined;
     const handler = rest[rest.length - 1];
-    const shape = { ...schema };
     const aliases = TOOL_ARGUMENT_ALIASES[name] || {};
-    const required = new Set();
-    for (const [canonical, alternatives] of Object.entries(aliases)) {
-      if (!schema[canonical].isOptional()) required.add(canonical);
-      shape[canonical] = schema[canonical].optional();
-      for (const alias of alternatives) shape[alias] = schema[canonical].optional().describe(`${canonical} 的别名；请只使用一种写法`);
-    }
+    const { shape, required } = prepareToolInputSchema(schema ?? {}, aliases, name);
     const guarded = async (args, ...tail) => {
       let canonicalArgs;
-      try { canonicalArgs = foldArgumentAliases(args, aliases, required); }
-      catch (error) { return { content: [{ type: 'text', text: `参数错误：${error.message}` }], isError: true }; }
+      try { canonicalArgs = normalizeToolArguments(name, args, { aliases, required }); }
+      catch (error) {
+        const message = '参数错误：' + (error instanceof ArgumentNormalizationError ? error.message : errorText(error, '无法解析工具参数'));
+        return { content: [{ type: 'text', text: message }], isError: true };
+      }
       // 2026-12-07 验收修复：ASMR 四件套的 key 是「可选、桥接根本不读」的装饰参数，
       // 但旧判据按「schema 声明了 key」强制 selfKeyGuard，不传就报「该会话不可用」。
       // 豁免表是静态声明，不是用运行时 arguments 自证清白，安全边界不放松。

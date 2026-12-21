@@ -54,7 +54,7 @@ def make_face(bg=(210, 190, 170), skin=(238, 200, 170), hair=(60, 40, 30),
 
 
 def run_script(script, *args, env=None):
-    e = dict(os.environ)
+    e = dict(os.environ, QQB_IDENTITY_BACKEND='classic_cv')
     e['PYTHONIOENCODING'] = 'utf-8'
     e['PYTHONUTF8'] = '1'
     e['PYTHONDONTWRITEBYTECODE'] = '1'

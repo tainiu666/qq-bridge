@@ -1,4 +1,6 @@
 import { readDrawStats } from '../draw-stats.js';
+import { queueMetricsSnapshot } from '../queue-metrics.js';
+import { getAsyncWriteStats } from '../config-store.js';
 
 export function registerStatusRoutes(on, deps) {
   const {
@@ -56,6 +58,8 @@ export function registerStatusRoutes(on, deps) {
       // 属于管理侧观测，不该进 QQ 会话里那个受限的智能体视图。
       snowluma: snowlumaHealthSnapshot(),
       hookWatchdog: deps.hookWatchdogRef ? deps.hookWatchdogRef.snapshot() : null,
+      queueMetrics: queueMetricsSnapshot(),
+      asyncStorage: getAsyncWriteStats(),
       activity: readActivityTail(100)
     });
   });

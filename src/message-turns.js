@@ -1,5 +1,12 @@
 import { drawResultFields } from './draw-stats.js';
 
+export function corruptStoredSession(error) {
+  const message = String(error?.message ?? error ?? '');
+  const match = /stored session "(qqb-[gp]-\d+(?:-[a-f0-9]{32})?)" is corrupt: session "\1": stored log is corrupt:/i.exec(message);
+  if (!match || (error?.details?.sessionId && error.details.sessionId !== match[1])) return '';
+  return match[1];
+}
+
 export function createMessageTurns(deps) {
   const {
     isSendToolName, pendingSendToolCalls, toolSendBlocksFallback, sendToolSucceededSessions,
@@ -588,6 +595,15 @@ export function createMessageTurns(deps) {
       await sendToQQ(key, `🔐 agent 请求审批：${safeToolName}${reason}\n回复「通过」或「拒绝」`);
       await registerPending(key, { kind: 'approval', rpcId: envelope.rpcId, sessionId: frame.sessionId, clientId: frame.clientId, eventId: frame.eventId, toolName: frame.toolName });
     } else if (frame.type === 'stream/error') {
+      const corrupt = corruptStoredSession(frame.error);
+      if (corrupt && (!frame.sessionId || frame.sessionId === corrupt)) {
+        const slot = Object.keys(deps.state.sessions).find(k => deps.state.sessions[k] === corrupt);
+        if (slot) {
+          retireSessionOne(slot, corrupt, { preserveConversation: true, keepStoredLog: true });
+          log('[自愈] DSH 会话日志损坏，已解除单个映射，保留旧日志和群上下文');
+        } else api.events.forget?.(corrupt);
+        return;
+      }
       log('事件流错误:', frame.error);
       // [selfheal] 宿主侧会话消失（DSH 重启/归档/换端口）：那个回合永远不会有 turn/end，
       // 忙标记和 30 分钟租约就白等着——整段时间里这个会话的 @ 全被当成「繁忙」暂存。

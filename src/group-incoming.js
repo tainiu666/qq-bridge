@@ -1,9 +1,12 @@
+import { localEmotionHint } from './emotion/model.js';
+import { analyzeMeaning } from './emotion/semantics.js';
+
 export function createGroupIncoming(deps) {
   const {
     segmentsToText, groupAddress, appendSocialV2Message, extractForwardIds, groupCorrection, log,
     videoMessageText, videoDirectives, logSanitizedVideoUrl, noteClipIntent, flushReadyVideosV2,
     claimXAlbumContinueV2, runXAlbumContinuationV2, xStatusIdOfV2, maybeHandleBiliShareV2,
-    maybeHandleDyxShareV2, recordEmotionV2, sootheEmotionV2, feedSlangWindow, socialV2, appendActivity,
+    maybeHandleDyxShareV2, recordEmotionV2, feedSlangWindow, socialV2, appendActivity,
     getSocialV2State, scheduleWakeV2, evaluateWakeTriggerV2,
   } = deps;
 
@@ -91,7 +94,21 @@ export function createGroupIncoming(deps) {
       || (media.kind === 'image' && (media.emojiId || media.emojiPackageId || media.subType === '1'));
     const hasSticker = mediaList.some(isEmotionSticker);
     const hasMedia = mediaList.some((media) => !isEmotionSticker(media));
+    const config = cfg.socialV2?.emotion;
+    const previous = socialV2.conversations?.get(key)?.recentMessages?.findLast(m =>
+      m.seq < appended.seq && !m.recalled && !m.isSelf && String(m.userId) === String(event.user_id)
+      && Date.now() - m.time < 120000);
+    // 只延续明确的语气提示，不把上一句普通笑声或引用原文当成本句的免责理由。
+    const context = previous?.plain?.match(/^(?:我在|接下来|刚才是)?(开玩笑|说反话|反讽|阴阳|逗你玩)[啊呀呢啦。！!~～]*$/)?.[1] || '';
+    let hint;
+    if (config?.model?.enabled && config.enabled !== false && config.mode !== 'legacy' &&
+        kind === 'group' && !socialV2.paused && !emotionAddressedToOther &&
+        analyzeMeaning({text:emotionText,context,targeted:emotionAddressedToSelf}).uncertain) {
+      hint = await localEmotionHint(config.model,emotionText);
+      if (incoming.recalled) return;
+    }
     recordEmotionV2(cfg, key, {
+      context, hint,
       seq: appended.seq,
       messageId: appended.messageId,
       userId: event.user_id,
@@ -103,8 +120,6 @@ export function createGroupIncoming(deps) {
       hasMedia,
       stickerOnly: hasSticker && !hasMedia && !emotionText.trim()
     });
-    // 管理员一哄就消气（抱抱/亲亲/别气了/点名原谅）：心情顺下去，点名的那位连记仇分一起清。
-    sootheEmotionV2(cfg, key, { text: emotionText, isOwner });
     // 二代同样收集群聊黑话学习素材（AI 自主提交之外，桥接仍自动提取高频陌生词）
     if (kind === 'group') feedSlangWindow(key, sender, plainContent);
     if (socialV2.paused) {
@@ -126,5 +141,17 @@ export function createGroupIncoming(deps) {
     return;
   }
 
-  return { receiveGroupMessage };
+  // 启用异步分类时同群按原顺序处理，独立群不会互相等待。
+  const pending = new Map();
+  return { receiveGroupMessage(input) {
+    const {key, cfg, kind} = input;
+    const previous = pending.get(key);
+    if (!previous && (kind !== 'group' || !cfg.socialV2?.emotion?.model?.enabled))
+      return receiveGroupMessage(input);
+    const task = (previous || Promise.resolve()).catch(() => {}).then(() => {
+      if (!input.incoming.recalled) return receiveGroupMessage(input);
+    }).finally(() => { if (pending.get(key) === task) pending.delete(key); });
+    pending.set(key, task);
+    return task;
+  } };
 }

@@ -1,5 +1,7 @@
 
+import crypto from 'node:crypto';
 import { isXAccountHost, xAccountFetchEnabled } from '../x-policy.js';
+import { atomicWriteJsonAsync } from '../config-store.js';
 
 export function registerWebRoutes(on, deps) {
   const {
@@ -88,10 +90,10 @@ export function registerWebRoutes(on, deps) {
     if (!browser) { sendJson({ ok: false, error: '没找到 Chrome/Edge，刷不了' }, 502); return; }
     const scrolls = Math.max(1, Math.min(20, Number(body?.scrolls) || 8));
     // 4 分钟内刚搜过同一个东西：直接把上次的结果给他，省得又去撞抖音的限流。
-    const cacheDir0 = path.join(STATE_DIR, 'wb-cache');
-    const cacheFile0 = path.join(cacheDir0, crypto.createHash('sha1').update(String(target) + '|' + String(scrolls)).digest('hex').slice(0, 16) + '.json');
+    const cacheKey = crypto.createHash('sha1').update(target + '|' + scrolls).digest('hex').slice(0, 16);
+    const cacheFile = path.join(STATE_DIR, 'wb-cache', cacheKey + '.json');
     try {
-      const c0 = JSON.parse(fs.readFileSync(cacheFile0, 'utf8'));
+      const c0 = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
       const ageMs = Date.now() - Number(c0.at || 0);
       const c0Items = Array.isArray(c0.items) ? c0.items : [];
       if (ageMs < 4 * 60 * 1000 && c0Items.some((x) => x.site === '抖音搜索')) {
@@ -216,9 +218,6 @@ export function registerWebRoutes(on, deps) {
     // 结果缓存：抖音搜索接口按 IP/账号限流，刷几次就开始「静默拦截」（不弹滑块、直接给空）。
     // 命中缓存时优先给上次的真结果，别让群友干等一百秒看空气。
     const searchHits = items.filter((x) => x.site === '抖音搜索').length;
-    const cacheDir = path.join(STATE_DIR, 'wb-cache');
-    const cacheKey = crypto.createHash('sha1').update(String(target) + '|' + String(scrolls)).digest('hex').slice(0, 16);
-    const cacheFile = path.join(cacheDir, cacheKey + '.json');
     let servedFromCache = false;
     let respNote = String(result.note || '');
     // 【2026-11-14 修·登录墙记忆】撞墙的站正文是空的，但 profile 目录照样存在，
@@ -236,11 +235,12 @@ export function registerWebRoutes(on, deps) {
     } catch {}
     if (searchHits > 0) {
       // 真拿到了：更新缓存，并记「这个 profile 已经过审」，24 小时内不用再热身。
-      try {
-        fs.mkdirSync(cacheDir, { recursive: true });
-        fs.writeFileSync(cacheFile, JSON.stringify({ at: Date.now(), url: result.url, title: result.title, items: items.slice(0, 120), text: String(result.text || '').slice(0, 6000) }));
-      } catch {}
-      try { fs.writeFileSync(trustFile, JSON.stringify({ at: Date.now(), key: profileKey })); } catch {}
+      const at = Date.now();
+      const writes = await Promise.allSettled([
+        atomicWriteJsonAsync(cacheFile, { at, url: result.url, title: result.title, items: items.slice(0, 120), text: String(result.text || '').slice(0, 6000) }),
+        atomicWriteJsonAsync(trustFile, { at, key: profileKey })
+      ]);
+      if (writes.some(r => r.status === 'rejected')) log('[browse] 搜索缓存写入未全部成功，仍返回本次结果');
     } else if (isSearchUrl) {
       // 没拿到：看看缓存（30 分钟内）能不能顶上。
       try {

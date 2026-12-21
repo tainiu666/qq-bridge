@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import { validateBrowserRequest } from './web-request-guard.js';
-import { waitDevtoolsTarget } from './devtools-probe.js';
+import { waitDevtoolsUrl } from './devtools-probe.js';
 
 function pickPort() {
   return new Promise((resolve, reject) => {
@@ -122,7 +122,7 @@ export async function renderWithCookies(browserPath, url, opts = {}) {
   }
   const cleanup = () => { try { child.kill('SIGKILL'); } catch {} };
   try {
-    const wsUrl = await waitDevtoolsTarget(port, Date.now() + 15000, { probeTimeoutMs: 2500, intervalMs: 350, emptyValue: null });
+    const wsUrl = await waitDevtoolsUrl(port, Date.now() + 15000, { probeTimeoutMs: 2500, intervalMs: 350, emptyValue: null });
     if (!wsUrl) { cleanup(); return { ok: false, error: 'DevTools 未就绪' }; }
     const WS = globalThis.WebSocket;
     if (typeof WS !== 'function') { cleanup(); return { ok: false, error: '当前 Node 没有 WebSocket，无法走 CDP' }; }

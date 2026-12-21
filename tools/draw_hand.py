@@ -40,6 +40,11 @@ def plan(record, size, side):
         raise ValueError("手部区域太小，不做局部修复。")
     if sum((x2-x1)*(y2-y1) for x1,y1,x2,y2 in hands) > width*height*.15:
         raise ValueError("手框覆盖过大，请先核对检测。")
+    return patch_layout(hands, size)
+
+
+def patch_layout(hands, size):
+    width, height = size
     x1, y1 = min(b[0] for b in hands), min(b[1] for b in hands)
     x2, y2 = max(b[2] for b in hands), max(b[3] for b in hands)
     # Include wrists, cuffs and the shared prop as context, never as repaint targets.
@@ -55,7 +60,7 @@ def plan(record, size, side):
     return {"boxes": hands, "crop": (x,y,w,h), "sample": (flow._r8(w*scale), flow._r8(h*scale))}
 
 
-def hand_graph(source, layout, ckpt, layers, prompt, seed, denoise):
+def hand_graph(source, layout, ckpt, layers, prompt, seed, denoise, negative=None):
     g = flow.Graph()
     load = g.add("CheckpointLoaderSimple", ckpt_name=ckpt)
     model, clip, vae = g.out(load), g.out(load, 1), g.out(load, 2)
@@ -76,7 +81,7 @@ def hand_graph(source, layout, ckpt, layers, prompt, seed, denoise):
     encoded = g.add("VAEEncode", pixels=g.out(large), vae=vae)
     masked = g.add("SetLatentNoiseMask", samples=g.out(encoded), mask=g.out(mask))
     pos = g.add("CLIPTextEncode", clip=clip, text=prompt)
-    neg = g.add("CLIPTextEncode", clip=clip, text="extra fingers, fused fingers, distorted hands, duplicate hands, text, watermark")
+    neg = g.add("CLIPTextEncode", clip=clip, text=negative or "extra fingers, fused fingers, distorted hands, duplicate hands, text, watermark")
     ks = g.add("KSampler", model=model, positive=g.out(pos), negative=g.out(neg), latent_image=g.out(masked),
                seed=seed, denoise=denoise, steps=20, cfg=5., sampler_name="euler_ancestral", scheduler="normal")
     new = g.add("VAEDecode", samples=g.out(ks), vae=vae)

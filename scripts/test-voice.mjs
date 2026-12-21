@@ -206,7 +206,7 @@ console.log('## 语音标记解析（voice-marks.js：从 bridge 闭包里抽出
   // 这三个标记是「她能不能开口」的唯一入口，正则错一个字符的后果是标记原样出现在
   // 群聊气泡里。它现在是纯函数，所以这里喂样例即可，不需要起桥接。
   const { parseVoiceMarkers, VOICE_MARK_PROFILES, VOICE_MARK_LANGS, VOICE_MARK_MAX_CHARS } = await import('../src/voice-marks.js');
-  ok(JSON.stringify(VOICE_MARK_PROFILES) === JSON.stringify(['daily', 'sweet', 'spicy', 'explain']), '音色档白名单与预设一致', VOICE_MARK_PROFILES.join('/'));
+  ok(JSON.stringify(VOICE_MARK_PROFILES) === JSON.stringify(['daily', 'sweet', 'spicy', 'explain', 'coax', 'sad', 'angry', 'sleepy', 'excited', 'whisper']), '音色档白名单与预设一致', VOICE_MARK_PROFILES.join('/'));
   ok(JSON.stringify(VOICE_MARK_LANGS) === JSON.stringify(['zh', 'ja', 'en']), '语种白名单', VOICE_MARK_LANGS.join('/'));
   const plain = parseVoiceMarkers('[voice:你好呀]');
   ok(plain.text === '' && plain.texts.length === 1 && plain.texts[0].text === '你好呀', '[voice:…] 被剥出并转成待合成文本');
@@ -249,7 +249,7 @@ console.log('## preset 人设已描述语音能力（否则 AI 不知道自己�
   // 否则她会去找不存在的工具、或干脆假装发过语音。
   ok(preset.includes('[voice:') && preset.includes('[语音:'), '人设给出 [voice:…] / [语音:…] 标记写法');
   ok(preset.includes('[sing:'), '人设给出 [sing:…] 唱歌标记');
-  ok(/daily\/sweet\/spicy\/explain/.test(preset), '人设列出音色档参数（daily/sweet/spicy/explain）');
+  ok(/daily\/sweet\/spicy\/explain\/coax\/sad\/angry\/sleepy\/excited\/whisper/.test(preset), '人设列出音色档参数（daily/sweet/spicy/explain）');
   ok(/一条消息最多两条/.test(preset), '人设说明一条消息最多两条语音');
   ok(/看不见就是正常状态/.test(preset), '人设说明语音工具组未开启时看不见是正常状态');
   ok(/假装发了语音/.test(preset), '人设禁止假装发语音');

@@ -588,7 +588,7 @@ QQ 的 hq2 两段采样最多等 670 秒，子进程上限 695 秒，预设上�
 - 「`--hires` 会糊，要清晰别用」——**反了**，hires 正是画质正解，缩水才出锯齿。
 - 「中文提示词没用」——对 SDXL 线成立，对千问线不成立，别混。
 - 「加 FreeU 更好」——实测抹细节（95.6），v170 上别开。
-- 「openpose 锁姿势」——本机没骨架素材也没预处理器，用不了；人偶线稿走 canny。
+- 本机可用 `tools/pose_local.py` 从深度图生成骨架。选图、双挂和局修见[升级用法](draw-selection-2026-12-20.md)。
 
 ### 底座守卫（2026-12-04 加）
 
@@ -613,3 +613,21 @@ QQ 的 hq2 两段采样最多等 670 秒，子进程上限 695 秒，预设上�
 **选择权重**　默认不叠加画质 LoRA。光辉 hq2 的 `--quality on` / `quality: true` 用 0.9，`--quality cel` / `quality: "cel"` 用 0.55。两档都只加 `add_detail_slider_illustrious_v1.2.safetensors`，已手填同款时以手填为准。旧版工具没有平涂档或使用光辉 flow 时，直接在 `loras` 传模型和权重。目录用 `baseKind` 与混挂检查对齐，保留原始 `base`，文件头未知时可能按文件名推断。
 
 **平涂人像补测**　同一成年原创角色、紫幕、光辉 v170、种子 528418、896×1216、20 步、无二次采样。关 / 0.55 / 0.9 的全图高频细节依次为 3.21 / 3.52 / 3.21。0.55 保留了内幕褶皱，0.9 的中央背景接近纯色，眼形也有变化。只测了一个种子。背景需要保留层次时先试平涂档，仍须按原设定复核脸、饰品与遮挡。
+
+### 角色画质与试稿审片（2026-12-21）
+
+1. 从原话提取不可变条件。角色与衣装、景别与背景、时间光源、左右手和物件接触各写一遍。光辉把场景和动作提前，千问用中文短句。复杂要求可传 brief、preview_prompt=true、augment_prompt=true，阅读 PROMPT 和核对项。锁词、编辑、分区图保留原文。正式提交采用已确认的成稿时关闭扩写，避免重复。
+2. visual_target 用简短英文描述能从图上核实的画面。两条路线均可回传 ART。光辉 hq2 的 draft_variants=2–6 把结构分与可用的审美、语义信号结合。试稿技术分偏低时降序，结构硬拒的图不入选，定稿仍须过 85 分线和 QA。相同批次缺项则全批跳过该维度。参考身份只在显式提供时参与，min_identity 硬门槛不变。
+3. 时间充足可先传 draft_only=true、draft_variants=2，只看 A–F 拼版。按原话逐项看脸、手指、握点、发饰边缘、背景时间、杂物和光源，再根据 SEEDS 选种子。传 seed、关闭 draft_only 和 draft_variants，其他参数保持一致再定稿。低步数试稿到高清有构图漂移，须重新看定稿。拼版仅供内部审片，不能发送。时间紧时只跑一次自动选优。
+4. 单人光辉角色卡可传 tune_character=true。已指定权重、锁词、历史不足均不自动修改。效果与明确配方反馈按角色、底模和画风记录到 state/draw-tuning.json，最多 500 条，不存提示词。finish_strength=0.35 是可选的局部层次增强，默认关闭，保留原 PNG。画风平涂或线条已有锐边时优先关闭。
+5. ART 中 aesthetic 是 LAION CLIP B/32 线性预测，semantic 是英文图文余弦相似度。只比较同目标的候选。inspect 列出需要看图核实的条件，可能漏报、误报。手部框与腕点只是定位，21 点落在画面内不等于手指结构正确。戴手套或握物须放大检查。
+
+本机可选权重存放在 models/art-quality/，不入库，运行时不联网。Xenova/clip-vit-base-patch32 的 tokenizer.json 和 onnx/model_quantized.onnx 放在该目录根部。LAION-AI/aesthetic-predictor 的 sa_0_4_vit_b_32_linear.pth 通过 torch.load(weights_only=True, map_location="cpu") 离线提取 weight 和 bias 为 linear.npz。MediaPipe 官方 hand_landmarker/float16/1 的 hand_landmarker.task 放同目录。运行环境使用 Comfy Python、tokenizers、NumPy、Pillow，onnxruntime 与 mediapipe 可放在同目录 runtime 下。缺依赖时降级并报告，禁止因此绕过原有 QA。
+
+## 2026-12-21 同画质提速
+
+- 光辉 hq2 预检可传 preview_prompt=true 和 plan_character=角色名，一次看提示词、角色卡、调参和配方。BRIEF 仅建议，未自动挂载。普通预检仍离线。
+- speed_mode 可选 direct 直出、balanced 两稿、studio 三稿。显式 draft_variants 优先。复杂构图显式分档时试稿升到 20 步，其余用 12 步，可用 draft_steps 指定 12 或 20。定稿沿用速查表，分档不降低步数、尺寸、高清修复或检查。
+- 人工选图加 draft_only=true，选好后保留种子和画面参数，移除试稿、排序参数并用 direct。多稿共享一次提交，逐种子独立采样，原图逐张审核。批量回执异常先对账，勿重复提交。CLI 可用 --serial-drafts 回到串行。
+- 同一批次共用底模、LoRA 和文本编码，不跨任务锁显存。显存总量至少 6 GiB 且设备可识别时，可在生成期预载 CPU 审片模型。draft.batch 和 timings 记录执行时间及复用信息。
+- repair_first=true 只在首张单人技术检查未过且有可信小框时优先局修，保留复核与原有重试预算。手动 repair_regions 优先，回执不明先对账。改图和千问沿用原路径。

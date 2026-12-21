@@ -2,13 +2,29 @@ import { videoCommandText } from './share-card.js';
 import { confirmedMessageId } from './video-delivery.js';
 import { looksLikeUnknownSendError } from './media-delivery.js';
 
+// 自动图集共用一条回执提示。提示不替代历史核对，也不作为图片送达凭据。
+export function albumQuietNotice(key, sendToQQ, suffix = '') {
+  let started = false, messageId = null;
+  return {
+    get started() { return started; },
+    get messageId() { return messageId; },
+    async onQuiet() {
+      if (started) return;
+      started = true;
+      const text = '图集有图片没拿到 QQ 回执，正在逐张核对。只有确认缺失的图片才会重试一次，请先别重复贴链接。' + suffix;
+      const sent = await sendToQQ(key, text, { ai: true });
+      messageId = sent?.messageIds?.[0] ?? null;
+    },
+  };
+}
+
 export function createAlbumDelivery({
   videoDelivery, recordMediaSafe, canonicalV2Key, sendImageToQQ, sendToQQ, log,
   getConfig, fetchPhoto, acceptImageBuffer, xPhotoOrigUrl, getXMediaViaFx,
   statusIdFromLink, downloads, notifyVideoGate, onContinued,
 }) {
   // 图片下载可以并发，认领和提交之间必须同步。tried 也可能是重启前已提交的图片。
-  async function sendAlbumImage(key, albumId, hash, buffer) {
+  async function sendAlbumImage(key, albumId, hash, buffer, onQuiet) {
     const scope = canonicalV2Key(key);
     const tracked = scope && albumId && hash;
     if (tracked) {
@@ -23,7 +39,7 @@ export function createAlbumDelivery({
     let status;
     let failure;
     try {
-      const receipt = await sendImageToQQ(key, buffer);
+      const receipt = await sendImageToQQ(key, buffer, { gallery: true, onQuiet });
       status = confirmedMessageId(receipt) === null ? 'unconfirmed' : 'sent';
     } catch (error) {
       status = looksLikeUnknownSendError(error) ? 'unconfirmed' : 'failed';
@@ -69,12 +85,18 @@ export function createAlbumDelivery({
       ? wanted.length
       : Math.max(1, Math.min(9, Number(getConfig()?.xAlbumMax) || 4));
     const list = wanted.slice(0, cap);
+    const notice = getConfig()?.xAlbumNote === false ? null : albumQuietNotice(key, sendToQQ,
+      '原帖共 ' + images.size + ' 张。' + (tracked ? '本轮结束后如需补齐，请引用这条说「都发」。' : ''));
     let sent = 0;
     let unconfirmed = 0;
     let tried = 0;
     const failed = [];
-    for (const [hash, target] of list) {
-      const buffer = await downloadPhoto(target);
+    // 当前图片等待 QQ 回执时最多预取下一张，提交仍按顺序逐张认领。
+    const preload = index => index < list.length ? downloadPhoto(list[index][1]).catch(() => null) : null;
+    let next = preload(0);
+    for (const [index, [hash, target]] of list.entries()) {
+      const buffer = await next;
+      next = preload(index + 1);
       if (!buffer) {
         // 等待下载时其他入口可能已提交，迟到的下载失败不能覆盖投递结果。
         if (tracked && !videoDelivery.albumWanted(scope, albumId, hash)) continue;
@@ -84,7 +106,7 @@ export function createAlbumDelivery({
         continue;
       }
       try {
-        const result = await sendAlbumImage(key, albumId, hash, buffer);
+        const result = await sendAlbumImage(key, albumId, hash, buffer, notice?.onQuiet);
         if (result.duplicate) continue;
         if (result.status === 'sent') sent++;
         else unconfirmed++;
@@ -95,9 +117,11 @@ export function createAlbumDelivery({
       tried++;
     }
     const skipped = wanted.length - list.length;
+    if (tracked && notice?.messageId != null) videoDelivery.albumNote(scope, albumId, notice.messageId);
     const summary = tracked ? videoDelivery.albumSummary(scope, albumId, [...images.keys()]) : null;
     return {
       sent, unconfirmed, total: images.size, tried, failed, skipped,
+      ...(notice?.started ? { quietNotice: true } : {}),
       remaining: summary?.remaining ?? skipped,
       albumSent: summary?.sent ?? sent,
       albumUnconfirmed: (summary?.unconfirmed ?? unconfirmed) + (summary?.tried ?? 0),
@@ -109,6 +133,7 @@ export function createAlbumDelivery({
    * 并把这条说明的 messageId 记到账本上 —— 群员引用它说「都发」才能对上同一组图。
    */
   async function sendXAlbumNoteV2(key, albumId, album, { mixed = false } = {}) {
+    if (album.quietNotice) return null;
     // 说明消息可以用 socialV2.biliVideo.xAlbumNote=false 关掉（关掉就没有可引用的锚点，
     // 续发仍可用「链接 + 都发」，只是少了「引用这条」的便利）。
     if (getConfig()?.xAlbumNote === false) return null;

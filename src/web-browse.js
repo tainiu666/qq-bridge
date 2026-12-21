@@ -11,7 +11,7 @@ import { cdpDriver, humanWheel, humanRead, humanMove } from './human-drive.js';
 import { parseCookiesFile, writeCookiesFile } from './web-read-cookies.js';
 import { createCaptchaSolver } from './web-captcha.js';
 import { validateBrowserRequest } from './web-request-guard.js';
-import { waitDevtoolsTarget } from './devtools-probe.js';
+import { waitDevtoolsUrl } from './devtools-probe.js';
 import { stripTags } from './html-text.js';
 
 function pickPort() {
@@ -265,7 +265,7 @@ export async function browseWithCookies(browserPath, url, opts = {}) {
   const apis = [];
   const shots = [];
   try {
-    const wsUrl = await waitDevtoolsTarget(port, Date.now() + 15000, { probeTimeoutMs: 1500, intervalMs: 250, emptyValue: '' });
+    const wsUrl = await waitDevtoolsUrl(port, Date.now() + 15000, { probeTimeoutMs: 1500, intervalMs: 250, emptyValue: '' });
     if (!wsUrl) { cleanup(); return { ok: false, error: spawnError ? '浏览器启动失败：' + spawnError.message : 'DevTools 未就绪' }; }
     const WS = globalThis.WebSocket;
     if (typeof WS !== 'function') { cleanup(); return { ok: false, error: '当前 Node 没有 WebSocket' }; }

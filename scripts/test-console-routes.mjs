@@ -32,8 +32,46 @@ async function fixture(t, { config, globals, files } = {}) {
     assert.equal(response.status, status, method + ' ' + path + ' ' + JSON.stringify(data.error));
     return data;
   }
-  return { h, call, request };
+  return { h, call, request, base };
 }
+
+test('桌面登录码只允许已鉴权启动器申请、同源兑换一次，换令牌即作废', async t => {
+  const { h, call, base } = await fixture(t);
+  const route = '/api/console/desktop-login';
+  const post = { method: 'POST', body: {} };
+  const issue = async () => (await call(route, post)).code;
+  const redeem = (code, status, origin = base) => call(route + '/redeem', {
+    ...post, status, headers: { origin, 'x-console-token': '', 'x-console-login': code }
+  });
+  await call(route, { ...post, headers: { 'x-console-token': '' }, status: 401 });
+  await call(route, { ...post, headers: { origin: base }, status: 403 });
+  const first = await issue();
+  assert.match(first, /^[a-f0-9]{64}$/);
+  await redeem(first, 403, 'https://example.invalid');
+  await redeem('wrong', 401);
+  await call('/api/status', { headers: { 'x-console-token': first }, status: 401 });
+  assert.equal((await redeem(first, 200)).token, h.cfg.consoleToken);
+  await redeem(first, 401);
+  const old = await issue();
+  const next = await issue();
+  await redeem(old, 401);
+  await call('/api/console/token', post);
+  await redeem(next, 401);
+});
+
+test('3100 未授权只返回登录页，验证请求头后才返回控制台', async t => {
+  const { request, h } = await fixture(t, { files: {
+    'public/console-login.html': await readFile(new URL('../public/console-login.html', import.meta.url), 'utf8'),
+    'public/console.html': 'private-console'
+  } });
+  const login = await request('/', { headers: { 'x-console-token': '' } });
+  assert.equal(login.status, 401);
+  assert.equal(login.headers.get('cache-control'), 'no-store');
+  const html = await login.text();
+  assert.match(html, /type="password"/);
+  assert.ok(!html.includes(h.cfg.consoleToken) && !html.includes('private-console'));
+  assert.equal(await (await request('/')).text(), 'private-console');
+});
 
 test('控制台路由按方法匹配，未命中不消费请求，处理器异常交给统一错误处理', async () => {
   const router = createConsoleRouter();
@@ -52,11 +90,18 @@ test('控制台状态读取最新模式，智能体视图隔离管理信息，�
   const admin = await call('/api/status');
   assert.equal(admin.mode, 'reserved2');
   assert.ok(admin.snowluma && 'hookWatchdog' in admin);
+  for (const name of ['message-prompt', 'message-send']) {
+    const stats = admin.queueMetrics.queues[name];
+    assert.ok(stats.backlog >= 0 && stats.running >= 0);
+    assert.ok(stats.waitingMs.samples <= admin.queueMetrics.windowSize);
+    assert.equal(stats.completed, stats.succeeded + stats.failed + stats.cancelled);
+  }
+  assert.ok(Number.isInteger(admin.asyncStorage.activeFiles));
   h.setMode('chat');
   const headers = { 'x-agent-call': '1' };
   const limited = await call('/api/status', { headers });
   assert.equal(limited.mode, 'chat');
-  for (const key of ['ownerQQ', 'allowGroups', 'activity', 'snowluma', 'hookWatchdog']) assert.ok(!(key in limited));
+  for (const key of ['ownerQQ', 'allowGroups', 'activity', 'snowluma', 'hookWatchdog', 'queueMetrics', 'asyncStorage']) assert.ok(!(key in limited));
   await call('/api/tokens/summary', { headers, status: 403 });
   await call('/api/tokens/reset', { method: 'POST', headers, body: {}, status: 403 });
   assert.ok((await call('/api/tokens/summary')).ledger);

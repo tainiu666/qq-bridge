@@ -299,7 +299,9 @@ export function formatStickerList(entries, query = '', limit = 48, currentKey = 
 // ⚠️ 安全框定：表情库是**整个 QQ 账号共享**的一份，备注可能在别的会话里写下
 // （甚至被那个会话里的群友间接影响）。所以这一段必须被明确标成「资料」而不是「指令」，
 // 否则就成了跨会话的提示词注入通道。字段本身已在 normalizeStickerEntry 里单行化。
-export function buildStickerContext(entries, max = 8, currentKey = '') {
+// preferredIds：上下文相关性挑出的候选 id（可选）。只在候选确实命中本会话可见条目时
+// 用它作为优先池；没传或没命中时保持旧的「按使用次数/有无备注」行为。
+export function buildStickerContext(entries, max = 8, currentKey = '', preferredIds = null) {
   const list = (Array.isArray(entries) ? entries : []).map(normalizeStickerEntry).filter(Boolean);
   if (!list.length) return '';
   // 只注入「全局备注 + 当前会话备注」：备注里可能带群号/人名/话题，
@@ -307,9 +309,13 @@ export function buildStickerContext(entries, max = 8, currentKey = '') {
   // 注意：**筛选只影响注入**，`list.length`（"你收藏了 N 个表情"）仍用全量 ——
   // 表情本身是全局收藏，与备注的会话归属无关。
   const visible = list.filter((e) => noteScopeVisible(e.noteScope, currentKey));
-  const top = [...visible]
+  const limit = Math.max(1, Math.min(30, Number(max) || 8));
+  const preferredSet = preferredIds instanceof Set ? preferredIds : new Set(Array.isArray(preferredIds) ? preferredIds.map(String) : []);
+  const preferred = preferredSet.size ? visible.filter((e) => preferredSet.has(String(e.id))) : [];
+  const pool = preferred.length ? preferred : visible;
+  const top = [...pool]
     .sort((a, b) => (b.useCount || 0) - (a.useCount || 0) || ((b.desc || b.localNote) ? 1 : 0) - ((a.desc || a.localNote) ? 1 : 0))
-    .slice(0, Math.max(1, Math.min(30, Number(max) || 8)));
+    .slice(0, limit);
   const lines = top.map((e) => {
     const label = e.desc || e.localNote || '（无备注，可先看图）';
     const extra = e.tags?.length ? ` [${e.tags.join('/')}]` : '';

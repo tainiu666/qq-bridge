@@ -1,0 +1,189 @@
+.ev3-radar {
+  margin:0 auto
+}
+.ev3-radar .ev3-radar-ring {
+  fill:none;
+  stroke:var(--border-subtle);
+  stroke-width:1
+}
+.ev3-radar .ev3-radar-axis {
+  stroke:var(--border-subtle);
+  stroke-width:1
+}
+.ev3-radar .ev3-radar-shape {
+  fill:var(--accent-soft-bg);
+  fill-opacity:.55;
+  stroke:var(--accent);
+  stroke-width:1.6;
+  stroke-linejoin:round
+}
+.ev3-radar .ev3-radar-label {
+  fill:var(--muted);
+  font-size:9px
+}
+.ev3-trend {
+  margin-top:4px
+}
+.ev3-trend-zero {
+  stroke:var(--border-subtle);
+  stroke-dasharray:3 3
+}
+.ev3-trend-line {
+  fill:none;
+  stroke:var(--accent);
+  stroke-width:2;
+  stroke-linejoin:round;
+  stroke-linecap:round
+}
+.ev3-trend-dot {
+  fill:var(--accent)
+}
+.ev3-trend-axis {
+  display:flex;
+  justify-content:space-between;
+  font-size:10px;
+  color:var(--muted)
+}
+#emotionCenter { min-width:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
+#emotionCenter [hidden] { display:none!important }
+#emotionCenter :is(input, select, textarea) { min-width:0; max-width:100% }
+#emotionCenter label { margin:0; min-width:0 }
+#emotionCenter .ec-toolbar, .ec-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+#emotionCenter .ec-toolbar label { display:flex; align-items:center; gap:8px; max-width:100%; white-space:nowrap }
+#emotionCenter .ec-toolbar :is(select,input) { width:auto }
+#ecPicker, #ecSettingsForm .ec-toolbar, #ecHalfLife { margin:16px 0 }
+#ecPicker label { flex:1 1 260px }
+#ecPicker select#ecMember { flex:1; width:0 }
+#ecMode { padding:4px 10px; background:var(--accent-soft-bg); color:var(--accent-soft-fg); border-radius:20px; font-size:12px }
+#ecStatus { font-size:12px; margin-left:auto; color:var(--muted) }
+#ecStatus.err, #emotionCenter .ec-danger { color:var(--err) }
+.ec-tabs { display:flex; flex-wrap:wrap; gap:4px; padding:6px; background:var(--surface-chip); border-radius:12px; margin:18px 0 }
+.ec-tabs button { flex:1 1 auto; padding:10px 12px; font-weight:600; color:var(--text-secondary); background:transparent; border:1px solid transparent; box-shadow:none }
+.ec-tabs button[aria-pressed=true] { background:var(--surface); color:var(--accent-soft-fg); border-color:var(--accent-border-soft); box-shadow:0 2px 6px #1928510a }
+.ec-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+#emotionCenter article, #emotionCenter details { min-width:0; border:1px solid var(--border); border-radius:14px; padding:18px }
+#emotionCenter h2 { font-size:15px; margin:0 0 14px }
+#emotionCenter details { margin-top:16px; font-size:13px }
+#emotionCenter summary { cursor:pointer; font-weight:600 }
+#emotionCenter details[open] summary { margin-bottom:16px }
+.ec-lead { display:flex; align-items:baseline; gap:12px; margin-bottom:16px; color:var(--text-secondary) }
+.ec-lead strong { font-size:26px; color:var(--accent-soft-fg) }
+.ec-meter { display:grid; grid-template-columns:4em 1fr 4em; align-items:center; gap:8px; margin:11px 0; font-size:13px }
+.ec-meter progress { width:100%; min-width:0; height:10px; accent-color:var(--accent) }
+#ecTrend svg, #ecRadar svg { display:block; width:100%; max-height:245px; margin:0 auto }
+#ecTrend svg { margin-top:24px }
+#ecRecent button { margin-top:12px; color:var(--accent-soft-fg) }
+.ec-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(156px,100%),1fr)); gap:14px }
+#emotionCenter .ec-fields input { display:block; width:100%; margin-top:6px }
+.ec-actions { margin-top:16px }
+#emotionCenter form button[type=submit], #ecSimForm button { background:var(--accent); color:white; border-color:var(--accent) }
+.ec-entry { border-top:1px solid var(--border); padding:14px 0; font-size:13px }
+.ec-entry .meta { display:inline-block; margin:0 0 0 8px }
+.ec-entry p { line-height:1.65; margin:6px 0; color:var(--text-secondary) }
+#ecResult:not(:empty), #ecComparison:not(:empty) { white-space:pre-wrap; line-height:1.7; background:var(--accent-soft-bg); padding:14px; border-radius:10px; margin:12px 0 }
+#ecText { width:100% }
+@media(max-width:850px) {
+ .ec-grid { grid-template-columns:minmax(0,1fr) }
+ .ec-tabs button { flex:1 1 30%; font-size:12px; padding:9px 3px }
+ #ecStatus { width:100% }
+ #emotionCenter article { padding:12px }
+ .ec-fields { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}
+
+#ecFacts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin:16px 0 0 }
+#ecFacts dt { color:var(--muted); font-size:12px }
+#ecFacts dd { margin:4px 0 0; font-size:13px }
+#ecFacts:empty { display:none }
+.ec-meter progress { appearance:none; border:none; border-radius:10px; overflow:hidden; background:var(--surface-chip-strong) }
+.ec-meter progress::-webkit-progress-bar { background:var(--surface-chip-strong) }
+.ec-meter progress::-webkit-progress-value { background:var(--accent); border-radius:10px }
+
+#ecAlerts:not(:empty),#ecDiff:not(:empty){display:block;padding:12px;background:var(--accent-soft-bg);border-radius:10px;white-space:pre-line;overflow-wrap:anywhere}
+#ecRanking button{display:flex;width:100%;justify-content:space-between;gap:8px;background:transparent;border:0;border-bottom:1px solid var(--border-subtle);color:inherit;text-align:left}
+#ecRanking button:hover,.ec-updated{background:var(--accent-soft-bg);outline:1px solid var(--accent);border-radius:8px}
+#ecRanking span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#ecRanking strong{color:var(--accent)}
+#emotionCenter .ec-actions{flex-wrap:wrap}
+#emotionCenter .ec-grid>*{min-width:0}
+#ecBehavior,#ecCurve,#ecTrend,#ecVersions{max-width:100%}
+#ecRepair{line-height:1.7}
+
+/* 事件与回放 */
+.er-heading,.er-tools,#ecFilters,.er-line,.er-body,.er-scores,.er-buttons {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px
+}
+.er-heading,.er-tools,.er-body { justify-content:space-between }
+.er-heading { margin:20px 0 12px; font-size:17px }
+#ecEventCount,.er-settings span,.er-line { font-size:13px; color:var(--text-secondary) }
+#ecFilters { background:var(--surface-chip); padding:4px; border-radius:10px; gap:2px }
+#ecFilters button,.er-buttons button {
+  font-size:13px; line-height:20px; padding:6px 12px; box-shadow:none; border-radius:8px;
+  color:var(--text-secondary); border:1px solid transparent; background:transparent
+}
+#ecFilters button[aria-pressed=true],.er-buttons button[data-trial] {
+  color:var(--accent-soft-fg); background:var(--surface); border-color:var(--accent-border-soft)
+}
+#ecFilters button:hover,.er-buttons button:hover { background:var(--accent-soft-bg); color:var(--accent-soft-fg) }
+#ecFindEvent { flex:1 1 235px; max-width:340px }
+#emotionCenter .er-settings { margin:12px 0 16px; font-size:13px; gap:10px 18px; color:var(--text-secondary) }
+#emotionCenter .er-settings :is(select,input) { font-size:13px; padding:6px 10px }
+#emotionCenter #ecGain { width:90px }
+#ecEvents { display:grid; gap:12px; grid-template-columns:minmax(0,1fr); container-type:inline-size }
+#ecEvents .er-card { background:var(--surface); padding:15px 18px 10px; font-size:14px; line-height:1.6 }
+.er-line strong { font-size:14px; color:var(--text) }
+.er-line time { margin-left:auto }
+.er-type { border-radius:6px; padding:2px 8px; background:var(--accent-soft-bg); color:var(--accent-soft-fg); font-weight:600 }
+.er-out .er-type { color:var(--ok); background:color-mix(in srgb,var(--ok) 10%,transparent) }
+.er-body { padding:12px 0; gap:9px }
+.er-body strong { font-size:16px }
+.er-scores { color:var(--text-secondary); gap:6px 18px; font-size:13px }
+.er-scores span { white-space:nowrap }
+.er-scores b { margin-left:3px; font-size:15px; font-weight:600 }
+.er-card .good { color:var(--ok) }
+.er-card .bad { color:var(--err) }
+.er-foot { border-top:1px solid var(--border-subtle); padding-top:7px; display:flow-root }
+.er-buttons { float:right; gap:4px }
+#ecEvents .er-foot details { margin:0; border:none; border-radius:0; padding:0 }
+#ecEvents .er-foot summary { width:fit-content; padding:7px 0; color:var(--accent-soft-fg); margin:0; font-size:13px }
+.er-detail { clear:both; padding:12px; margin:8px 0; border-radius:9px; line-height:1.9; background:var(--surface-chip) }
+.er-dims { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:6px; margin:10px 0 }
+.er-dims div { padding:6px 9px; background:var(--surface); border-radius:6px; display:flex; justify-content:space-between }
+#ecEvents #ecComparison:not(:empty) { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; font-size:13px; white-space:normal }
+#ecComparison .er-scores { margin-top:6px }
+@container (max-width:560px) {
+  #ecEvents .er-card { padding:12px }
+  .er-line { gap:5px 9px }
+  .er-line time { margin-left:0 }
+  .er-scores { gap:5px 12px }
+  .er-scores b { font-size:14px }
+  .er-foot { display:flex; flex-direction:column-reverse }
+  .er-buttons { margin-top:4px }
+  #ecEvents #ecComparison:not(:empty) { grid-template-columns:1fr }
+}
+@media(max-width:640px) {
+  #ecFilters button { padding:6px 8px }
+  #emotionCenter #ecFindEvent { max-width:100% }
+}
+
+@container (max-width:560px) {
+  #ecEvents .ed-table :is(th,td) { white-space:normal; padding:6px 4px }
+  #ecEvents .ed-table { font-size:12px; min-width:0; table-layout:fixed }
+  #ecEvents .ed-card { padding:9px }
+  #ecEvents .ed-compare-row .ed-badge { padding:2px 4px }
+}
+
+/* 摘要已列出前后心情和关系分，保留明细内的事件标签。 */
+#ecEvents .ed-trace .ed-head,
+#ecEvents .ed-replay > :is(.ed-section-title,.ed-grid) { display:none }
+#ecEvents .ed-replay { padding:0; margin:0; border:0 }
+#ecEvents .ed-compare-table { min-width:0 }
+#ecEvents .ed-compare-row .ed-badge { white-space:normal }
+#ecEvents .er-buttons { position:relative }
+
+#ecUndoDialog { background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:16px; width:min(560px,92vw); max-height:88vh; padding:20px; line-height:1.65; font-size:14px }
+#ecUndoDialog::backdrop { background:#10182877 }
+#ecUndoChanges { display:grid; gap:8px; max-height:45vh; overflow:auto; margin:14px 0 }
+#ecUndoDialog article { padding:12px; font-variant-numeric:tabular-nums }
+#ecUndoDialog .ec-actions { justify-content:flex-end }
+#ecApplyUndo { color:var(--accent-soft-fg); background:var(--accent-soft-bg) }
+.er-reason { color:var(--text-secondary); margin:0 0 10px; font-size:13px }

@@ -5,6 +5,7 @@ export function registerSessionActionRoutes(on, deps) {
     resetChatWorkspace,
   } = deps;
   let workspaceResetInFlight = null;
+  const sessionResetsInFlight = new Set();
 
   on('POST', '/api/session/retitle', async ({ readBody, sendJson }) => {
     const body = await readBody();
@@ -13,13 +14,16 @@ export function registerSessionActionRoutes(on, deps) {
     if (!key) { sendJson({ ok: false, error: '缺少 key' }, 400); return; }
     const base = baseKeyOfConv(key);
     const sc = scope || convScopeOf(key, null);
-    const sessionId = deps.state.sessions?.[slotKeyForScope(base, sc)] ?? null;
+    const slot = slotKeyForScope(base, sc);
+    const sessionId = deps.state.sessions?.[slot] ?? null;
     if (!sessionId) { sendJson({ ok: false, error: '该槽没有会话', key, scope: sc }, 404); return; }
     const title = slotTitleOf(key, sc === 'owner', sc);
     sessionTitleCache.delete(sessionId);
     try {
       await withTimeout(api.sessions.rename({ sessionId, title }), DSH_CONTROL_TIMEOUT_MS, 'session.rename');
-      sessionTitleCache.set(sessionId, title);
+      if (deps.state.sessions?.[slot] === sessionId) {
+        sessionTitleCache.set(sessionId, title);
+      }
       saveState();
       log('[标题] 手动改名 ' + slotKeyForScope(base, sc) + ' → 「' + title + '」');
       sendJson({ ok: true, key, scope: sc, sessionId, title });
@@ -33,10 +37,24 @@ export function registerSessionActionRoutes(on, deps) {
     const body = await readBody();
     const key = String(body.key ?? '');
     if (!key || !anySessionIdFor(key)) { sendJson({ ok: false, error: '会话不存在' }, 404); return; }
-    const oldSessionId = deps.state.sessions[key] ?? anySessionIdFor(key);
-    await resetConversation(key, oldSessionId);
-    log(`控制台：已清除会话上下文 ${key}（旧会话 ${oldSessionId} 已停止并归档）`);
-    sendJson({ ok: true, key, archived: oldSessionId });
+    const resetKey = baseKeyOfConv(key) || key;
+    if (workspaceResetInFlight) {
+      sendJson({ ok: false, busy: true, code: 'busy', error: '工作区正在清空，等它完成再试' }, 409);
+      return;
+    }
+    if (sessionResetsInFlight.has(resetKey)) {
+      sendJson({ ok: false, busy: true, code: 'busy', error: '该会话正在重置，等它完成再试' }, 409);
+      return;
+    }
+    sessionResetsInFlight.add(resetKey);
+    try {
+      const oldSessionId = deps.state.sessions[key] ?? anySessionIdFor(key);
+      await resetConversation(key, oldSessionId);
+      log(`控制台：已清除会话上下文 ${key}（旧会话 ${oldSessionId} 已停止并归档）`);
+      sendJson({ ok: true, key, archived: oldSessionId });
+    } finally {
+      sessionResetsInFlight.delete(resetKey);
+    }
     return;
   });
 
@@ -46,6 +64,10 @@ export function registerSessionActionRoutes(on, deps) {
     // 只会让两个流程互相看到半截状态（一个刚删映射，另一个还在按旧列表归档）。
     if (workspaceResetInFlight) {
       sendJson({ ok: false, busy: true, code: 'busy', error: '上一次清空工作区还没结束，等它完成再试' }, 409);
+      return;
+    }
+    if (sessionResetsInFlight.size > 0) {
+      sendJson({ ok: false, busy: true, code: 'busy', error: '有会话正在重置，等它完成再试' }, 409);
       return;
     }
     const task = resetChatWorkspace();

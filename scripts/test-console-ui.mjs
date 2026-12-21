@@ -15,7 +15,7 @@ const args = process.argv.slice(2);
 const original = args.includes('--original');
 const record = args.includes('--record-baseline');
 const artifacts = args.find(x => x.startsWith('--artifacts='))?.slice('--artifacts='.length);
-const views = ['overview', 'sessions', 'persona', 'social-v2', 'slang', 'memewiki', 'member-aliases', 'lora-roles', 'usage', 'access', 'operations', 'reference', 'raw-config'];
+const views = ['overview', 'sessions', 'persona', 'social-v2', 'emotion', 'slang', 'memewiki', 'member-aliases', 'lora-roles', 'usage', 'access', 'operations', 'reference', 'raw-config'];
 const legacyIds = JSON.parse((await readFile(join(here, 'console-ui-legacy-ids.json'), 'utf8')).replace(/^\uFEFF/, ''));
 const baselinePath = join(here, 'console-ui-contracts.json');
 if (record && !original) throw new Error('--record-baseline requires --original; only the pre-redesign console can define the baseline.');
@@ -72,6 +72,48 @@ async function fixtureContext(options = {}) {
 
 try {
   browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
+  if (!original) await test('3100 登录、失效重试、刷新免输与仅本页登录', async () => {
+    const login = await fixtureContext();
+    try {
+      const tab = await login.newPage();
+      tab.setDefaultTimeout(5000);
+      const html = await readFile(join(here, '../public/console-login.html'), 'utf8');
+      let token = randomUUID();
+      const requests = [];
+      await tab.route(fixture.url + '/', route => {
+        if (route.request().headers()['x-console-token'] === token) return route.fallback();
+        return route.fulfill({ status: 401, contentType: 'text/html; charset=utf-8', body: html });
+      });
+      tab.on('request', req => requests.push(req.url()));
+      const enter = async value => {
+        await tab.fill('#token', value);
+        await tab.press('#token', 'Enter');
+      };
+      const ready = async () => {
+        await tab.waitForSelector('#themeToggle');
+        await tab.waitForFunction(t => window.__qqConsoleToken === t || localStorage.consoleToken === t, token);
+      };
+      await tab.goto(fixture.url);
+      await enter(randomUUID());
+      await tab.waitForSelector('#message.error');
+      assert.equal(await tab.evaluate(() => localStorage.getItem('consoleToken')), null);
+      await enter(token);
+      await ready();
+      assert.equal(await tab.evaluate(() => localStorage.consoleToken), token);
+      await tab.reload();
+      await ready();
+      token = randomUUID();
+      await tab.reload();
+      await tab.waitForSelector('#message.error');
+      await tab.uncheck('#remember');
+      await enter(token);
+      await ready();
+      assert.equal(await tab.evaluate(() => localStorage.getItem('consoleToken')), null);
+      await tab.reload();
+      await tab.waitForSelector('#token');
+      assert.ok(requests.every(url => !new URL(url).searchParams.has('token')));
+    } finally { await login.close(); }
+  });
   const context = await fixtureContext();
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
@@ -558,125 +600,179 @@ try {
     }
   });
 
-  if (!original) await test('Emotion replay groups inbound events and compares trial sensitivity without writes', async () => {
-    const mood = { label: '平静', valence: 0.2 };
-    const inbound = {
-      kind: 'incoming', id: 1, seq: 12, at: Date.now(), addressed: 'self',
-      sender: { id: '456', name: '阿明' },
-      replayable: true, before: mood, after: mood,
-      events: [{ label: '被道谢', weight: 0.72, fatigue: 1 }], affinityChange: 1, grudgeChange: 0
-    };
-    const reply = { kind: 'reply', seq: 12, at: inbound.at, channel: 'voice', audience: 'owner', voice: mood };
-    const pattern = '**/api/socialV2/emotion-replay*';
-    const requests = [];
-    await page.route(pattern, route => {
-      const search = new URL(route.request().url()).searchParams;
-      requests.push({ method: route.request().method(), gain: search.get('gain'), window: search.get('window') });
-      if (search.has('eventId')) return route.fulfill({ json: {
-        ok: true, recorded: inbound, replayed: { ...inbound, events: [{ label: '被道谢', weight: 0.36, fatigue: 1 }] }
-      } });
-      return route.fulfill({ json: { ok: true, keys: ['group:123456789'], entries: [reply, inbound] } });
+  if (!original) await test('情绪中心独立导航、画像、记忆与试算', async () => {
+    const pattern = '**/api/socialV2/emotion-v3*';
+    let reads=0;
+    const actions = [];
+    let fail = false;
+    await page.route(pattern, async route => {
+      const req = route.request();
+      if (req.method() === 'POST') {
+        actions.push(req.postDataJSON());
+        if (actions.at(-1).action==='previewUndo') return route.fulfill({json:{ok:true,stamp:'demo',changes:[{userId:'553001',before:[0,0],after:[0,0],details:['语音：解除限制'],reopened:['语音']}]}});
+        return route.fulfill({json:{ok:true,legacy:'夸奖',current:'无',confidence:.88,reason:'否定',delta:0}});
+      }
+      if (fail) return route.fulfill({status:503,json:{ok:false,error:'读取失败'}});
+      const result = await route.fetch();
+      const json = await result.json();
+      reads++;
+      if (req.url().includes('987654321')) {
+        json.key = json.groups[1];
+        json.members = [];
+        json.events = [];
+      }
+      if (json.members?.[1]) json.members[1].isOwner=true;
+      if (json.events.length>1) json.events.push({...json.events[1],id:32,seq:32,canPreview:true,replayable:false,affinityChange:-11,trace:{affinityNotes:['今日关系额度已达上限']}});
+      if (actions.some(a => a.action==='undo')) json.events = [];
+      return route.fulfill({json});
     });
+    const tab = pane => page.click('[data-pane="'+pane+'"]');
+    const waitStatus = text => page.waitForFunction(t=>document.getElementById('ecStatus').textContent.includes(t),text);
     try {
       await navigate('social-v2');
-      await page.locator('#emotionReplayPanel summary').click();
-      await page.locator('#emotionReplayRows button').waitFor();
-      assert.match(await page.textContent('#emotionReplayRows'), /语音 · #12.*主人 · 平静/);
-      assert.match(await page.textContent('#emotionReplayRows'), /入站 · 群友 · #12/);
-      assert.match(await page.textContent('#emotionReplayRows'), /阿明 · QQ 456/);
-      assert.match(await page.textContent('#emotionReplayRows'), /被道谢/);
-      await page.fill('#emotionReplayGain', '0.5');
-      await page.selectOption('#emotionReplayWindow', 'recent-eight');
-      await page.locator('#emotionReplayRows button').click();
-      await page.waitForFunction(() => document.getElementById('emotionReplayComparison').textContent.includes('0.36'));
-      assert.match(await page.textContent('#emotionReplayComparison'), /当时计分.*0\.72[\s\S]*本次试算.*0\.36/);
-      assert.deepEqual(requests.at(-1), { method: 'GET', gain: '0.5', window: 'recent-eight' });
-    } finally {
-      await page.unroute(pattern);
-    }
+      assert.equal(await page.locator('#emotionV3Panel,#emotionReplayPanel,#relationListPanel,#section-mood-list').count(),0);
+      await navigate('emotion');
+      await tab('mood');
+      await page.waitForSelector('#ecTrend circle');
+      const initialReads=reads;
+      await page.waitForTimeout(11000);
+      assert.ok(reads>initialReads,'可见的情绪中心应自动刷新');
+      await page.waitForFunction(()=>!document.getElementById('ecRefresh').disabled);
+      await page.click('#emotionCenter [data-panel=mood] summary');
+      await page.fill('#ecMoodFields [data-field="joy"]','0.35');
+      await page.click('#emotionCenter [data-panel=mood] summary');
+      const dirtyReads=reads;
+      await page.waitForTimeout(11000);
+      assert.equal(reads,dirtyReads,'脏表单禁止自动刷新');
+      assert.equal(await page.inputValue('#ecMoodFields [data-field="joy"]'),'0.35');
+      await page.evaluate(()=>document.getElementById('ecMoodForm').reset());
+      await page.selectOption('#ecRange','30d');
+      await page.waitForSelector('#ecTrend [data-range="30d"] .ec-trend-dot');
+      assert.equal(await page.locator('#ecTrend [data-range="30d"] .ec-trend-dot').count(),2);
+      assert.match(await page.textContent('#ecHealth'),/可回放条数/);
+      await page.selectOption('#ecRank','trust');
+      assert.ok(await page.locator('#ecRanking button').count()>=2);
+      assert.equal(await page.locator('#ecMood progress').count(),8);
+      assert.match(await page.textContent('#ecMood'),/开心50%/);
+      await tab('relations');
+      await page.waitForSelector('#ecRadar svg');
+      assert.equal(await page.locator('#ecRadar text').count(),8);
+      assert.match(await page.textContent('#ecBehavior'),/收到感谢/);
+      assert.match(await page.textContent('#ecLayers'),/稳定互动/);
+      await page.selectOption('#ecMetric','trust');
+      assert.match(await page.textContent('#ecCurve'),/信任/);
+      assert.match(await page.textContent('#ecFacts'),/2.5 \/ 4.*12 次/);
+      assert.match(await page.locator('#ecMember option').first().textContent(),/蓝湾/);
+      await page.selectOption('#ecOrder','grudge');
+      assert.match(await page.locator('#ecMember option').first().textContent(),/白港/);
+      await page.fill('#ecQuery','553002');
+      assert.match(await page.textContent('#ecName'),/关系已锁定/);
+      assert.equal(await page.locator('#ecDimensions input:disabled').count(),8);
+      assert.equal(await page.locator('#ecMemberForm button:disabled').count(),3);
+      assert.equal(await page.locator('[data-action=remove]').isDisabled(),true);
+      assert.equal(await page.locator('#ecMember option').count(),1);
+      await tab('memory');
+      assert.match(await page.textContent('#ecConflicts'),/<b>冲突<\/b>/);
+      assert.equal(await page.locator('#ecConflicts b').count(),0);
+      await tab('simulate');
+      await page.fill('#ecText','我不喜欢你');
+      await page.click('#ecSimForm button');
+      await page.waitForFunction(()=>document.querySelector('#ecResult').textContent.includes('否定'));
+      assert.equal(actions[0].userId,'553002');
+      await tab('events');
+      assert.match(await page.textContent('#ecEvents'),/情绪决策链/);
+      assert.match(await page.textContent('#ecEvents'),/已确认/);
+      assert.match(await page.textContent('#ecEvents'),/语音 · #12[\s\S]*主人 · 平静/);
+      assert.match(await page.textContent('#ecEvents'),/阿明 · QQ 553001[\s\S]*被道谢/);
+      await page.click('#ecFilters [data-filter=reply]');
+      assert.equal(await page.locator('#ecEvents .er-card:visible').count(),1);
+      await page.click('#ecFilters [data-filter=all]');
+      await page.click('#ecFilters [data-filter=limits]');
+      assert.equal(await page.locator('#ecEvents .er-in:visible').count(),1);
+      await page.click('#ecFilters [data-filter=review]');
+      await page.click('[data-preview="32"]');
+      await page.waitForSelector('#ecUndoChanges .ec-danger');
+      assert.match(await page.textContent('#ecUndoNotice'),/解除部分拒绝/);
+      await page.click('#ecCancelUndo');
+      await page.click('#ecFilters [data-filter=all]');
+      await page.fill('#ecFindEvent','#32');
+      assert.equal(await page.locator('#ecEvents .er-in:visible').count(),1);
+      assert.equal(await page.locator('#ecEvents .er-out:visible').count(),0);
+      await page.fill('#ecFindEvent','不存在的事件');
+      assert.ok(await page.isVisible('#ecNoMatch'));
+      await page.fill('#ecFindEvent','');
+      const replay = '**/api/socialV2/emotion-replay*';
+      let trial;
+      await page.route(replay,route=>{
+        trial = new URL(route.request().url()).searchParams;
+        const entry = weight => ({events:[{label:'被道谢',weight,fatigue:1}],before:{},after:{}});
+        return route.fulfill({json:{ok:true,recorded:entry(.72),replayed:entry(.36)}});
+      });
+      await page.fill('#ecGain','0.5');
+      await page.selectOption('#ecWindow','recent-eight');
+      await page.click('[data-trial]');
+      await page.waitForFunction(()=>document.querySelector('#ecComparison').textContent.includes('0.36'));
+      assert.ok(await page.isVisible('.er-in #ecComparison'));
+      assert.equal(trial.get('gain'),'0.5');
+      assert.equal(trial.get('window'),'recent-eight');
+      assert.equal(trial.get('key'),'group:123456789');
+      await page.unroute(replay);
+      await page.click('[data-undo]');
+      await waitStatus('已撤销');
+      assert.equal(actions.at(-1).action,'undo');
+      await page.selectOption('#ecGroup','group:987654321');
+      await page.waitForFunction(()=>document.querySelector('#ecCount').textContent.includes('未找到'));
+      assert.equal(await page.locator('#ecMember option').count(),0);
+      assert.equal(await page.inputValue('#ecText'),'');
+      assert.match(await page.textContent('#ecEvents'),/还没有回放记录/);
+      fail = true;
+      expectedFailurePaths.add('/api/socialV2/emotion-v3');
+      await page.click('#ecRefresh');
+      await waitStatus('上次读数');
+    } finally { await page.unroute(pattern); }
   });
 
-  if (!original) await test('Mood list expands, refreshes, keeps place and opens the selected group replay', async () => {
-    const key = 'group:123456789';
-    const other = 'group:987654321';
-    const moodPattern = '**/api/socialV2/moods';
-    const replayPattern = '**/api/socialV2/emotion-replay*';
-    let fail = false;
-    await page.route(moodPattern, route => {
-      const at = Date.now();
-      return route.fulfill({ json: fail ? { ok:false, error:'夹具断开' } : { ok:true, enabled:true, at, groups:[
-        { key, label:'有点不爽', mode:'cold', band:0, valence:-0.26, lastMessageAt:at-100000,
-          mood:{ joy:.22, anger:.34 }, recent:{ labels:['被骂'], delta:-.38 }, replayAvailable:true },
-        { key:other, label:'平静', mode:'calm', band:0, valence:.12, lastMessageAt:0, mood:{ joy:.24 }, replayAvailable:false }
-      ] } });
+  if (!original) await test('情绪中心按修改字段保存，关系、心情、引擎设置互不覆盖', async () => {
+    const writes = [];
+    const path = '**/api/socialV2/{emotion-v3*,relation,mood}';
+    await page.route(path,route=>{
+      if (route.request().method()!=='POST') return route.continue();
+      writes.push(route.request().postDataJSON());
+      return route.fulfill({json:{ok:true}});
     });
-    await page.route(replayPattern, route => route.fulfill({ json:{ ok:true, keys:[other,key], entries:[] } }));
+    const submit = async (selector,notice) => {
+      await page.click(selector);
+      await page.waitForFunction(text=>document.querySelector('#ecStatus').textContent.includes(text),notice);
+    };
     try {
       await navigate('overview');
-      await navigate('social-v2');
-      const rows = page.locator('#moodListRows .mood-row');
-      await rows.first().locator(':scope > summary').waitFor();
-      assert.equal(await rows.count(), 2);
-      await rows.first().locator(':scope > summary').click();
-      assert.match(await rows.first().textContent(), /有点不爽[\s\S]+-0\.26[\s\S]+被骂/);
-      assert.equal(await rows.first().locator('progress').count(), 8);
-      const listResponse = page.waitForResponse(response => response.url().endsWith('/api/socialV2/moods'));
-      await page.click('#moodListRefresh');
-      await listResponse;
-      await page.waitForFunction(() => document.getElementById('moodListStatus').textContent.includes('更新于'));
-      assert.equal(await rows.first().getAttribute('open'), '');
-      await rows.first().locator('button[data-mood-replay]').click();
-      await page.waitForFunction(() => document.getElementById('emotionReplayStatus').textContent.includes('还没有回放记录'));
-      assert.equal(await page.locator('#emotionReplayGroup').inputValue(), key);
-      await page.locator('#emotionReplayPanel summary').click();
-      fail = true;
-      await page.click('#moodListRefresh');
-      await page.waitForFunction(() => document.getElementById('moodListStatus').textContent.includes('上次读数'));
-      assert.equal(await rows.count(), 2);
-    } finally {
-      await page.unroute(moodPattern);
-      await page.unroute(replayPattern);
-    }
-  });
-
-  if (!original) await test('Relation list sorts and searches recorded members within the selected group', async () => {
-    const key = 'group:123456789';
-    const empty = 'group:987654321';
-    const at = Date.now();
-    const pattern = '**/api/socialV2/relations*';
-    const member = (userId, name, affinity, grudge, extra = {}) => ({
-      userId, name, affinity, grudge, relation: '普通', grudgeLabel: grudge ? '冷脸' : '没记',
-      gainToday: 2.5, interactions: 12, lastAt: at, recentStrikes: 0, lastStrikeAt: 0, ...extra
-    });
-    await page.route(pattern, route => {
-      const group = new URL(route.request().url()).searchParams.get('key') || key;
-      return route.fulfill({ json: { ok:true, at, enabled:true, groups:[key,empty], key:group,
-        dailyGainCap:8, strongThreshold:6,
-        members:group === key ? [
-          member('553001', '蓝湾', 67, 0, { relation:'亲得不行', goodwill:true }),
-          member('553002', '白港', -26, 4, { relation:'膈应', recentStrikes:2, lastStrikeAt:at })
-        ] : [] } });
-    });
-    try {
-      await navigate('social-v2');
-      await page.locator('#relationListPanel summary').first().click();
-      const rows = page.locator('#relationListRows .relation-row');
-      await rows.first().waitFor();
-      assert.equal(await rows.count(), 2);
-      assert.match(await rows.first().locator('summary').textContent(), /蓝湾[\s\S]*好脾气名单[\s\S]*\+67\.00/);
-      await page.selectOption('#relationListSort', 'grudge');
-      assert.match(await rows.first().locator('summary').textContent(), /白港[\s\S]*冷脸[\s\S]*4\.0/);
-      await page.fill('#relationListSearch', '553001');
-      assert.equal(await rows.count(), 1);
-      await rows.first().locator('summary').click();
-      assert.match(await rows.first().locator('dl').textContent(), /2\.50 \/ 8[\s\S]*12 次/);
-      await page.selectOption('#relationListGroup', empty);
-      await page.waitForFunction(() => document.getElementById('relationListStatus').textContent.includes('还没有群友关系记录'));
-      assert.equal(await rows.count(), 0);
-      await page.locator('#relationListPanel > summary').click();
-    } finally {
-      await page.unroute(pattern);
-    }
+      await navigate('emotion');
+      await page.click('[data-pane="relations"]');
+      await page.waitForSelector('#ecRadar svg');
+      const field = '#ecDimensions [data-field="bond.trust"]';
+      await page.fill(field,'77');
+      await navigate('overview');
+      await navigate('emotion');
+      assert.equal(await page.inputValue(field),'77');
+      await submit('#ecMemberForm button[type=submit]','已更新关系');
+      assert.deepEqual(writes[0].bond,{trust:77});
+      assert.ok(!('affinity' in writes[0]));
+      await submit('[data-action=forgive]','成员记录已更新');
+      assert.equal(writes[1].action,'forgive');
+      await page.click('[data-pane=mood]');
+      await page.click('#emotionCenter [data-panel=mood] summary');
+      await page.fill('#ecMoodFields [data-field=joy]','0.4');
+      await submit('#ecMoodForm button[type=submit]','已更新心情');
+      assert.deepEqual(writes[2].mood,{joy:0.4});
+      await page.click('[data-pane=settings]');
+      await page.selectOption('#ecPreset','warm');
+      assert.match(await page.textContent('#ecDiff'),/共情/);
+      await page.selectOption('#ecPreset','default');
+      await page.selectOption('#ecEngine','shadow');
+      await submit('#ecSettingsForm button','全局参数已生效');
+      assert.deepEqual(writes[3],{action:'settings',patch:{mode:'shadow'}});
+      await page.click('[data-pane=mood]');
+    } finally { await page.unroute(path); }
   });
 
   if (!original) await test('Token usage panel renders totals, per-conversation and per-turn cost', async () => {
@@ -783,7 +879,7 @@ try {
         await navigate(view);
         const dimensions = await page.evaluate(() => ({ viewport: document.documentElement.clientWidth, document: document.documentElement.scrollWidth, body: document.body.scrollWidth }));
         assert(dimensions.document <= dimensions.viewport + 1, `${width}px / ${view}: ${JSON.stringify(dimensions)}`);
-        if (artifacts && width === 390 && ['overview', 'social-v2', 'slang'].includes(view)) {
+        if (artifacts && width === 390 && ['overview', 'social-v2', 'emotion', 'slang'].includes(view)) {
           await mkdir(resolve(artifacts), { recursive: true });
           await page.screenshot({ path: resolve(artifacts, `mobile-${view}.png`), fullPage: true, animations: 'disabled' });
         }
@@ -1479,7 +1575,7 @@ try {
   if (artifacts) {
     await mkdir(resolve(artifacts), { recursive: true });
     await page.setViewportSize({ width: 1440, height: 1000 });
-    for (const view of original ? ['overview'] : ['overview', 'persona', 'social-v2', 'slang', 'access']) {
+    for (const view of original ? ['overview'] : ['overview', 'persona', 'social-v2', 'emotion', 'slang', 'access']) {
       await navigate(view);
       await page.screenshot({ path: resolve(artifacts, `${original ? 'original' : 'desktop'}-${view}.png`), fullPage: true, animations: 'disabled' });
     }

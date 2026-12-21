@@ -98,7 +98,7 @@ def comfy_idle():
 
 def run(args, timeout=900, full=False):
     t0 = time.time()
-    p = subprocess.run([PY] + args, cwd=ROOT, capture_output=True, text=True,
+    p = subprocess.run([PY] + args, cwd=ROOT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=timeout)
     out = (p.stdout or "") + (p.stderr or "")
     if full:

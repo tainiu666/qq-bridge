@@ -86,3 +86,8 @@ __pycache__/
 
 # 本机 ffmpeg 二进制包（329MB，不入库）
 /tools/ffmpeg/
+
+/models/pose/*.pt
+/models/dino/model.safetensors
+/models/dino/preprocessor_config.json
+/models/art-quality/

@@ -32,7 +32,7 @@ export async function probeDshBaseUrl(baseUrl, timeoutMs = 1500) {
   try {
     const res = await fetch(normalized + '/', { signal: ctrl.signal, redirect: 'manual' });
     const body = await res.text();
-    return /dsh web authentication|__DSH_BOOT__|DeepSeek Harness/i.test(body);
+    return /^\s*dsh web authentication|__DSH_BOOT__\s*=|<title>\s*DeepSeek Harness\s*<\/title>/i.test(body);
   } catch {
     return false;
   } finally {
@@ -1039,55 +1039,8 @@ export function unwrap(response, label) {
   throw new Error(`${label} failed: ${code}: ${message}`);
 }
 
-/** 在会话事件流里收集一次 turn 的 assistant 文本（按 turn 分组）。 */
-export function createTurnCollector() {
-  // 【2026-11-18 修·审计 #46】键一律归一成 String(turn)：
-  // 同一 turn 在 live 事件里可能是数字、在重连快照重放里却是字符串（DSH 序列化差异 /
-  // 混合来源），而调用方 markTurnStarted / markTurnDelivered / 交付游标全部按 String(turn)
-  // 比较。先前这里用 event.data.turn 的原始值做键 ⇒ 数字键与字符串键互相 miss：
-  // assistant/message 攒不进、turn/end 返回 null ⇒ 该轮正文既不发送也不报错（静默丢弃），
-  // 且 markTurnDelivered 不推进水位。所有 set/get/delete/has 必须共用同一个归一函数。
-  const turnKey = (turn) => String(turn ?? '');
-  const turns = new Map(); // String(turn) -> { text }
-  return {
-    /** 处理一条 session/event，返回该事件是否终结了一个 turn（此时可取最终文本）。 */
-    push(event) {
-      if (event.type === 'turn/start') {
-        turns.set(turnKey(event.data?.turn), { text: '' });
-        return null;
-      }
-      if (event.type === 'assistant/chunk') {
-        // 忽略流式分块：assistant/message 携带同一内容的完整组装文本，
-        // 两者都累加会导致回复文本翻倍（曾因此把「收到」发成「收到收到」）。
-        return null;
-      }
-      if (event.type === 'assistant/message') {
-        const t = turns.get(turnKey(event.data?.turn));
-        if (!t) return null;
-        for (const block of event.data.message?.content ?? []) {
-          if (block?.type === 'text' && typeof block.text === 'string') t.text += block.text;
-        }
-        return null;
-      }
-      if (event.type === 'turn/end') {
-        const tk = turnKey(event.data?.turn);
-        const t = turns.get(tk);
-        turns.delete(tk);
-        if (!t) return null;
-        // 对外结构不变：仍回原始的 event.data.turn，调用方本来就按 String(turn) 归一。
-        return { turn: event.data?.turn, reason: event.data.reason, text: t.text };
-      }
-      return null;
-    },
-    has(turn) {
-      return turns.has(turnKey(turn));
-    },
-    /** 当前仍在跟踪（有 start 无 end）的回合数。供调用方判断 collector 是否已成空壳。 */
-    size() {
-      return turns.size;
-    }
-  };
-}
+// 回合收集器已抽到纯模块，这里保留原有导出与调用接口（实现见 dsh-turn-collector.js）。
+export { createTurnCollector } from './dsh-turn-collector.js';
 
 /** 从 assistant 消息的 ContentBlock[] 中提取纯文本。 */
 export function blocksToText(content) {

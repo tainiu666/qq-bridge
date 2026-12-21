@@ -411,7 +411,9 @@ test('stdio MCP translates auto style for both engines against a rejecting mock,
   ] }), 'utf8');
   const client = new Client({ name: 'draw-audit', version: '1' });
   const transport = new StdioClientTransport({ command: process.execPath, args: ['src/mcp-comfy.js'],
-    env: { ...process.env, COMFY_URL: 'http://127.0.0.1:' + mock.address().port, QQB_DRAW_RECIPES_FILE: recipeFile } });
+    env: { ...process.env, COMFY_URL: 'http://127.0.0.1:' + mock.address().port, QQB_DRAW_RECIPES_FILE: recipeFile,
+      QQB_GPU_LEASE_FILE: path.join(recipeDir, 'lease.json'), QQB_DRAW_JOBS_FILE: path.join(recipeDir, 'jobs.jsonl'),
+      QQB_QA_WORKER: '0' } });
   await client.connect(transport);
   t.after(() => client.close());
   const preview = await client.callTool({ name: 'comfy_draw', arguments: {
@@ -428,6 +430,12 @@ test('stdio MCP translates auto style for both engines against a rejecting mock,
   assert.match(recipes.content[0].text, /"lintOk": false/);
   assert.match(recipes.content[0].text, /配方 lint 提醒/);
   assert.match(recipes.content[0].text, /steps=30/);
+  const feedback = await client.callTool({ name:'comfy_recipes', arguments: {
+    action:'feedback', id:'dr-lint-fixture', liked:true, prompt:'blue umbrella', style:'anime' } });
+  assert.notEqual(feedback.isError, true);
+  const recommended = await client.callTool({ name:'comfy_recipes', arguments: {
+    action:'recommend', prompt:'blue umbrella', style:'anime' } });
+  assert.equal(JSON.parse(recommended.content[0].text)[0].recipe, 'dr-lint-fixture');
   const recipePreview = await client.callTool({ name: 'comfy_draw', arguments: {
     recipe_id: 'dr-lint-fixture', preview_prompt: true,
   } });
@@ -465,10 +473,27 @@ test('stdio MCP translates auto style for both engines against a rejecting mock,
   } });
   assert.notEqual(draftIgnored.isError, true);
   assert.match(draftIgnored.content[0].text, /未出图[\s\S]*draft_variants 仅 hq2/);
+  const artPreview = async args => client.callTool({ name: 'comfy_draw', arguments: {
+    prompt: 'night, solo, black gloves', preview_prompt: true, brief: '雨夜车站', ...args } });
+  assert.equal((await artPreview({draft_only:true})).isError, true);
+  assert.equal((await artPreview({base:'qwen21',finish_strength:.3})).isError, true);
+  assert.match((await artPreview({augment_prompt:true,preserve_prompt:true})).content[0].text,
+    /PROMPT=night, solo, black gloves\n/);
+  assert.match((await artPreview({draft_only:true,draft_variants:2,visual_target:'night train'})).content[0].text, /PROMPT=/);
   const draftHq2 = await client.callTool({ name: 'comfy_draw', arguments: {
     prompt: 'adult woman, anime, waist up', engine: 'hq2', draft_variants: 3, preview_prompt: true,
   } });
   assert.doesNotMatch(draftHq2.content[0].text, /draft_variants 仅 hq2/);
+  const rankSingle = await client.callTool({name:'comfy_draw', arguments:{
+    prompt:'solo, blue hair', rank_character:'deepseekchan', draft_variants:1,
+  }});
+  assert.equal(rankSingle.isError, true);
+  assert.match(rankSingle.content[0].text, /draft_variants/);
+  const badDepth = await client.callTool({name:'comfy_draw', arguments:{
+    prompt:'standing', depth_guide:'missing.png', preview_prompt:true,
+  }});
+  assert.equal(badDepth.isError, true);
+  assert.match(badDepth.content[0].text, /openpose/);
   const needSource = await client.callTool({ name: 'comfy_draw', arguments: {
     prompt: 'adult woman, anime, waist up', min_identity: 0.8,
   } });
@@ -533,6 +558,14 @@ test('stdio MCP translates auto style for both engines against a rejecting mock,
   const yae = JSON.parse(catalog.content[0].text).loras[0];
   assert.equal(yae.triggers, 'yae miko');
   assert.ok(yae.identity_tags.includes('pink hair'));
+  const combined = await artPreview({plan_character:'八重神子',speed_mode:'balanced',draft_only:true});
+  assert.match(combined.content[0].text, /BRIEF=/);
+  assert.ok(combined.content[0].text.includes(yae.name),combined.content[0].text);
+  assert.match(combined.content[0].text, /试稿 2 张/);
+  const complex = await artPreview({prompt:'solo, holding a fan',speed_mode:'studio',draft_only:true});
+  assert.match(complex.content[0].text, /试稿 3 张/);
+  assert.match(complex.content[0].text, /试稿用 20 步/);
+  assert.equal((await artPreview({speed_mode:'direct',draft_only:true})).isError,true);
   const entry = await client.callTool({name:'comfy_catalog', arguments:{kind:'lora', query:yanagi}});
   assert.ok(JSON.parse(entry.content[0].text).loras[0].outfit_tags.includes('black skirt'));
   for (const engine of ['hq2', 'flow']) {

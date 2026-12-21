@@ -233,12 +233,12 @@ for (const f of ['src/mcp-snowluma-safe.js', 'src/mcp-host-server.js', 'src/mcp-
 // 否则会输出一串假失败，把真正的失败淹掉（实测踩过）。
 const SYNTAX_FILES = ['src/bridge.js', 'src/dsh-client.js', 'src/mcp-snowluma-safe.js', 'src/mcp-host-server.js', 'src/mcp-web-search-safe.js', 'src/slang-learner.js', 'src/self-test.js', 'scripts/setup-dsh.mjs'];
 {
-  const probe = spawnSync(process.execPath, ['--check', path.join(ROOT, 'src/dsh-client.js')], { encoding: 'utf8' });
+  const probe = spawnSync(process.execPath, ['--check', path.join(ROOT, 'src/dsh-client.js')], { windowsHide: true, encoding: 'utf8' });
   if (probe.error?.code === 'EPERM') {
     skip(`${SYNTAX_FILES.length} 个文件的语法检查`, '本环境不允许 spawn 子进程（EPERM）；请在普通终端重跑');
   } else {
     for (const f of SYNTAX_FILES) {
-      const r = spawnSync(process.execPath, ['--check', path.join(ROOT, f)], { encoding: 'utf8' });
+      const r = spawnSync(process.execPath, ['--check', path.join(ROOT, f)], { windowsHide: true, encoding: 'utf8' });
       check(`${f} 语法正确`, r.status === 0, (r.stderr || '').split('\n')[0]);
     }
   }

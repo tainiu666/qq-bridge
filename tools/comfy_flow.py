@@ -39,6 +39,7 @@ from draw_policy import retry_fits, wait_for_images, STYLES as CHECK_STYLES, Ret
 from draw_spatial import condition_regions, handoff_guide, parse_spatial, styled_text
 from draw_jobs import append_job, new_job_id, now_ms as jobs_now_ms, reconcile_pending, update_job
 from gpu_lease import claim_draw_lease, read_lease, release_draw_lease, renew_lease, resolve_lease_file
+from comfy_payload import check_style_tag, parse_hires as _parse_hires, prompt_payload
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -1481,36 +1482,10 @@ def draw_graph(args, prompt, negative, loras, seed):
     return g, save, (w, h), (steps, cfg, sampler, scheduler, denoise, base_size)
 
 
-def _parse_hires(text, defaults=(1.5, 0.45, 12)):
-    if text is True or text == "" or text is None:
-        return defaults
-    parts = str(text).split(":")
-    if len(parts) > 3:
-        raise SystemExit("--hires 要写成 缩放:denoise:步数，例如 1.5:0.4:18")
-    parts += [""] * (3 - len(parts))
-    try:
-        scale, den, steps = (cast(part) if part else default
-                             for cast, part, default in zip((float, float, int), parts, defaults))
-    except ValueError:
-        raise SystemExit("--hires 要写成 缩放:denoise:步数，例如 1.5:0.4:18")
-    if not math.isfinite(scale) or scale <= 0 or not 0 <= den <= 1 or steps < 1:
-        raise SystemExit("--hires 的缩放和步数必须大于 0，denoise 必须在 0 到 1 之间")
-    return scale, den, steps
-
-
 # ----------------------------------------------------------------------------
-# 提交与取图
+# 提交与取图（纯构建与校验在 comfy_payload.py）
 # ----------------------------------------------------------------------------
-def check_style_tag(tag, style):
-    # SaveImage 缓存依赖输入。在标签中区分风格再写 PNG 元数据，固定 seed 复跑也能重存。
-    return "%s_%s" % (tag, style) if style and style != "standard" else tag
-
-
-def prompt_payload(graph, client, check_style=None):
-    payload = {"prompt": graph, "client_id": client}
-    if check_style and check_style != "standard":
-        payload["extra_data"] = {"extra_pnginfo": {"qq_check_style": check_style}}
-    return payload
+# prompt_payload / check_style_tag / _parse_hires 已迁到 comfy_payload，顶部导入保持原接口。
 
 
 # ----------------------------------------------------------------------------
@@ -1643,11 +1618,13 @@ def submit(graph, save_id, timeout=600, out_dir=None, check_style=None, timing=N
     save_ids = [save_id] if isinstance(save_id, str) else list(save_id or [])
     client = uuid.uuid4().hex
     out_dir_abs = os.path.abspath(out_dir or OUTDIR)
+    # 提交前先做纯构建与校验：非法图/非有限参数在这里拒绝，不占租约、不触发对账。
+    payload = prompt_payload(graph, client, check_style)
     # 每次新提交前 best-effort 对账（总预算约 5 秒），找回上次超时但已完成的图。
     _reconcile_for_submit(COMFY, timing)
     with draw_lease(engine, timeout, timing=timing, deadline=deadline):
         submitted = time.time_ns() // 1_000_000
-        resp = _json("/prompt", prompt_payload(graph, client, check_style),
+        resp = _json("/prompt", payload,
                      timeout=min(60.0, max(1.0, deadline - time.monotonic())))
         pid = resp.get("prompt_id")
         if not pid:
@@ -1676,7 +1653,8 @@ def submit(graph, save_id, timeout=600, out_dir=None, check_style=None, timing=N
             files = [_download(img, out_dir) for img in got]
         except BaseException as e:
             msg = str(e) or e.__class__.__name__
-            status_now = "timeout" if ("超时" in msg or "timeout" in msg.casefold()) else "failed"
+            from draw_jobs import classify_job_error
+            status_now = classify_job_error(e)
             _update_draw_job(job_id, job_written, status=status_now,
                              finished_at=jobs_now_ms(), error=msg[:300])
             raise
@@ -1707,24 +1685,8 @@ def stamp_png(paths, meta):
 
 
 def _download(img, out_dir):
-    q = urllib.parse.urlencode({"filename": img.get("filename"), "subfolder": img.get("subfolder") or "",
-                                "type": img.get("type") or "output"})
-    with _req("/view?%s" % q, timeout=120) as r:
-        data = r.read()
-    d = out_dir or OUTDIR
-    os.makedirs(d, exist_ok=True)
-    base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(img.get("filename") or "img.png"))
-    if not base.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-        base += ".png"
-    dst = os.path.join(d, base)
-    k = 1
-    while os.path.exists(dst):
-        stem, ext = os.path.splitext(base)
-        dst = os.path.join(d, "%s_%d%s" % (stem, k, ext))
-        k += 1
-    with open(dst, "wb") as f:
-        f.write(data)
-    return dst
+    from draw_jobs import download_image
+    return download_image(COMFY, img, out_dir or OUTDIR, timeout=120)
 
 
 import urllib.parse  # noqa: E402  (放到后面也行，_download 才用到)
@@ -1734,21 +1696,14 @@ import urllib.parse  # noqa: E402  (放到后面也行，_download 才用到)
 # 自检
 # ----------------------------------------------------------------------------
 def fish_score(path, style=None):
-    script = os.path.join(TOOLS, "fish_check.py")
-    if not os.path.exists(script):
-        return None
-    try:
-        args = [PY, script, "--json"]
-        if style:
-            args += ["--style", style]
-        p = subprocess.run(args + ["--", path], capture_output=True, text=True,
-                           encoding="utf-8", timeout=120)
-        arr = json.loads((p.stdout or "[]").strip() or "[]")
-        if arr and "score" in arr[0]:
-            return float(arr[0]["score"]), arr[0]
-    except Exception:
-        return None
-    return None
+    from draw_score import fish_score as cached_score
+    if os.environ.get("QQB_QA_WORKER") != "0":
+        try:
+            from qa import ensure_worker
+            ensure_worker()
+        except (ImportError, OSError, RuntimeError):
+            pass
+    return cached_score(path, style)
 
 
 def fidelity_score(src, gen, denoise=None, panel=None, paired=False, edit_mode=None):
@@ -1772,7 +1727,7 @@ def fidelity_score(src, gen, denoise=None, panel=None, paired=False, edit_mode=N
             args += ["--paired-reference"]
         if edit_mode:
             args += ["--edit-mode", edit_mode]
-        p = subprocess.run(args, capture_output=True, text=True,
+        p = subprocess.run(args, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True,
                            encoding="utf-8", timeout=180)
         lines = [x for x in (p.stdout or "").strip().splitlines() if x.strip()]
         return json.loads(lines[-1]) if lines else None
@@ -2145,6 +2100,14 @@ def cmd_draw(args):
             print("[自检 %.1f < %.0f，换 seed 重画 %d/%d]" % (score, args.min_score, tries, attempts - 1),
                   file=sys.stderr)
     best.update(tries=tries, scores=scores, timings=timings)
+    if args.controlnet == "openpose" and args.controlnet2 == "depth" and args.cn_image2 and not best.get("deleted"):
+        try:
+            import pose_local
+            best["pose_similarity"] = pose_local.similarity(
+                pose_local.detect(args.cn_image2), pose_local.detect(best["path"]))
+        except Exception as e:
+            best["pose_similarity"] = None
+            best["issues"].append("姿势对照不可用：" + str(e)[:140])
     # 分数关与保真关要分开判定：否则保真失败把 passed 拉成 False 后，
     # 分数字段删除块会误报「100 分 < 85」并重复删图（2026-11-30 实测踩到）。
     score_failed = args.check and not (best["check"] is not None and best["check"] >= args.min_score)
@@ -2204,6 +2167,9 @@ def cmd_draw(args):
         if removed:
             best["deleted"] = len(removed)
             print("[已删除不合格成图 %d 张]" % len(removed), file=sys.stderr)
+    if passed and getattr(args, "visual_target", ""):
+        from art_quality import review_art
+        best["final_review"] = review_art(best["path"], args.visual_target, args.prompt)
     if args.json and args.preview and passed:
         best["preview"] = image_preview(best["path"])
     if args.json:
@@ -2325,6 +2291,7 @@ def main():
     c.set_defaults(fn=cmd_nodes)
 
     c = sub.add_parser("draw", help="积木出图")
+    c.add_argument("--visual-target", default="", help="英文画面核对目标")
     c.add_argument("--base", help="illustrious(二次元) / qwen21(写实)；不填按 LoRA 推断")
     c.add_argument("--lora", action="append", help="名字:权重，可重复")
     c.add_argument("--lora-default-weight", type=float, default=1.0, help=argparse.SUPPRESS)

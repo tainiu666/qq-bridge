@@ -1,4 +1,5 @@
 import { resolveFfmpeg } from '../ffmpeg-path.js';
+import { albumQuietNotice } from '../album-delivery.js';
 
 export function createVideoWorkers(deps) {
   const {
@@ -15,7 +16,7 @@ export function createVideoWorkers(deps) {
     downloadXDirectBuffer, fetchVideoViaDyx, videoDelivery, reportVideoJobFailure, formatBiliDurV2,
   } = deps;
 
-  async function runBiliDownload({ key, item, source, claimResolved, fail }) {
+  async function runBiliDownload({ key, item, turn, source, claimResolved, fail }) {
     const { url, asGif, delivery } = item;
     const dir = path.join(STATE_DIR, 'bili');
     const python = biliPythonPath();
@@ -27,12 +28,13 @@ export function createVideoWorkers(deps) {
       let r = null;
       let chainError = '';
       try {
-        r = await downloadBiliVideo(url, { dir, python, log, requireAudio: !asGif, ffmpegPath, cookieFile, maxBytes: BILI_LIMITS.maxBytes });
+        r = await downloadBiliVideo(url, { dir, python, log, requireAudio: !asGif, preferQqAvc: !asGif, ffmpegPath, cookieFile, maxBytes: BILI_LIMITS.maxBytes });
       } catch (error) {
         chainError = String(error?.message ?? error);
         log('[video] ' + key + ' stage=download result=direct_error ' + chainError.slice(0, 160));
         r = null;
       }
+      if (turn) await turn;
       // 官方直连失败（不是确认超限）时，依次回落 yt-dlp 和第三方站；任何一路成功都仍走原投递账本。
       if (!r?.ok && r?.stage !== 'limit') {
         const directError = String(r?.error || chainError || '无返回');
@@ -124,6 +126,7 @@ export function createVideoWorkers(deps) {
       await sendReadyVideo(key, 'bili', r, delivery);
     } catch (error) {
       fail();
+      if (turn) await turn;
       log('[video] ' + key + ' stage=download result=error ' + (error?.message ?? error));
       await sendToQQ(key, 'B站视频处理时出了问题，这条没有发出来。需要的话稍后重新发这条链接。', { ai: true }).catch(() => {});
     } finally {
@@ -176,7 +179,7 @@ export function createVideoWorkers(deps) {
     }
   }
 
-  async function runDyxDownload({ key, item, source, claimResolved, fail, forgetRecent }) {
+  async function runDyxDownload({ key, item, turn, deferIfPaused, source, claimResolved, fail, forgetRecent }) {
     const { url, asGif, delivery } = item;
     const platform = videoPlatformName(url);
     function logFeedbackError(error) {
@@ -190,6 +193,11 @@ export function createVideoWorkers(deps) {
       let got = null;
       let nativeGif = false;
       const selectedX = isXStatusLinkV2(url) && xVideoNumber(url) > 0;
+      // X 可提前探测和下载单项。共享浏览器、图集和整帖操作等前项退出。
+      if (turn && !isXStatusLinkV2(url)) {
+        await turn;
+        if (deferIfPaused()) return;
+      }
       // ① 抖音：直接走自带浏览器路径，跳过对它基本必败的第三方站；并识别「图文/图集」不再当视频抽帧。
       if (isDouyinUrl(url)) {
         let finalUrl = url;
@@ -197,7 +205,7 @@ export function createVideoWorkers(deps) {
         if (!claimResolved(videoSourceId(finalUrl))) return;
         const postKind = douyinPostKind(finalUrl);
         if (postKind === 'note' || postKind === 'slides') {
-          downloads.detach(key, 'dyx');
+          downloads.detach(key, 'dyx', delivery);
           savePendingVideoV2();
           if (asGif) {
             await sendToQQ(key, '这条抖音链接是图文，里面没有可转 GIF 的视频。', { ai: true }).catch(() => {});
@@ -213,6 +221,7 @@ export function createVideoWorkers(deps) {
             return;
           }
           let sent = 0, unconfirmed = 0;
+          const notice = albumQuietNotice(key, sendToQQ);
           try {
             const imgs = await downloadDouyinImages(finalUrl, {
               browser: findBrowser(),
@@ -227,7 +236,7 @@ export function createVideoWorkers(deps) {
                   const fetched = await safeFetchBuffer(u, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
                   if (fetched && fetched.buffer && acceptImageBuffer(fetched.buffer, '抖音图文')) {
                     let dyReceipt = null;
-                    try { dyReceipt = await sendImageToQQ(key, fetched.buffer); }
+                    try { dyReceipt = await sendImageToQQ(key, fetched.buffer, { gallery: true, onQuiet: notice.onQuiet }); }
                     catch (dyError) {
                       if (looksLikeUnknownSendError(dyError)) unconfirmed++;
                       recordMediaSafe({ scope: key, status: looksLikeUnknownSendError(dyError) ? 'unconfirmed' : 'failed', mediaType: 'gallery', note: looksLikeUnknownSendError(dyError) ? 'QQ 回执未确认' : '发送失败（未重发）' });
@@ -245,7 +254,7 @@ export function createVideoWorkers(deps) {
             const summary = '抖音图文已确认 ' + sent + ' 张，未确认 ' + unconfirmed + ' 张';
             appendActivity(key + ' [dyx] ' + summary);
             log('[dyx] ' + summary);
-            if (unconfirmed) await sendToQQ(key, summary + '，请先核对消息，我不会自动重发。', { ai: true }).catch(() => {});
+            if (unconfirmed && !notice.started) await sendToQQ(key, summary + '，请先核对消息，我不会自动重发。', { ai: true }).catch(() => {});
             return;
           }
           forgetRecent();
@@ -287,9 +296,13 @@ export function createVideoWorkers(deps) {
             + ' photos=' + ((probe && probe.photos && probe.photos.length) || 0)
             + ' videos=' + ((probe && probe.videos && probe.videos.length) || 0)
             + ' url=' + String(url).slice(0, 100));
+          if (turn && (probe?.kind !== 'video' || probe.videos?.length !== 1 || item.completed)) {
+            await turn;
+            if (deferIfPaused()) return;
+          }
           if (probe && probe.kind === 'photos') {
             // 图集由逐张回执账本管理，不要把已开始发图的任务当作视频下载重放。
-            downloads.detach(key, 'dyx');
+            downloads.detach(key, 'dyx', delivery);
             savePendingVideoV2();
             if (asGif) {
               await sendToQQ(key, '这条 X 链接是图片帖，里面没有可转 GIF 的视频。', { ai: true }).catch(() => {});
@@ -369,6 +382,7 @@ export function createVideoWorkers(deps) {
             }
           }
         }
+        if (turn) await turn;
         // ② 非抖音：yt-dlp 原生支持的平台先直连（快、绕开第三方站与 Cloudflare）
         const plat = ytdlpPlatform(url);
         if (!got && plat && plat !== 'bilibili') {
@@ -470,6 +484,7 @@ export function createVideoWorkers(deps) {
       appendActivity(key + ' [dyx] 下载完成 ' + (got.bytes / 1048576).toFixed(1) + 'MB ' + String(got.title || '').slice(0, 40));
       await sendReadyVideo(key, 'dyx', r, delivery);
     } catch (error) {
+      if (turn) await turn;
       fail();
       await reportVideoJobFailure({
         error,
