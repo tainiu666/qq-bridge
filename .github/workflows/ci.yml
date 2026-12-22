@@ -146,7 +146,7 @@ jobs:
       - name: npm ci
         run: npm ci
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: 安装合成参考图测试依赖
