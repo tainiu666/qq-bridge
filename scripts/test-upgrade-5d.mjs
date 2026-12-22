@@ -168,7 +168,11 @@ async function main() {
     assert.equal(Object.isFrozen(def), true);
     assert.ok(def.queues['message-prompt']);
     assert.ok(def.queues['message-send']);
-    assert.equal(JSON.stringify(def), JSON.stringify(defaultQueueMetrics.snapshot()));
+    // 两次采样可能跨毫秒。单独检查采样时间，完整比较其余快照字段。
+    const { at, ...data } = def;
+    const { at: directAt, ...directData } = defaultQueueMetrics.snapshot();
+    assert.ok(Number.isFinite(at) && Number.isFinite(directAt));
+    assert.deepEqual(data, directData);
   });
 
   await check('send queue keeps per-key order, parallel keys, nested sends, detached sends and metrics', async () => {
