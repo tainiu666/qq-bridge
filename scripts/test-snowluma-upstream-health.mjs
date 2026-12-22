@@ -156,6 +156,7 @@ test('/api/status 仅向操作者返回 SnowLuma 和看门狗的实时快照', a
   const deps = {
     readRoleState: () => ({}), bootSnapshot: () => ({}), socialV2: {}, cfg: {},
     readActivityTail: () => [], snowlumaHealthSnapshot: () => ({ good: false }),
+    sendQueueSnapshot: () => ({ backlog: 3 }),
     hookWatchdogRef: null
   };
   registerStatusRoutes(router.on, deps);
@@ -170,12 +171,14 @@ test('/api/status 仅向操作者返回 SnowLuma 和看门狗的实时快照', a
   assert.equal((await status({})).hookWatchdog, null);
   deps.hookWatchdogRef = { snapshot: () => ({ lastChatAt: 123 }) };
   const admin = await status({});
+  assert.deepEqual(admin.sendQueue, { backlog: 3 });
   assert.deepEqual(admin.snowluma, { good: false });
   assert.deepEqual(admin.hookWatchdog, { lastChatAt: 123 });
   for (const headers of [{ 'x-agent-token': 'fixture' }, { 'x-agent-call': '1' }]) {
     const limited = await status(headers);
     assert.ok(!('snowluma' in limited));
     assert.ok(!('hookWatchdog' in limited));
+    assert.ok(!('sendQueue' in limited));
   }
 });
 

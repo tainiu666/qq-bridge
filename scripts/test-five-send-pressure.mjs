@@ -31,6 +31,7 @@ test('积压计数、有界背压、重入豁免、失败释放', async () => {
   assert.equal(q.backlog, 1);
   assert.equal(q.peakPending, 2);
   await assert.rejects(q.enqueue('a', () => 'blocked'), e => e.code === 'QUEUE_FULL');
+  assert.deepEqual(q.snapshot(), { pending: 2, backlog: 1, peakPending: 2, rejected: 1, limit: 2 });
   allow.resolve();
   await new Promise(r => setImmediate(r));
   assert.equal(nested, 'nested');

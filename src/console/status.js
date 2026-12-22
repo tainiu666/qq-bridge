@@ -68,6 +68,7 @@ export function registerStatusRoutes(on, deps) {
       hookWatchdog: deps.hookWatchdogRef ? deps.hookWatchdogRef.snapshot() : null,
       queueMetrics: queueMetricsSnapshot(),
       performance: perf.snapshot(),
+      sendQueue: deps.sendQueueSnapshot?.() ?? null,
       voiceWorker: getWorkerStats(),
       resources: { downloads: downloadBudget.snapshot(), transcodes: transcodeBudget.snapshot() },
       asyncStorage: getAsyncWriteStats(),

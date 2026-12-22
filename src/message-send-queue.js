@@ -16,7 +16,7 @@ export function createMessageSendQueue({ keyOf = key => String(key ?? ''), metri
   const limit = lim(maxPending, 'maxPending');
   const tails = new Map();
   const activeConversation = new AsyncLocalStorage();
-  let pending = 0, backlog = 0, peakPending = 0;
+  let pending = 0, backlog = 0, peakPending = 0, rejected = 0;
 
   function canonicalKey(key) {
     return String(keyOf(key) ?? '');
@@ -49,6 +49,7 @@ export function createMessageSendQueue({ keyOf = key => String(key ?? ''), metri
     const canonical = canonicalKey(key);
     if (owns(canonical)) return Promise.resolve().then(operation);
     if (pending >= limit) {
+      rejected++;
       return Promise.reject(Object.assign(new Error(`message-send queue full (${pending}/${limit})`), { code: 'QUEUE_FULL' }));
     }
     const handle = metrics.enqueue('message-send');
@@ -87,6 +88,7 @@ export function createMessageSendQueue({ keyOf = key => String(key ?? ''), metri
     remember,
     enqueue,
     runDetached,
+    snapshot: () => ({ pending, backlog, peakPending, rejected, limit: Number.isFinite(limit) ? limit : null }),
     get size() { return tails.size; },
     get pending() { return pending; },
     get backlog() { return backlog; },

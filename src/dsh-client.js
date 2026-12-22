@@ -278,6 +278,8 @@ function endpointOf(method) {
 // 就能超过 200 条事件，超出部分永远进不了补发（游标是持久化的，漏掉的 turn 不会再补）。
 // 调到 1000：首帧大一点（几百 KB 量级），换来断线补发的完整性。
 export const FOLLOW_SNAPSHOT_MESSAGES = 1000;
+export const FOLLOW_OPEN_BATCH_SIZE = 8;
+export const FOLLOW_OPEN_BATCH_DELAY_MS = 15;
 
 /**
  * 从一份 Session 投影值里取出待处理的 inbox 项（`next-turn` + `next-step`）。
@@ -798,6 +800,7 @@ export class NodeApiClient extends AbstractApiClient {
     const socket = new WebSocket(url, { headers: { cookie: this.cookie } });
     const inbox = [];
     let wake;
+    let replayTimer = null;
     let socketOpen = false;
     let eventStreamId = null;
     let eventClientId = null;
@@ -813,6 +816,7 @@ export class NodeApiClient extends AbstractApiClient {
     const endStream = () => {
       if (ended) return;
       ended = true;
+      if (replayTimer) { clearTimeout(replayTimer); replayTimer = null; }
       if (this._muxSendOpen === sendOpen) this._muxSendOpen = null;
       // 连接断开（含鉴权失败/DSH 重启）时丢弃旧 Cookie，重连会重新 token exchange。
       if (!sig.aborted) this.invalidateAuth();
@@ -870,10 +874,23 @@ export class NodeApiClient extends AbstractApiClient {
       if (ended || sig.aborted) return;
       socketOpen = true;
       this._muxSendOpen = sendOpen;
-      // 重放**全部**期望 follow（跨重连保留），而不只是本次连接排队的那些。
-      // 少了这一步，DSH 一重启，所有已存在的 QQ 会话就会静默失联。
-      for (const sid of this._desiredFollows) sendOpen(sid);
       sendOpenEvents();
+      if (replayTimer) { clearTimeout(replayTimer); replayTimer = null; }
+      // Keep the event stream and newly requested sessions responsive during replay.
+      const pending = [...this._desiredFollows];
+      let i = 0;
+      const pump = () => {
+        replayTimer = null;
+        if (ended || !socketOpen || sig.aborted) return;
+        let n = 0;
+        while (!ended && i < pending.length && n < FOLLOW_OPEN_BATCH_SIZE) {
+          const sid = pending[i++];
+          if (!this._desiredFollows.has(sid) || followed.has(sid) || sessionToStream.has(sid)) continue;
+          sendOpen(sid); n += 1;
+        }
+        if (!ended && i < pending.length) replayTimer = setTimeout(pump, FOLLOW_OPEN_BATCH_DELAY_MS);
+      };
+      pump();
       if (!ended) onOpen?.();
     };
     const handleMessage = (event) => {
@@ -1020,6 +1037,7 @@ export class NodeApiClient extends AbstractApiClient {
         await new Promise((resolve) => { wake = resolve; });
       }
     } finally {
+      clearTimeout(replayTimer);
       if (this._muxSendOpen === sendOpen) this._muxSendOpen = null;
       sig.removeEventListener('abort', handleAbort);
       socket.removeEventListener('open', handleOpen);

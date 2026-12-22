@@ -5150,6 +5150,7 @@ async function main() {
       get currentMode() { return currentMode; },
       get dshReady() { return dshReady; },
       get closedAgentPreset() { return closedAgentPreset; },
+      sendQueueSnapshot: () => messageSendQueue.snapshot(),
       get hookWatchdogRef() { return hookWatchdogRef; },
       get lastTtsDegrade() { return lastTtsDegrade; },
     });
