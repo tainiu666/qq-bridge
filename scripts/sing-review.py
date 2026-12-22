@@ -41,13 +41,17 @@ def load_wav(path, sr=22050):
     return np.asarray(y, dtype=np.float32)
 
 
-def rms_frames(y, frame=1024, hop=256):
+def rms_frames(y, frame=1024, hop=256, chunk=512):
     if len(y) < frame:
         return np.zeros(1, dtype=np.float32)
     n = 1 + (len(y) - frame) // hop
-    idx = np.arange(frame)[None, :] + hop * np.arange(n)[:, None]
-    frames = y[idx]
-    return np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    # 每块只物化 chunk×frame 的索引/帧矩阵，逐行结果与整段广播完全一致。
+    parts = []
+    for start in range(0, n, chunk):
+        stop = min(n, start + chunk)
+        idx = np.arange(frame)[None, :] + hop * np.arange(start, stop)[:, None]
+        parts.append(np.sqrt(np.mean(y[idx] ** 2, axis=1) + 1e-12))
+    return np.concatenate(parts)
 
 
 def pearson(a, b):

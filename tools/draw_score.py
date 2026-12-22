@@ -12,6 +12,7 @@
 本文件只用标准库，真正的像素评分仍由 fish_check.py / 常驻 worker 完成。
 """
 import collections
+from concurrent.futures import Future
 import copy
 import hashlib
 import http.client
@@ -203,31 +204,56 @@ def _legacy_fish_score(path, style=None):
     return None
 
 
-def fish_score(path, style=None):
-    """返回 (float_score, result_dict) 或 None，与 comfy_flow.fish_score 兼容。
+_INFLIGHT = {}
 
-    顺序：内容/style/版本缓存 -> 常驻 worker -> 旧 fish_check.py 命令。
-    缓存只存成功结果；按文件内容 sha256 命中，调用方改结果不会污染缓存。
-    """
+
+def _single_flight(key, compute):
+    with _CACHE_LOCK:
+        leader = key not in _INFLIGHT
+        flight = _INFLIGHT.setdefault(key, Future())
+    if not leader:
+        return copy.deepcopy(flight.result())
+    try:
+        pair = compute()
+        flight.set_result(copy.deepcopy(pair))
+        return pair
+    except BaseException as exc:
+        flight.set_exception(exc)
+        raise
+    finally:
+        with _CACHE_LOCK:
+            _INFLIGHT.pop(key, None)
+
+
+def fish_score(path, style=None):
+    """保留成功缓存与 worker→legacy 降级；同图并发只计算一次。"""
     digest = _file_sha256(path)
-    key = None
-    if digest:
-        key = (digest, _style_key(style), _cache_version())
+    sk, ver = _style_key(style), _cache_version()
+    key = (digest, sk, ver) if digest else None
+    if key is not None:
         cached = _cache_get(key)
         if cached is not None:
             score, result = cached
             if isinstance(result, dict) and 'file' in result:
                 result['file'] = os.path.basename(str(path))
             return float(score), result
-    pair = _worker_fish_score(path, style)
-    if pair is None:
-        pair = _legacy_fish_score(path, style)
+
+    def compute():
+        if key is not None:
+            hit = _cache_get(key)
+            if hit is not None:
+                return hit
+        pair = _worker_fish_score(path, style)
+        if pair is None:
+            pair = _legacy_fish_score(path, style)
+        if pair is not None and key is not None:
+            _cache_put(key, pair[0], pair[1])
+        return pair
+
+    pair = _single_flight((os.path.abspath(str(path)), digest, sk, ver), compute)
     if pair is None:
         return None
-    score, result = pair
-    if key is not None:
-        _cache_put(key, score, result)
-    return float(score), result
+    return float(pair[0]), pair[1]
 
 
 def _finite_number(value):

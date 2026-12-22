@@ -16,6 +16,18 @@ export function createVideoWorkers(deps) {
     downloadXDirectBuffer, fetchVideoViaDyx, videoDelivery, reportVideoJobFailure, formatBiliDurV2,
   } = deps;
 
+  async function writeMediaBuffer(file, buffer) {
+    const part = file + '.' + crypto.randomUUID() + '.part';
+    try {
+      await fs.promises.writeFile(part, buffer, { flag: 'wx' });
+      if ((await fs.promises.stat(part)).size !== buffer.length) throw Error('媒体落盘长度不一致');
+      await fs.promises.rename(part, file);
+    } catch (error) {
+      if (error.code !== 'EEXIST') await fs.promises.unlink(part).catch(() => {});
+      throw error;
+    }
+  }
+
   async function runBiliDownload({ key, item, turn, source, claimResolved, fail }) {
     const { url, asGif, delivery } = item;
     const dir = path.join(STATE_DIR, 'bili');
@@ -153,7 +165,7 @@ export function createVideoWorkers(deps) {
           throw new Error(result.error || '视频不可用或超限');
         }
         file = path.join(dir, 'xg-' + crypto.randomUUID() + '.mp4');
-        fs.writeFileSync(file, result.buffer);
+        await writeMediaBuffer(file, result.buffer);
         const durationSec = Number((await probeVideoMetaV2(file)).duration) || Number(video.duration) || 0;
         if (durationSec > BILI_LIMITS.maxDurationSec) throw new Error('视频时长超限');
         if (!autoVideoAllowed(key, item.delivery, [source])) break;
@@ -275,7 +287,7 @@ export function createVideoWorkers(deps) {
           });
           if (dy.ok && dy.buffer && dy.buffer.length > 4096) {
             const f = path.join(dir, 'dyx-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.mp4');
-            fs.writeFileSync(f, dy.buffer);
+            await writeMediaBuffer(f, dy.buffer);
             got = { ok: true, file: f, bytes: dy.bytes || dy.buffer.length, title: '', author: '', sourceUrl: dy.sourceUrl || finalUrl, source: 'douyin' };
             log('[dyx] 抖音直取成功 ' + ((dy.bytes || 0) / 1048576).toFixed(2) + 'MB' + (dy.note ? '（' + dy.note + '）' : ''));
           } else {
@@ -374,7 +386,7 @@ export function createVideoWorkers(deps) {
             const x = await fetchXVideoBuffer(targetVideo, BILI_LIMITS.maxBytes);
             if (x.ok) {
               const file = path.join(dir, 'xg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6) + '.mp4');
-              fs.writeFileSync(file, x.buffer);
+              await writeMediaBuffer(file, x.buffer);
               got = { ...x, file, title: probe.title, author: probe.author, source: probe.source || 'x-direct' };
               log('[dyx] X 直链成功(' + got.source + ') ' + (x.bytes / 1048576).toFixed(2) + 'MB');
             } else {
@@ -413,7 +425,7 @@ export function createVideoWorkers(deps) {
           const x = await downloadXDirectBuffer(url, BILI_LIMITS.maxBytes);
           if (x.ok) {
             const file = path.join(dir, 'fx-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6) + '.mp4');
-            fs.writeFileSync(file, x.buffer);
+            await writeMediaBuffer(file, x.buffer);
             got = { ...x, file, source: 'x-direct' };
           } else {
             nativeGif ||= x.asGif === true;

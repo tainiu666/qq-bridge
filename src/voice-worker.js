@@ -11,10 +11,11 @@ import { fileURLToPath } from 'node:url';
 
 const WORKER_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'voice-worker.py');
 
-function resolvePython(explicit) {
+export function resolvePython(explicit) {
   const candidates = [explicit, process.env.VOICE_WORKER_PY, process.env.VOICE_CLONE_PY, 'F:/tts/gsv/Scripts/python.exe', 'python'].filter(Boolean);
   for (const c of candidates) {
-    const s = String(c);
+    const s = String(c).trim().replace(/^["']|["']$/g, '');
+    if (!s) continue;
     if (s.indexOf('/') < 0 && s.indexOf(String.fromCharCode(92)) < 0) return s;
     try { if (fs.statSync(s).isFile()) return s; } catch {}
   }
@@ -25,6 +26,22 @@ let active = null;
 let chain = Promise.resolve();
 let seq = 0;
 
+const zero = () => ({ eres: 0, cam: 0, mos: 0 });
+const freshStats = () => ({ spawns: 0, cold: zero(), warm: zero(), timeouts: zero(), fallbacks: zero(), fallbackTimeouts: zero(), lastFallback: null });
+let stats = freshStats();
+export const getWorkerStats = () => JSON.parse(JSON.stringify(stats));
+export const resetWorkerStats = () => { stats = freshStats(); };
+export function stopVoiceWorker() {
+  const w = active;
+  if (!w) return Promise.resolve();
+  killWorker(w);
+  return new Promise((res) => {
+    if (w.child.exitCode !== null) return res();
+    const t = setTimeout(res, 1000); if (t.unref) t.unref();
+    w.child.once('exit', () => { clearTimeout(t); res(); });
+  });
+}
+
 function idleMs() {
   const n = Number(process.env.VOICE_WORKER_IDLE_MS);
   return Number.isFinite(n) && n > 0 ? n : 60000;
@@ -33,7 +50,8 @@ function idleMs() {
 function startWorker(py) {
   const env = { ...process.env, OMP_NUM_THREADS: process.env.OMP_NUM_THREADS || '4', MKL_NUM_THREADS: process.env.MKL_NUM_THREADS || '4' };
   const child = spawn(py, ['-B', WORKER_SCRIPT, '--idle-ms', String(idleMs())], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-  const w = { child, py, pending: new Map(), buf: '', err: '', alive: true };
+  stats.spawns++;
+  const w = { child, py, seen: new Set(), pending: new Map(), buf: '', err: '', alive: true };
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
@@ -91,23 +109,19 @@ function ensureWorker(py) {
 function requestWorker(py, op, params, timeoutMs) {
   const w = ensureWorker(py);
   return new Promise((resolve, reject) => {
-    if (!w.alive) { reject(new Error('worker 不可用')); return; }
+    if (!w.alive) return reject(new Error('worker 不可用'));
     const id = ++seq;
     const timer = setTimeout(() => {
       if (!w.pending.has(id)) return;
-      w.pending.delete(id);
-      killWorker(w);
-      reject(new Error('worker 超时（' + timeoutMs + 'ms）'));
+      w.pending.delete(id); stats.timeouts[op] += 1; killWorker(w);
+      const e = new Error('worker 超时（' + timeoutMs + 'ms）'); e.timeout = true; reject(e);
     }, timeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
+    if (timer.unref) timer.unref();
     w.pending.set(id, { resolve, reject, timer });
     try {
       w.child.stdin.write(JSON.stringify({ id, op, params }) + '\n');
-    } catch (error) {
-      clearTimeout(timer);
-      w.pending.delete(id);
-      reject(error);
-    }
+      if (w.seen.has(op)) stats.warm[op] += 1; else { w.seen.add(op); stats.cold[op] += 1; }
+    } catch (e) { clearTimeout(timer); w.pending.delete(id); reject(e); }
   });
 }
 
@@ -131,9 +145,13 @@ function runScript(py, args, timeoutMs) {
     let done = false;
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    const timer = setTimeout(() => { try { child.kill(); } catch {} }, timeoutMs);
+    let timer = null;
+    const finish = (res) => { if (done) return; done = true; if (timer) clearTimeout(timer); resolve(res); };
+    timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish({ error: new Error('脚本超时（' + timeoutMs + 'ms）'), timedOut: true, stdout, stderr });
+    }, timeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
-    const finish = (res) => { if (done) return; done = true; clearTimeout(timer); resolve(res); };
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.on('error', (error) => finish({ error, stdout, stderr }));
@@ -193,12 +211,16 @@ function fromWorker(kind, raw) {
   return mosResult(Array.isArray(raw) ? raw[0] : raw);
 }
 
-async function fallback(py, args, kind, timeoutMs) {
+async function fallback(py, args, kind, timeoutMs, cause) {
+  stats.fallbacks[kind] += 1;
   const res = await runScript(py, args, timeoutMs);
-  if (res.error) return { ok: false, reason: 'python 不可用：' + String(res.error.message || res.error) };
-  if (kind === 'eres') return parseEres(res.stdout, res.stderr);
-  if (kind === 'cam') return parseCam(res.stdout, res.stderr);
-  return parseMos(res.stdout, res.stderr);
+  let out;
+  if (res.error) {
+    if (res.timedOut) stats.fallbackTimeouts[kind] += 1;
+    out = { ok: false, reason: (res.timedOut ? 'python 回退超时：' : 'python 不可用：') + String(res.error.message || res.error) };
+  } else out = kind === 'eres' ? parseEres(res.stdout, res.stderr) : kind === 'cam' ? parseCam(res.stdout, res.stderr) : parseMos(res.stdout, res.stderr);
+  stats.lastFallback = { op: kind, timeout: !!cause?.timeout, ok: !!out.ok };
+  return out;
 }
 
 export async function speakerSimilarityEres(refPath, genPaths, opts = {}) {
@@ -212,10 +234,10 @@ export async function speakerSimilarityEres(refPath, genPaths, opts = {}) {
     const py = resolvePython(opts.pythonPath);
     try {
       return fromWorker('eres', await requestWorker(py, 'eres', { ref: String(refPath), gens: gens.map(String) }, timeoutMs));
-    } catch {
+    } catch (error) {
       const args = [script, '--ref', refPath];
       for (const g of gens) args.push('--gen', g);
-      return fallback(py, args, 'eres', timeoutMs);
+      return fallback(py, args, 'eres', timeoutMs, error);
     }
   });
 }
@@ -231,10 +253,10 @@ export async function speakerSimilarity(refPath, genPaths, opts = {}) {
     const py = resolvePython(opts.pythonPath);
     try {
       return fromWorker('cam', await requestWorker(py, 'cam', { ref: String(refPath), gens: gens.map(String) }, timeoutMs));
-    } catch {
+    } catch (error) {
       const args = [script, '--ref', refPath];
       for (const g of gens) args.push('--gen', g);
-      return fallback(py, args, 'cam', timeoutMs);
+      return fallback(py, args, 'cam', timeoutMs, error);
     }
   });
 }
@@ -248,8 +270,8 @@ export async function mosScore(file, opts = {}) {
     const py = resolvePython(opts.pythonPath);
     try {
       return fromWorker('mos', await requestWorker(py, 'mos', { file: String(file) }, timeoutMs));
-    } catch {
-      return fallback(py, [script, file], 'mos', timeoutMs);
+    } catch (error) {
+      return fallback(py, [script, file], 'mos', timeoutMs, error);
     }
   });
 }

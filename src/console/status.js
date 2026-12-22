@@ -1,4 +1,5 @@
 import { readDrawStats } from '../draw-stats.js';
+import { getWorkerStats } from '../voice-worker.js';
 import { createPerfHooks } from '../perf-hooks.js';
 import { downloadBudget, transcodeBudget } from '../resource-budget.js';
 import { queueMetricsSnapshot } from '../queue-metrics.js';
@@ -67,6 +68,7 @@ export function registerStatusRoutes(on, deps) {
       hookWatchdog: deps.hookWatchdogRef ? deps.hookWatchdogRef.snapshot() : null,
       queueMetrics: queueMetricsSnapshot(),
       performance: perf.snapshot(),
+      voiceWorker: getWorkerStats(),
       resources: { downloads: downloadBudget.snapshot(), transcodes: transcodeBudget.snapshot() },
       asyncStorage: getAsyncWriteStats(),
       writeQueue: getAsyncWriteDiagnostics(),

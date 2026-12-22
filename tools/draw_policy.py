@@ -126,6 +126,7 @@ def retry_fits(deadline, started):
 
 def wait_for_images(read_history, pid, save_ids, deadline, *, strict_batch=False):
     """Poll only the accepted job. A dropped history response never resubmits it."""
+    delay = 0.5
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -143,14 +144,16 @@ def wait_for_images(read_history, pid, save_ids, deadline, *, strict_batch=False
         if strict_batch and any(len(outputs.get(k, {}).get("images") or []) != 1 for k in save_ids):
             if status.get("completed"):
                 raise RuntimeError("试稿输出不完整，无法对应种子")
-            time.sleep(min(.5, max(0, deadline - time.monotonic())))
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+            delay = min(delay * 2, 2)
             continue
         images = [img for key in save_ids for img in (outputs.get(key, {}).get("images") or [])]
         if images:
             return images, status
         if status.get("completed"):
             raise RuntimeError("ComfyUI 跑完了但没出图（SaveImage 没接上？）")
-        time.sleep(min(.5, max(0, deadline - time.monotonic())))
+        time.sleep(min(delay, max(0, deadline - time.monotonic())))
+        delay = min(delay * 2, 2)
 
 
 def draw_seeds(args):

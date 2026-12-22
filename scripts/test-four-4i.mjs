@@ -121,7 +121,7 @@ function checkEmotion(source, workDir) {
 function makeDeliveryHarness(workDir, label, { failClose = false } = {}) {
   const slice = sliceFrom(readDelivered('test-qq-delivery-receipts.mjs'), 'async function withMcp(config, run) {', 'function response(data, ok = true) {');
   const sandbox = makeSandbox(workDir, label);
-  for (const file of ['mcp-snowluma-safe.js', 'mcp-qq-arguments.js', 'sensitive.js', 'qq-model-view.js', 'meme-wiki.js', 'social-tool-flags.js', 'video-clip.js', 'ffmpeg-run.js', 'share-card.js']) {
+  for (const file of ['mcp-snowluma-safe.js', 'mcp-qq-arguments.js', 'sensitive.js', 'qq-model-view.js', 'meme-wiki.js', 'social-tool-flags.js', 'video-clip.js', 'ffmpeg-run.js', 'resource-budget.js', 'share-card.js']) {
     fs.writeFileSync(path.join(sandbox.repo, 'src', file), '// fixture\n');
   }
   const state = { closeCalls: 0, fixture: null };

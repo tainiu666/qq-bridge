@@ -111,10 +111,50 @@ def palette(im, y0=0.0, y1=1.0):
     return out
 
 
+CACHE_FILE = os.path.join(OUT, "palette_cache.json")
+
+
+def load_palette_cache():
+    """读色板缓存；缺失/损坏/非对象一律当空缓存重建。"""
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as fp:
+            data = json.load(fp)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_palette_cache(cache):
+    tmp = CACHE_FILE + ".%d.tmp" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as fp:
+        json.dump(cache, fp, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, CACHE_FILE)
+
+
+def cached_palette(cache, stem, path, im, need_hair=False):
+    """按(size,mtime_ns)复用色板；版本不符或条目残缺则重算。"""
+    st = os.stat(path)
+    ver = [1, os.path.abspath(path), st.st_size, st.st_mtime_ns]
+    old = cache.get(stem)
+    if isinstance(old, dict) and old.get("ver") == ver:
+        pal = old.get("pal")
+        def valid(rows):
+            return isinstance(rows, list) and all(isinstance(v, (tuple, list)) and len(v) == 3 for v in rows)
+        if valid(pal) and (not need_hair or valid(old.get("hair"))):
+            return pal, old.get("hair")
+    pal = palette(im)
+    hair = palette(im, 0.0, 0.34) if need_hair else None
+    cache[stem] = {"ver": ver, "pal": pal}
+    if need_hair:
+        cache[stem]["hair"] = hair
+    return pal, hair
+
+
 def main():
     names = [f for f in os.listdir(SRC) if f.lower().endswith(".png")]
     names.sort()
     entries = []
+    cache = load_palette_cache()
     stats = {}
     t0 = time.time()
     done = 0
@@ -126,8 +166,10 @@ def main():
             continue
         stem = f[:-4]
         thumb = os.path.join(THUMBS, stem + ".jpg")
+        im = None
         try:
-            im = Image.open(os.path.join(SRC, f))
+            path = os.path.join(SRC, f)
+            im = Image.open(path)
             w, h = im.size
             if not os.path.exists(thumb):
                 t = im.convert("RGB")
@@ -136,7 +178,7 @@ def main():
             if mo:
                 code = mo.group(1).upper()
                 kind, cn = OUTFIT[code]
-                pal = palette(im)
+                pal, _ = cached_palette(cache, stem, path, im)
                 entries.append({
                     "n": stem, "k": kind, "c": cn, "i": int(mo.group(2)),
                     "w": w, "h": h, "pal": [list(p) for p in pal],
@@ -144,8 +186,7 @@ def main():
                 })
             else:
                 if mf:
-                    pal = palette(im)
-                    hair = palette(im, 0.0, 0.34)
+                    pal, hair = cached_palette(cache, stem, path, im, True)
                     entries.append({
                         "n": stem, "k": "face", "c": "人像面部",
                         "w": w, "h": h, "pal": [list(p) for p in pal],
@@ -167,10 +208,17 @@ def main():
                     st["n"] += 1
         except Exception as e:
             print("ERR", f, e, file=sys.stderr)
+        finally:
+            if im is not None:
+                im.close()
         done += 1
         if done % 300 == 0:
             print("...%d/%d  %.0fs" % (done, len(names), time.time() - t0), flush=True)
 
+    try:
+        save_palette_cache({e["n"]: cache[e["n"]] for e in entries if e["n"] in cache})
+    except OSError as exc:
+        print("palette cache unavailable", exc, file=sys.stderr)
     for entry in entries:
         entry["srch"] = search_text(entry)
 
