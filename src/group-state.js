@@ -1,4 +1,42 @@
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+
+// The JSON checkpoint remains authoritative during migration. Each mirror
+// generation commits atomically. Failed writes rebuild from the next checkpoint.
+export function openGroupMirror(file) {
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS conversations(k TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL);
+    `);
+  } catch (error) { db.close(); throw error; }
+  const put = db.prepare('INSERT OR REPLACE INTO conversations VALUES (?, ?)');
+  const drop = db.prepare('DELETE FROM conversations WHERE k=?');
+  return {
+    commit(changes, removed, paused, reset = false) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (reset) db.exec('DELETE FROM conversations');
+        for (const key of removed) drop.run(key);
+        for (const [key, row] of changes) put.run(key, row.text);
+        db.prepare('INSERT OR REPLACE INTO checkpoint VALUES(1, ?)').run(Number(paused));
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+    },
+    snapshot() {
+      db.exec('BEGIN');
+      try {
+        const paused = !!db.prepare('SELECT paused FROM checkpoint').get()?.paused;
+        const rows = db.prepare('SELECT k, body FROM conversations').all();
+        return { paused, conversations: Object.fromEntries(rows.map(row => [row.k, JSON.parse(row.body)])) };
+      } finally { db.exec('ROLLBACK'); }
+    },
+    close() { db.close(); }
+  };
+}
 import { sanitizeForwardId } from './forward.js';
 import { unreadMessagesV2 } from './group-history.js';
 import { sendHistoryLimit } from './group-send-policy.js';
@@ -36,6 +74,7 @@ export function snapshotTail(value, limit) {
 
 export function createGroupState({
   cfg, fs, SOCIAL_V2_FILE, atomicWriteTextSynced, rememberAgentToken, log,
+  shadow = process.env.QQB_GROUP_SQLITE === 'shadow' && process.env.QQ_BRIDGE_TEST_LIVE !== '0',
   canonicalV2Key, baseKeyOfConv, configWakeConfigForV2, scheduleProactiveCheckV2, setupSleepTimerV2, clearTimeout
 }) {
   const socialV2 = {
@@ -316,6 +355,18 @@ export function createGroupState({
 
   let savedRows = new Map();
   let savedPaused;
+  let mirror, rebuild = true;
+  function mirrorChanges(changes, removed) {
+    if (!shadow) return;
+    try {
+      mirror ??= openGroupMirror(SOCIAL_V2_FILE + '.shadow.sqlite');
+      mirror.commit(rebuild ? savedRows : changes, removed, socialV2.paused, rebuild);
+      rebuild = false;
+    } catch (error) {
+      rebuild = true;
+      log('群状态 SQLite 副本写入失败，保留 JSON，下一次写入重建', error.code);
+    }
+  }
 
   function saveSocialV2State() {
     if (!socialV2Writable) return false;
@@ -391,6 +442,7 @@ export function createGroupState({
       for (const key of removed) savedRows.delete(key);
       for (const [key, value] of changes) savedRows.set(key, value);
       savedPaused = socialV2.paused;
+      mirrorChanges(changes, removed);
       return true;
     } catch (error) {
       log('保存 socialV2 状态失败:', error?.message ?? error);
@@ -401,6 +453,13 @@ export function createGroupState({
   return {
     socialV2, seenForwardIds, getSocialV2State, peekSocialV2State, loadSocialV2State, saveSocialV2State,
     defaultWakeConfigV2, refreshAllDefaultWakeConfigsV2, ensureWakeableV2,
+    resetCheckpoint() {
+      savedRows.clear();
+      savedPaused = false;
+      rebuild = true;
+      mirrorChanges(savedRows, []);
+    },
+    closeMirror() { mirror?.close(); mirror = null; rebuild = true; },
     get writable() { return socialV2Writable; }
   };
 }

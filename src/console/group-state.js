@@ -30,6 +30,7 @@ export function registerGroupStateRoutes(on, deps) {
     }
     clearGroupSessions();
     socialV2.paused = false;
+    groupState.resetCheckpoint?.();
     socialV2.activityPersisted = true;
     cfg.socialV2 = { ...cfg.socialV2, paused: false, wakeConfigs: {} };
     log('控制台：二代 AI 状态已重置（会话、定时器、唤醒配置已清空，工具日志保留）');

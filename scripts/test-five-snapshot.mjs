@@ -35,7 +35,7 @@ test('snapshotTail 未超上限不复制，超限取尾部独立副本', () => {
   assert.deepEqual(tail, [2, 3]);
 });
 
-import { createGroupState } from '../src/group-state.js';
+import { openGroupMirror, createGroupState } from '../src/group-state.js';
 test('nested changes, failed saves and deletions cannot disappear behind cached rows', () => {
   let reject = false, writes = 0, disk;
   const state = createGroupState({
@@ -72,4 +72,43 @@ test('nested changes, failed saves and deletions cannot disappear behind cached 
   state.socialV2.conversations.clear();
   assert.ok(state.saveSocialV2State());
   assert.deepEqual(disk.conversations, {});
+});
+
+test('SQLite shadow follows durable JSON across update, deletion, reset and rollback', async t => {
+  const fs = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const root = fs.mkdtempSync(join(tmpdir(), 'group-mirror-'));
+  const file = join(root, 'social.json');
+  const state = createGroupState({
+    cfg: { socialV2: {} }, fs, SOCIAL_V2_FILE: file, shadow: true, log() {},
+    atomicWriteTextSynced: (path, data) => fs.writeFileSync(path, data),
+    rememberAgentToken() {}, canonicalV2Key: k => k, baseKeyOfConv: k => k,
+    configWakeConfigForV2: () => null, scheduleProactiveCheckV2() {}, setupSleepTimerV2() {}, clearTimeout() {}
+  });
+  const replica = openGroupMirror(file + '.shadow.sqlite');
+  t.after(() => {
+    state.closeMirror();
+    replica.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  function verify() {
+    assert.ok(state.saveSocialV2State());
+    assert.deepEqual(replica.snapshot(), JSON.parse(fs.readFileSync(file, 'utf8')));
+  }
+  const row = state.getSocialV2State('group:42');
+  row.recentMessages.push({ text: 'old' });
+  state.getSocialV2State('group:43');
+  verify();
+  row.recentMessages[0].text = 'new';
+  state.socialV2.conversations.delete('group:43');
+  state.socialV2.paused = true;
+  verify();
+  const saved = replica.snapshot();
+  assert.throws(() => replica.commit([['bad', { text: null }]], ['group:42'], false));
+  assert.deepEqual(replica.snapshot(), saved);
+  state.socialV2.conversations.clear();
+  state.socialV2.paused = false;
+  state.resetCheckpoint();
+  assert.deepEqual(replica.snapshot(), { conversations: {}, paused: false });
 });

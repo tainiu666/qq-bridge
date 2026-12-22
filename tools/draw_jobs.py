@@ -222,10 +222,61 @@ def reparse(file=None):
     return load_jobs(file)
 
 
+def _sqlite_jobs(path, ids):
+    """Disposable WAL index for independent CLI readers. JSONL always wins."""
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(str(path) + '.index.sqlite', timeout=0.15)) as db, db:
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, body TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS cursor_v1(offset INTEGER, digest BLOB)')
+        # Compare complete bytes, including same-size rewrites with preserved mtime.
+        with open(path, 'rb') as stream:
+            data = stream.read()
+        end = data.rfind(b'\n') + 1
+        previous = db.execute('SELECT offset,digest FROM cursor_v1').fetchone()
+        offset = previous[0] if previous else 0
+        view = memoryview(data)
+        if not previous or not 0 <= offset <= end or hashlib.sha256(view[:offset]).digest() != previous[1]:
+            db.execute('DELETE FROM records')
+            offset = 0
+        if not previous or offset != end or previous[0] != end:
+            changes = {}
+            for raw in data[offset:end].decode('utf-8' if offset else 'utf-8-sig', errors='replace').splitlines():
+                _fold_line(changes, [], raw)
+            for jid, patch in changes.items():
+                old = db.execute('SELECT body FROM records WHERE id=?', (jid,)).fetchone()
+                record = json.loads(old[0]) if old else {}
+                record.update(patch)
+                db.execute('INSERT OR REPLACE INTO records VALUES (?,?)', (jid, json.dumps(record)))
+            db.execute('DELETE FROM cursor_v1')
+            db.execute('INSERT INTO cursor_v1 VALUES (?,?)', (end, hashlib.sha256(view[:end]).digest()))
+        merged = {}
+        for jid in dict.fromkeys(str(x) for x in ids if x):
+            row = db.execute('SELECT body FROM records WHERE id=?', (jid,)).fetchone()
+            if row:
+                merged[jid] = json.loads(row[0])
+        tail = _fold_line({}, [], data[end:].decode('utf-8' if end else 'utf-8-sig', errors='replace'))
+        return merged, tail
+
+
 @_locked_index
 def get_jobs(job_ids, file=None):
     """按 id 顺序批量查询；单次索引校验，缺失跳过、重复去重。"""
-    merged, _, tail = _index_state(resolve_jobs_file(file))
+    path = resolve_jobs_file(file)
+    if os.environ.get('QQB_DRAW_SQLITE') == '1':
+        job_ids = list(job_ids or ())
+        try:
+            merged, tail = _sqlite_jobs(path, job_ids)
+        except Exception as exc:
+            import warnings
+            warnings.warn('draw index fallback: ' + type(exc).__name__, RuntimeWarning)
+            merged, _, tail = _index_state(path)
+    else:
+        merged, _, tail = _index_state(path)
     tail_id = str(tail['id']) if tail else None
     seen = set()
     out = []

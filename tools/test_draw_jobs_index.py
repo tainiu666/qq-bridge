@@ -89,3 +89,31 @@ with tempfile.TemporaryDirectory() as td:
         dj._index_state = orig
     assert calls == [p4.resolve()]
 print('test_draw_jobs_index ok')
+
+with tempfile.TemporaryDirectory() as td:
+    from unittest.mock import patch
+    import warnings
+    with patch.dict(os.environ, QQB_DRAW_SQLITE='1'), warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        p = Path(td) / 'index.jsonl'
+        data = line({'id': 'a', 'status': 'old', 'prompt_id': 'first'}).encode()
+        p.write_bytes(data)
+        assert dj.get_job('a', p)['status'] == 'old'
+        stamp = p.stat().st_mtime_ns
+        p.write_bytes(data.replace(b'old', b'new'))
+        os.utime(p, ns=(stamp, stamp))
+        assert dj.get_job('a', p)['status'] == 'new'
+        with p.open('ab') as stream:
+            stream.write(b'{"id":"a","status":"done"}\n{"id":"b"')
+        assert dj.get_jobs(['a', 'b'], p) == [{'id': 'a', 'status': 'done', 'prompt_id': 'first'}]
+        with p.open('ab') as stream:
+            stream.write(b'}')
+        assert [j['id'] for j in dj.get_jobs(['b', 'a', 'b'], p)] == ['b', 'a']
+        p.write_bytes(b'')
+        assert dj.get_jobs(['a', 'b'], p) == []
+        p.write_bytes(data)
+        Path(str(p) + '.index.sqlite').unlink()
+        with patch.object(dj, '_sqlite_jobs', side_effect=OSError('fixture')), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            assert dj.get_job('a', p)['status'] == 'old'
+        assert len(caught) == 1 and 'draw index fallback' in str(caught[0].message)

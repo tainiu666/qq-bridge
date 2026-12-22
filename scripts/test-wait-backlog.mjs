@@ -33,11 +33,14 @@ async function withBridge(run, config = {}) {
     const headers = { 'x-console-token': 'fixture-console-token' };
     if (token) headers['x-agent-token'] = token;
     if (body !== undefined) headers['content-type'] = 'application/json';
-    const req = http.request({ hostname: '127.0.0.1', port: server.address().port,
+    // Bulk fixture writes can outlive keep-alive on slower Windows runners.
+    // Never reuse a socket from an earlier request or a different fixture.
+    const req = http.request({ agent: false, hostname: '127.0.0.1', port: server.address().port,
       path: `${route.startsWith('/') ? route : `/api/socialV2/${route}`}?key=${encodeURIComponent(key)}${query}`,
       method: body === undefined ? 'GET' : 'POST', headers, signal,
     }, (res) => {
       let data = '';
+      res.on('error', reject);
       res.setEncoding('utf8');
       res.on('data', (chunk) => { data += chunk; });
       res.on('end', () => {
