@@ -67,7 +67,7 @@ const noThresholdCases = [
   { name: '无门槛 DIFFERENT 保持兼容放行', identity: { available: true, identity: 0.1, verdict: 'DIFFERENT' }, min: undefined, expect: true, expectValue: null },
   { name: '无门槛 KEEP 保持原返回', identity: { available: true, identity: 0.99, verdict: 'KEEP' }, min: undefined, expect: true, expectValue: null },
   { name: '空字符串门槛视为无门槛', identity: { available: true, identity: 0.1, verdict: 'DIFFERENT' }, min: '', expect: true, expectValue: null },
-  { name: '非数字门槛视为无门槛', identity: { available: true, identity: 0.1, verdict: 'DIFFERENT' }, min: 'abc', expect: true, expectValue: null },
+  { name: '非法门槛拒绝', identity: { available: true, identity: 0.1, verdict: 'DIFFERENT' }, min: 'abc', expect: false, expectValue: null },
 ];
 
 const allCases = [...thresholdCases, ...noThresholdCases];
@@ -125,7 +125,7 @@ const harnessSource = [
 const parityCases = allCases.filter(c => !c.skipParity).map(c => ({
   name: c.name,
   identity: c.identity,
-  min_identity: (c.min === undefined || c.min === '' || !Number.isFinite(Number(c.min))) ? null : Number(c.min),
+  min_identity: (c.min == null || c.min === '') ? null : c.min,
 }));
 
 let qaOutcomes = null;

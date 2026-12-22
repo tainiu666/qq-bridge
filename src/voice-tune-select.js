@@ -1,9 +1,10 @@
+import fs from 'node:fs';
 import { summarizeTakes } from './voice-tune-score.js';
 
-// This fixed benchmark uses only these traditional/simplified pairs.
+// 繁简归一表唯一来源：src/voice-tune-pairs.json（scripts/voice-coverage.py 同读）。
+const PAIRS = JSON.parse(fs.readFileSync(new URL('./voice-tune-pairs.json', import.meta.url), 'utf8'));
 export function transcriptCoverage(text, heard) {
-  const pairs = {陽:'阳',們:'们',馬:'马',來:'来',園:'园',這:'这',裡:'里',還:'还',氣:'气',點:'点',會:'会',兒:'儿',剛:'刚',邊:'边',見:'见',隻:'只',貓:'猫',飯:'饭',麼:'么',說:'说',聽:'听',記:'记'};
-  const clean = s => Array.from(s.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu,''), c => pairs[c] || c);
+  const clean = s => Array.from(s.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu,''), c => PAIRS[c] || c);
   const a=clean(text),b=clean(heard);
   const dp = Array(b.length+1).fill(0);
   for (const x of a) {

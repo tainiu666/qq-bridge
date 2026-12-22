@@ -1,16 +1,29 @@
 import { MULTI_PLATFORM_VIDEO_RE, videoMessageText, videoSegmentTexts } from './share-card.js';
 
-/** Start every unique video URL extracted from one incoming message. */
-export function dispatchVideoLinkBatch(urls, startJob) {
+/** Start every unique video URL extracted from one incoming message.
+ *  Invoke in input order; isolate one failing URL so later links still start.
+ *  Do not retry a failed URL and do not wait on async jobs, so queue order stays intact.
+ */
+export function dispatchVideoLinkBatch(urls, startJob, onError = () => {}) {
   if (!Array.isArray(urls) || typeof startJob !== 'function') return 0;
+  const report = typeof onError === 'function' ? onError : () => {};
   let started = 0;
   const seen = new Set();
   for (const value of urls) {
     const url = String(value || '').trim();
     if (!url || seen.has(url)) continue;
     seen.add(url);
-    startJob(url);
-    started++;
+    try {
+      const pending = startJob(url);
+      started++;
+      if (pending && typeof pending.then === 'function') {
+        Promise.resolve(pending).catch((error) => {
+          try { report(error, url); } catch {}
+        });
+      }
+    } catch (error) {
+      try { report(error, url); } catch {}
+    }
   }
   return started;
 }

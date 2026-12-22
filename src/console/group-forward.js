@@ -62,9 +62,7 @@ export function registerGroupForwardRoutes(on, deps) {
         }
       };
       // 把本层出现的嵌套 forward id 登记为“本会话已见过”，AI 后续可直接再次读取。
-      for (const m of formatted.messages || []) {
-        for (const fid of m.nestedForwardIds || []) remember(fid);
-      }
+      for (const fid of formatted.nestedForwardIds ?? (formatted.messages || []).flatMap(m => m.nestedForwardIds || [])) remember(fid);
       // 抓取嵌套转发的前几条作为预览，让 AI 不需要二次调用也能先看到内容。
       const nestedPreviews = [];
       const nestedIds = [];
@@ -83,9 +81,7 @@ export function registerGroupForwardRoutes(on, deps) {
         try {
           const ndata = await bot.raw('get_forward_msg', { id: fid });
           const nfmt = formatForwardResponse(ndata, { maxMessages: 3, maxCharsPerMessage: 120 });
-          for (const nm of nfmt.messages || []) {
-            for (const nfid of nm.nestedForwardIds || []) remember(nfid);
-          }
+          for (const fid of nfmt.nestedForwardIds ?? (nfmt.messages || []).flatMap(m => m.nestedForwardIds || [])) remember(fid);
           nestedMessages.push(...(nfmt.messages || []));
           nestedPreviews.push({ id: fid, ...nfmt });
         } catch (error) {

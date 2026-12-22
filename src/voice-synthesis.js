@@ -1,3 +1,4 @@
+import { DEFAULT_VOICE_REF } from './voice-defaults.js';
 import { createHash } from 'node:crypto';
 import { applyVoiceProfile } from './voice-profile.js';
 import { selectReferences, voiceThresholds } from './voice-reference.js';
@@ -20,7 +21,6 @@ export function createVoiceSynthesis(deps) {
     // 2026-11-27 修：voiceSendChecks 里用 DEFAULT_VOICE_REF 判「是不是默认嗓子」，
     // 但这只是别的函数里的局部常量，本作用域没有 → 每次发送都抛 ReferenceError 被吞，
     // 非默认嗓子（炫神等）全被误判成克隆失败、静默回退 edge 通用音色。
-    const DEFAULT_VOICE_REF = 'state/voices/cute77/ref.wav';
     // 本次合成是否发生了「克隆失败 → edge 兜底」；有值就跟返回值一起交给调用方。
     let degraded = null;
     if (!tc.enabled) throw new Error('语音合成已关闭（socialV2.voice.tts.enabled=false）');
@@ -92,7 +92,7 @@ export function createVoiceSynthesis(deps) {
       // 【2026-12-08】自检分级：默认嗓子 + 语速正常时，声纹与 MOS 各要起一个 python 加载模型，
       // 是发送延迟的大头。此时视为可信只做轻检；非默认嗓子、语速可疑、或显式
       // reviewMode: 'full' 时照旧全跑 —— 宁可慢，也不能把「不是她的嗓子」放过去。
-      const hotDefaultVoice = path.resolve(ROOT, String(tc.cloneRef || '')) === path.resolve(ROOT, 'state/voices/cute77/ref.wav');
+      const hotDefaultVoice = path.resolve(ROOT, String(tc.cloneRef || '')) === path.resolve(ROOT, DEFAULT_VOICE_REF);
       const hotCps = (() => {
         const c = Number(reviewed?.metrics?.chars) || 0;
         const s = Number(reviewed?.metrics?.speech) || 0;

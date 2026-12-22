@@ -31,31 +31,9 @@ function cleanProfile(dir) {
     try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch {}
   }
 }
-// 同一 profile 目录的串行锁：真 Chrome 不允许两个实例共用 user-data-dir。
-// 返回一个 release 函数，调用后放行下一个排队者。
-const profileChains = new Map();
-export async function acquireProfile(dir, timeoutMs = 15000) {
-  const prev = profileChains.get(dir) || Promise.resolve();
-  let done;
-  const mine = new Promise((r) => { done = r; });
-  const chained = prev.then(() => mine);
-  profileChains.set(dir, chained);
-  void chained.then(() => {
-    if (profileChains.get(dir) === chained) profileChains.delete(dir);
-  });
-  let timer;
-  const acquired = await Promise.race([
-    prev.then(() => true),
-    new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
-  ]);
-  clearTimeout(timer);
-  if (!acquired) {
-    // 作废这张排队票，保留前一请求的排他权。超时不能拿着同一目录开第二个浏览器。
-    done();
-    return null;
-  }
-  return done;
-}
+import { acquireProfile } from './profile-lock.js';
+
+export { acquireProfile };
 
 // 每次刷站都用一次性 profile（隔离 cookie/缓存），但异常分支经常来不及删，
 // 一个 profile 能涨到 300MB+（实测 state 被撑到 3GB）。这里在每次开工前顺手扫一遍：

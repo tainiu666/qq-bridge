@@ -16,7 +16,7 @@ try:
 except Exception:
     pass
 
-FFMPEG = os.environ.get('FFMPEG_PATH', 'E:/ffmpeg/ffmpeg.exe')
+FFMPEG = os.environ.get('FFMPEG_PATH', 'ffmpeg')
 SR = 32000
 
 

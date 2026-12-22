@@ -443,6 +443,43 @@ export function clearSearchCache() {
  * 统一入口：按配置选择 provider；`auto` 先试 DeepSeek（与 DSH 同源），失败回退 Bing。
  * @returns {{query:string, provider:'deepseek'|'bing', results:object[], fallbackFrom?:string, note?:string}}
  */
+function hasSearchResults(value) {
+  return Array.isArray(value?.results) && value.results.length > 0;
+}
+
+/**
+ * auto 模式兜底链：DeepSeek 抛错或返回 0 条都算失败 → 搜狗+百度 → Bing。
+ * 纯编排，便于离线用桩验证；不自己发请求。
+ */
+export async function autoSearchFallback(attemptDeepSeek, attemptCn, attemptBing) {
+  let deepError;
+  try {
+    const value = await attemptDeepSeek();
+    if (hasSearchResults(value)) return value;
+    deepError = Object.assign(new Error('搜索无结果'), { code: 'EMPTY' });
+  } catch (error) {
+    deepError = error;
+  }
+  const reason = deepError?.code === 'NO_KEY'
+    ? '未配置 DeepSeek 搜索凭据'
+    : deepError?.code === 'EMPTY'
+      ? 'DeepSeek 搜索无结果'
+      : `DeepSeek 搜索不可用：${deepError?.message ?? deepError}`;
+  try {
+    const value = await attemptCn();
+    if (!hasSearchResults(value)) throw new Error('中文引擎无结果');
+    return { ...value, fallbackFrom: 'deepseek', note: `${reason}，已改用搜狗+百度` };
+  } catch (cnError) {
+    let value;
+    try {
+      value = await attemptBing();
+    } catch (bingError) {
+      throw new Error(`${reason}；中文引擎失败：${cnError?.message ?? cnError}；Bing 兜底也失败：${bingError?.message ?? bingError}`);
+    }
+    return { ...value, fallbackFrom: 'deepseek', note: `${reason}，中文引擎也失败，已回退 Bing` };
+  }
+}
+
 export async function webSearch(query, options = {}) {
   const q = String(query ?? '').trim();
   if (!q) throw new Error('查询词为空');
@@ -473,24 +510,7 @@ export async function webSearch(query, options = {}) {
   } else if (wanted === 'bing') {
     value = await attemptBing();
   } else {
-    try {
-      value = await attemptDeepSeek();
-    } catch (error) {
-      const reason = error?.code === 'NO_KEY' ? '未配置 DeepSeek 搜索凭据' : `DeepSeek 搜索不可用：${error?.message ?? error}`;
-      try {
-        value = await attemptCn();
-        value = { ...value, fallbackFrom: 'deepseek', note: `${reason}，已改用搜狗+百度` };
-      } catch (cnError) {
-        try {
-          value = await attemptBing();
-        } catch (bingError) {
-          // 三个后端都失败时把**三家**的原因都带出来，否则调用方只会看到最后那个的错，
-          // 完全不知道前面两条路为什么不行（排查时最需要的信息）。
-          throw new Error(`${reason}；中文引擎失败：${cnError?.message ?? cnError}；Bing 兜底也失败：${bingError?.message ?? bingError}`);
-        }
-        value = { ...value, fallbackFrom: 'deepseek', note: `${reason}，中文引擎也失败，已回退 Bing` };
-      }
-    }
+    value = await autoSearchFallback(attemptDeepSeek, attemptCn, attemptBing);
   }
   // 空结果必须显式说明：以前直接返回 `results: []`，模型分不清「真没搜到」和
   // 「搜索接口静默失效」，会一直换关键词重试（issue #17）。现在给出可操作的下一步。

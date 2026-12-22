@@ -144,7 +144,7 @@ const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本�
   "../src/group-delivery.js",
   "../src/console/text-delivery.js",
   "../src/group-wake-delivery.js",
-  "../src/voice-synthesis.js",
+  "../src/voice-synthesis.js", "../src/voice-defaults.js", "../src/ffmpeg-path.js",
   "../src/media/video-workers.js",
   "../src/media/video-sender.js",
   "../src/media/image-sender.js",

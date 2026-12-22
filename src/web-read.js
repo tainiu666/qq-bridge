@@ -219,7 +219,12 @@ export async function readPage(url, opts = {}) {
         cookiesFile: opts.cookiesFile,
       });
 
-      if (!res.ok) { notes.push(`第${attempt}次渲染失败：${res.error}`); continue; }
+      if (!res.ok) {
+        notes.push(`第${attempt}次渲染失败：${res.error}`);
+        if (res.busy) break;
+        continue;
+      }
+
       if (CHALLENGE_RE.test(res.html.slice(0, 4000))) {
         notes.push(`第${attempt}次命中验证页`);
         continue; // 挑战页通常已写入 cookie，第二次多半就过

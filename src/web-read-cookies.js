@@ -88,7 +88,17 @@ export function writeCookiesFile(file, cookies, keepDomains) {
   } catch { return 0; }
 }
 
+import { acquireProfile } from './profile-lock.js';
+
 export async function renderWithCookies(browserPath, url, opts = {}) {
+  const wait = Math.min(15000, Math.max(1000, (Number(opts.timeoutMs) || 35000) / 4));
+  const release = await acquireProfile(opts.profileDir, wait);
+  if (!release) return {ok:false, busy:true, error:'浏览器会话正在使用，请稍后重试'};
+  try { return await renderLocked(browserPath, url, opts); }
+  finally { release(); }
+}
+
+async function renderLocked(browserPath, url, opts) {
   const timeoutMs = Number(opts.timeoutMs) || 35000;
   const cookies = opts.cookiesFile ? parseCookiesFile(opts.cookiesFile) : [];
   const profileDir = String(opts.profileDir || '').replace(new RegExp(String.fromCharCode(92) + String.fromCharCode(92), 'g'), '/');
@@ -96,7 +106,7 @@ export async function renderWithCookies(browserPath, url, opts = {}) {
   try { port = await pickPort(); } catch (error) { return { ok: false, error: '取端口失败：' + (error?.message ?? error) }; }
   let child;
   try {
-    child = spawn(browserPath, [
+    child = (opts.spawnBrowser ?? spawn)(browserPath, [
       '--headless=new',
       '--disable-gpu',
       '--disable-extensions',
@@ -122,7 +132,7 @@ export async function renderWithCookies(browserPath, url, opts = {}) {
   }
   const cleanup = () => { try { child.kill('SIGKILL'); } catch {} };
   try {
-    const wsUrl = await waitDevtoolsUrl(port, Date.now() + 15000, { probeTimeoutMs: 2500, intervalMs: 350, emptyValue: null });
+    const wsUrl = await (opts.waitDevtools ?? waitDevtoolsUrl)(port, Date.now() + 15000, { probeTimeoutMs: 2500, intervalMs: 350, emptyValue: null });
     if (!wsUrl) { cleanup(); return { ok: false, error: 'DevTools 未就绪' }; }
     const WS = globalThis.WebSocket;
     if (typeof WS !== 'function') { cleanup(); return { ok: false, error: '当前 Node 没有 WebSocket，无法走 CDP' }; }

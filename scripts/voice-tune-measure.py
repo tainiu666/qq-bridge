@@ -19,16 +19,10 @@ jobs = json.loads((out / "manifest.json").read_text(encoding="utf8"))
 worker = runpy.run_path(str(root / "scripts" / "voice-worker.py"))["Worker"]()
 asr = WhisperModel(str(root / "state" / "whisper-small"), device="cpu", compute_type="int8", cpu_threads=4)
 
+from voice_coverage import transcript_coverage
+
 def coverage(ref, hyp):
-    def clean(s):
-        return "".join(c for c in unicodedata.normalize("NFKC", s) if c.isalnum())
-    a, b = clean(ref), clean(hyp)
-    dp = [0] * (len(b)+1)
-    for x in a:
-        prev = 0
-        for i, y in enumerate(b, 1):
-            prev, dp[i] = dp[i], prev+1 if x == y else max(dp[i-1], dp[i])
-    return round(dp[-1] / max(1, len(a), len(b)), 4)
+    return round(transcript_coverage(ref, hyp), 4)
 
 def call(op, params):
     r = worker.handle({"id":1, "op":op, "params": params})

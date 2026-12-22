@@ -179,6 +179,22 @@ function collectSegmentMeta(content) {
   return { media, nestedForwardIds };
 }
 
+// 从原始 get_forward_msg 数据中收集最多 1000 个嵌套转发 id（不受预览截断影响）。
+export function collectNestedForwardIds(data) {
+  const raw = Array.isArray(data) ? data : (Array.isArray(data?.messages) ? data.messages : []);
+  const out = new Set();
+  for (const node of raw) {
+    const content = nodeContent(node);
+    if (!Array.isArray(content)) continue;
+    for (const seg of content) {
+      const nested = segmentNestedForwardId(seg);
+      if (nested) out.add(nested);
+      if (out.size >= 1000) return [...out];
+    }
+  }
+  return [...out];
+}
+
 export function formatForwardResponse(data, options = {}) {
   const maxMessages = Math.max(1, Math.min(100, Number(options.maxMessages) || 50));
   const maxCharsPerMessage = Math.max(1, Math.min(2000, Number(options.maxCharsPerMessage) || 500));
@@ -219,6 +235,7 @@ export function formatForwardResponse(data, options = {}) {
   });
   return {
     total,
+    nestedForwardIds: collectNestedForwardIds(raw),
     truncated: truncatedByCount || textTruncated,
     textTruncated,
     messages

@@ -509,7 +509,14 @@ export function identityReceiptLine(identity) {
 export function identityGate(identity, minIdentity) {
   if (minIdentity == null || minIdentity === '') return { ok: true, value: null, reason: '' };
   const min = Number(minIdentity);
-  if (!Number.isFinite(min)) return { ok: true, value: null, reason: '' };
+  if (!Number.isFinite(min) || min < 0 || min > 1) {
+    return {
+      ok: false,
+      value: null,
+      reason: '身份：min_identity 必须在 0..1 之间（收到 '
+        + JSON.stringify(minIdentity) + '），硬门槛不通过'
+    };
+  }
   const rec = identity && typeof identity === 'object' && !Array.isArray(identity) ? identity : null;
   const raw = rec ? (rec.identity ?? rec.score) : null;
   const value = raw != null && String(raw).trim() !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null;

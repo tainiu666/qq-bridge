@@ -126,7 +126,15 @@ def apply_identity(verdict, reasons, warns, identity, min_identity=None):
     score_text = ("%.4f" % score) if score is not None else "N/A"
     iv = str(identity.get("verdict") or "UNKNOWN").upper()
     want_min = min_identity is not None
-    min_text = ("%.2f" % float(min_identity)) if want_min else ""
+    if want_min:
+        try:
+            min_identity = float(min_identity)
+        except (TypeError, ValueError):
+            min_identity = float("nan")
+        if not 0 <= min_identity <= 1:
+            reasons.append("min_identity 必须在 0..1 之间")
+            return "FAIL"
+    min_text = ("%.2f" % min_identity) if want_min else ""
     weak = backend == "classic_cv"
     passed = identity.get("passed")
     if want_min and (score is None or not score >= float(min_identity)):

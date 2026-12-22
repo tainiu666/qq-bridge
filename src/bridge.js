@@ -1,3 +1,5 @@
+import { resolveFfmpeg } from './ffmpeg-path.js';
+import { DEFAULT_VOICE_REF } from './voice-defaults.js';
 import { createSocialReplyScheduler } from './social-reply-scheduler.js';
 import { createSessionRuntime } from './session-runtime.js';
 import { createSlangRuntime } from './slang-runtime.js';
@@ -2126,7 +2128,6 @@ async function main() {
   try {
     const t = cfg.socialV2?.voice?.tts;
     if (t && String(t.engine || '') === 'clone') {
-      const DEFAULT_VOICE_REF = 'state/voices/cute77/ref.wav';
       const cur = String(t.cloneRef || '');
       const curAbs = cur ? (path.isAbsolute(cur) ? cur : path.join(ROOT, cur)) : '';
       if (!curAbs || !fs.existsSync(curAbs)) {
@@ -2363,6 +2364,9 @@ async function main() {
     }
   }
 
+  // 子进程（后处理/呼吸/水声）与 Node 同一优先级和同一已解析二进制。
+  const voiceFfmpegEnv = () => ({ ...process.env, FFMPEG_PATH: resolveFfmpeg(voiceCfg().ffmpegPath) });
+
   function voiceCfg() {
     const v = cfg.socialV2?.voice ?? {};
     return {
@@ -2377,7 +2381,7 @@ async function main() {
       allowAbsolutePath: v.allowAbsolutePath === true,
       defaultVolume: Number(v.defaultVolume) > 0 ? Number(v.defaultVolume) : 1,
       loudness: v.loudness || 'normal',
-      ffmpegPath: process.env.FFMPEG_PATH || v.ffmpegPath || null,
+      ffmpegPath: v.ffmpegPath || process.env.FFMPEG_PATH || null,
       autoReadback: v.autoReadback !== false,
       // 情绪/风格档位表（socialV2.voice.tts.profiles）；synthesizeVoiceForV2 按它选 daily/sweet/spicy/explain，
       // 之前这里漏了字段导致整张表在合成侧永远是 undefined。
@@ -2814,7 +2818,7 @@ async function main() {
     const tmp = file.replace(/\.wav$/, '.breath.wav');
     try {
       await new Promise(function (resolve, reject) {
-        const ps = spawn(tc.breathPython, [script, file, '--out', tmp, '--breaths', breaths, '--gain', String(tc.cloneBreathGain || 1)], { windowsHide: true });
+        const ps = spawn(tc.breathPython, [script, file, '--out', tmp, '--breaths', breaths, '--gain', String(tc.cloneBreathGain || 1)], { windowsHide: true, env: voiceFfmpegEnv() });
         let err = '';
         ps.stderr.on('data', function (d) { err += d; });
         ps.on('error', reject);
@@ -2848,7 +2852,7 @@ async function main() {
     try {
       await new Promise(function (resolve, reject) {
         const ps = spawn(tc.breathPython, [script, file, '--out', tmp, '--wet', wetDir,
-          '--prob', String(tc.wetProbability), '--gain', String(tc.wetGain || 1)], { windowsHide: true });
+          '--prob', String(tc.wetProbability), '--gain', String(tc.wetGain || 1)], { windowsHide: true, env: voiceFfmpegEnv() });
         let err = '';
         ps.stderr.on('data', function (d) { err += d; });
         ps.on('error', reject);
@@ -2916,7 +2920,7 @@ async function main() {
     if (bright) args.push('--bright', '--bright-gain', String(tc.cloneBrightGain == null ? 1.5 : tc.cloneBrightGain));
     try {
       await new Promise(function (resolve, reject) {
-        const ps = spawn(tc.breathPython, args, { windowsHide: true });
+        const ps = spawn(tc.breathPython, args, { windowsHide: true, env: voiceFfmpegEnv() });
         let err = '';
         ps.stderr.on('data', function (d) { err += d; });
         ps.on('error', reject);
@@ -5992,7 +5996,7 @@ async function main() {
   // 它的 video 段支持 data.thumb（fromSegment 会映射成 element.thumbUrl，
   // 加载器认本地文件路径），传了封面就不会再碰那个坏掉的解码器。
   const qqVideoPreparation = createQqVideoPreparation({
-    getFfmpegPath: () => process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe'),
+    getFfmpegPath: () => cfg.socialV2?.voice?.ffmpegPath || process.env.FFMPEG_PATH || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe'),
     runProcess: runMediaProcess,
     makeThumbnail: makeVideoThumbV2,
     probeAudio: hasAudioStreamAsync,
@@ -6024,7 +6028,7 @@ async function main() {
       const got = await makeVideoThumb(videoPath, {
         out,
         width: 360,
-        ffmpegPath: String(process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath
+        ffmpegPath: String(cfg.socialV2?.voice?.ffmpegPath || process.env.FFMPEG_PATH
           || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe')),
         runProcess: runMediaProcess,
         log: (line) => log(line)
@@ -6225,7 +6229,7 @@ async function main() {
     videoDeliveryResult, sanitizeVideoUrl, validateFetchUrl, resolveCookiesFileFor, biliPythonPath,
     ytdlpPlatform, downloadBiliVideo, downloadWithYtDlp, probeVideoMetaExactV2, probeVideoAudio,
     sendTrackedVideo, uploadVideoToQQ, log, videoSourceId, videoFileId,
-    getFfmpegPath: () => process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath
+    getFfmpegPath: () => cfg.socialV2?.voice?.ffmpegPath || process.env.FFMPEG_PATH
       || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe'),
     videoClip: {
       VIDEO_CLIP_LIMITS, resolveVideoClipRange, clipVideo, videoClipVariantId, resolveAllowedVideoPath,
@@ -6236,7 +6240,7 @@ async function main() {
   /** 转 GIF 的默认参数（config 可覆盖）；显式「发 GIF」和自动兜底共用这一份。 */
   function gifOptionsFor(extra = {}) {
     return {
-      ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null,
+      ffmpegPath: cfg.socialV2?.voice?.ffmpegPath || process.env.FFMPEG_PATH || null,
       maxBytes: Number(cfg.socialV2?.biliVideo?.gifMaxBytes) || 6 * 1024 * 1024,
       maxSeconds: Number(cfg.socialV2?.biliVideo?.gifSeconds) || 8,
       fps: Number(cfg.socialV2?.biliVideo?.gifFps) || undefined,
@@ -6263,7 +6267,8 @@ async function main() {
   function maybeHandleBiliShareV2(key, text, segments, senderId, directives) {
     if (!autoMediaAllowed(key, 'bili')) return;
     const urls = directives.bili.filter(url => !directives.clips.has(url));
-    dispatchVideoLinkBatch(urls, (url) => startBiliVideoJob(key, url, senderId, { asGif: directives.gifs.has(url) }));
+    dispatchVideoLinkBatch(urls, (url) => startBiliVideoJob(key, url, senderId, { asGif: directives.gifs.has(url) }),
+      (error) => log('[video] 单条任务启动异常', error?.code ?? 'unknown'));
   }
 
   function startBiliVideoJob(key, url, senderId, opts = {}) {
@@ -6546,7 +6551,8 @@ async function main() {
       return;
     }
     const urls = directives.multi.filter(url => !directives.clips.has(url));
-    dispatchVideoLinkBatch(urls, (url) => startDyxVideoJob(key, url, senderId, { asGif: directives.gifs.has(url) }));
+    dispatchVideoLinkBatch(urls, (url) => startDyxVideoJob(key, url, senderId, { asGif: directives.gifs.has(url) }),
+      (error) => log('[video] 单条任务启动异常', error?.code ?? 'unknown'));
   }
 
   /** 平台名（失败提示里要写清是哪家的锅，别只回一句「弄不下来」）。 */
@@ -7055,7 +7061,7 @@ async function main() {
       gifFrames: m.gifFrames,
       gifTile: m.gifTile,
       timeoutMs: m.normalizeTimeoutMs,
-      ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null
+      ffmpegPath: cfg.socialV2?.voice?.ffmpegPath || process.env.FFMPEG_PATH || null
     };
   })();
 
@@ -7072,7 +7078,7 @@ async function main() {
       tileWidth: m.videoTileWidth ?? VIDEO_DEFAULTS.tileWidth,
       // 抽帧临时目录：默认由 video-frames.js 自己挑 state/media-tmp，配置里可显式指定。
       tmpDir: m.videoTmpDir || null,
-      ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null
+      ffmpegPath: cfg.socialV2?.voice?.ffmpegPath || process.env.FFMPEG_PATH || null
     };
   })();
 
@@ -10219,7 +10225,6 @@ async function main() {
     try {
       const t = cfg.socialV2?.voice?.tts;
       if (!t || String(t.engine || '') !== 'clone') return;
-      const DEFAULT_VOICE_REF = 'state/voices/cute77/ref.wav';
       const cur = String(t.cloneRef || '');
       const defAbs = path.join(ROOT, DEFAULT_VOICE_REF);
       const curAbs = cur ? (path.isAbsolute(cur) ? cur : path.join(ROOT, cur)) : '';
