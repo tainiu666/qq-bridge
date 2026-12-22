@@ -22,9 +22,11 @@ function nsToMs(value) {
 export function createPerfHooks({
   intervalMs = 30_000,
   resolutionMs = 20,
+  stallThresholdMs = 100,
   monitor = ms => monitorEventLoopDelay({ resolution: ms }),
   perf = performance,
   cpuUsage = () => process.cpuUsage(),
+  resourceUsage = () => process.resourceUsage(),
   memoryUsage = () => process.memoryUsage(),
   now = () => Date.now(),
   setInterval: schedule = setInterval,
@@ -40,6 +42,9 @@ export function createPerfHooks({
   let histogramOn = false;
   let sampling = false;
   let lastSample = null;
+  let delayedWindows = 0;
+  const threshold = Number.isFinite(stallThresholdMs) && stallThresholdMs > resolution
+    ? stallThresholdMs : Math.max(100, resolution * 2);
   let lastCpu = null;
   let lastCpuAt = null;
   let lastElu = null;
@@ -100,19 +105,31 @@ export function createPerfHooks({
     } catch (e) { fail(e); return { ...NULL_MEM }; }
   }
 
+  function peakRss() {
+    try {
+      // Node reports the process high-water mark in KiB, not bytes.
+      const kib = resourceUsage()?.maxRSS;
+      return Number.isFinite(kib) && kib > 0 ? kib * 1024 : null;
+    } catch { return null; }
+  }
+
   function sample() {
     if (sampling && lastSample) return lastSample;
     sampling = true;
     try {
       const at = now();
+      const eventLoopDelayMs = readDelay();
+      // Count sampling windows, not individual stalls. OS scheduling can also delay the loop.
+      if (eventLoopDelayMs.maxMs >= threshold) delayedWindows++;
       lastSample = {
         ts: at,
         uptimeMs: Math.max(0, Math.round(at - bootAt)),
         intervalMs: every,
-        eventLoopDelayMs: readDelay(),
+        eventLoopDelayMs,
+        loopStalls: { thresholdMs: threshold, delayedWindows },
         eventLoopUtilization: readElu(),
         cpu: readCpu(at),
-        memory: readMemory(),
+        memory: { ...readMemory(), peakRssBytes: peakRss() },
         error: error ? String(error).slice(0, 200) : null,
       };
       error = null;

@@ -307,6 +307,7 @@ export async function withDispatchAdmission(root, work, {
   admissionInFlight.set(key, (admissionInFlight.get(key) ?? 0) + 1);
   const inFlight = () => Math.max(admissionInFlight.get(key) ?? 0, sharedInFlight(dir, ticketTtlMs));
   const started = now();
+  let retries = 0;
   try {
     for (;;) {
       const server = net.createServer(socket => socket.destroy());
@@ -316,7 +317,7 @@ export async function withDispatchAdmission(root, work, {
       });
       if (locked) {
         const admitted = now();
-        const context = { get inFlight() { return inFlight(); }, probeMs: 0 };
+        const context = { retries, get inFlight() { return inFlight(); }, probeMs: 0 };
         try { return await work(Math.round(admitted - started), context); }
         finally {
           const ms = dispatchBackoffMs({ probeMs: context.probeMs, elapsedMs: now() - admitted, inFlight: inFlight() });
@@ -324,7 +325,12 @@ export async function withDispatchAdmission(root, work, {
           finally { await new Promise(done => server.close(done)); }
         }
       }
-      if (now() - started >= timeoutMs) throw Error('DSH 建单排队超时，请用原任务 ID recover');
+      retries++;
+      const elapsed = now() - started;
+      if (elapsed >= timeoutMs) {
+        throw Object.assign(Error('DSH 建单排队超时，请用原任务 ID recover (' + Math.round(elapsed) + 'ms, retries=' + retries + ')'),
+          { code: 'DISPATCH_ADMISSION_TIMEOUT', waitMs: Math.round(elapsed), retries, inFlight: inFlight() });
+      }
       await sleep(100 + Math.random() * 150);
     }
   } finally {
@@ -340,7 +346,7 @@ export async function deliverDispatch(api, job, save) {
     return deliverNow(api, job, save);
   }
   return withDispatchAdmission(job.workspaceRoot, async (waitMs, context) => {
-    const timings = { waitMs };
+    const timings = { waitMs, admissionRetries: context.retries, admissionInFlight: context.inFlight };
     const timed = kind => async (method, args) => {
       const start = performance.now();
       try { return await api[kind](method, args); }
