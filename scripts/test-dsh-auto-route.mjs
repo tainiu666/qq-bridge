@@ -13,7 +13,7 @@ test('明确分发、多文件或并行任务进入 DSH', () => {
 test('模板完整生成 file、support、test 和 subagents 参数', () => {
   const plan = buildDispatchPlan({ ...base, dispatch: true, files: ['src/a.mjs', 'src/b.mjs'], support: ['package.json'], tests: ['src/a.mjs'], parallel: true });
   assert.equal(plan.route, 'dsh');
-  assert.deepEqual(plan.args, ['scripts/dsh-dispatch.mjs', 'start', '--title', '小修复', '--task', '修复一个明确问题', '--file', 'src/a.mjs', '--file', 'src/b.mjs', '--support', 'package.json', '--subagents']);
+  assert.deepEqual(plan.args, ['scripts/dsh-dispatch.mjs', 'start', '--title', '小修复', '--task', '修复一个明确问题', '--file', 'src/a.mjs', '--file', 'src/b.mjs', '--support', 'package.json', '--require-test', 'src/a.mjs', '--subagents']);
 });
 test('禁止把 support 当成可修改文件', () => assert.throws(() => normalizeTaskSpec({ ...base, files: ['src/a.mjs'], support: ['src/a.mjs'] }), /不能同时/));
 test('验收拒绝越界修改、只读依赖变更和摘要漂移', () => {
@@ -48,4 +48,17 @@ test('apply 最终闸门阻止测试失败或未覆盖', () => {
   assert.throws(() => assertApplyAcceptance({ job: { files: [{ name: 'src/a.mjs' }], verified: { digest: 'd', turnSeq: 4, tests: [], passed: false } }, snapshot: { digest: 'd', changes: [], support: [] } }), /验收测试未通过/);
   const plan = buildDispatchPlan({ ...base, dispatch: true });
   assert.throws(() => validateAcceptance({ plan, job: { turnSeq: 4 }, snapshot: { digest: 'd', changes: [], support: [] }, verification: { digest: 'd', turnSeq: 4, tests: [], passed: true } }), /测试未覆盖/);
+});
+
+test('apply 最终闸门校验持久化必跑清单并兼容旧单', () => {
+  const snapshot = { digest: 'd', changes: [], support: [] };
+  const job = { files: [{ name: 'src/a.mjs' }], requiredTests: ['scripts/test-a.mjs'],
+    verified: { digest: 'd', turnSeq: 4, tests: ['src/a.mjs'] } };
+  assert.throws(() => assertApplyAcceptance({ job, snapshot }), /验收测试未覆盖/);
+  const passed = assertApplyAcceptance({ job: { ...job,
+    verified: { digest: 'd', turnSeq: 4, tests: ['SRC/A.MJS', 'scripts/test-a.mjs'] } }, snapshot });
+  assert.equal(passed.ok, true);
+  const legacy = { files: [{ name: 'src/a.mjs' }],
+    verified: { digest: 'd', turnSeq: 4, tests: ['src/a.mjs'] } };
+  assert.equal(assertApplyAcceptance({ job: legacy, snapshot }).ok, true);
 });

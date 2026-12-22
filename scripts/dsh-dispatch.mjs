@@ -151,6 +151,7 @@ async function main() {
       help: { type: 'boolean', short: 'h' }, watch: { type: 'boolean' }, title: { type: 'string' },
       task: { type: 'string', multiple: true, default: [] },
       file: { type: 'string', multiple: true, default: [] },
+      'require-test': { type: 'string', multiple: true, default: [] },
       support: { type: 'string', multiple: true, default: [] },
       defer: { type: 'boolean' }, subagents: { type: 'boolean' }, base: { type: 'string' },
       provider: { type: 'string' }, model: { type: 'string' }, digest: { type: 'string' },
@@ -172,7 +173,7 @@ async function main() {
     const api = createDispatchApi({ base });
     job = files.create({ title: options.title?.trim() || 'Codex 派工', base,
       prompt: requireTasks(options).join('\n\n'), files: options.file, support: options.support,
-      subagents: options.subagents,
+      requiredTests: options['require-test'], subagents: options.subagents,
       provider: options.provider ?? 'magpie', model: options.model ?? 'opencode-go/deepseek-v4.1-flash' });
     emit('created', { jobId: job.id, sessionId: job.sessionId, workspaceTitle: job.workspaceTitle, title: job.title,
       preset: DISPATCH_PRESET, support: (job.support ?? []).map((entry) => entry.name), subagents: job.subagents });

@@ -42,6 +42,7 @@ import { registerGroupMembersRoutes } from './console/group-members.js';
 import { createGroupDelivery } from './group-delivery.js';
 import { createTextDelivery, reportUnconfirmedSend } from './console/text-delivery.js';
 import { isGroupReplyCancellation } from './group-send-policy.js';
+import { mergeRecoveredSessionState } from './session-state-merge.js';
 import { registerGroupSendRoutes } from './console/group-send.js';
 import { registerGroupStickerRoutes } from './console/group-stickers.js';
 import { registerGalleryRoutes } from './console/gallery.js';
@@ -1382,6 +1383,8 @@ let state = { sessions: {} };
 // saveState() 会把这份空映射原子写回磁盘 —— 一次截断/占用/写满就变成永久丢失。
 // 与表情库、黑话库一样走「只读不写」降级：保留原文件，等人来处理。
 let stateWritable = true;
+const degradedDeletedSessionKeys = new Set();
+let degradedResetAll = false;
 function loadState() {
   let raw;
   try {
@@ -1424,8 +1427,12 @@ function saveState() {
       const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
       const parsed = text.trim() === '' ? { sessions: {} } : JSON.parse(text);
       if (parsed && parsed.sessions && typeof parsed.sessions === 'object') {
-        // 只在内存里还没有映射时采用磁盘内容，别把运行期新建的映射冲掉
-        if (!Object.keys(state.sessions || {}).length) state = parsed;
+        if (Array.isArray(parsed.sessions)) return;
+        state = mergeRecoveredSessionState(state, parsed, {
+          tombstones: degradedDeletedSessionKeys, resetAll: degradedResetAll
+        });
+        degradedDeletedSessionKeys.clear();
+        degradedResetAll = false;
         stateWritable = true;
         log('✅ sessions.json 已恢复可写（只读降级解除）');
       }
@@ -2242,9 +2249,10 @@ async function main() {
     return cfg.socialV2?.sticker?.enabled !== false;
   }
 
-  async function saveStickerStoreSafe() {
+  async function saveStickerStoreSafe(strict = false) {
+    if (strict && !stickerStoreWritable) throw new Error("表情库只读，未保存");
     if (!stickerStoreWritable) return; // 读失败时绝不回写，避免把「损坏」当成「空库」落盘
-    try { await atomicWriteJsonAsync(STICKER_FILE, stickerEntries); } catch (error) { log('保存表情库失败:', error?.message ?? error); }
+    try { await atomicWriteJsonAsync(STICKER_FILE, stickerEntries); } catch (error) { log('保存表情库失败:', error?.message ?? error); if (strict) throw new Error('表情库保存失败，修改仅在内存生效'); }
   }
 
   // 从 SnowLuma OneBot 拉取 QQ 账号收藏表情（fetch_custom_face_detail），并合并进本地库。
@@ -3108,7 +3116,7 @@ async function main() {
     const updated = applyStickerNote(stickerEntries, stickerId, patch);
     if (!updated.entry) return null;
     stickerEntries = updated.entries;
-    await saveStickerStoreSafe();
+    await saveStickerStoreSafe(true);
     return updated.entry;
   }
 
@@ -3182,7 +3190,8 @@ async function main() {
     return { emojiId, entry: stickerForScope(entry, key), remark: cleanRemark };
   }
 
-  async function saveSlangStore() {
+  async function saveSlangStore(strict = false) {
+    if (strict && !slangStoreWritable) throw new Error("黑话库只读，未保存");
     if (!slangStoreWritable) {
       log('⚠️ 黑话库处于只读降级状态（启动时加载失败），本次改动不落盘');
       return;
@@ -3194,7 +3203,7 @@ async function main() {
         log(`黑话库超过 ${SLANG_MAX_ENTRIES} 条上限，已按「已确认优先」丢弃 ${result.dropped} 条最不活跃的词条`);
       }
       await atomicWriteJsonAsync(SLANG_FILE, result.entries);
-    } catch (error) { log('保存黑话库失败:', error?.message ?? error); }
+    } catch (error) { log('保存黑话库失败:', error?.message ?? error); if (strict) throw new Error('黑话库保存失败，修改仅在内存生效'); }
   }
 
   function queueSlangTask(fn) {
@@ -3511,6 +3520,7 @@ async function main() {
   }
   const collectors = new Map(); // sessionId -> turn collector
   const sendToolSucceededSessions = new Set(); // 该回合有已发、排队或未确认的工具投递，禁止整段兜底。
+  const restoredTurnSessions = new Set();
   const v2TurnStartAt = new Map(); // sessionId -> timestamp：reserved2 turn 开始时间，用于判断是否“无行动”
   // 【跨重启保留 2026-11-17】onPersist 让 tracker 每次来源变化就通知去抖落盘（见 saveReplyOrigins）。
   // 没有这一层，桥接一重启「这一轮是群里叫醒的」这条证据就没了，正文会被当成桌面手打丢掉。
@@ -3828,6 +3838,7 @@ async function main() {
     // 活着的回合会在 turn/end 清掉；真丢了的回合最多再忙一个租约期就自动解除。
     if (!v2TurnStartAt.has(sessionId)) {
       // 起点往前挪到「租约只剩 RESTORED_TURN_GRACE_MS」的位置：恢复出来的回合只再忙一小段。
+      restoredTurnSessions.add(sessionId);
       v2TurnStartAt.set(sessionId, Date.now() - (TURN_BUSY_LEASE_MS - RESTORED_TURN_GRACE_MS));
     }
     log(`重连后恢复了进行中的回合（${sessionId}，turn ${openId}）`);
@@ -4139,6 +4150,7 @@ async function main() {
 
   // 单次退役与批量重置共享清理，不在这里写盘，避免批量重置中途写回旧会话。
   function detachSession(key, sessionId, preserveConversation = false) {
+    if (!stateWritable) degradedDeletedSessionKeys.add(key);
     delete state.sessions[key];
     delete state.sessionPolicies[key];
     // 按 key 记账的内存态在**有映射和无映射时都要清**：一条被移出白名单、
@@ -4162,6 +4174,7 @@ async function main() {
     modelAppliedSessions.delete(sessionId);
     sendToolSucceededSessions.delete(sessionId);
     pendingSendToolCalls.delete(sessionId);
+    restoredTurnSessions.delete(sessionId);
     v2TurnStartAt.delete(sessionId);
     turnLeaseNoted.delete(sessionId);
     toolCallNames.delete(sessionId);
@@ -4348,7 +4361,12 @@ async function main() {
     log(`DSH 端点已自愈：${previous} → ${found}（桌面版每次启动端口随机）`);
     return true;
   };
-  const checkDsh = async () => {
+  // 同一时刻只保留一轮探活，避免慢响应覆盖较新的状态。
+  let checkingDsh;
+  function checkDsh() {
+    return checkingDsh ??= probeDshOnce().finally(() => { checkingDsh = null; });
+  }
+  async function probeDshOnce() {
     let ok = false;
     try {
       await api.settings.describe({});
@@ -4422,8 +4440,9 @@ async function main() {
   function startDshWatch() {
     if (dshCheckStarted) return;
     dshCheckStarted = true;
-    checkDsh();
-    setInterval(checkDsh, 5000);
+    const run = () => { checkDsh().catch((e) => log('DSH 探活异常: ' + (e?.message ?? e))); };
+    void run();
+    setInterval(run, 5000);
   }
 
   // ── SnowLuma 上游健康：**连上了 ≠ 收得到** ──────────────────────────────────
@@ -4699,6 +4718,7 @@ async function main() {
       CONVERSATION_TOKENS.clear();
       KNOWN_AGENT_TOKENS.clear();
       saveSocialV2State();
+      if (!stateWritable) degradedResetAll = true;
       state.sessions = {};
       state.sessionPolicies = {};
       reverse.clear();
@@ -4711,6 +4731,7 @@ async function main() {
       sendToolSucceededSessions.clear();
       pendingSendToolCalls.clear();
       v2TurnStartAt.clear();
+      restoredTurnSessions.clear();
       toolCallNames.clear();
       saveState();
       try { fs.writeFileSync(ACTIVITY_LOG, ''); } catch {}
@@ -5042,6 +5063,7 @@ async function main() {
       deliverText, saveSocialV2State, log, appendActivity, resolveReplyTargetV2,
       recentOutboundMessageIds, recallOneBotMessage,
       outboundMessageLedger, captureSendGuard, assertGroupMember, socialV2, bot, cfg,
+      get messageSendQueue() { return messageSendQueue; },
       get currentMode() { return currentMode; },
     });
     registerModeRoutes(routes.on, {
@@ -5131,7 +5153,7 @@ async function main() {
     });
     registerSlangRoutes(routes.on, {
       configStore,
-      cfg, normalizeSlangScope, createSlangEntry, SLANG_STATUS, saveSlangStore, log, slangWindows,
+      cfg, normalizeSlangScope, createSlangEntry, SLANG_STATUS, saveSlangStore: () => saveSlangStore(true), log, slangWindows,
       slangExtractionCooldowns, slangSubmitTimes, slangResearchingIds, queueSlangTask, runSlangExtraction,
       runSlangResearch, path, ROOT, readConfigObject, atomicWriteJson, invalidateSlangLearnerSession,
       agentTokenOk, v2SessionAllowed, v2ToolEnabled, confirmedSlangListV2, buildSlangContext,
@@ -10339,7 +10361,7 @@ async function main() {
   const { trackSendToolEvent, saveTurnSendState, trackTurnEvent, dispatchDshFrame } = createMessageTurns({
     isSendToolName, pendingSendToolCalls, toolSendBlocksFallback, sendToolSucceededSessions,
     deliveryCursors, saveDeliveryCursors, markTurnStarted, collectors, createTurnCollector,
-    ensureDefaultVoiceV2, v2TurnStartAt, turnLeaseNoted, handleSessionSnapshot, runWithDeliveryLock, log,
+    ensureDefaultVoiceV2, v2TurnStartAt, restoredTurnSessions, turnLeaseNoted, handleSessionSnapshot, runWithDeliveryLock, log,
     recordSessionUsage, reverse, learnerSessions, learnerCollectors, learnerWaiters, clearTimeout, api,
     modelAppliedSessions, isCurrentSession, replyOrigins, v2LastTurnEndAt, sanitizeToolArgs, appendToolLog,
     toolCallNames, canReplyToQQ, getSocialV2State, cfg, defaultWakeConfigV2, saveSocialV2State, social,

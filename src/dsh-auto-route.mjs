@@ -51,6 +51,7 @@ export function buildDispatchPlan(input, { cwd = process.cwd(), script = 'script
   const args = ['start', '--title', spec.title, '--task', spec.goal];
   for (const file of spec.files) args.push('--file', file);
   for (const file of spec.support) args.push('--support', file);
+  for (const file of spec.tests) args.push('--require-test', file);
   if (spec.subagents || spec.parallel) args.push('--subagents');
   return { route, spec, command: route === 'dsh' ? 'node' : null,
     args: route === 'dsh' ? [script, ...args] : [], cwd: path.resolve(cwd),
@@ -64,7 +65,7 @@ export function validateAcceptance({ plan, job, snapshot, verification, dshStatu
     spec: {
       files: (job?.files ?? []).map((item) => typeof item === 'string' ? item : item.name),
       support: (job?.support ?? []).map((item) => typeof item === 'string' ? item : item.name),
-      tests: verification?.tests ?? []
+      tests: job?.requiredTests ?? verification?.tests ?? []
     }
   };
   if (effectivePlan.route !== 'dsh') throw new Error('只有 DSH 任务可以进入派工验收');

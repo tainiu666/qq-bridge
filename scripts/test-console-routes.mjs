@@ -1116,3 +1116,15 @@ test('头像代理免图片令牌请求、固定 qq 上游并缓存二进制响�
   assert.equal(invalid.headers.get('x-frame-options'), 'DENY');
   assert.equal(upstreamRequests.length, 1, '非法 QQ 不得访问上游');
 });
+
+test('探活并发合并，黑话落盘失败不返回成功', async t => {
+  const { h, call } = await fixture(t, { globals: {
+    atomicWriteJsonAsync: async () => { throw new Error('fixture disk full'); }
+  }});
+  const probe = h.checkDsh();
+  assert.equal(h.checkDsh(), probe);
+  await probe;
+  assert.notEqual(h.checkDsh(), probe);
+  await h.checkDsh();
+  await call('/api/slang', { method: 'POST', body: {content:'fixture-write-failure'}, status: 500 });
+});

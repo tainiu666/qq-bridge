@@ -119,7 +119,7 @@ export class DispatchFiles {
     return workspace;
   }
 
-  create({ title, base, provider, model, prompt, files, support = [], subagents = false }) {
+  create({ title, base, provider, model, prompt, files, support = [], requiredTests = [], subagents = false }) {
     const names = files.map(dispatchFileName).sort();
     const frozen = support.map(dispatchFileName).sort();
     const keys = names.map((name) => process.platform === 'win32' ? name.toLowerCase() : name);
@@ -127,6 +127,14 @@ export class DispatchFiles {
     if (new Set(keys).size !== keys.length) throw new Error('同一个文件只能派发一次');
     if (new Set(frozenKeys).size !== frozenKeys.length) throw new Error('同一个只读依赖只能列一次');
     if (frozenKeys.some((name) => keys.includes(name))) throw new Error('同一文件不能同时是 --file 和 --support');
+    const testable = new Map([...names, ...frozen].map((name) => [name.toLowerCase(), name]));
+    const required = [];
+    for (const value of requiredTests) {
+      const name = dispatchFileName(value);
+      const matched = testable.get(name.toLowerCase());
+      if (!matched) throw new Error(`必跑测试必须来自 --file 或 --support：${name}`);
+      if (!required.includes(matched)) required.push(matched);
+    }
     const all = [...keys, ...frozenKeys];
     if (all.some((name) => all.some((other) => other.startsWith(`${name}/`)))) throw new Error('文件清单包含父子路径冲突');
     const originals = names.map((name) => fileAt(this.root, name));
@@ -157,7 +165,7 @@ export class DispatchFiles {
     });
     const job = {
       version: 1, id, title, base, provider, model, workspaceRoot, workSubdir, workspace, files: manifest,
-      support: dependencies, drafts: [], subagents: Boolean(subagents),
+      support: dependencies, requiredTests: required, drafts: [], subagents: Boolean(subagents),
       workspaceTitle: 'qq-bridge · Codex 派工', sessionId: `session-${randomUUID()}`,
       sessionReady: false, paused: false,
       messages: [{ id: randomUUID(), mode: 'queue', accepted: false,
@@ -346,10 +354,12 @@ export class DispatchFiles {
   }
 
   verify(job, snapshot, tests) {
-    const unique = [...new Set(tests.map(dispatchFileName))];
+    const required = (job.requiredTests ?? []).map(dispatchFileName);
+    const unique = [...new Set([...tests.map(dispatchFileName), ...required])];
     const frozen = snapshot.support ?? [];
     const usable = (name) => snapshot.entries.some((entry) => entry.name === name && entry.bytes !== null)
       || frozen.some((entry) => entry.name === name);
+    if (required.some(name => !usable(name))) throw new Error("必跑测试不在待验收快照中");
     if (!unique.length || unique.some((name) => !usable(name))) {
       throw new Error('至少指定一个在待验收快照中的 --test 文件');
     }

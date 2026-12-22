@@ -776,3 +776,21 @@ test('中途写入失败时回滚已写入的修改、删除和新增文件', (t
   assert.deepEqual(fs.readdirSync(f.root).filter((name) => name.endsWith('.tmp')), []);
   assert.equal(fs.readFileSync(path.join(job.workspace, 'a-mod.js'), 'utf8'), 'new a');
 });
+
+test('必跑测试随派工持久化，并在验收时强制运行', (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.root, 'main.mjs'), 'export const main = 1;\n');
+  fs.writeFileSync(path.join(f.root, 'required.mjs'), "import assert from 'node:assert/strict';\nassert.equal(1, 1);\n");
+  fs.writeFileSync(path.join(f.root, 'extra.mjs'), "import assert from 'node:assert/strict';\nassert.equal(1, 1);\n");
+  const base = { title: 't', prompt: 'p', files: ['main.mjs', 'required.mjs', 'extra.mjs'], ...route };
+  assert.throws(() => f.files.create({ ...base, requiredTests: ['missing.mjs'] }), /必跑测试必须来自/);
+  const job = f.track(f.files.create({ ...base, requiredTests: ['required.mjs', './required.mjs'] }));
+  assert.deepEqual(job.requiredTests, ['required.mjs']);
+  fs.writeFileSync(path.join(job.workspace, 'main.mjs'), 'export const main = 2;\n');
+  const snapshot = f.files.snapshot(job);
+  assert.deepEqual(f.files.verify(job, snapshot, ['extra.mjs']), ['extra.mjs', 'required.mjs']);
+  assert.throws(() => f.files.verify({ ...job, requiredTests: ['missing.mjs'] }, snapshot, ['extra.mjs']), /必跑测试不在待验收快照中/);
+  const old = { ...job };
+  delete old.requiredTests;
+  assert.deepEqual(f.files.verify(old, snapshot, ['extra.mjs']), ['extra.mjs']);
+});

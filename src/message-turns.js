@@ -17,7 +17,7 @@ export function createMessageTurns(deps) {
   const {
     isSendToolName, pendingSendToolCalls, toolSendBlocksFallback, sendToolSucceededSessions,
     deliveryCursors, saveDeliveryCursors, markTurnStarted, collectors, createTurnCollector,
-    ensureDefaultVoiceV2, v2TurnStartAt, turnLeaseNoted, handleSessionSnapshot, runWithDeliveryLock, log,
+    ensureDefaultVoiceV2, v2TurnStartAt, restoredTurnSessions = new Set(), turnLeaseNoted, handleSessionSnapshot, runWithDeliveryLock, log,
     recordSessionUsage, reverse, learnerSessions, learnerCollectors, learnerWaiters, clearTimeout, api,
     modelAppliedSessions, isCurrentSession, replyOrigins, v2LastTurnEndAt, sanitizeToolArgs, appendToolLog,
     toolCallNames, canReplyToQQ, getSocialV2State, cfg, defaultWakeConfigV2, saveSocialV2State, social,
@@ -73,9 +73,10 @@ export function createMessageTurns(deps) {
       try { ensureDefaultVoiceV2(); } catch { /* 归位失败不许影响收尾 */ }
       // 回合正常收尾：collector 立刻释放。v2TurnStartAt 留给调用方（无行动判定要用它），
       // 调用方在 `if (ended)` 分支里用完再删。
-      collectors.delete(sessionId);
+      if (!collector?.size?.()) collectors.delete(sessionId);
     } else if (event?.type === 'turn/end' && (!collector || collector.size?.() === 0)) {
       collectors.delete(sessionId);
+      restoredTurnSessions.delete(sessionId);
       v2TurnStartAt.delete(sessionId);
       turnLeaseNoted.delete(sessionId);
     }
@@ -144,6 +145,7 @@ export function createMessageTurns(deps) {
       if (frame.event.type === 'turn/start') {
         sendToolSucceededSessions.delete(frame.sessionId);
         pendingSendToolCalls.delete(frame.sessionId);
+        restoredTurnSessions.delete(frame.sessionId);
         v2TurnStartAt.set(frame.sessionId, Date.now());
         turnLeaseNoted.delete(frame.sessionId);
 
@@ -218,7 +220,7 @@ export function createMessageTurns(deps) {
             const sendToolHit = sendToolSucceededSessions.has(frame.sessionId);
             // turn/start 丢了（重连后由快照补发的回合）就无从判断「这一轮有没有行动」：
             // 此时记 miss 会冤枉 AI，连续 3 次就把 AI 自己设的唤醒配置重置成默认值。
-            if (turnStart > 0 || sendToolHit) {
+            if ((!restoredTurnSessions.has(frame.sessionId) && turnStart > 0) || sendToolHit) {
               const actionTaken = sendToolHit || (turnStart > 0 && st.lastActionAt >= turnStart);
               if (actionTaken) {
                 st.wakeConfig.noActionCount = 0;
@@ -236,9 +238,12 @@ export function createMessageTurns(deps) {
               log(`[reserved2] ${key} 回合结束但缺少 turn/start（重连补发），跳过无行动计数`);
             }
           }
-          v2TurnStartAt.delete(frame.sessionId);
-          collectors.delete(frame.sessionId);
-          turnLeaseNoted.delete(frame.sessionId);
+          if ((collectors.get(frame.sessionId)?.size?.() ?? 0) === 0) {
+            v2TurnStartAt.delete(frame.sessionId);
+            collectors.delete(frame.sessionId);
+            turnLeaseNoted.delete(frame.sessionId);
+            restoredTurnSessions.delete(frame.sessionId);
+          }
           const sendToolSucceeded = sendToolSucceededSessions.has(frame.sessionId);
           sendToolSucceededSessions.delete(frame.sessionId);
           pendingSendToolCalls.delete(frame.sessionId);
@@ -634,6 +639,7 @@ export function createMessageTurns(deps) {
             log(`[自愈] 宿主侧会话已消失（${gone}）：退役 ${hitKey}，下次唤醒自动重建`);
             try { retireSessionOne(hitKey); } catch (error) { log('[自愈] 退役失败:', error?.message ?? error); }
           } else if (gone) {
+            restoredTurnSessions.delete(gone);
             v2TurnStartAt.delete(gone);
             log(`[自愈] 宿主侧会话已消失（${gone}）：本地无映射，仅清回合记录`);
           }

@@ -1,3 +1,4 @@
+import { normalizeSdkReceipt } from '../message-delivery.js';
 import { computeGapsV2, normalizeSendMessages, refundSendQuota, sendMessageHints } from '../group-send-policy.js';
 
 export function registerGroupSendRoutes(on, deps) {
@@ -233,58 +234,96 @@ export function registerGroupSendRoutes(on, deps) {
     const now = Date.now();
     const reservedAt = reserveSendQuota(key, st, 1, now, sendJson);
     if (reservedAt === false) return;
-    // 成员校验是异步的（要问 OneBot）；期间操作者可能切模式/改白名单/开静默。
-    // 拍一拍此前完全没有发送守卫，这里补上：真正发之前再确认一次。
-    try {
-      sendGuard();
-      if (shouldBlockSilentReply(key)) {
-        const blocked = new Error('静默模式已开启，当前不允许拍一拍');
-        blocked.statusCode = 403;
-        throw blocked;
+
+    // 与文字批次共用同一条会话发送队列：拍一拍不再插队到多消息批次中间。
+    const { messageSendQueue } = deps;
+    const enqueue = messageSendQueue
+      ? (key, task) => messageSendQueue.enqueue(key, task)
+      : (key, task) => task();
+    await enqueue(key, async () => {
+      // 成员校验是异步的（要问 OneBot）；期间操作者可能切模式/改白名单/开静默。
+      // 拍一拍此前完全没有发送守卫，这里补上：真正发之前再确认一次。
+      try {
+        sendGuard();
+        if (shouldBlockSilentReply(key)) {
+          const blocked = new Error('静默模式已开启，当前不允许拍一拍');
+          blocked.statusCode = 403;
+          throw blocked;
+        }
+      } catch (error) {
+        // 尚未提交给网关：按明确失败退回预占额度，保持原有错误/状态码语义。
+        refundSendQuota(st, reservedAt, 1);
+        saveSocialV2State();
+        log(`[reserved2] 工具拍一拍失败 ${key}:`, error?.message ?? error);
+        sendJson({ ok: false, error: error?.message ?? String(error) }, error?.statusCode ?? 500);
+        return;
       }
-      if (kind === 'group') {
-        await bot.raw('group_poke', { group_id: id, user_id: Number(targetUserId) });
-      } else {
-        // 私聊拍一拍：send_poke 自动路由到当前私聊对象
-        await bot.raw('send_poke', { user_id: id });
+
+      try {
+        if (kind === 'group') {
+          await bot.raw('group_poke', { group_id: id, user_id: Number(targetUserId) });
+        } else {
+          // 私聊拍一拍：send_poke 自动路由到当前私聊对象
+          await bot.raw('send_poke', { user_id: id });
+        }
+      } catch (error) {
+        // 断连/超时可能已经提交给 QQ：与文字发送统一按未确认处理，不重试、不退额度。
+        const delivery = normalizeSdkReceipt(null, error);
+        if (delivery.status === 'unconfirmed') {
+          saveSocialV2State();
+          log(`[reserved2] 工具拍一拍回执未确认 ${key}:`, error?.message ?? error);
+          sendJson({
+            ok: false, key, sendStatus: 'unconfirmed', sent: 0, failed: 0, unconfirmed: 1,
+            error: 'QQ 回执未确认，请先核对会话消息，避免重复拍一拍。'
+          }, 502);
+          return;
+        }
+        // 明确失败（如连接被拒绝、网关明确拒绝）：退回预占并保留失败语义。
+        refundSendQuota(st, reservedAt, 1);
+        saveSocialV2State();
+        log(`[reserved2] 工具拍一拍失败 ${key}:`, error?.message ?? error);
+        sendJson({ ok: false, error: `拍一拍失败：${error?.message ?? error}` }, error?.statusCode ?? 500);
+        return;
       }
-      st.lastActionAt = now;
-      st.lastAiReplyAt = now;
-      st.wakeConfig.noActionCount = 0;
-      const pokeText = kind === 'group'
-        ? `[拍一拍] 我拍了拍 ${targetUserId}`
-        : '[拍一拍] 我拍了拍你';
-      st.recentMessages.push({
-        messageId: null,
-        sender: '我',
-        text: pokeText,
-        plain: pokeText,
-        tail: pokeText,
-        kind: 'poke',
-        quoteTargetIsSelf: false,
-        isOwner: false,
-        ownerLabel: '',
-        isSelf: true,
-        media: [],
-        hasMedia: false,
-        forwardIds: [],
-        hasForward: false,
-        poke: { targetId: targetUserId || String(id), targetIsSelf: false, groupId: kind === 'group' ? String(id) : null },
-        time: Date.now()
-      });
-      const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
-      if (st.recentMessages.length > recentLimit) st.recentMessages.splice(0, st.recentMessages.length - recentLimit);
-      st.preSleepWaitSatisfiedAt = 0;
-      st.preSleepWaitObservedAt = 0;
-      st.preSleepWaitAccumMs = 0;
-      saveSocialV2State();
+
+      try {
+        st.lastActionAt = now;
+        st.lastAiReplyAt = now;
+        st.wakeConfig.noActionCount = 0;
+        const pokeText = kind === 'group'
+          ? `[拍一拍] 我拍了拍 ${targetUserId}`
+          : '[拍一拍] 我拍了拍你';
+        st.recentMessages.push({
+          messageId: null,
+          sender: '我',
+          text: pokeText,
+          plain: pokeText,
+          tail: pokeText,
+          kind: 'poke',
+          quoteTargetIsSelf: false,
+          isOwner: false,
+          ownerLabel: '',
+          isSelf: true,
+          media: [],
+          hasMedia: false,
+          forwardIds: [],
+          hasForward: false,
+          poke: { targetId: targetUserId || String(id), targetIsSelf: false, groupId: kind === 'group' ? String(id) : null },
+          time: Date.now()
+        });
+        const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
+        if (st.recentMessages.length > recentLimit) st.recentMessages.splice(0, st.recentMessages.length - recentLimit);
+        st.preSleepWaitSatisfiedAt = 0;
+        st.preSleepWaitObservedAt = 0;
+        st.preSleepWaitAccumMs = 0;
+        saveSocialV2State();
+      } catch (error) {
+        // 已提交给网关，不能因为本地记账失败回退额度或报发送失败。
+        log(`[reserved2] 工具拍一拍后记账失败 ${key}:`, error?.message ?? error);
+      }
       log(`[reserved2] 工具拍一拍 ${key}${kind === 'group' ? ' -> ' + targetUserId : ''}`);
       appendActivity(`${key} [reserved2] 工具拍一拍${kind === 'group' ? ' -> ' + targetUserId : ''}`);
       sendJson({ ok: true, key, kind, targetUserId: targetUserId || String(id) });
-    } catch (error) {
-      refundSendQuota(st, reservedAt, 1);
-      log(`[reserved2] 工具拍一拍失败 ${key}:`, error?.message ?? error);
-      sendJson({ ok: false, error: `拍一拍失败：${error?.message ?? error}` }, error?.statusCode ?? 500);
-    }
+    });
   });
 }

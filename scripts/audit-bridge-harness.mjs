@@ -200,7 +200,7 @@ const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本�
   "../src/console/status.js",
   "../src/sticker-runtime.js",
   "../src/slang-runtime.js",
-  "../src/session-runtime.js",
+  "../src/session-runtime.js", "../src/session-state-merge.js",
   "../src/social-reply-scheduler.js",
   "../src/console/roles.js",
   "../src/console/presets.js",

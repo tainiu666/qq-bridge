@@ -137,6 +137,7 @@ function childEnv(testDir, base, logFile) {
     TEMP: path.join(testDir, 'tmp'),
     TMPDIR: path.join(testDir, 'tmp')
   };
+  delete env.NODE_TEST_CONTEXT;
   delete env.NODE_OPTIONS;
   delete env.NODE_PATH;
   for (const key of Object.keys(env)) {
