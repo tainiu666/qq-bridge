@@ -82,10 +82,26 @@ async function testListDirPriority() {
     writeSafetensors(path.join(dirImageGen, 'from-imagegen.safetensors'), 'FromImageGen');
 
     // 1) 两个都配：cfg.loraDir 优先
-    let routes = registerRoutes({ loraDir: dirLora, imageGen: { loraDir: dirImageGen } }, stateDir);
+    const meta = path.join(stateDir, 'lora-meta.json');
+    fs.writeFileSync(meta, JSON.stringify({ 'from-lora.safetensors': { base: 'fixture', triggers: 'example' } }));
+    let reads = 0, stats = 0;
+    let routes = registerRoutes({ loraDir: dirLora, imageGen: { loraDir: dirImageGen } }, stateDir, {
+      ...fs,
+      readFileSync(file, ...args) {
+        if (file === meta) reads++;
+        return fs.readFileSync(file, ...args);
+      },
+      statSync(file, ...args) {
+        if (String(file).endsWith('.safetensors')) stats++;
+        return fs.statSync(file, ...args);
+      }
+    });
     let res = await invoke(routes.get('GET /api/loras/list'));
     assert.equal(res.status, 200);
     assert.equal(res.payload.ok, true);
+    assert.equal(reads, 1);
+    assert.equal(stats, 1);
+    assert.equal(res.payload.loras[0].base, 'fixture');
     assert.equal(res.payload.dir, dirLora);
     assert.deepEqual(res.payload.loras.map((x) => x.file), ['from-lora.safetensors']);
 

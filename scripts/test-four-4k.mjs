@@ -545,6 +545,20 @@ function createLoginPage(options = {}) {
 }
 
 const targetUrl = 'http://127.0.0.1:' + DEFAULT_PORT + '/#desktop=' + REDEEM_CODE;
+await test('hidden idle console skips polling and resumes on visibility', async () => {
+  const backend = createBackend();
+  const poll = createPollPage({ fetch: backend.fetch });
+  poll.document.hidden = true;
+  poll.run();
+  assert.equal(backend.to('/api/state').length, 0);
+  assert.equal(backend.to('/api/logs').length, 0);
+  poll.document.hidden = false;
+  poll.document.dispatchEvent({ type: 'visibilitychange' });
+  await waitFor(() => poll.renderCalls.length === 1, 'resume console');
+  assert.equal(backend.to('/api/state').length, 1);
+  assert.equal(backend.to('/api/logs').length, 1);
+});
+
 const redeemedFailureText = '登录码失效，请回到小肥鱼控制台重新点击「完整控制台」。';
 
 await test('端到端：7799 点击完整控制台 → 桌面登录页兑换 → 写入完整控制台 HTML', async () => {

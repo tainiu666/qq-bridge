@@ -176,7 +176,7 @@ export function mapDeepSeekResponse(response, maxResults = 8, apiKey = '') {
 }
 
 /** 校验搜索端点：https + 公网地址。返回 { url, addresses }。 */
-async function validateSearchEndpoint(baseURL) {
+async function validateSearchEndpoint(baseURL, deadlineMs = Infinity) {
   let url;
   try {
     url = new URL(String(baseURL ?? '').trim());
@@ -185,7 +185,9 @@ async function validateSearchEndpoint(baseURL) {
   }
   if (url.protocol !== 'https:') throw new Error('webSearch.baseURL 必须是 https（API key 只能发给加密端点）');
   if (url.username || url.password) throw new Error('webSearch.baseURL 不能包含凭据');
-  const addresses = await resolveSafeAddresses(url.hostname);
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) throw new Error('搜索总时限已到');
+  const addresses = await resolveSafeAddresses(url.hostname, Math.min(5000, remaining));
   return { url, addresses };
 }
 
@@ -275,13 +277,13 @@ function postJsonOnce(url, address, { headers, body, timeoutMs, maxBytes = MAX_R
 async function postJson(url, addresses, options) {
   const list = (Array.isArray(addresses) ? addresses : [addresses]).filter(Boolean);
   if (!list.length) throw new Error('没有任何可用地址');
-  const deadline = Date.now() + options.timeoutMs;
+  const deadline = Math.min(Date.now() + options.timeoutMs, options.deadlineMs ?? Infinity);
   const attempts = Math.min(list.length, 2);
   let lastError = null;
   for (let i = 0; i < attempts; i += 1) {
     const remaining = deadline - Date.now();
     if (remaining <= 500) break;
-    const budget = attempts === 1 ? options.timeoutMs : Math.min(remaining, Math.ceil(options.timeoutMs / 2));
+    const budget = attempts === 1 ? remaining : Math.min(remaining, Math.ceil(options.timeoutMs / 2));
     try {
       return await postJsonOnce(url, list[i], { ...options, timeoutMs: budget });
     } catch (error) {
@@ -298,7 +300,7 @@ export async function deepseekSearch(query, config = defaultConfig) {
     throw Object.assign(new Error('没有可用的 DeepSeek API key'), { code: 'NO_KEY' });
   }
   const baseURL = config.baseURL || process.env.DEEPSEEK_SEARCH_BASE_URL || DEFAULT_BASE_URL;
-  const { url, addresses } = await validateSearchEndpoint(baseURL);
+  const { url, addresses } = await validateSearchEndpoint(baseURL, config.deadlineMs);
   const endpoint = new URL(`${url.toString().replace(/\/+$/, '')}/messages`);
   const body = JSON.stringify({
     model: config.model || DEFAULT_MODEL,
@@ -323,6 +325,7 @@ export async function deepseekSearch(query, config = defaultConfig) {
       'user-agent': 'qq-bridge-web-search/0.2.0'
     },
     body,
+    deadlineMs: config.deadlineMs,
     timeoutMs: config.timeoutMs || DEFAULT_TIMEOUT_MS
   });
   if (response.status < 200 || response.status >= 300) {
@@ -417,7 +420,7 @@ export async function bingSearch(query, config = defaultConfig) {
   rss.searchParams.set('setlang', 'zh-hans');
   rss.searchParams.set('cc', 'CN');
   try {
-    const res = await safeFetch(rss.toString(), 512000);
+    const res = await safeFetch(rss.toString(), 512000, { deadlineMs: config.deadlineMs });
     if (res.statusCode >= 200 && res.statusCode < 300) {
       const results = parseBingRss(res.body, maxResults);
       if (results.length) return results;
@@ -428,7 +431,7 @@ export async function bingSearch(query, config = defaultConfig) {
   html.searchParams.set('count', String(Math.min(20, maxResults)));
   html.searchParams.set('setlang', 'zh-hans');
   html.searchParams.set('cc', 'CN');
-  const res = await safeFetch(html.toString(), 512000);
+  const res = await safeFetch(html.toString(), 512000, { deadlineMs: config.deadlineMs });
   if (res.statusCode < 200 || res.statusCode >= 300) throw new Error(`Bing 搜索 HTTP ${res.statusCode}`);
   return parseBingHtml(res.body, maxResults);
 }
@@ -472,7 +475,7 @@ export async function autoSearchFallback(attemptDeepSeek, attemptCn, attemptBing
 
     });
     try {
-      return await Promise.race([Promise.resolve().then(() => fn(remaining)), timeout]);
+      return await Promise.race([Promise.resolve().then(() => fn(remaining, deadline)), timeout]);
     } finally {
       clearTimeout(timer);
     }
@@ -514,18 +517,18 @@ export async function webSearch(query, options = {}) {
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.value;
 
-  const attemptDeepSeek = async () => {
-    const results = await deepseekSearch(q, config);
+  const attemptDeepSeek = async (_remaining, deadlineMs) => {
+    const results = await deepseekSearch(q, { ...config, deadlineMs });
     return { query: q, provider: 'deepseek', results };
   };
-  const attemptBing = async () => {
-    const results = await bingSearch(q, config);
+  const attemptBing = async (_remaining, deadlineMs) => {
+    const results = await bingSearch(q, { ...config, deadlineMs });
     return { query: q, provider: 'bing', results };
   };
   // 中文引擎优先于 Bing：实测 Bing 对中文多词查询会按单字切词，搜「菲比 鸣潮 角色」
   // 返回「菲（有机化合物）」这类完全无关结果；搜狗/百度对整句中文明显更准。
-  const attemptCn = async () => {
-    const results = await cnMultiSearch(q, { maxResults: config.maxResults });
+  const attemptCn = async (_remaining, deadlineMs) => {
+    const results = await cnMultiSearch(q, { maxResults: config.maxResults, deadlineMs });
     return { query: q, provider: 'cn', results };
   };
 

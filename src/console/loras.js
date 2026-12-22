@@ -36,6 +36,7 @@ export function registerLorasRoutes(on, deps) {
         return out;
       };
       const files = walkLoras(loraDir);
+      const statByRel = new Map();
       // 控制台 25s 自动刷新：目录指纹没变就直接回缓存，别每次都重读 73 个文件的头。
       // 指纹 = 每个文件的 路径+大小+mtime，外加三张表的 mtime（改中文名/触发词要能立刻生效）。
       const dirSig = (() => {
@@ -43,6 +44,7 @@ export function registerLorasRoutes(on, deps) {
         for (const f of files) {
           try {
             const st = fs.statSync(path.join(loraDir, f.rel));
+            statByRel.set(f.rel, st);
             parts.push(f.rel + ':' + st.size + ':' + Math.round(st.mtimeMs));
           } catch { parts.push(f.rel); }
         }
@@ -80,12 +82,12 @@ export function registerLorasRoutes(on, deps) {
           triggerOverride[String(k).toLowerCase()] = v;
         }
       } catch { /* 没手填就跳过 */ }
-      let metaTriggerMap = {};
+      const metaTriggerMap = {};
+      let metaAll = {};
       try {
-        const metaAll = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'lora-meta.json'), 'utf8'));
+        metaAll = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'lora-meta.json'), 'utf8'));
         for (const [k, v] of Object.entries(metaAll)) metaTriggerMap[String(k).toLowerCase()] = String(v?.triggers || '');
       } catch { /* 没表就只用调校表 */ }
-      let loraBaseMeta = null; // 底座回落用，懒读+缓存，别每文件重读
       const pickTrigger = (file, baseName, tags) => {
         const kb = String(baseName).toLowerCase();
         const kf = String(file).toLowerCase();
@@ -109,7 +111,7 @@ export function registerLorasRoutes(on, deps) {
       const out = [];
       for (const { rel: file, name: baseName } of files) {
         const full = path.join(loraDir, file);
-        const st = fs.statSync(full);
+        const st = statByRel.get(file) ?? fs.statSync(full);
         let outputName = '';
         let base = '';
         let topTags = [];
@@ -143,11 +145,9 @@ export function registerLorasRoutes(on, deps) {
         }
         // 千问系的 safetensors 头部很多没写 ss_base_model_version，直读得到空底座，
         // 控制台就没法按底座筛选；回落 lora-meta.json 里 Civitai 记的 baseModel。
-        // 注意：metaAll 是上面 try 块里的局部变量，这里必须自己读一次并缓存，别引用它。
         if (!base) {
           try {
-            if (!loraBaseMeta) loraBaseMeta = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'lora-meta.json'), 'utf8'));
-            const fromMeta = loraBaseMeta[file] || loraBaseMeta[baseName];
+            const fromMeta = metaAll[file] || metaAll[baseName];
             if (fromMeta && fromMeta.base) base = String(fromMeta.base);
           } catch { /* 没表就算了，底座留空 */ }
         }

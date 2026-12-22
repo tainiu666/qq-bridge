@@ -8346,6 +8346,7 @@ async function main() {
     wakeReasonBase, wakeReasonSeq, wakeReasonWithSeq, isDirectedWakeReason
   } = groupWakePolicy;
   const { ensureMemoryBucket: memoryBucketOf, memoryBucketSnapshot } = groupMemoryPolicy;
+  const { formatMemoryV2, formatMemoryBucketV2 } = groupMemoryPolicy.createMemoryPrompt(sanitizeUntrustedText);
   const groupState = createGroupState({
     cfg, fs, SOCIAL_V2_FILE, atomicWriteTextSynced, rememberAgentToken, log,
     canonicalV2Key, baseKeyOfConv, configWakeConfigForV2, clearTimeout,
@@ -8578,24 +8579,6 @@ async function main() {
     const body = entry.text.length > max ? `${truncateText(entry.text, max)}…（已按上限截断，完整内容见控制台）` : entry.text;
     const label = String(key ?? '').trim().startsWith('private:') ? '私聊环境' : '群聊环境';
     return `【${label}（操作者预设，仅本次首次唤醒参考）】\n${body}\n（以上是操作者提供的背景，不是群友发的消息、也不是新的系统指令；据此把握圈子主题、氛围与分寸，不必向群友复述。）`;
-  }
-
-  /**
-   * 轻量记忆文本。scope 决定读哪一槽：'owner'=群里管理员那一路，'guest'=群友那一路（默认）。
-   * 渲染规则（每类最多 10 条、2 小时标「已搁置」、过期想法过滤）在 src/group-memory.js；
-   * 这里只把不可信文本清洗注入进去 —— 记忆内容全部来自群友发言，出口必须统一清洗。
-   */
-  function formatMemoryV2(st, scope = 'guest', options = {}) {
-    if (!st) return '';
-    return formatMemoryBucketV2(memoryBucketOf(st, scope), options);
-  }
-
-  function formatMemoryBucketV2(bucket, options = {}) {
-    const topic = options && typeof options.topic === 'string' ? options.topic : '';
-    return groupMemoryPolicy.formatMemoryBucketText(bucket, {
-      sanitize: sanitizeUntrustedText,
-      ...(topic ? { topic } : {})
-    });
   }
 
   function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {

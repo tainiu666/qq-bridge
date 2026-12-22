@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { autoSearchFallback } from '../src/web-search.js';
+import { autoSearchFallback, deepseekSearch } from '../src/web-search.js';
 
 const ok = (provider, results) => async () => ({ query: 'q', provider, results });
 const empty = (provider) => async () => ({ query: 'q', provider, results: [] });
@@ -55,4 +55,18 @@ test('不传预算时旧行为与三段错误信息不变', async () => {
   );
   const out = await autoSearchFallback(empty('deepseek'), ok('cn', [{ title: 'x' }]), fail('never'));
   assert.equal(out.fallbackFrom, 'deepseek');
+});
+
+test('fallback stages share an absolute deadline including redirects', async () => {
+  const { safeFetch } = await import('../src/safe-fetch.js');
+  await assert.rejects(deepseekSearch('fixture', {
+    apiKey: 'fixture', baseURL: 'https://offline.invalid', deadlineMs: Date.now() - 1
+  }), /搜索总时限/);
+  const deadlines = [];
+  const attempt = async (_, deadline) => { deadlines.push(deadline); return { results: [] }; };
+  await autoSearchFallback(attempt, attempt, attempt, { budgetMs: 1000 });
+  assert.equal(deadlines.length, 3);
+  assert.ok(Number.isFinite(deadlines[0]));
+  assert.equal(new Set(deadlines).size, 1);
+  await assert.rejects(safeFetch('invalid', 100, { deadlineMs: Date.now() - 1 }), /总时限/);
 });

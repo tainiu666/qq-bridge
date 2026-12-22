@@ -47,20 +47,20 @@ export function parseH3Results(html, { base, maxResults = 8, snippetRe } = {}) {
 }
 
 /** 搜狗网页搜索。 */
-export async function sogouSearch(query, { maxResults = 8 } = {}) {
+export async function sogouSearch(query, { maxResults = 8, deadlineMs } = {}) {
   const u = new URL('https://www.sogou.com/web');
   u.searchParams.set('query', query);
-  const res = await safeFetch(u.toString(), 900000);
+  const res = await safeFetch(u.toString(), 900000, { deadlineMs });
   if (res.statusCode < 200 || res.statusCode >= 300) throw new Error('搜狗 HTTP ' + res.statusCode);
   return parseH3Results(res.body, { base: 'https://www.sogou.com', maxResults });
 }
 
 /** 百度网页搜索（href 是百度跳转链接，safeFetch 会跟到真实页面）。 */
-export async function baiduSearch(query, { maxResults = 8 } = {}) {
+export async function baiduSearch(query, { maxResults = 8, deadlineMs } = {}) {
   const u = new URL('https://www.baidu.com/s');
   u.searchParams.set('wd', query);
   u.searchParams.set('rn', String(Math.min(20, Math.max(10, maxResults))));
-  const res = await safeFetch(u.toString(), 1200000);
+  const res = await safeFetch(u.toString(), 1200000, { deadlineMs });
   if (res.statusCode < 200 || res.statusCode >= 300) throw new Error('百度 HTTP ' + res.statusCode);
   return parseH3Results(res.body, { base: 'https://www.baidu.com', maxResults });
 }
@@ -69,8 +69,8 @@ export async function baiduSearch(query, { maxResults = 8 } = {}) {
  * 多引擎中文搜索：搜狗 + 百度并发，合并去重。
  * 用「双引擎都空」才失败，单个引擎挂了不影响整体。
  */
-export async function cnMultiSearch(query, { maxResults = 8 } = {}) {
-  const jobs = [sogouSearch(query, { maxResults }), baiduSearch(query, { maxResults })];
+export async function cnMultiSearch(query, { maxResults = 8, deadlineMs } = {}) {
+  const jobs = [sogouSearch(query, { maxResults, deadlineMs }), baiduSearch(query, { maxResults, deadlineMs })];
   const settled = await Promise.allSettled(jobs);
   const merged = [];
   const seen = new Set();

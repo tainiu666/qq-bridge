@@ -536,7 +536,9 @@ export async function safeFetch(urlString, maxChars = 50000, opts = {}) {
   const method = String(opts.method || 'GET').toUpperCase();
   if (!['GET', 'HEAD'].includes(method)) throw new Error('只允许 GET 或 HEAD');
   const MAX_REDIRECTS = Number.isSafeInteger(opts.maxRedirects) ? Math.max(0, Math.min(10, opts.maxRedirects)) : 5;
-  const deadline = Date.now() + timeoutFromOpts(opts);
+  const deadline = Math.min(Date.now() + timeoutFromOpts(opts),
+    Number.isFinite(opts.deadlineMs) ? opts.deadlineMs : Infinity);
+  remainingMs(deadline);
   let { url, addresses } = await validateBeforeDeadline(urlString, opts, deadline);
   const initialOrigin = url.origin;
   for (let i = 0; i <= MAX_REDIRECTS; i++) {

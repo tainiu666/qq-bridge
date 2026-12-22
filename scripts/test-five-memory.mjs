@@ -1,7 +1,7 @@
 // 回归：长文本按截断后判重；成员印象 traits/条目容量在 append 与 edit 两条路径统一。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MEMORY_LIMITS, appendMemory, updateMemory, ensureMemoryBucket } from '../src/group-memory.js';
+import { createMemoryPrompt, MEMORY_LIMITS, appendMemory, updateMemory, ensureMemoryBucket } from '../src/group-memory.js';
 
 const NOW = 1_700_000_000_000;
 const pass = (v) => v;
@@ -97,4 +97,16 @@ test('edit 缺省 cleanNewExtra 不抛错，正文按对应上限截断', () => 
   const topics = ensureMemoryBucket(state, 'guest').activeTopics;
   assert.equal(topics.length, 1);
   assert.equal(topics[0].text.length, MEMORY_LIMITS.topicTextChars);
+});
+
+test('memory prompts isolate scopes and enforce sanitizer on snapshots', () => {
+  const state = {};
+  for (const key of ['guest', 'owner']) ensureMemoryBucket(state, key).activeTopics.push({ text: key });
+  const { formatMemoryV2, formatMemoryBucketV2 } = createMemoryPrompt(s => '[' + s + ']');
+  assert.equal(formatMemoryV2(null), '');
+  assert.match(formatMemoryV2(state), /\[guest\]/);
+  assert.doesNotMatch(formatMemoryV2(state), /owner/);
+  assert.match(formatMemoryV2(state, 'owner', null), /\[owner\]/);
+  assert.equal(formatMemoryBucketV2(state.memory.owner, { sanitize: String }), formatMemoryV2(state, 'owner'));
+  assert.throws(() => createMemoryPrompt(null), TypeError);
 });

@@ -63,6 +63,11 @@ let pendingManual = false;
 
 async function refresh(force = false) {
   // 暂停只停自动轮询：强制请求（手动刷新 / 重试 / R）照常进行
+  // Keep tracking operations already in progress while the tab is hidden.
+  if (!force && document.hidden && !pendingOperation && !pendingRestartAttempt) {
+    scheduleRefresh();
+    return { ok: false, skipped: true };
+  }
   if (!force && paused) { scheduleRefresh(); return { ok: false, skipped: true, error: '自动刷新已暂停' }; }
   if (refreshing) {
     // 手动刷新撞上轮询/上一份请求：记下来，等当前这一份结束立刻补做，而不是丢掉
@@ -73,7 +78,9 @@ async function refresh(force = false) {
   refreshTimer = null;
   refreshing = true;
   const route = '/api/state' + (force ? '?fresh=1' : '');
-  const refreshLogs = consoleRequest('/api/logs').then(updateLogs).catch(showLogError);
+  const refreshLogs = document.hidden ? Promise.resolve() : consoleRequest('/api/logs')
+    .then(data => { if (!document.hidden) updateLogs(data); })
+    .catch(error => { if (!document.hidden) showLogError(error); });
   try {
     const wasOffline = failStreak > 0;
     const data = await consoleRequest(route);
@@ -388,7 +395,7 @@ function resyncWaiting() {
 $('#opResync').onclick = () => resyncWaiting();
 $('#rsResync').onclick = () => resyncWaiting();
 setInterval(() => {
-  if (!lastRenderedState) return;
+  if (document.hidden || !lastRenderedState) return;
   renderDsh(lastRenderedState);
   renderOperation(lastRenderedState.operation);
   tickRestartWait(lastRenderedState.restart);

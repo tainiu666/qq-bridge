@@ -507,3 +507,16 @@ export function clearMemory(bucket, category) {
   if (!category || category === 'pendingThought') bucket.pendingThoughts = [];
   if (!category || category === 'memberImpression') bucket.memberImpressions = {};
 }
+
+// Scope selection and sanitization stay paired for both state and snapshot callers.
+export function createMemoryPrompt(sanitize) {
+  if (typeof sanitize !== 'function') throw new TypeError('memory sanitizer required');
+  function formatMemoryBucketV2(bucket, options) {
+    const topic = typeof options?.topic === 'string' ? options.topic : '';
+    return formatMemoryBucketText(bucket, { sanitize, topic });
+  }
+  function formatMemoryV2(state, scope = 'guest', options) {
+    return state ? formatMemoryBucketV2(ensureMemoryBucket(state, scope), options) : '';
+  }
+  return { formatMemoryV2, formatMemoryBucketV2 };
+}
