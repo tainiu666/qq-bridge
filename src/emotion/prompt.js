@@ -138,7 +138,7 @@ export function expressionFor(store, key, cfg, target, at = Date.now(), owner = 
       plan.replyStyle='克制';
       plan.initiative=Math.min(plan.initiative,hurt?0.16:0.35);
       plan.prompt=(empathy?'对方在倾诉，先认真听，温和回应。':'')+'保持分寸，暂时不撒娇、不调情。正事照常处理。';
-    } else if (!empathy && nuance?.compound) {
+    } else if (!empathy && !(owner && ['疏离', '冷淡'].includes(plan.attitude)) && nuance?.compound) {
       if (nuance.voiceProfile) plan.voiceProfile=nuance.voiceProfile;
       if (nuance.stickerMood) plan.stickerMood=nuance.stickerMood;
       plan.prompt=(owner?'按主人的专属设定接话。':'')+nuance.prompt;

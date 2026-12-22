@@ -135,7 +135,7 @@ export async function moegirlPage(title, { maxChars = 1200 } = {}) {
 async function fetchMoegirlPage(title, maxChars) {
   const url = 'https://zh.moegirl.org.cn/' + encodeURIComponent(String(title).replace(/\s+/g, '_'));
   const html = await getText(url, 25000);
-  const body = html.match(/<div id="mw-content-text"[\s\S]*?<div class="printfooter"/);
+  const body = html.match(/<div id="mw-content-text"[\s\S]*?(?=<div class="printfooter")/);
   let text = stripTags(body ? body[0] : html);
   // 萌娘百科页面开头固定是一段"需要开启 JavaScript / 欢迎编辑本条目"的模板废话，
   // 对回答"这是谁"没有任何价值，直接切掉。
@@ -160,21 +160,35 @@ async function fetchMoegirlPage(title, maxChars) {
 export async function characterLookup(name, { withMoegirl = true } = {}) {
   const clean = String(name ?? '').trim().slice(0, 60);
   if (!clean) throw new Error('角色名不能为空');
-  const out = { query: clean, anilist: [], moegirl: [], found: false };
+  const out = { query: clean, anilist: [], moegirl: [], found: false, status: 'empty', failed: false, partial: false };
+  // 记录每个数据源的真实结局：ok=取到响应，error=请求异常，skipped=未启用，不能把 error 混成“无结果”。
+  const sources = { anilist: 'pending', moegirl: withMoegirl ? 'pending' : 'skipped' };
   const jobs = [
     aniListCharacters(clean)
-      .then((r) => { out.anilist = r; })
-      .catch((e) => { out.anilistError = String(e.message).slice(0, 120); })
+      .then((r) => { out.anilist = r; sources.anilist = 'ok'; })
+      .catch((e) => { out.anilistError = String(e.message).slice(0, 120); sources.anilist = 'error'; })
   ];
   if (withMoegirl) {
     jobs.push(
       moegirlSearch(clean)
-        .then((r) => { out.moegirl = r; })
-        .catch((e) => { out.moegirlError = String(e.message).slice(0, 120); })
+        .then((r) => { out.moegirl = r; sources.moegirl = 'ok'; })
+        .catch((e) => { out.moegirlError = String(e.message).slice(0, 120); sources.moegirl = 'error'; })
     );
   }
   await Promise.all(jobs);
   out.found = out.anilist.length > 0 || out.moegirl.length > 0;
+  const attempted = Object.keys(sources).filter((k) => sources[k] !== 'skipped');
+  const errorCount = attempted.filter((k) => sources[k] === 'error').length;
+  // failed=全部尝试的数据源都失败；partial=至少一个失败且至少一个成功；empty=全部成功但确实无结果。
+  out.status = errorCount === attempted.length ? 'failed'
+    : errorCount > 0 ? 'partial'
+    : out.found ? 'found' : 'empty';
+  out.failed = out.status === 'failed';
+  out.partial = out.status === 'partial';
+  const errors = {};
+  if (out.anilistError) errors.anilist = out.anilistError;
+  if (out.moegirlError) errors.moegirl = out.moegirlError;
+  if (Object.keys(errors).length) out.errors = errors;
   // 萌娘百科命中时顺手抓第一条正文——很多中文圈角色/梗只有萌百有，光给标题模型还是答不出"这是谁"。
   if (out.moegirl.length) {
     try {
@@ -186,6 +200,31 @@ export async function characterLookup(name, { withMoegirl = true } = {}) {
     }
   }
   return out;
+}
+
+/** 把 characterLookup 状态翻译成给模型看的前置说明：error 型失败不能伪装成“查无此人”。 */
+export function characterLookupNotice(result) {
+  const status = result?.status || (result?.found ? 'found' : 'empty');
+  const errors = result?.errors && typeof result.errors === 'object' ? result.errors : {};
+  const detail = Object.keys(errors).join('、');
+  if (status === 'failed') {
+    return {
+      isError: true,
+      prefix: `角色查询失败：所有数据源都不可用${detail ? `（${detail}）` : ''}。这是网络或服务故障，不能据此判断角色不存在，可稍后重试。`
+    };
+  }
+  if (status === 'partial') {
+    return {
+      isError: false,
+      prefix: result?.found
+        ? `注意：部分数据源不可用，以下结果不完整${detail ? `（${detail}）` : ''}。`
+        : `注意：部分数据源不可用${detail ? `（${detail}）` : ''}，尚未命中；这不代表角色不存在，可稍后重试或改用 web_search。`
+    };
+  }
+  if (status === 'empty') {
+    return { isError: false, prefix: '启用的数据源都正常返回但均无结果，可确认不是网络故障。' };
+  }
+  return { isError: false, prefix: '' };
 }
 
 // ── 3. 热榜（抖音 / B站 / 百度） ───────────────────────────────────────────

@@ -202,22 +202,49 @@ function openDb() {
  * 命中就从本地词库取一条塞进唤醒提示，让她直接接梗，不用先调工具。
  * 只处理短句/问梗句——长段闲聊一律返回空，避免每轮都塞词条占上下文。
  */
-const MEME_Q_RE = /(什么梗|啥梗|梗是|什么意思|啥意思|是啥意思|什么鬼|怎么来的|哪来的|出处|什么来头|谁啊|是谁)/
+const MEME_ASK_FORMS = [
+  '是?什么意思', '是?什么梗', '是?什么鬼', '是?什么来头', '是?怎么回事',
+  '是?啥意思', '是?啥梗', '是?啥鬼', '是?谁啊', '是?谁', '是?啥', '是?什么',
+  '怎么来的', '哪来的', '怎么回事', '出处',
+]
+const MEME_Q_RE = new RegExp('(?:' + MEME_ASK_FORMS.join('|') + ')')
+const MEME_ASK_END_RE = new RegExp('(?:' + MEME_ASK_FORMS.join('|') + ')(?:啊|呀|呢|吗|嘛)?$')
+const MEME_ASK_HEAD_RE = /^(?:请问一下|请问|问一下|问下|这个梗|那个梗|这个|那个)[\s:：,，]*/
+const MEME_ASK_TERM_RE = new RegExp('([\\u4e00-\\u9fa5A-Za-z0-9]{2,24}?)(?:' + MEME_ASK_FORMS.join('|') + ')', 'g')
+const MEME_TRAIL_RE = /[?？!！。，,、~～\s]+$/
+
+function cleanMemeAskEnd(value) {
+  const base = String(value || '').replace(MEME_TRAIL_RE, '').trim()
+  const cut = base.replace(MEME_ASK_END_RE, '').trim()
+  // 剥完不足 2 字说明整句本身就是完整词条（如「什么鬼」「谁啊」），保持原样。
+  return cut.length >= 2 ? cut : base
+}
+function cleanMemeAskHead(value) {
+  const base = String(value || '').trim()
+  const cut = base.replace(MEME_ASK_HEAD_RE, '').trim()
+  return cut.length >= 2 ? cut : base
+}
+
 // 主动查词可模糊搜索，自动提示只信完整标题或唯一的完整别名。摘要中提到某词不代表词义相同。
 function exactPrefetchMatch(term) {
   ensureMemeWikiDb()
   const db = openDb()
   if (!db) return null
   try {
-    const needle = term.toLocaleLowerCase()
-    const titleMatch = db.prepare('SELECT title, summary, usage, origin FROM memes WHERE title = ? COLLATE NOCASE LIMIT 1').get(term)
+    const needle = String(term || '').trim().toLocaleLowerCase()
+    if (!needle) return null
+    const titleMatch = db.prepare('SELECT title, summary, usage, origin FROM memes WHERE title = ? COLLATE NOCASE LIMIT 1').get(needle)
     if (titleMatch) return titleMatch
-    const aliasMatches = db.prepare(`
-      SELECT title, summary, usage, origin
-      FROM memes
-      WHERE instr(',' || lower(replace(replace(replace(replace(aliases, '、', ','), '，', ','), ' ,', ','), ', ', ',')) || ',', ',' || lower(?) || ',') > 0
-      LIMIT 2`).all(term)
-    return aliasMatches.length === 1 ? aliasMatches[0] : null
+    const escaped = needle.replace(/[\\%_]/g, '\\$&')
+    const rows = db.prepare("SELECT title, summary, usage, origin, aliases FROM memes WHERE aliases <> '' AND lower(aliases) LIKE ? ESCAPE '\\'")
+      .all('%' + escaped + '%')
+    const hits = new Map()
+    for (const row of rows) {
+      const parts = String(row.aliases || '').split(/[,，、]/).map((s) => s.trim().toLocaleLowerCase()).filter(Boolean)
+      if (parts.includes(needle)) hits.set(row.title, row)
+    }
+    // 只在唯一命中时返回；别名多个词条撞车时宁可不猜。
+    return hits.size === 1 ? [...hits.values()][0] : null
   } finally {
     db.close()
   }
@@ -228,32 +255,34 @@ export function memePrefetchText(raw) {
   if (!text) return ''
   const isQuestion = MEME_Q_RE.test(text)
   if (!isQuestion && text.length > 12) return ''
-  const cands = new Set()
-  const stripped = text
-    .replace(/[?？!！。，,、~～]+$/g, '')
-    .replace(/^(请问一下|请问|问一下|问下|这个梗|那个梗|这个|那个)/, '')
-    .trim()
-  if (isQuestion) {
-    for (const match of text.matchAll(/[「『"“]([^」』"”]{1,12})[」』"”]/g)) cands.add(match[1].trim())
+  const body = text.replace(MEME_TRAIL_RE, '').trim()
+  const cands = []
+  const add = (value) => {
+    const c = String(value || '').trim()
+    if (c.length >= 2 && !cands.includes(c)) cands.push(c)
   }
-  if (!isQuestion) {
-    const term = text.replace(/[?？!！。，,、~～]+$/g, '').trim()
-    if (term) cands.add(term)
-  } else if (stripped && stripped.length <= 12) cands.add(stripped)
+  // 先原样查完整词条（如「什么鬼」「是谁啊」本身也是词条标题），再做任何剥离。
+  add(body)
+  for (const match of text.matchAll(/[「『"“]([^」』"”]{1,12})[」』"”]/g)) {
+    const q = match[1].trim()
+    add(q)
+    if (isQuestion) add(cleanMemeAskEnd(q))
+  }
   if (isQuestion) {
-    for (const m of text.matchAll(/([\u4e00-\u9fa5A-Za-z0-9]{2,16}?)(?:是?什么梗|是?啥梗|是?什么意思|是啥|怎么来的|什么来头)/g)) cands.add(m[1].trim())
+    const noEnd = cleanMemeAskEnd(body)
+    add(noEnd)
+    add(cleanMemeAskHead(noEnd))
+    add(cleanMemeAskHead(body))
+    add(cleanMemeAskEnd(cleanMemeAskHead(body)))
+    for (const match of text.matchAll(MEME_ASK_TERM_RE)) {
+      const g = match[1].trim()
+      add(g)
+      add(cleanMemeAskHead(g))
+      add(cleanMemeAskEnd(g))
+    }
   }
   const cut = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n)
-  // 候选清洗：去掉「这个/那个/请问」开头和「是什么梗/啥意思」结尾，
-  // 否则「这个哈基米是什么梗」会整串拿去查，永远查不到。
-  const normCand = (s) => String(s || '')
-    .replace(/^(请问一下|请问|问一下|问下|这个梗|那个梗|这个|那个)/, '')
-    .replace(/(是?什么梗|是?啥梗|是?什么意思|是啥意思|是啥|啥意思|怎么来的|哪来的|什么来头|出处|啊|呀|呢|吗)+$/g, '')
-    .trim()
-  for (const raw of cands) {
-    const quoted = isQuestion && /[「『"“]/u.test(text) && raw === [...text.matchAll(/[「『"“]([^」』"”]{1,12})[」』"”]/g)].map(match => match[1].trim())[0]
-    const c = isQuestion && !quoted ? normCand(raw) : raw
-    if (!c || c.length < 2) continue
+  for (const c of cands) {
     const r = exactPrefetchMatch(c)
     if (!r) continue
     return '【梗词预查·' + c + '】词库已有「' + r.title + '」：' + cut(r.summary || r.usage || r.origin, 140)

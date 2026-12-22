@@ -260,9 +260,14 @@ export function decideExpression(input = {}) {
   else if (relScore >= -35) attitude = '疏离';
   else attitude = '冷淡';
 
+  // 主人仍是主人（关系锁定不改），但高记仇/低分把态度压到疏离或冷淡时，
+  // 表达必须和态度一致：不再给 sweet/暧昧，避免「疏离却亲近」自相矛盾。
+  const ownerCold = owner && (attitude === '疏离' || attitude === '冷淡');
+
   // 共情场景优先，避免把之前的群聊气氛带进安慰。
   let voiceProfile = 'daily';
   if (empathyActive) voiceProfile = 'sweet';
+  else if (ownerCold) voiceProfile = 'daily';
   else if (drive.lust >= 0.12 || (mood === '黏人' && intensity >= 0.25) || (owner && bd && bondField('intimacy') >= 60 && intensity >= 0.2 && drive.lust > 0)) {
     voiceProfile = 'spicy';
   } else if (owner || empathyActive || SWEET_MOODS.has(mood) || attitude === '亲昵' || attitude === '友好' || attitude === '偏爱') {
@@ -313,9 +318,10 @@ export function decideExpression(input = {}) {
   // prompt：简短自然中文，最后永远兜住「任务照做」。
   const parts = [];
   if (empathyActive) parts.push('对方现在' + EMPATHY_DESC[empathy] + '，先接住情绪再回应。');
-  if (owner) parts.push('是主人，语气软一点、亲近一点。');
+  if (owner && !ownerCold) parts.push('是主人，语气软一点、亲近一点。');
+  else if (ownerCold && !empathyActive) parts.push('对方是主人，但心里有疙瘩，先保持距离，语气偏淡，别撒娇、别调情。');
   else if (ATTITUDE_PROMPTS[attitude]) parts.push(ATTITUDE_PROMPTS[attitude]);
-  if (!empathyActive && MOOD_PROMPTS[mood]) parts.push(MOOD_PROMPTS[mood]);
+  if (!empathyActive && !ownerCold && MOOD_PROMPTS[mood]) parts.push(MOOD_PROMPTS[mood]);
   if (voiceProfile === 'sweet' && !owner && !empathyActive) parts.push('语气甜一点。');
   else if (voiceProfile === 'spicy') parts.push('语气带点暧昧。');
   else if (voiceProfile === 'explain') parts.push('条理清楚地说。');

@@ -248,7 +248,7 @@ export function createRoleStore({
     // （路径已经写在服务端日志里，排查时看日志即可）。
     return {
       preset: name,
-      label: name === PRESET_NAMES.v1 ? '一代仿真（reserved）' : '二代仿真（reserved2）',
+      label: name === PRESET_NAMES.ownerV2 ? '二代仿真（主人）' : '二代仿真（reserved2）',
       sourceFile: path.relative(root, presetSourceYaml(name)),
       installed: fs.existsSync(installedPresetYaml(name)),
       requiresRestart: true,

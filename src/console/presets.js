@@ -5,11 +5,12 @@ export function registerPresetsRoutes(on, deps) {
     log, installedPresetYaml, listPresetBackups, path, PRESET_BACKUP_DIR, extractPresetPrefix,
     presetPromptBlockers
   } = deps;
+  const presetNames = [...new Set(Object.values(PRESET_NAMES))];
   // ── 仿真提示词（一代 / 二代各自的预设内置提示词）──────────────────────
 
   on('GET', '/api/preset/sim-prompt', ({ url, sendJson }) => {
     const preset = knownPresetName(url.searchParams.get('preset'));
-    if (!preset) { sendJson({ ok: false, error: `未知预设（只支持 ${Object.values(PRESET_NAMES).join(' / ')}）` }, 400); return; }
+    if (!preset) { sendJson({ ok: false, error: `未知预设（只支持 ${presetNames.join(' / ')}）` }, 400); return; }
     try {
       const { prefix } = readPresetPromptText(preset);
       sendJson({
@@ -19,7 +20,7 @@ export function registerPresetsRoutes(on, deps) {
         bytes: Buffer.byteLength(prefix, 'utf8'),
         warnings: presetPromptWarnings(prefix),
         status: presetStatus(preset),
-        presets: Object.values(PRESET_NAMES).map((n) => presetStatus(n)),
+        presets: presetNames.map((n) => presetStatus(n)),
       });
     } catch (error) {
       sendJson({ ok: false, error: error?.message ?? '读取预设失败', status: presetStatus(preset) }, 500);
@@ -29,7 +30,7 @@ export function registerPresetsRoutes(on, deps) {
   on('POST', '/api/preset/sim-prompt', async ({ readBody, sendJson }) => {
     const body = await readBody();
     const preset = knownPresetName(body.preset);
-    if (!preset) { sendJson({ ok: false, error: `未知预设（只支持 ${Object.values(PRESET_NAMES).join(' / ')}）` }, 400); return; }
+    if (!preset) { sendJson({ ok: false, error: `未知预设（只支持 ${presetNames.join(' / ')}）` }, 400); return; }
     let nextText;
     try {
       const { text, prefix } = readPresetPromptText(preset);
@@ -76,7 +77,7 @@ export function registerPresetsRoutes(on, deps) {
 
   on('GET', '/api/preset/sim-prompt/backups', ({ url, sendJson }) => {
     const preset = knownPresetName(url.searchParams.get('preset'));
-    if (!preset) { sendJson({ ok: false, error: `未知预设（只支持 ${Object.values(PRESET_NAMES).join(' / ')}）` }, 400); return; }
+    if (!preset) { sendJson({ ok: false, error: `未知预设（只支持 ${presetNames.join(' / ')}）` }, 400); return; }
     try {
       sendJson({ ok: true, backups: listPresetBackups(preset) });
     } catch (error) {
@@ -87,7 +88,7 @@ export function registerPresetsRoutes(on, deps) {
   on('POST', '/api/preset/sim-prompt/restore', async ({ readBody, sendJson }) => {
     const body = await readBody();
     const preset = knownPresetName(body.preset);
-    if (!preset) { sendJson({ ok: false, error: `未知预设（只支持 ${Object.values(PRESET_NAMES).join(' / ')}）` }, 400); return; }
+    if (!preset) { sendJson({ ok: false, error: `未知预设（只支持 ${presetNames.join(' / ')}）` }, 400); return; }
     try {
       const requested = String(body.file ?? '').trim();
       const candidates = listPresetBackups(preset).map((b) => b.file);

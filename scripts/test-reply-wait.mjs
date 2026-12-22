@@ -2,10 +2,11 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { test } from 'node:test';
+import { registerGroupWaitRoutes } from '../src/console/group-wait.js';
 import { bridgeHarness } from './audit-bridge-harness.mjs';
 
-async function fixture(run, cfg = {}) {
-  const h = await bridgeHarness({ config: { socialV2: {
+async function fixture(run, cfg = {}, globals = {}) {
+  const h = await bridgeHarness({ globals, config: { socialV2: {
     wake: { preSleepWaitEnabled: true, preSleepWaitMs: 300000 },
     wait: { minMs: 100, maxMs: 600000, minQuietAfterNewMs: 100 },
     proactive: { enabled: false }, sticker: { enabled: false },
@@ -166,16 +167,26 @@ test('ordinary and omitted purpose keep waiting for future messages', () => fixt
   }
 }));
 
-test('reply mode rejects a session permission change during its remaining quiet window', () => fixture(async ({ h, st, request, append }) => {
-  append('still fresh');
-  const timer = setTimeout(() => h.setMode('chat'), 100);
-  try {
+test('reply mode rejects a session permission change during its remaining quiet window', async () => {
+  let onWait;
+  await fixture(async ({ h, st, request, append }) => {
+    append('still fresh');
+    // 从实际处理请求时开始静默窗口，不把 CI 的 HTTP 排队时间算进去。
+    st.lastIncomingAt = 0;
+    let changed = false;
+    onWait = () => { changed = true; h.setMode('chat'); };
     const result = await request('wait', { purpose: 'reply', timeoutMs: 1000, quietMs: 300 });
+    assert.equal(changed, true);
     assert.equal(result.status, 403);
     assert.equal(st.modelSeenSeqs.size, 0);
     assert.equal(st.preSleepWaitObservedAt, 0);
-  } finally { clearTimeout(timer); }
-}));
+  }, {}, {
+    registerGroupWaitRoutes(on, deps) {
+      deps.sleep = async () => onWait();
+      registerGroupWaitRoutes(on, deps);
+    },
+  });
+});
 
 test('reply mode cannot expose historical messages when both history tools are disabled', () => fixture(async ({ h, st, request, append }) => {
   h.cfg.socialV2.tools.getUnread = false;

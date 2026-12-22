@@ -158,7 +158,7 @@ export function createGroupHistory({
     if (st.unread.length > unreadLimit) rememberEvictedUnreadV2(st, st.unread.splice(0, st.unread.length - unreadLimit));
   }
 
-  function appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, messageId, media = [], userId = null, forwardIds = [], targetsOwner = false, address = null, replyId = null, correction = false) {
+  function appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner, messageId, media = [], userId = null, forwardIds = [], targetsOwner = false, address = null, replyId = null, correction = false, mentionedUserIds = []) {
     const st = getSocialV2State(key);
     // ── messageId 去重（幂等入库）────────────────────────────────────────────
     //
@@ -230,6 +230,7 @@ export function createGroupHistory({
       plain: truncateText(String(plainContent ?? textContent), 200),
       tail: truncateTextTail(String(plainContent ?? textContent), 200),
       quoteTargetIsSelf: !!quoteTargetIsSelf,
+      ...(mentionedUserIds.length ? { mentionedUserIds } : {}),
       ...(targetsOwner ? { targetsOwner: true } : {}),
       isOwner: !!isOwner,
       ownerLabel: isOwner ? '爸爸（主人）' : '',

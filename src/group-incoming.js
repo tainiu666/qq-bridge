@@ -35,7 +35,9 @@ export function createGroupIncoming(deps) {
     const replyId = emotionMessageSegments.find(seg => seg?.type === 'reply')?.data?.id;
     const appended = appendSocialV2Message(key, sender, textContent, plainContent, quoteTargetIsSelf, isOwner,
       event.message_id ?? event.msg_id ?? null, mediaList, event.user_id ?? null, extractForwardIds(event.message ?? []), targetsOwner,
-      address, replyId, kind === 'group' && groupCorrection(emotionText));
+      address, replyId, kind === 'group' && groupCorrection(emotionText),
+      emotionMessageSegments.filter(seg => seg?.type === 'at' && seg.data?.qq != null)
+        .map(seg => String(seg.data.qq)).slice(0, 64));
     if (appended === false) {
       // 2026-11-04 审计修复：messageId 去重早退的返回值原来被丢弃，
       // WS 重连 / 网关重投同一条消息照样往下走 → 重复记情绪 + 重复 scheduleWakeV2，

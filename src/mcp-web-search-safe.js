@@ -18,7 +18,7 @@
 import path from 'node:path';
 import { safeFetch } from './safe-fetch.js';
 import { webSearch } from './web-search.js';
-import { characterLookup, hotList, moegirlPage } from './lookup.js';
+import { characterLookup, characterLookupNotice, hotList, moegirlPage } from './lookup.js';
 import { imageSearch, imageView } from './image-view.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -202,7 +202,12 @@ server.tool(
   async ({ name }) => {
     try {
       const result = await characterLookup(name);
-      return { content: [{ type: 'text', text: untrustedData(result) }] };
+      const { isError, prefix } = characterLookupNotice(result);
+      const body = untrustedData(result);
+      return {
+        content: [{ type: 'text', text: prefix ? `${prefix}\n${body}` : body }],
+        ...(isError ? { isError: true } : {})
+      };
     } catch (error) {
       return { content: [{ type: 'text', text: '角色查询失败：' + (errorText(error, '未知错误')) }], isError: true };
     }

@@ -7,6 +7,21 @@ import * as groupWakePolicy from './group-wake.js';
 
 const { normalizeSpeakerIds: normalizeSpeakerIdsV2, pickWakeTriggers: pickWakeTriggersV2 } = groupWakePolicy;
 
+// 定向/普通两个唤醒时间桶都只服务 1 分钟与 1 小时限频窗口，
+// 超过 1 小时、非法或未来的时间戳不会再参与判定，在加载与落盘时分别清洗。
+// 【不变式】两桶必须各自清洗、各自持久化，互不截断、互不清空。
+const WAKE_BUCKET_LIMIT = 200;
+const WAKE_BUCKET_TTL_MS = 60 * 60 * 1000;
+
+export function normalizeWakeTimesV2(value, now = Date.now()) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((t) => Number(t))
+    .filter((t) => Number.isFinite(t) && t > 0 && t <= now && now - t < WAKE_BUCKET_TTL_MS)
+    .sort((a, b) => a - b)
+    .slice(-WAKE_BUCKET_LIMIT);
+}
+
 export function createGroupState({
   cfg, fs, SOCIAL_V2_FILE, atomicWriteTextSynced, rememberAgentToken, log,
   canonicalV2Key, baseKeyOfConv, configWakeConfigForV2, scheduleProactiveCheckV2, setupSleepTimerV2, clearTimeout
@@ -103,6 +118,7 @@ export function createGroupState({
         agentToken: crypto.randomBytes(16).toString('hex'),
         bootstrapSent: false,
         wakeTimes: [],
+        directedWakeTimes: [],
         sendTimes: [],
         stickerCollectTimes: [],
         pendingWakeTimer: null,
@@ -209,7 +225,8 @@ export function createGroupState({
             agentToken,
             bootstrapSent: !!val.bootstrapSent,
             needsSessionBootstrap: val.needsSessionBootstrap === true,
-            wakeTimes: Array.isArray(val.wakeTimes) ? val.wakeTimes : [],
+            wakeTimes: normalizeWakeTimesV2(val.wakeTimes),
+            directedWakeTimes: normalizeWakeTimesV2(val.directedWakeTimes),
             sendTimes: Array.isArray(val.sendTimes) ? val.sendTimes : [],
             stickerCollectTimes: Array.isArray(val.stickerCollectTimes) ? val.stickerCollectTimes : [],
             pendingWakeTimer: null,
@@ -305,7 +322,8 @@ export function createGroupState({
           agentToken: st.agentToken,
           bootstrapSent: st.bootstrapSent,
           ...(st.needsSessionBootstrap ? { needsSessionBootstrap: true } : {}),
-          wakeTimes: st.wakeTimes.slice(-200),
+          wakeTimes: normalizeWakeTimesV2(st.wakeTimes),
+          directedWakeTimes: normalizeWakeTimesV2(st.directedWakeTimes),
           sendTimes: st.sendTimes.slice(-sendLimit),
           stickerCollectTimes: Array.isArray(st.stickerCollectTimes) ? st.stickerCollectTimes.slice(-500) : [],
           lastIncomingAt: st.lastIncomingAt || 0,

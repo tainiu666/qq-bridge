@@ -102,6 +102,37 @@ export function relevantGroupUpdate(target, m, previous) {
     && /偷懒|弄错|搞错|做错|不对/u.test(previous.plain || previous.text);
 }
 
+// 判断 text 中是否存在独立的 "@token"：
+// 后界必须是结尾、空白或中英文标点/符号，避免 "@小鱼" 命中 "@小鱼儿"、"@123" 命中 "@123456"；
+// 前界不粘英数下划线，但允许中文直接连写（"问@小鱼 在吗"）。
+const MENTION_LEFT_BLOCK = /[A-Za-z0-9_]/u;
+const MENTION_RIGHT_BOUNDARY = /^[\s\p{P}\p{S}]/u;
+
+function mentionTargets(text, token) {
+  const s = String(text || '');
+  const t = String(token ?? '').trim();
+  if (!s || !t) return false;
+  const needle = '@' + t;
+  let from = 0;
+  while (from <= s.length - needle.length) {
+    const i = s.indexOf(needle, from);
+    if (i < 0) return false;
+    const before = i === 0 ? '' : s[i - 1];
+    const after = s.slice(i + needle.length);
+    if (!MENTION_LEFT_BLOCK.test(before) && !after.startsWith('_') && (after === '' || MENTION_RIGHT_BOUNDARY.test(after))) return true;
+    from = i + 1;
+  }
+  return false;
+}
+
+// 入站消息若携带结构化 @ 目标 id，优先按 id 判定；否则返回 null 走带边界的文本兜底。
+function structuredMentionIds(prev) {
+  const raw = Array.isArray(prev?.mentionedUserIds) ? prev.mentionedUserIds
+    : (Array.isArray(prev?.atIds) ? prev.atIds : null);
+  if (!raw) return null;
+  return new Set(raw.map((id) => String(id)));
+}
+
 // 高置信度的「未点名续话」推断，只给模型当收件人提示，不改变唤醒/回复策略。
 // 场景：甲刚 @/引用 乙，乙连续回应，甲紧接着发了一句没有 @/引用的追问（如「你用的6.3持续模式吗」）。
 // 这时「你」几乎一定是乙而不是小鲸鱼；模型看到 isOwner:true 容易误以为主人在问自己。
@@ -135,8 +166,12 @@ export function inferLikelyAddressee(recent, current, { now = Date.now(), maxGap
   const targetName = String(last.sender || last.nickname || '').trim();
   if (!targetName) return null;
   const prevText = String(prev.plain || prev.text || '');
-  // QQ 渲染的 @ 有时是昵称、有时是 QQ 号（取决于事件里的 at 段），两种都算。
-  const atTarget = prevText.includes('@' + targetName) || prevText.includes('@' + targetId);
+  // 优先结构化 @ 目标；没有时再用带边界的 "@昵称/@QQ号" 文本匹配。
+  // QQ 渲染的 @ 有时是昵称、有时是 QQ 号（取决于事件里的 at 段），两种都算，但必须是完整命中。
+  const explicitMentions = structuredMentionIds(prev);
+  const atTarget = explicitMentions
+    ? explicitMentions.has(targetId)
+    : (mentionTargets(prevText, targetName) || mentionTargets(prevText, targetId));
   let quotedTarget = false;
   if (prev.replyToSeq) {
     const quoted = recent.find(m => m && m.seq === prev.replyToSeq);
