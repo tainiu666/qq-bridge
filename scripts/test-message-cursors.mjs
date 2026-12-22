@@ -432,8 +432,9 @@ test('保存时过滤退役会话与空游标，写盘失败只记日志且后�
   assert.equal(env.cursors.deliveryCursors.get('alive').deliveredTurn, 'a-1');
   assert.equal(env.cursors.deliveryCursors.get('alive').deliveredSeq, 1);
 
+  assert.equal(env.cursors.saveDeliveryCursors(), false);
   env.failWrite = null;
-  env.cursors.saveDeliveryCursors();
+  assert.equal(env.cursors.saveDeliveryCursors(), true);
   assert.deepEqual(env.saved(), { version: 1, sessions: { alive: { deliveredTurn: 'a-1', deliveredSeq: 1 } } });
   assert.equal(env.writes.length, beforeWrites + 1);
 });

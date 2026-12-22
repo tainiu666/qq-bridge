@@ -4691,7 +4691,8 @@ async function main() {
   function persistWorkspaceState() {
     const groupsSaved = saveSocialV2State();
     const sessionsSaved = saveState();
-    return groupsSaved && sessionsSaved;
+    const cursorsSaved = saveDeliveryCursors();
+    return groupsSaved && sessionsSaved && cursorsSaved;
   }
 
   function resetChatWorkspace() {
@@ -4736,10 +4737,7 @@ async function main() {
       state.sessionPolicies = {};
       reverse.clear();
       pendingDeliveryReplays.clear();
-      if (deliveryCursors.size) {
-        deliveryCursors.clear();
-        saveDeliveryCursors();
-      }
+      deliveryCursors.clear();
       collectors.clear();
       sendToolSucceededSessions.clear();
       pendingSendToolCalls.clear();
@@ -10777,6 +10775,10 @@ async function main() {
 const lifecycle = createBridgeLifecycle({
   flushAsyncWrites,
   process, log, flushEmotionStore:()=>{if (emotionDirty) flushEmotionStore(); else if (emotionWritable) emotionReplay.persist();}, saveState, releaseLock,
+  onFlushTimeout({ reason, timeoutMs }) {
+    fs.appendFileSync(path.join(STATE_DIR, 'exit-trace.log'),
+      new Date().toISOString() + ' flush timeout pid=' + process.pid + ' reason=' + reason + ' ms=' + timeoutMs + '\n');
+  },
   traceExit(code) {
     fs.appendFileSync(path.join(STATE_DIR, 'exit-trace.log'),
       `${new Date().toISOString()} exit code=${code ?? '?'} pid=${process.pid} uptime=${Math.round(process.uptime())}s\n`);

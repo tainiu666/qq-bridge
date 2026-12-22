@@ -143,7 +143,7 @@ await test('psCount 正常解析计数并调用统一 PowerShell 参数', async 
   assert.equal(calls[0].exe, 'fake-pwsh');
   assert.deepEqual(calls[0].args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-Command']);
   assert.ok(calls[0].args[3].startsWith(PS_PRELUDE));
-  assert.match(calls[0].args[3], /Get-Process QQ/);
+  assert.match(calls[0].args[3], /Get-Process -Name 'QQ' -ErrorAction/);
 
   assert.equal(psCount('guard\\.mjs', true, { exe: 'fake-pwsh', execFileSync: fakeExec }), 4);
   const regexScript = calls[1].args[3];

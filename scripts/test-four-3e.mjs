@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { mosScore as qualityMos } from '../src/voice-quality.js';
 import { mosScore as workerMos } from '../src/voice-worker.js';
@@ -84,16 +84,11 @@ writeStub('speechmos/dnsmos.py', [
 const failBackend = path.join(work, 'fail_backend.py');
 fs.writeFileSync(failBackend, "raise RuntimeError('fake backend refusal')\n", 'utf8');
 
-const pythonCmd = process.env.TEST_PYTHON || 'python';
-let probe = spawnSync(pythonCmd, ['-B', '-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
-if (probe.status !== 0 && process.platform === 'win32' && pythonCmd === 'python') {
-  try {
-    const out = execSync('python -B -c "import sys; print(sys.executable)"', { encoding: 'utf8' });
-    probe = { status: 0, stdout: out };
-  } catch (error) {
-    probe = { status: 1, stderr: String((error && error.stderr) || error) };
-  }
-}
+import { offlinePython } from './offline-python.mjs';
+const pythonCmd = process.env.TEST_PYTHON || offlinePython();
+const probe = spawnSync(pythonCmd, ['-B', '-c', 'import sys; print(sys.executable)'], {
+  encoding: 'utf8', windowsHide: true, timeout: 5000,
+});
 assert.equal(probe.status, 0, 'python 不可用: ' + String(probe.stderr || probe.error));
 const python = String(probe.stdout || '').trim();
 assert.ok(python.length > 0, '拿不到 python 绝对路径');

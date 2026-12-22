@@ -41,7 +41,7 @@ export function normalizeTaskSpec(input) {
 
 export function chooseRoute(spec) {
   const task = normalizeTaskSpec(spec);
-  if (task.dispatch || task.parallel || task.longRunning || task.files.length > 1 || task.risk === 'high') return 'dsh';
+  if (task.dispatch || task.subagents || task.parallel || task.longRunning || task.files.length > 1 || task.risk === 'high') return 'dsh';
   return 'direct';
 }
 

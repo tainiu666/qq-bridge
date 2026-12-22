@@ -65,9 +65,11 @@ export function createMessageCursors({ file, reverse, readJsonSafe, atomicWriteJ
     }
     try {
       atomicWriteJson(file, { version: 1, sessions });
+      return true;
     } catch (error) {
       // 写不进去只影响「极端时可能重复补发一次」，不能影响主链路。
       log?.(`交付游标写入失败（重连补发可能重复一次）：${error?.message ?? error}`);
+      return false;
     }
   }
 

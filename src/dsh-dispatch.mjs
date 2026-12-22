@@ -62,6 +62,7 @@ export function createDispatchApi({ base, discover, probe, createClient,
   if (base && (!current || !isLoopbackBase(current))) throw new Error('DSH 地址必须是本机 HTTP 地址');
   let client;
   let endpointModule;
+  let probeMs = 0;
 
   async function connect() {
     if (client) return client;
@@ -70,8 +71,14 @@ export function createDispatchApi({ base, discover, probe, createClient,
     // transport modules to exist in an isolated dispatch workspace.
     const loadEndpoint = async () => (endpointModule ??= await import('./dsh-endpoint.js'));
     const probeBase = probe ?? (await loadEndpoint()).probeDshBaseUrl;
-    const found = current && await probeBase(current, extended ? { timeoutMs: wait } : undefined)
-      ? current : await (discover ?? (await loadEndpoint()).discoverDshBaseUrl)({ current });
+    const probeStarted = performance.now();
+    let found;
+    try {
+      found = current && await probeBase(current, extended ? { timeoutMs: wait } : undefined)
+        ? current : await (discover ?? (await loadEndpoint()).discoverDshBaseUrl)({ current });
+    } finally {
+      probeMs = Math.round(performance.now() - probeStarted);
+    }
     if (!found || !isLoopbackBase(found)) throw new Error('找不到已登录的本机 DeepSeek Harness');
     current = found;
     if (createClient) {
@@ -100,6 +107,7 @@ export function createDispatchApi({ base, discover, probe, createClient,
 
   return {
     get base() { return current; },
+    get probeMs() { return probeMs; },
     write: call,
     async read(method, request) {
       try { return await call(method, request); }
@@ -251,30 +259,57 @@ async function defaultModelSelection(api) {
 }
 
 // 只对新会话的建单阶段限流。已建会话继续并发，进程退出时系统释放管道锁。
-export async function withDispatchAdmission(root, work, { timeoutMs = 120000 } = {}) {
-  const key = createHash('sha256').update(path.resolve(root).toLowerCase()).digest('hex').slice(0, 24);
-  const name = process.platform === 'win32' ? '\\\\.\\pipe\\qqb-create-' + key
-    : process.platform === 'linux' ? '\0qqb-create-' + key : path.join(root, '.dispatch-create.sock');
-  const started = performance.now();
-  for (;;) {
-    const server = net.createServer(socket => socket.destroy());
-    const locked = await new Promise((resolve, reject) => {
-      server.once('error', e => e.code === 'EADDRINUSE' ? resolve(false) : reject(e));
-      server.listen(name, () => resolve(true));
-    });
-    if (locked) {
-      const admitted = performance.now();
-      try {
-        return await work(Math.round(admitted - started));
-      } finally {
-        // 慢请求给桥接探活留出间隔。正常请求无需额外冷却。
-        const elapsed = performance.now() - admitted;
-        if (elapsed > 1000) await delay(Math.min(3000, Math.round(elapsed / 2)));
-        await new Promise(done => server.close(done));
+const admissionInFlight = new Map();
+
+export function dispatchBackoffMs({ probeMs = 0, elapsedMs = 0, inFlight = 1 } = {}) {
+  const probe = Math.max(0, Number(probeMs) || 0);
+  const elapsed = Math.max(0, Number(elapsedMs) || 0);
+  const pending = Math.max(1, Math.ceil(Number(inFlight) || 1));
+  const pressure = Math.max(probe, elapsed);
+  if (pressure <= 1000) return 0;
+  const factor = 1 + Math.min(pending - 1, 4) * 0.5;
+  return Math.min(3000, Math.round((pressure / 2) * factor));
+}
+
+// 只对新会话的建单阶段限流。已建会话继续并发，进程退出时系统释放管道锁。
+export async function withDispatchAdmission(root, work, {
+  timeoutMs = 120000, now = () => performance.now(), sleep = delay
+} = {}) {
+  const key = path.resolve(root).toLowerCase();
+  admissionInFlight.set(key, (admissionInFlight.get(key) ?? 0) + 1);
+  const name = process.platform === 'win32' ? '\\\\.\\pipe\\qqb-create-' + createHash('sha256').update(key).digest('hex').slice(0, 24)
+    : process.platform === 'linux' ? '\0qqb-create-' + createHash('sha256').update(key).digest('hex').slice(0, 24) : path.join(root, '.dispatch-create.sock');
+  const started = now();
+  try {
+    for (;;) {
+      const server = net.createServer(socket => socket.destroy());
+      const locked = await new Promise((resolve, reject) => {
+        server.once('error', e => e.code === 'EADDRINUSE' ? resolve(false) : reject(e));
+        server.listen(name, () => resolve(true));
+      });
+      if (locked) {
+        const admitted = now();
+        const context = {
+          get inFlight() { return admissionInFlight.get(key) ?? 1; },
+          probeMs: 0
+        };
+        try {
+          return await work(Math.round(admitted - started), context);
+        } finally {
+          const backoffMs = dispatchBackoffMs({
+            probeMs: context.probeMs, elapsedMs: now() - admitted, inFlight: Math.max(context.inFlight, admitted - started > 100 ? 2 : 1)
+          });
+          try { if (backoffMs > 0) await sleep(backoffMs); }
+          finally { await new Promise(done => server.close(done)); }
+        }
       }
+      if (now() - started >= timeoutMs) throw Error('DSH 建单排队超时，请用原任务 ID recover');
+      await sleep(100 + Math.random() * 150);
     }
-    if (performance.now() - started >= timeoutMs) throw Error('DSH 建单排队超时，请用原任务 ID recover');
-    await delay(100 + Math.random() * 150);
+  } finally {
+    const left = (admissionInFlight.get(key) ?? 1) - 1;
+    if (left <= 0) admissionInFlight.delete(key);
+    else admissionInFlight.set(key, left);
   }
 }
 
@@ -282,14 +317,25 @@ export async function deliverDispatch(api, job, save) {
   if (job.sessionReady || !job.workspaceRoot || job.paused || job.messages.every(m => m.accepted)) {
     return deliverNow(api, job, save);
   }
-  return withDispatchAdmission(job.workspaceRoot, async waitMs => {
+  return withDispatchAdmission(job.workspaceRoot, async (waitMs, context) => {
     const timings = { waitMs };
     const timed = kind => async (method, args) => {
       const start = performance.now();
       try { return await api[kind](method, args); }
       finally { timings[method] = (timings[method] ?? 0) + Math.round(performance.now() - start); }
     };
-    await deliverNow({ get base() { return api.base; }, read: timed('read'), write: timed('write') }, job, save);
+    const proxy = { get base() { return api.base; }, read: timed('read'), write: timed('write') };
+    try {
+      await deliverNow(proxy, job, save);
+    } finally {
+      const probeMs = Math.max(
+        Number(api.probeMs) || 0,
+        timings['session/modelCatalog'] ?? 0,
+        timings['settings/describe'] ?? 0
+      );
+      context.probeMs = probeMs;
+      timings.probeMs = probeMs;
+    }
     return timings;
   });
 }

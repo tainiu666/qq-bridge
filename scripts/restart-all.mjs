@@ -192,7 +192,7 @@ export const NOT_MANAGED = [
 // severity: required = 它失败整轮算失败；degraded = 它失败只降级；info = 只提示
 // slowAfterMs: 超过这个时长才算就绪的，标 slow（模型加载慢不等于失败）
 export const SERVICES = [
-  { key: 'qq', label: 'QQ 客户端', probe: 'proc', pattern: 'QQ', timeoutMs: 40_000, severity: 'degraded', slowAfterMs: 25_000 },
+  { key: 'qq', label: 'QQ 客户端', probe: 'proc', pattern: 'QQ', exactProcess: true, timeoutMs: 40_000, severity: 'degraded', slowAfterMs: 25_000 },
   { key: 'snowluma', label: 'SnowLuma WebUI', probe: 'port', port: 5099, timeoutMs: 60_000, severity: 'required', slowAfterMs: 30_000 },
   { key: 'onebotHttp', label: '小肥鱼 HTTP', probe: 'port', port: 3000, timeoutMs: 200_000, severity: 'degraded', slowAfterMs: 150_000 },
   { key: 'onebotWs', label: '小肥鱼 WS', probe: 'port', port: 3001, timeoutMs: 200_000, severity: 'degraded', slowAfterMs: 150_000 },
@@ -250,7 +250,7 @@ async function waitAllClosed(ports, budgetMs, stepMs = RELEASE_STEP_MS) {
 export function psCount(nameOrPattern, isRegex = false, deps = {}) {
   const script = isRegex
     ? `(Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -match '${nameOrPattern}' -or $_.ExecutablePath -match '${nameOrPattern}') -and $_.CommandLine -notmatch 'Get-CimInstance' } | Measure-Object).Count`
-    : `(Get-Process ${nameOrPattern} -ErrorAction SilentlyContinue | Measure-Object).Count`;
+    : `(Get-Process -Name '${String(nameOrPattern).replace(/'/g, "''")}' -ErrorAction SilentlyContinue | Measure-Object).Count`;
   const exe = deps.exe ?? psExe();
   const run = deps.execFileSync ?? execFileSync;
   let out;
@@ -377,7 +377,7 @@ export async function serviceReady(svc, deps = {}) {
     try {return await desktopPid()>0 && await bridgeReady(ROOT,bridgePort);}
     catch {return false;}
   }
-  return svc.probe === 'port' ? isOpen(svc.port) : psCount(svc.pattern, true, deps) > 0;
+  return svc.probe === 'port' ? isOpen(svc.port) : psCount(svc.pattern, !svc.exactProcess, deps) > 0;
 }
 
 export async function verifyServiceStart(svc, {
@@ -583,6 +583,8 @@ async function run() {
     let qqUp = null;
     try { qqUp = psCount('QQ') > 0; }
     catch (error) { report.warnings.push(`QQ 进程计数探针失败：${error?.message ?? error}`); }
+    // 进程和端口均不能证明账号在线，账号由桥接独立探测。
+    report.qqProcessRunning = qqUp;
     if (qqUp === false) report.warnings.push('QQ.exe 没在跑：3000/3001 不会开，SnowLuma 也挂不上账号');
     setPhase('done', {
       result,
