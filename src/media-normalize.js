@@ -318,14 +318,14 @@ const MEDIA_TMP_DEFAULT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)), '..', 'state', 'media-tmp'
 );
 
-function makeTempWorkspace(tmpDir) {
+async function makeTempWorkspace(tmpDir) {
   const base = tmpDir ? path.resolve(tmpDir) : (process.env.QQB_MEDIA_TMP || MEDIA_TMP_DEFAULT);
-  fs.mkdirSync(base, { recursive: true });
-  return fs.mkdtempSync(path.join(base, 'qqb-media-'));
+  await fs.promises.mkdir(base, { recursive: true });
+  return await fs.promises.mkdtemp(path.join(base, 'qqb-media-'));
 }
 
-function cleanupWorkspace(dir) {
-  try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+async function cleanupWorkspace(dir) {
+  try { await fs.promises.rm(dir, { recursive: true, force: true }); } catch {}
 }
 
 /** 按扩展名挑输出容器：有 alpha 用 PNG（保透明），否则 JPEG（体积小得多）。 */
@@ -333,11 +333,11 @@ function pickOutputExt(info) {
   return info?.alpha ? '.png' : '.jpg';
 }
 
-function readIfExists(file) {
+async function readIfExists(file) {
   try {
-    const stat = fs.statSync(file);
+    const stat = await fs.promises.stat(file);
     if (!stat.isFile() || stat.size === 0) return null;
-    return fs.readFileSync(file);
+    return await fs.promises.readFile(file);
   } catch { return null; }
 }
 
@@ -371,11 +371,11 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
   const maxBytes = plan.maxBytes;
   const maxLongEdge = plan.maxLongEdge;
 
-  const dir = makeTempWorkspace(opts.tmpDir);
+  const dir = await makeTempWorkspace(opts.tmpDir);
   try {
     const inExt = info.format === 'jpeg' ? '.jpg' : `.${info.format}`;
     const inFile = path.join(dir, `in${inExt}`);
-    fs.writeFileSync(inFile, buf);
+    await fs.promises.writeFile(inFile, buf);
 
     if (plan.action === 'animate') {
       const layout = planAnimation(info, opts);
@@ -389,19 +389,19 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
         '-filter_complex', `[0:v]${vf}[out]`, '-map', '[out]',
         '-frames:v', '1', '-q:v', '4', outFile
       ], { timeoutMs: opts.timeoutMs, errFile });
-      let out = run.ok ? readIfExists(outFile) : null;
+      let out = run.ok ? await readIfExists(outFile) : null;
       let lastError = run.ok ? '输出仍超限' : run.error;
       // 【2026-12-09 修】某些 webp/gif 动画在 -filter_complex 链上会让 ffmpeg 直接
       // 以异常码退出（实测 4294967283），同样的滤镜用 -vf 单链却能跑通。
       // 不动主路径，失败后只补一次 -vf 兜底，省得每次都退回「只给首帧」。
       if (!out) {
-        try { fs.rmSync(outFile, { force: true }); } catch {}
+        try { await fs.promises.rm(outFile, { force: true }); } catch {}
         const run2 = await runFfmpeg(ffmpeg, [
           '-v', 'error', '-y', '-i', inFile,
           '-vf', `fps=${layout.fps},scale=${tileWidth}:-1,tile=${layout.cols}x${layout.rows}:padding=4:margin=4:color=white`,
           '-frames:v', '1', '-q:v', '4', outFile
         ], { timeoutMs: opts.timeoutMs, errFile });
-        out = run2.ok ? readIfExists(outFile) : null;
+        out = run2.ok ? await readIfExists(outFile) : null;
         lastError = run2.ok ? '输出仍超限' : `${run.error} / 兜底 ${run2.error}`;
       }
       // 【2026-12-09 修·第二次】两条都在仓库盘上失败时，换到 agents 工作区再试一次：
@@ -409,7 +409,7 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
       let altDir = null;
       if (!out) {
         try {
-          altDir = makeTempWorkspace(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'state', 'agents'));
+          altDir = await makeTempWorkspace(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'state', 'agents'));
           const altOut = path.join(altDir, 'strip.jpg');
           const altErr = path.join(altDir, 'ff.err');
           const run3 = await runFfmpeg(ffmpeg, [
@@ -417,12 +417,12 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
             '-vf', `fps=${layout.fps},scale=${tileWidth}:-1,tile=${layout.cols}x${layout.rows}:padding=4:margin=4:color=white`,
             '-frames:v', '1', '-q:v', '4', altOut
           ], { timeoutMs: opts.timeoutMs, errFile: altErr });
-          out = run3.ok ? readIfExists(altOut) : null;
+          out = run3.ok ? await readIfExists(altOut) : null;
           if (!out) lastError = `${lastError} / 换目录 ${run3.error}`;
         } catch (error) {
           lastError = `${lastError} / 换目录失败 ${error?.message ?? error}`;
         } finally {
-          if (altDir) cleanupWorkspace(altDir);
+          if (altDir) await cleanupWorkspace(altDir);
         }
       }
       if (out && out.length <= maxBytes) {
@@ -462,7 +462,7 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
       const run = await runFfmpeg(ffmpeg, args, { timeoutMs: opts.timeoutMs });
       if (!run.ok) { lastError = run.error; }
       else {
-        const out = readIfExists(outFile);
+        const out = await readIfExists(outFile);
         if (out && out.length <= maxBytes) {
           return {
             ok: true,
@@ -479,7 +479,7 @@ export async function normalizeImageForModel(buf, mimeType, opts = {}) {
     if (bytes <= maxBytes) return { ok: true, buffer: buf, mimeType, note: `压缩失败（${lastError}），按原图提供` };
     return { ok: false, error: `${(bytes / 1024 / 1024).toFixed(2)}MB 压不到 ${(maxBytes / 1024).toFixed(0)}KB 以内（${lastError}）` };
   } finally {
-    cleanupWorkspace(dir);
+    await cleanupWorkspace(dir);
   }
 }
 

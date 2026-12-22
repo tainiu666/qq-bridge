@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """扫描 F:\\ai\\originals 服装/姿势参考库，生成索引 + 缩略图。"""
+import tempfile
 import os, re, json, sys, time, colorsys
 from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -124,17 +125,46 @@ def load_palette_cache():
     return data if isinstance(data, dict) else {}
 
 
+def atomic_output(path, render):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+    os.close(fd)
+    try:
+        render(tmp)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def save_json(path, data):
+    def render(tmp):
+        with open(tmp, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False, separators=(",", ":"))
+    atomic_output(path, render)
+
+
 def save_palette_cache(cache):
-    tmp = CACHE_FILE + ".%d.tmp" % os.getpid()
-    with open(tmp, "w", encoding="utf-8") as fp:
-        json.dump(cache, fp, ensure_ascii=False, separators=(",", ":"))
-    os.replace(tmp, CACHE_FILE)
+    save_json(CACHE_FILE, cache)
+
+
+def write_thumb_atomic(im, thumb):
+    def render(tmp):
+        t = im.convert("RGB")
+        t.thumbnail((300, 300), Image.Resampling.LANCZOS)
+        t.save(tmp, "JPEG", quality=82, optimize=True)
+    atomic_output(thumb, render)
+
+
+def source_version(path):
+    st = os.stat(path)
+    return [2, os.path.abspath(path), st.st_size, st.st_mtime_ns, st.st_ino]
 
 
 def cached_palette(cache, stem, path, im, need_hair=False):
     """按(size,mtime_ns)复用色板；版本不符或条目残缺则重算。"""
-    st = os.stat(path)
-    ver = [1, os.path.abspath(path), st.st_size, st.st_mtime_ns]
+    ver = source_version(path)
     old = cache.get(stem)
     if isinstance(old, dict) and old.get("ver") == ver:
         pal = old.get("pal")
@@ -167,14 +197,16 @@ def main():
         stem = f[:-4]
         thumb = os.path.join(THUMBS, stem + ".jpg")
         im = None
+        before = len(entries)
         try:
             path = os.path.join(SRC, f)
+            version = source_version(path)
             im = Image.open(path)
             w, h = im.size
-            if not os.path.exists(thumb):
-                t = im.convert("RGB")
-                t.thumbnail((300, 300), Image.Resampling.LANCZOS)
-                t.save(thumb, "JPEG", quality=82, optimize=True)
+            old = cache.get(stem)
+            if (not isinstance(old, dict) or old.get("thumb") != version
+                    or not os.path.isfile(thumb) or not os.path.getsize(thumb)):
+                write_thumb_atomic(im, thumb)
             if mo:
                 code = mo.group(1).upper()
                 kind, cn = OUTFIT[code]
@@ -206,7 +238,18 @@ def main():
                     })
                     st = stats.setdefault(kind, {"cn": cn, "n": 0})
                     st["n"] += 1
+            if version != source_version(path):
+                cache.pop(stem, None)
+                raise RuntimeError("source changed during indexing")
+            if not isinstance(cache.get(stem), dict):
+                cache[stem] = {}
+            cache[stem]["thumb"] = version
         except Exception as e:
+            if len(entries) > before:
+                rejected = entries.pop()
+                if rejected["k"] in stats:
+                    stats[rejected["k"]]["n"] -= 1
+            cache.pop(stem, None)
             print("ERR", f, e, file=sys.stderr)
         finally:
             if im is not None:
@@ -223,8 +266,7 @@ def main():
         entry["srch"] = search_text(entry)
 
     data = {"src": SRC, "count": len(entries), "series": stats, "items": entries}
-    with open(os.path.join(OUT, "wardrobe_index.json"), "w", encoding="utf-8") as fp:
-        json.dump(data, fp, ensure_ascii=False, separators=(",", ":"))
+    save_json(os.path.join(OUT, "wardrobe_index.json"), data)
 
     # 人类可读摘要
     lines = ["# 参考图库索引（自动生成）", "",
