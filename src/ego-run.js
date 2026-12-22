@@ -4,7 +4,7 @@
 import { spawn } from 'node:child_process';
 import { createBudget, runBounded } from './resource-budget.js';
 
-const browserBudget = createBudget(2);
+const browserBudget = createBudget(2, 'browser');
 
 // 各调用点显式传自己的原上限；默认取常用安全值，避免无意放大内存。
 export const DEFAULT_OUT_LIMIT = 4000000;

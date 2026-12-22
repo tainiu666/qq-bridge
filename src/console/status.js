@@ -70,6 +70,7 @@ export function registerStatusRoutes(on, deps) {
       performance: perf.snapshot(),
       sendQueue: deps.sendQueueSnapshot?.() ?? null,
       voiceWorker: getWorkerStats(),
+      resourcePressure: { downloads: downloadBudget.pressure(), transcodes: transcodeBudget.pressure() },
       resources: { downloads: downloadBudget.snapshot(), transcodes: transcodeBudget.snapshot() },
       asyncStorage: getAsyncWriteStats(),
       writeQueue: getAsyncWriteDiagnostics(),

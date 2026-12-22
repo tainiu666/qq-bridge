@@ -291,8 +291,13 @@ export function createVideoDownloadScheduler({
       notifyVideoGate(key, '这条' + platform + '链接已排队，当前处理达到频率上限，额度恢复后会继续处理。');
       return false;
     }
+    const release = budget.tryAcquire();
+    if (!release) {
+      videoLinkPush(key, lane, url, senderId, asGif, queuedItem);
+      return false;
+    }
     const { record: delivery } = videoDelivery.claim(key, [source], 'processing', queuedDelivery, asGif ? 'gif' : 'video', gifPolicy);
-    if (!delivery) return false;
+    if (!delivery) { release(); return false; }
     const rollbackQuota = videoSenderCommit(key, senderId, lane);
     cache.set(jobId, now);
     if (cache.size > 200) {
@@ -320,13 +325,6 @@ export function createVideoDownloadScheduler({
     const slots = videoLinkActive.get(queueKey) ?? [];
     const turn = slots.at(-1)?.done;
     const { promise: done, resolve } = Promise.withResolvers();
-    const release = budget.tryAcquire();
-    if (!release) {
-      rollbackQuota();
-      cache.delete(jobId);
-      videoDelivery.release(delivery);
-      return false;
-    }
     lastGranted = queueKey;
     const slot = { item, done, detached: false };
     slots.push(slot);

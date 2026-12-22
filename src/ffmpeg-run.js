@@ -14,7 +14,7 @@
 //   · stderr     已收集的 stderr 尾部（超过 stderrLimit 丢头部）
 //   · error      启动/子进程 error 的原 Error（超时/正常退出/非零退出为 null）
 //   · code       error.code（如 ENOENT / ERR_INVALID_ARG_VALUE）
-//   · timedOut   超时已经触发并已尝试 kill，Promise 立刻结算（不等 close）
+//   · timedOut   超时已经触发并已尝试 kill，等待 close 或宽限期到期
 //   · spawnFailed 启动失败：spawn 同步抛出或子进程 error 事件
 //   · spawnThrew spawn() 同步抛出（参数非法等），与异步 error 事件可区分
 //
@@ -52,7 +52,7 @@ function readTail(file, maxBytes) {
  * @param {number} [options.stdoutLimit=65536] stdout 保留字符数上限（0=ignore）
  * @param {string|null} [options.stderrFile=null] stderr 重定向到该文件路径
  */
-import { runBounded, transcodeBudget } from './resource-budget.js';
+import { runBounded, transcodeBudget, terminateAndWait } from './resource-budget.js';
 
 export function runFfmpeg(command, args, options = {}) {
   return runBounded(transcodeBudget, () => executeFfmpeg(command, args, options), { signal: options?.signal })
@@ -115,8 +115,7 @@ function executeFfmpeg(command, args, options = {}) {
     };
     timer = setTimeout(() => {
       timedOut = true;
-      timer = setTimeout(() => finish({ timedOut: true }), 5000);
-      try { child.kill(killSignal); } catch {}
+      timer = terminateAndWait(child, () => finish({ timedOut: true }), killSignal);
     }, timeoutMs);
     if (stdoutLimit > 0 && child.stdout) {
       child.stdout.on('data', (chunk) => {

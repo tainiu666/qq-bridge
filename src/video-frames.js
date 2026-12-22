@@ -8,7 +8,7 @@
 
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
-import { runBounded, transcodeBudget } from './resource-budget.js'
+import { runBounded, transcodeBudget, terminateAndWait } from './resource-budget.js'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -78,8 +78,7 @@ function capture(ffmpeg, args, timeoutMs = VIDEO_DEFAULTS.timeoutMs, tmpDir = nu
     let timedOut = false
     let timer = setTimeout(() => {
       timedOut = true
-      timer = setTimeout(() => finish({ ok: false, error: `ffmpeg 超时（${Math.round(timeoutMs / 1000)}s）`, stderr }), 5000)
-      try { child.kill() } catch {}
+      timer = terminateAndWait(child, () => finish({ ok: false, error: `ffmpeg 超时（${Math.round(timeoutMs / 1000)}s）`, stderr }));
     }, timeoutMs)
     child.stdout?.on('data', (d) => { stdout += d })
     child.stderr?.on('data', (d) => { stderr += d })
