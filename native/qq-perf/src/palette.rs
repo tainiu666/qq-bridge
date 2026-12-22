@@ -29,7 +29,7 @@ const HAIR_ROWS: usize = 32; // wardrobe_index.palette(im, 0.0, 0.34)
 
 // Pre-resized 64x96 RGB input. Background uses all four frame corners.
 // Stable ties follow first occurrence.
-fn extract_rows(data: &[u8], rows: usize) -> String {
+fn extract_rows(data: &[u8], rows: usize, pair: bool) -> String {
     let bg = [0, 1, 2].map(|k| {
         [0, WIDTH - 1, (HEIGHT - 1) * WIDTH, HEIGHT * WIDTH - 1]
             .iter()
@@ -40,7 +40,12 @@ fn extract_rows(data: &[u8], rows: usize) -> String {
     let mut sums = [[0usize; 4]; 192];
     let mut order = Vec::new();
     let mut total = 0;
-    for rgb in data[..rows * WIDTH * 3].chunks_exact(3) {
+    let mut hair = None;
+    for (pixel, rgb) in data[..rows * WIDTH * 3].chunks_exact(3).enumerate() {
+        // Capture before processing the first pixel outside the hair region.
+        if pair && pixel == HAIR_ROWS * WIDTH {
+            hair = Some(render(&sums, order.clone(), total));
+        }
         if (0..3).map(|i| (rgb[i] as f64 - bg[i]).powi(2)).sum::<f64>() < 324. {
             continue;
         }
@@ -55,6 +60,14 @@ fn extract_rows(data: &[u8], rows: usize) -> String {
         }
         total += 1;
     }
+    let full = render(&sums, order, total);
+    match hair {
+        Some(top) => format!("{full}|{top}"),
+        None => full,
+    }
+}
+
+fn render(sums: &[[usize; 4]; 192], mut order: Vec<usize>, total: usize) -> String {
     order.sort_by_key(|&k| std::cmp::Reverse(sums[k][0]));
     order
         .into_iter()
@@ -69,11 +82,15 @@ fn extract_rows(data: &[u8], rows: usize) -> String {
 }
 
 pub fn extract(data: &[u8]) -> String {
-    extract_rows(data, HEIGHT)
+    extract_rows(data, HEIGHT, false)
 }
 
 pub fn extract_hair(data: &[u8]) -> String {
-    extract_rows(data, HAIR_ROWS)
+    extract_rows(data, HAIR_ROWS, false)
+}
+
+pub fn extract_pair(data: &[u8]) -> String {
+    extract_rows(data, HEIGHT, true)
 }
 
 #[cfg(test)]

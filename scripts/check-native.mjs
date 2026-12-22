@@ -46,7 +46,7 @@ for (const source of [
   } finally { mock.close(); }
 }
 
-for (const [op, bytes] of [[0, 1], [4, 1], [2, 1], [3, 64 * 32 * 3], [255, 0]]) {
+for (const [op, bytes] of [[0, 1], [4, 1], [5, 2], [2, 1], [3, 64 * 32 * 3], [255, 0]]) {
   const invalid = createNativeProbe();
   try { await assert.rejects(invalid.request(Buffer.alloc(bytes), op)); }
   finally { invalid.close(); }

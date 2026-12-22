@@ -172,12 +172,19 @@ def cached_palette(cache, stem, path, im, need_hair=False, worker=None):
             return isinstance(rows, list) and all(isinstance(v, (tuple, list)) and len(v) == 3 for v in rows)
         if valid(pal) and (not need_hair or valid(old.get("hair"))):
             return pal, old.get("hair")
+    if im is None:
+        # Warm thumbnail with a missing or malformed palette.
+        with Image.open(path) as reopened:
+            return cached_palette(cache, stem, path, reopened, need_hair, worker)
     def compute(hair):
         def original():
             return palette(im, 0.0, 0.34) if hair else palette(im)
         return worker.compute(im, hair, original) if worker else original()
-    pal = compute(False)
-    hair = compute(True) if need_hair else None
+    if need_hair and worker:
+        pal, hair = worker.compute_pair(im, lambda: (palette(im), palette(im, 0.0, 0.34)))
+    else:
+        pal = compute(False)
+        hair = compute(True) if need_hair else None
     cache[stem] = {"ver": ver, "pal": pal}
     if need_hair:
         cache[stem]["hair"] = hair
@@ -222,12 +229,20 @@ def build_index(worker=None):
         try:
             path = os.path.join(SRC, f)
             version = source_version(path)
-            im = Image.open(path)
-            w, h = im.size
             old = cache.get(stem)
-            if (not isinstance(old, dict) or old.get("thumb") != version
-                    or not os.path.isfile(thumb) or not os.path.getsize(thumb)):
-                write_thumb_atomic(im, thumb)
+            if not isinstance(old, dict):
+                old = {}
+            size = old.get("dimensions")
+            valid_thumb = (old.get("thumb") == version and os.path.isfile(thumb)
+                           and os.path.getsize(thumb) == old.get("thumb_bytes", 0) > 0)
+            if (valid_thumb and isinstance(size, list) and len(size) == 2
+                    and all(type(v) is int and v > 0 for v in size)):
+                w, h = size
+            else:
+                im = Image.open(path)
+                w, h = im.size
+                if not valid_thumb:
+                    write_thumb_atomic(im, thumb)
             if mo:
                 code = mo.group(1).upper()
                 kind, cn = OUTFIT[code]
@@ -265,6 +280,8 @@ def build_index(worker=None):
             if not isinstance(cache.get(stem), dict):
                 cache[stem] = {}
             cache[stem]["thumb"] = version
+            cache[stem]["dimensions"] = [w, h]
+            cache[stem]["thumb_bytes"] = os.path.getsize(thumb)
         except Exception as e:
             if len(entries) > before:
                 rejected = entries.pop()

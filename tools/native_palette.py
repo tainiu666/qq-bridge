@@ -90,7 +90,13 @@ class NativePalette:
                         pass
         self.pool.shutdown(wait=False)
 
+    def compute_pair(self, image, baseline):
+        return self._compute(image, 5, baseline)
+
     def compute(self, image, hair, baseline):
+        return self._compute(image, 3 if hair else 2, baseline)
+
+    def _compute(self, image, op, baseline):
         if self.disabled:
             self._stats["fallbacks"] += 1
             return baseline()
@@ -105,7 +111,13 @@ class NativePalette:
                     raise ValueError("protocol mismatch")
                 self._stats["cold_ms"] = (time.perf_counter() - started) * 1000
             raw = image.convert("RGB").resize((64, 96), Image.Resampling.BILINEAR).tobytes()
-            value = decode(self._exchange(3 if hair else 2, raw), 2048 if hair else 6144, self.label)
+            packet = self._exchange(op, raw)
+            if op == 5:
+                full, top = packet.split(b"|")
+                value = decode(full, 6144, self.label), decode(top, 2048, self.label)
+                self.calls += 1
+            else:
+                value = decode(packet, 2048 if op == 3 else 6144, self.label)
             self.calls += 1
         except (OSError, ValueError, EOFError, TimeoutError, struct.error, RuntimeError) as exc:
             self._stats["fallbacks"] += 1

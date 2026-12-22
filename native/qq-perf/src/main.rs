@@ -21,7 +21,7 @@ fn main() -> io::Result<()> {
         if len > MAX_INPUT
             || !((matches!(frame[0], 0 | 4) && len == 0)
                 || frame[0] == 1
-                || (matches!(frame[0], 2 | 3) && len == 64 * 96 * 3))
+                || (matches!(frame[0], 2 | 3 | 5) && len == 64 * 96 * 3))
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -34,6 +34,8 @@ fn main() -> io::Result<()> {
             )
         } else if frame[0] == 0 {
             "qq-perf/1".to_owned()
+        } else if frame[0] == 5 {
+            palette::extract_pair(&data)
         } else if frame[0] == 3 {
             palette::extract_hair(&data)
         } else if frame[0] == 2 {

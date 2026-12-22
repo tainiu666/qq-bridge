@@ -69,7 +69,7 @@ def main(single_runs=3):
                 try:
                     ms = measure(index, worker)
                     if worker:
-                        assert worker.calls == 200
+                        assert worker.calls == 200 and worker.snapshot()["exchanges"] == 101
                     data = json.loads((out / "wardrobe_index.json").read_text("utf8"))
                     assert data["count"] == 100
                     results.append(data)

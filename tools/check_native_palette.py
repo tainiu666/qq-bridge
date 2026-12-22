@@ -75,6 +75,10 @@ def check_worker(palette, label):
         assert stats["starts"] == 1 and stats["exchanges"] == 69
         assert stats["cold_ms"] > 0 and stats["pipe_ms"] > 0
         assert stats["timeouts"] == stats["fallbacks"] == 0
+        for im in samples():
+            pair = worker.compute_pair(im, lambda: None)
+            assert pair == (palette(im), palette(im, 0, 0.34))
+        assert worker.calls == 136 and worker.snapshot()["exchanges"] == 103
     finally:
         worker.close()
     print("full and hair labels matched", worker.calls)

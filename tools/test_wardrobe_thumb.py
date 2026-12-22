@@ -47,6 +47,21 @@ class WardrobeThumbTest(unittest.TestCase):
         self.assertEqual(
             [f for f in os.listdir(os.path.dirname(thumb)) if f.endswith(".tmp")], [])
 
+    def test_warm_index_avoids_source_open_and_repairs_truncated_thumbnail(self):
+        from unittest.mock import patch
+        p = os.path.join(self.src, "SPR-0001.png")
+        _png(p, "red")
+        self.mod.main()
+        with patch.object(Image, "open", wraps=Image.open) as read:
+            self.mod.main()
+            read.assert_not_called()
+        thumb = os.path.join(self.out, "thumbs", "SPR-0001.jpg")
+        with open(thumb, "wb") as f:
+            f.write(b"bad")
+        self.mod.main()
+        with Image.open(thumb) as image:
+            image.verify()
+
     def test_same_path_with_an_older_timestamp(self):
         p = os.path.join(self.src, "SPR-0001.png")
         _png(p, "red")
