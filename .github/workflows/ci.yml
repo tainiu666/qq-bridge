@@ -158,3 +158,29 @@ jobs:
         env:
           QQ_BRIDGE_TEST_LIVE: '0'
         run: node scripts/run-upgrade-tests.mjs
+
+  native:
+    name: Rust offline parity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --release --locked --manifest-path native/qq-perf/Cargo.toml
+      - run: cargo +stable build --release --locked --manifest-path native/qq-perf/Cargo.toml
+      - run: node scripts/check-native.mjs
+        env:
+          QQ_BRIDGE_TEST_LIVE: '0'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install Pillow
+      - run: python tools/check_native_palette.py
