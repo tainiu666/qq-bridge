@@ -38,14 +38,15 @@ def full_body_boxes(width, height):
         ("FEET-R", (int(.44 * width), int(.66 * height), width, height)),
     ]
 
-def main():
-    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    args = [a for a in argv if not a.startswith('--')]
     if not args:
         print('usage: audit_sheet.py <image> [--out path]'); return 1
     src = args[0]
     out = 'refs/pick/audit_sheet.jpg'
     face = (0.02, 0.22)
-    for a in sys.argv[1:]:
+    for a in argv:
         if a.startswith('--out='): out = a.split('=',1)[1]
         if a.startswith('--face='):
             v = a.split('=',1)[1].split(':')
@@ -69,11 +70,11 @@ def main():
     fh = min(1.0, face[1])
     fb = (int(W*0.18), int(H*face[0]), int(W*0.82), int(H*fh))
     faces = detected_boxes(record, 'faceBoxes', W, H)
-    for a in sys.argv[1:]:
+    for a in argv:
         if a.startswith('--face-boxes='):
             raw = [[float(v) for v in b.split(',')] for b in a.split('=', 1)[1].split(';')]
             faces = detected_boxes({'faces': raw}, 'faces', W, H)
-    if faces and not any(a.startswith('--face=') for a in sys.argv[1:]):
+    if faces and not any(a.startswith('--face=') for a in argv):
         for n, box in enumerate(faces, 1):
             tiles.append(('FACE%d' % n, tile(im, padded_box(box, W, H), cell)))
     else:
@@ -84,7 +85,7 @@ def main():
     # 手部放大（2026-12-05 加）：指头几根机器数不了，必须给能数的图。
     # 优先用预筛给的真实手框 --hands=x1,y1,x2,y2;... ；没给就补左右两块固定区。
     hands = []
-    for a in sys.argv[1:]:
+    for a in argv:
         if a.startswith('--hands='):
             for seg in a.split('=', 1)[1].split(';'):
                 v = [float(x) for x in seg.split(',') if x.strip() != '']
@@ -94,7 +95,7 @@ def main():
         hands = detected_boxes(record, 'handBoxes', W, H)
     # Two side crops can split an exchange right through the object when hands overlap.
     # This is context only, never an extra detection or a change to the QA verdict.
-    if '--center' in sys.argv or record.get('handoff') or (len(faces) >= 2 and len(hands) < 2):
+    if '--center' in argv or record.get('handoff') or (len(faces) >= 2 and len(hands) < 2):
         tiles.append(('CENTER', tile(im, (int(W*.26), int(H*.26), int(W*.74), int(H*.76)), cell)))
     hand_label = 'HAND' if hands else 'SIDE'
     if not hands:
@@ -125,5 +126,23 @@ def main():
     print('九宫格按原比例展示，左上 g00、右下 g22。灰边和标签属于拼版。')
     return 0
 
+def serve():
+    """One JSON request per line. Keep CLI output off the protocol stream."""
+    import contextlib
+    import io
+    import json
+    for line in sys.stdin.buffer:
+        try:
+            argv = json.loads(line)
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = {"returncode": main(argv)}
+        except Exception as exc:
+            result = {"returncode": 1, "error": str(exc)[:200]}
+        print(json.dumps(result, ensure_ascii=True), flush=True)
+
+
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--worker']:
+        serve()
+        sys.exit(0)
     sys.exit(main())

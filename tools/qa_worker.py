@@ -24,6 +24,7 @@ import http.client
 import json
 import os
 import secrets
+import queue
 import signal
 import subprocess
 import sys
@@ -170,6 +171,73 @@ def _remove_lock(path, pid):
         pass
 
 
+class SheetPool:
+    """Lease a private interpreter per active request. Reap both on server exit."""
+    def __init__(self):
+        self.idle = queue.LifoQueue()
+        self.children = set()
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def _discard(self, child):
+        with self.lock:
+            self.children.discard(child)
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=3)
+        child.stdin.close()
+        child.stdout.close()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            children = list(self.children)
+        for child in children:
+            try:
+                self._discard(child)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def render(self, cmd, timeout=150):
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("sheet pool closed")
+            try:
+                child = self.idle.get_nowait()
+            except queue.Empty:
+                child = subprocess.Popen(cmd[:2] + ["--worker"], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                self.children.add(child)
+        expired = threading.Event()
+
+        def stop():
+            expired.set()
+            child.kill()
+
+        timer = threading.Timer(timeout, stop)
+        timer.start()
+        try:
+            try:
+                child.stdin.write((json.dumps(cmd[2:]) + "\n").encode("ascii"))
+                child.stdin.flush()
+                reply = json.loads(child.stdout.readline(4096))
+                if not isinstance(reply, dict) or type(reply.get("returncode")) is not int:
+                    raise ValueError("unexpected sheet response")
+            finally:
+                timer.cancel()
+                timer.join()
+            if expired.is_set():
+                raise TimeoutError("sheet worker timeout")
+        except Exception:
+            self._discard(child)
+            if expired.is_set():
+                raise TimeoutError("sheet worker timeout")
+            raise
+        self.idle.put(child)
+        return reply
+
+
 class QAServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -181,6 +249,7 @@ class QAServer(ThreadingHTTPServer):
         self.idle_ms = idle_ms_value
         self.last_active = time.time()
         self.sheet_slots = threading.BoundedSemaphore(2)
+        self.sheets = SheetPool()
         self.active_requests = 0
         self.stop_requested = False
 
@@ -380,6 +449,19 @@ class Handler(BaseHTTPRequestHandler):
             self.server.sheet_slots.release()
 
     def _render_sheet(self, cmd, out):
+        if os.environ.get("QQB_QA_SHEET_POOL", "1") != "0":
+            try:
+                result = self.server.sheets.render(cmd)
+            except TimeoutError:
+                self._send(200, {"ok": False, "busy": True, "sheet": None, "error": "sheet timeout"})
+                return
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # Older CLI or a dead interpreter. Rebuild using the legacy path.
+                pass
+            else:
+                ok = result["returncode"] == 0 and os.path.isfile(out)
+                self._send(200, {"ok": True, "sheet": out if ok else None, **result})
+                return
         try:
             r = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True, timeout=300,
                                encoding="utf-8", errors="replace")
@@ -470,6 +552,7 @@ def run():
         if server is not None:
             try:
                 server.server_close()
+                server.sheets.close()
             except Exception:
                 pass
         if owned["state"]:

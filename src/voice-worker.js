@@ -31,6 +31,8 @@ const minSpawnMs = () => envInt('VOICE_WORKER_MIN_SPAWN_MS', 1000, 0);
 let queued = 0;
 let lastSpawnAt = 0;
 let active = null;
+let generation = new AbortController();
+const stopped = () => ({ ok: false, code: 'VOICE_WORKER_STOPPED', reason: '语音评测已停止' });
 let chain = Promise.resolve();
 let seq = 0;
 
@@ -40,6 +42,8 @@ let stats = freshStats();
 export const getWorkerStats = () => JSON.parse(JSON.stringify(stats));
 export const resetWorkerStats = () => { stats = freshStats(); };
 export function stopVoiceWorker() {
+  generation.abort();
+  generation = new AbortController();
   const w = active;
   if (!w) return Promise.resolve();
   killWorker(w);
@@ -104,21 +108,34 @@ function killWorker(w) {
   try { w.child.stdin.end(); } catch {}
 }
 
-async function ensureWorker(py) {
+async function ensureWorker(py, signal) {
+  signal.throwIfAborted();
   if (active && active.alive) {
     if (active.py === py) return active;
     killWorker(active);
   }
   const delay = lastSpawnAt + minSpawnMs() - Date.now();
-  if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+  if (delay > 0) {
+    await new Promise(resolve => {
+      const timer = setTimeout(finish, delay);
+      function finish() {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', finish);
+        resolve();
+      }
+      signal.addEventListener('abort', finish, { once: true });
+    });
+    signal.throwIfAborted();
+  }
   lastSpawnAt = Date.now();
   const w = startWorker(py);
   active = w;
   return w;
 }
 
-async function requestWorker(py, op, params, timeoutMs) {
-  const w = await ensureWorker(py);
+async function requestWorker(py, op, params, timeoutMs, signal) {
+  const w = await ensureWorker(py, signal);
+  signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     if (!w.alive) return reject(new Error('worker 不可用'));
     const id = ++seq;
@@ -142,7 +159,8 @@ function serial(task) {
     return Promise.resolve({ ok: false, reason: '语音评测队列已满', code: 'WORKER_QUEUE_FULL' });
   }
   queued++;
-  const run = chain.then(task, task).finally(() => { queued--; });
+  const { signal } = generation;
+  const run = chain.then(() => signal.aborted ? stopped() : task(signal)).finally(() => { queued--; });
   chain = run.then(() => {}, () => {});
   return run;
 }
@@ -246,13 +264,14 @@ export async function speakerSimilarityEres(refPath, genPaths, opts = {}) {
   const gens = [].concat(genPaths || []).filter(Boolean);
   if (!refPath || !gens.length) return { ok: false, reason: '缺少对比音频' };
   const timeoutMs = opts.timeoutMs || 180000;
-  return serial(async () => {
+  return serial(async signal => {
     const py = resolvePython(opts.pythonPath);
     try {
-      return fromWorker('eres', await requestWorker(py, 'eres', { ref: String(refPath), gens: gens.map(String) }, timeoutMs));
+      return fromWorker('eres', await requestWorker(py, 'eres', { ref: String(refPath), gens: gens.map(String) }, timeoutMs, signal));
     } catch (error) {
       const args = [script, '--ref', refPath];
       for (const g of gens) args.push('--gen', g);
+      if (signal.aborted) return stopped();
       return fallback(py, args, 'eres', timeoutMs, error);
     }
   });
@@ -265,13 +284,14 @@ export async function speakerSimilarity(refPath, genPaths, opts = {}) {
   const gens = [].concat(genPaths || []).filter(Boolean);
   if (!refPath || !gens.length) return { ok: false, reason: '缺少对比音频' };
   const timeoutMs = opts.timeoutMs || 120000;
-  return serial(async () => {
+  return serial(async signal => {
     const py = resolvePython(opts.pythonPath);
     try {
-      return fromWorker('cam', await requestWorker(py, 'cam', { ref: String(refPath), gens: gens.map(String) }, timeoutMs));
+      return fromWorker('cam', await requestWorker(py, 'cam', { ref: String(refPath), gens: gens.map(String) }, timeoutMs, signal));
     } catch (error) {
       const args = [script, '--ref', refPath];
       for (const g of gens) args.push('--gen', g);
+      if (signal.aborted) return stopped();
       return fallback(py, args, 'cam', timeoutMs, error);
     }
   });
@@ -282,11 +302,12 @@ export async function mosScore(file, opts = {}) {
   const script = path.join(root, 'scripts', 'mos-score.py');
   if (!fs.existsSync(script)) return { ok: false, reason: '找不到 scripts/mos-score.py' };
   const timeoutMs = opts.timeoutMs || 120000;
-  return serial(async () => {
+  return serial(async signal => {
     const py = resolvePython(opts.pythonPath);
     try {
-      return fromWorker('mos', await requestWorker(py, 'mos', { file: String(file) }, timeoutMs));
+      return fromWorker('mos', await requestWorker(py, 'mos', { file: String(file) }, timeoutMs, signal));
     } catch (error) {
+      if (signal.aborted) return stopped();
       return fallback(py, [script, file], 'mos', timeoutMs, error);
     }
   });

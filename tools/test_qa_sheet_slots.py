@@ -34,3 +34,54 @@ with tempfile.TemporaryDirectory() as root:
     assert response["busy"] and not response["ok"]
     handler.server.sheet_slots.release.assert_not_called()
 print("sheet slots OK")
+
+# A synthetic interpreter exercises warm reuse, loss and bounded shutdown.
+import sys
+
+with tempfile.TemporaryDirectory() as root:
+    script = os.path.join(root, "fake.py")
+    with open(script, "w", encoding="utf8") as fixture:
+        fixture.write("""import json, os, sys, time
+for line in sys.stdin:
+    if 'sleep' in line:
+        time.sleep(10)
+    print(json.dumps({'returncode': 0, 'pid': os.getpid()}), flush=True)
+""")
+    pool = qa_worker.SheetPool()
+    cmd = [sys.executable, script, "work"]
+    try:
+        pid = pool.render(cmd)["pid"]
+        assert pool.render(cmd)["pid"] == pid
+        try:
+            pool.render(cmd + ["sleep"], timeout=0.2)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("timeout not enforced")
+        assert not pool.children
+        assert pool.render(cmd)["returncode"] == 0
+    finally:
+        pool.close()
+    assert not pool.children
+print("warm sheet worker OK")
+
+from PIL import Image
+from unittest.mock import patch
+
+with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, QQB_QA_LEDGER=root, QQB_QA_PICK=root):
+    import audit_sheet
+    source = os.path.join(root, "test.png")
+    Image.new("RGB", (240, 320), (90, 150, 20)).save(source)
+    expected = os.path.join(root, "cli.jpg")
+    assert audit_sheet.main([source, "--out=" + expected]) == 0
+    pool = qa_worker.SheetPool()
+    try:
+        for i in range(2):
+            out = os.path.join(root, str(i) + ".jpg")
+            result = pool.render([sys.executable, audit_sheet.__file__, source, "--out=" + out])
+            assert result["returncode"] == 0, result
+            with open(expected, "rb") as a, open(out, "rb") as b:
+                assert a.read() == b.read()
+        assert len(pool.children) == 1
+    finally:
+        pool.close()
