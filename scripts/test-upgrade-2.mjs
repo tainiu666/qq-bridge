@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
 import { buildRoleHintText, dedupeRoleLines, selectRoleText, trimRoleCardText } from '../src/role-card.js';
-import { MEMORY_LIMITS, appendMemory, ensureMemoryBucket, formatMemoryBucketText } from '../src/group-memory.js';
+import { createMemoryPrompt, MEMORY_LIMITS, appendMemory, ensureMemoryBucket, formatMemoryBucketText } from '../src/group-memory.js';
 import { cancelScheduledGuard, createScheduledGuard, evaluateScheduledDelivery } from '../src/social-reply-policy.js';
 
 const ROOT = new URL('../', import.meta.url);
@@ -74,6 +74,19 @@ test('角色卡：超预算时优先保住身份节与边界节，短卡原样�
   const shortCard = '# 短卡\n## 你是谁\n- 我是短卡身份。\n## 边界\n- 不骂人。';
   assert.equal(trimRoleCardText(shortCard, 500), shortCard, '短卡一个字都不能动');
   assert.equal(buildRoleHintText(shortCard, 'v2', 500), buildRoleHintText(shortCard, 'v2'));
+});
+
+test('桥接记忆入口传递话题并清洗召回文本', () => {
+  const { formatMemoryV2, formatMemoryBucketV2 } = createMemoryPrompt(sanitize);
+  const state = {};
+  const bucket = ensureMemoryBucket(state, 'guest');
+  bucket.activeTopics.push({ text: '露营坏帐篷' });
+  for (let i = 0; i < MEMORY_LIMITS.renderedTopics; i++) bucket.activeTopics.push({ text: '无关近况' + i });
+  assert.doesNotMatch(formatMemoryV2(state), /露营/);
+  const opts = { topic: '周末露营要带什么装备' };
+  const text = formatMemoryV2(state, 'guest', opts);
+  assert.match(text, /露营\[已清洗\]帐篷/);
+  assert.equal(text, formatMemoryBucketV2(bucket, opts));
 });
 
 const NOW = 1_700_000_000_000;
@@ -161,7 +174,7 @@ test('三处已接入生产调用：bridge / 唤醒提示 / 夹具注入', () =>
   assert.match(bridge, /createScheduledGuard\(\{[\s\S]*?kind: 'proactive'/);
   assert.match(bridge, /createSocialReplyScheduler\(\{[^}]*\bevaluateScheduledDelivery\b/);
   assert.match(readSource('src/social-reply-scheduler.js'), /evaluateScheduledDelivery\(guard,/);
-  assert.match(bridge, /formatMemoryBucketText\(bucket, \{[\s\S]*?topic/);
+  assert.match(bridge, /\{ formatMemoryV2, formatMemoryBucketV2 \} = groupMemoryPolicy\.createMemoryPrompt\(sanitizeUntrustedText\)/);
   assert.match(wake, /formatMemoryV2\(st, memoryScope, \{ topic: wakeRelevance\?\.haystack \?\? '' \}\)/);
   assert.match(harness, /import \* as socialReplyPolicy from '\.\.\/src\/social-reply-policy\.js'/);
   assert.match(harness, /\.\.\.socialReplyPolicy/);
