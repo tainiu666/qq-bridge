@@ -606,6 +606,25 @@ def _touch_reconcile_lock(lock):
         pass
 
 
+def _history_finished(entry):
+    """ComfyUI history 是否已明确收尾：'error' / 'success' / None（未完成或缺状态）。"""
+    if not isinstance(entry, dict):
+        return None
+    status = entry.get('status')
+    if not isinstance(status, dict):
+        return None
+    s = status.get('status_str')
+    if s == 'error':
+        return 'error'
+    if status.get('completed') is False:
+        return None
+    if s == 'success':
+        return 'success'
+    if not s and status.get('completed') is True:
+        return 'success'
+    return None
+
+
 def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
                       fetch=None, download=None, max_jobs=RECONCILE_MAX_JOBS,
                       stamp=True, monotonic=time.monotonic, is_pid_alive=None):
@@ -683,7 +702,8 @@ def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
         if not isinstance(entry, dict):
             continue
         status = entry.get('status') or {}
-        if isinstance(status, dict) and status.get('status_str') == 'error':
+        final = _history_finished(entry)
+        if final == 'error':
             try:
                 update_job(job['id'], file=jobs_file, status='failed',
                            error=('ComfyUI 执行失败：' + json.dumps(status, ensure_ascii=False)[:300]),
@@ -718,10 +738,22 @@ def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
             seen.add(key)
             uniq.append(img)
         seeds = job.get('seeds') if job.get('draft') else None
+        if not uniq:
+            # 明确 success 且零图片：终态失败，避免永远 pending 反复重试；
+            # 缺 status / completed 非真（尚未收尾）保持 pending 等下次对账。
+            if final == 'success':
+                try:
+                    update_job(job['id'], file=jobs_file, status='failed',
+                               error=('ComfyUI 执行成功但没有图片输出：' +
+                                      json.dumps(status, ensure_ascii=False)[:300]),
+                               finished_at=now_ms())
+                except Exception:
+                    pass
+            continue
+        # 部分批次（有图但数量/键与 seeds 对不上）保持 pending，绝不把部分批次错配给种子，
+        # 也不把“部分成功”误判为无图终态失败。
         if seeds and (len(uniq) != len(seeds) or len(save_ids) != len(seeds) or
                       any(len((outputs.get(str(k)) or {}).get('images') or []) != 1 for k in save_ids)):
-            continue  # Never associate a partial batch with the wrong seeds.
-        if not uniq:
             continue
         out_dir = job.get('out_dir') or str(REPO_ROOT / 'refs' / 'out')
         lock_path = _acquire_reconcile_lock(jobs_file, job['id'])

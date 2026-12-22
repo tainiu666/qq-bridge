@@ -73,12 +73,24 @@ def resolve_lease_file(file_arg=None, root_arg=None):
 
 
 def read_lease(file=DEFAULT_LEASE_FILE):
-    """读租约；缺失 / 坏 JSON 当没有，不抛异常。"""
+    """与 JS 一致，近期损坏或不可读不抢占，损坏超过默认画图 TTL 可恢复。"""
+    unknown = {'holder': 'unknown', 'note': 'unreadable'}
     try:
-        raw = Path(file).read_text(encoding='utf-8-sig')
-        return json.loads(raw)
-    except Exception:
+        lease = json.loads(Path(file).read_text(encoding='utf-8-sig'))
+        if (isinstance(lease, dict) and lease.get('holder') in ('draw', 'sing', 'tts')
+                and (_num(lease.get('at')) or 0) > 0):
+            return lease
+    except FileNotFoundError:
         return None
+    except OSError:
+        return unknown
+    except ValueError:
+        pass
+    try:
+        return unknown if now_ms() - Path(file).stat().st_mtime * 1000 < DRAW_LEASE_TTL_MS else None
+    except OSError:
+        return unknown
+
 
 
 def _atomic_write_json(path, record):
@@ -188,6 +200,8 @@ def is_active_draw_lease(lease, now=None):
 
 
 def can_release_lease(lease, expected_holder='', now=None):
+    if isinstance(lease, dict) and lease.get('holder') == 'unknown':
+        return False
     if not isinstance(lease, dict) or not lease.get('holder'):
         return False
     expected = str(expected_holder or '')
@@ -210,6 +224,8 @@ def write_lease(holder, note='', file=DEFAULT_LEASE_FILE, ttl_ms=None):
         if not ok:
             return False
         cur = read_lease(file)
+        if cur and cur.get('holder') == 'unknown':
+            return False
         if holder != 'draw' and is_active_draw_lease(cur):
             return False
         if holder == 'draw' and (is_active_sing_lease(cur) or is_active_tts_lease(cur)):
@@ -276,7 +292,7 @@ def clear_reclaimable_lease(reason='', file=DEFAULT_LEASE_FILE):
     lease = read_lease(file)
     if not isinstance(lease, dict) or not lease.get('holder'):
         return {'cleared': False, 'holder': '', 'kept': False}
-    if is_active_sing_lease(lease) or is_active_draw_lease(lease) or is_starting_tts_lease(lease):
+    if lease.get('holder') == 'unknown' or is_active_sing_lease(lease) or is_active_draw_lease(lease) or is_starting_tts_lease(lease):
         return {'cleared': False, 'holder': lease.get('holder', ''), 'kept': True}
     with lease_lock(file) as ok:
         if not ok:
@@ -303,7 +319,7 @@ def claim_draw_lease(note='draw', wait_ms=0, ttl_ms=None, file=DEFAULT_LEASE_FIL
         with lease_lock(file) as ok:
             if ok:
                 cur = read_lease(file)
-                if not (is_active_sing_lease(cur) or is_active_tts_lease(cur) or is_active_draw_lease(cur)):
+                if not ((cur and cur.get('holder') == 'unknown') or is_active_sing_lease(cur) or is_active_tts_lease(cur) or is_active_draw_lease(cur)):
                     store_lease(file, 'draw', note, ttl_ms)
                     return True
         left = deadline - now_ms()

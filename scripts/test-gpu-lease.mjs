@@ -414,3 +414,20 @@ test('互通路径：Python --root 与 QQB_GPU_LEASE_FILE 生效', { skip: PY ? 
   assert.equal(relEnv.status, 0, relEnv.stderr);
   assert.equal(fs.existsSync(envLease), false);
 });
+
+test('跨语言保护损坏记录，恢复陈旧锁，旧持有者无法续租或释放', async t => {
+  const { file, lease } = makeEnv(t);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '{');
+  assert.equal(await lease.claimDrawLease({ waitMs: 0 }), false);
+  assert.equal(lease.writeGpuLease('sing', 'test'), false);
+  assert.equal(lease.clearReclaimableLease('test').kept, true);
+  if (PY) assert.notEqual(runPy(['--file', file, 'acquire', 'draw', '--wait', '0']).status, 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{');
+  fs.writeFileSync(file + '.lock', '');
+  for (const name of [file, file + '.lock']) fs.utimesSync(name, 1, 1);
+  assert.equal(await lease.claimDrawLease({ waitMs: 0, note: 'new' }), true);
+  assert.equal(lease.renewGpuLease('draw', 'old', { expectedNote: 'old' }), false);
+  assert.equal(lease.releaseDrawLease('old', { expectedNote: 'old' }), false);
+  assert.equal(lease.readGpuLease().note, 'new');
+});

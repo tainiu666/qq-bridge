@@ -100,11 +100,13 @@ def scan_pose_stems(ref_root):
 
 
 def enumerate_pose_stems(ref_root):
-    """优先取 wardrobe_index.json 的姿势条目；索引缺失/无姿势时回退扫描目录。"""
-    stems = set(pose_stems(load_items(ref_root)))
-    if not stems:
-        stems = scan_pose_stems(ref_root)
-    return sorted(stems)
+    """姿势 stem = 索引里的姿势条目 ∪ 磁盘上符合 POSE_RE 的姿势文件。
+
+    索引只收录了一部分时（新增线稿未重新建索引、索引陈旧），磁盘扫描仍会补上
+    缺项；扫描结果继续经过 POSE_RE 过滤，非姿势图片不会进入计划。
+    """
+    indexed = set(pose_stems(load_items(ref_root)))
+    return sorted(indexed | scan_pose_stems(ref_root))
 
 
 def source_path(ref_root, stem):
@@ -174,12 +176,22 @@ def probe_nodes(comfy_url, timeout=15):
 
 
 def choose_preprocessor(info, kind):
-    """返回 (节点名, 节点定义) 或 (None, 试过的候选列表)。"""
+    """按优先级选可用预处理器：节点存在且必填参数都能自动填值才采用。
+
+    节点存在但必填参数无法满足（如模型下拉选项为空、无默认值）时跳过该候选，
+    继续尝试下一个；全部不可用返回 (None, 试过的候选列表)。
+    """
     tried = []
     for name in PREPROCESSORS.get(kind, ()):
         tried.append(name)
-        if isinstance(info, dict) and name in info:
-            return name, info[name]
+        if not isinstance(info, dict) or name not in info:
+            continue
+        node_def = info[name]
+        try:
+            build_preprocessor_inputs(node_def, kind, ["0", 0])
+        except ComfyError:
+            continue
+        return name, node_def
     return None, tried
 
 
@@ -408,7 +420,7 @@ def main(argv=None):
             missing_pre[kind] = node_def
     if missing_pre:
         for kind, tried in missing_pre.items():
-            print("FAIL: ComfyUI 缺少 %s 预处理器节点（试过：%s）" % (kind, ", ".join(tried)), file=sys.stderr)
+            print("FAIL: ComfyUI 没有可用的 %s 预处理器（节点缺失或必填参数无可用默认值，试过：%s）" % (kind, ", ".join(tried)), file=sys.stderr)
         related = [k for k in sorted(info) if any(s in k.lower() for s in ("depth", "pose", "preprocessor", "lineart"))]
         print("  当前相关节点：%s" % (", ".join(related) or "无"), file=sys.stderr)
         print("  需安装/启用对应自定义节点（如 comfyui_controlnet_aux）并确认预处理器模型可用。", file=sys.stderr)

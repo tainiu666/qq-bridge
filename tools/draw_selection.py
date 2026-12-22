@@ -15,6 +15,27 @@ def budget(args, server):
                         free_vram_mb(server), recent[-5:])
 
 
+def _usable_identity_reference(report):
+    """Return (score, backend) for a usable identity report; skip degraded fallbacks."""
+    if not isinstance(report, dict):
+        return None
+    detector = report.get("detector")
+    degraded = False
+    if isinstance(detector, dict):
+        # Current schema stores this under detector.face; older reports used detector directly.
+        degraded = bool(detector.get("degraded"))
+        face = detector.get("face")
+        if isinstance(face, dict) and face.get("degraded"):
+            degraded = True
+    if degraded:
+        return None
+    value = report.get("identity")
+    backend = report.get("backend")
+    if type(value) not in (int, float) or not 0 <= value <= 1 or not backend:
+        return None
+    return value, backend
+
+
 def evaluate(path, score, args):
     import draft_rank
     from qa import expected_faces
@@ -33,9 +54,9 @@ def evaluate(path, score, args):
         for ref in args.rank_refs:
             try:
                 report = identity_check.evaluate(ref, path)
-                value = report.get("identity")
-                backend = report["backend"]
-                if value is not None and not report["detector"].get("degraded"):
+                usable = _usable_identity_reference(report)
+                if usable is not None:
+                    value, backend = usable
                     refs.append(dict(score=value, backend=backend))
             except Exception as exc:
                 row["identity_error"] = str(exc)[:160]

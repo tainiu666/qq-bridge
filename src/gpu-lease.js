@@ -32,7 +32,19 @@ const LOCK_SPIN_MS = 8;
 
 /** 读租约，读失败 / 坏 JSON / 空文件一律当没有（不能让旧状态把调用方带崩）。 */
 function readLeaseFile(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { return null; }
+  // Match Python. Missing is free, unreadable is busy, malformed ages out after one TTL.
+  const unknown = { holder: 'unknown', note: 'unreadable' };
+  try {
+    const lease = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    if (['draw','sing','tts'].includes(lease?.holder) && typeof lease.at !== 'boolean' &&
+        Number.isFinite(Number(lease.at)) && Number(lease.at) > 0) return lease;
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    if (!(err instanceof SyntaxError)) return unknown;
+  }
+  try {
+    return Date.now() - fs.statSync(file).mtimeMs < DRAW_LEASE_TTL_MS ? unknown : null;
+  } catch { return unknown; }
 }
 
 function safeRead(read) {
@@ -118,7 +130,7 @@ export function isActiveDrawLease(lease, now = Date.now()) {
 
 /** 释放判定：只释放自己的 holder；活跃 sing / active draw / 启动中 tts 不被误清。 */
 function canReleaseLease(lease, expected, now = Date.now()) {
-  if (!lease || !lease.holder) return false;
+  if (!lease || !lease.holder || lease.holder === 'unknown') return false;
   if (expected && lease.holder !== expected) return false;
   if (expected !== 'sing' && isActiveSingLease(lease, now)) return false;
   if (expected !== 'draw' && isActiveDrawLease(lease, now)) return false;
@@ -165,7 +177,8 @@ export function createGpuLease(options = {}) {
     const read = typeof d.readLease === 'function' ? d.readLease : () => readLeaseFile(file);
     const write = typeof d.writeLease === 'function' ? d.writeLease : null;
     const expected = String(expectedHolder || '');
-    const canRelease = (lease) => canReleaseLease(lease, expected);
+    const canRelease = (lease) => canReleaseLease(lease, expected) &&
+      (d.expectedNote === undefined || lease.note === d.expectedNote);
     // 单测注入路径：判定逻辑与生产完全一致，只是不碰盘。
     if (write) {
       if (!canRelease(safeRead(read))) return false;
@@ -191,6 +204,7 @@ export function createGpuLease(options = {}) {
       if (!holder) return releaseGpuLease('', note, o);
       const result = withLeaseLock(file, () => {
         const current = readLeaseFile(file);
+        if (current?.holder === 'unknown') return false;
         // 任何非 draw 写入都不能覆盖活跃画图租约。
         if (holder !== 'draw' && isActiveDrawLease(current)) return false;
         // draw 写入不能覆盖活跃唱歌 / 活跃或启动中的 TTS。
@@ -215,6 +229,7 @@ export function createGpuLease(options = {}) {
     const first = safeRead(read);
     if (isActiveSingLease(first) || isActiveDrawLease(first)) return false;
     function claim(latest, save) {
+      if (latest?.holder === 'unknown') return false;
       if (isActiveSingLease(latest) || isActiveDrawLease(latest)) return false;
       // 预热和连续合成共用同一服务。复用只刷新心跳，不能覆盖其他启动者或唱歌的租约。
       if (latest?.holder === 'tts' && latest.note !== 'starting') return note === 'already-up';
@@ -261,6 +276,7 @@ export function createGpuLease(options = {}) {
     const lease = safeRead(read);
     if (!lease || !lease.holder) return { cleared: false, holder: '', kept: false };
     const keepReason = (l) => {
+      if (l?.holder === 'unknown') return 'unknown';
       if (isActiveSingLease(l)) return 'sing';
       if (isActiveDrawLease(l)) return 'draw';
       if (isStartingTtsLease(l)) return 'tts-starting';
@@ -268,7 +284,7 @@ export function createGpuLease(options = {}) {
     };
     const keptBy = keepReason(lease);
     if (keptBy) {
-      const label = keptBy === 'sing' ? '唱歌租约仍活跃' : (keptBy === 'draw' ? '画图租约仍活跃' : '语音服务正在启动');
+      const label = keptBy === 'unknown' ? '租约不可读' : keptBy === 'sing' ? '唱歌租约仍活跃' : (keptBy === 'draw' ? '画图租约仍活跃' : '语音服务正在启动');
       log(label + '，保留不动（' + reason + '）');
       return { cleared: false, holder: lease.holder, kept: true };
     }
@@ -305,6 +321,7 @@ export function createGpuLease(options = {}) {
       try {
         const r = withLeaseLock(targetFile, () => {
           const current = readLeaseFile(targetFile);
+          if (current?.holder === 'unknown') return false;
           if (isActiveSingLease(current) || isActiveTtsLease(current) || isActiveDrawLease(current)) return false;
           storeLeaseFile(targetFile, 'draw', note, ttl);
           return true;
@@ -328,6 +345,7 @@ export function createGpuLease(options = {}) {
       const r = withLeaseLock(file, () => {
         const current = readLeaseFile(file);
         if (!current || current.holder !== holder) return false;
+        if (o.expectedNote !== undefined && current.note !== o.expectedNote) return false;
         const active = holder === 'sing' ? isActiveSingLease(current)
           : (holder === 'draw' ? isActiveDrawLease(current)
             : (holder === 'tts' ? isActiveTtsLease(current) : false));
