@@ -1,3 +1,4 @@
+import { resolveMediaFfmpegPath } from '../ffmpeg-path.js';
 import { checkGroupMedia, inspectAfterRetry } from './video-history.js';
 
 /**
@@ -100,7 +101,7 @@ export function createImageSender({
     // 2026-11-09 修复：这里原来只读 cfg.voice?.ffmpegPath，而同文件另外三处（视频抽帧/音频检查/
     // 视频下载）读的都是 cfg.socialV2?.voice?.ffmpegPath。配置按后者写的时候，缩图永远落到裸
     // "ffmpeg" 上，PATH 里没有就静默缩图失败，超尺寸图原样发送，QQ 侧不回执（=图发不出去）。
-    const ffmpeg = String(cfg.socialV2?.voice?.ffmpegPath || cfg.voice?.ffmpegPath || 'ffmpeg');
+    const ffmpeg = resolveMediaFfmpegPath(cfg);
     // 2026-11-05 审计修复：原来用固定文件名 _qq_img_in/_qq_img_out，
     // 而发送链是按会话独立的 —— 两个群同时发大图会互相覆盖，finally 里还会把对方
     // 正在读的文件删掉，表现为「串图」或缩图静默失败。加 pid+随机串彻底隔离。

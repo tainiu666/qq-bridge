@@ -57,12 +57,15 @@ console.log('## 各消费模块统一复用 ffmpeg-path.js（防回归）');
     'src/voice-listen.js',
     'src/voice-synthesis.js',
     'src/selfcheck.js',
+    'src/media/image-sender.js',
+    'src/media/video-frames-route.js',
+    'src/media/video-gif-route.js',
     'src/media/save-route.js',
     'src/media/video-clip-handler.js',
     'src/media/video-sender.js',
     'src/media/video-workers.js',
   ];
-  const importRe = /import\s*\{[^}]*\b(?:resolveFfmpeg|FFMPEG_PROJECT_EXE)\b[^}]*\}\s*from\s*['"](?:\.\.?\/)+ffmpeg-path\.js['"]/;
+  const importRe = /import\s*\{[^}]*\b(?:resolveFfmpeg|resolveMediaFfmpegPath|FFMPEG_PROJECT_EXE)\b[^}]*\}\s*from\s*['"](?:\.\.?\/)+ffmpeg-path\.js['"]/;
   const hardcodedRe = /path\.(?:join|resolve)\([^\n]*['"]tools['"][^\n]*['"]ffmpeg['"]/;
   for (const rel of migrated) {
     const src = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
@@ -89,6 +92,12 @@ try {
 
   ok(resolveFfmpeg({ ffmpegPath: exeA }) === exeA, '{ffmpegPath} 对象签名命中显式文件');
   ok(resolveFfmpeg({ explicit: exeA }) === exeA, '{explicit} 对象签名命中显式文件');
+  const mediaEnv = { FFMPEG_PATH: exeB };
+  const config = { socialV2: { voice: { ffmpegPath: exeA } }, voice: { ffmpegPath: exeC } };
+  assert.equal(shared.resolveMediaFfmpegPath(config, mediaEnv), exeA);
+  assert.equal(shared.resolveMediaFfmpegPath({ voice: config.voice }, mediaEnv), exeC);
+  assert.equal(shared.resolveMediaFfmpegPath({}, mediaEnv), exeB);
+  assert.equal(shared.resolveMediaFfmpegPath({ voice: { ffmpegPath: missing } }, mediaEnv), exeB);
   ok(resolveFfmpeg(exeA) === exeA, '位置参数签名（voice-quality/review 旧用法）命中显式文件');
   ok(resolveFfmpeg('ffmpeg') === 'ffmpeg', '显式 ffmpeg 直接返回裸命令名');
 

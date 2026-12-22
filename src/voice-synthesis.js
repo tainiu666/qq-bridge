@@ -1,3 +1,4 @@
+import { resolveVoiceReviewGates } from './voice-review-gates.js';
 import { DEFAULT_VOICE_REF } from './voice-defaults.js';
 import { createHash } from 'node:crypto';
 import { applyVoiceProfile } from './voice-profile.js';
@@ -93,26 +94,21 @@ export function createVoiceSynthesis(deps) {
       // 是发送延迟的大头。此时视为可信只做轻检；非默认嗓子、语速可疑、或显式
       // reviewMode: 'full' 时照旧全跑 —— 宁可慢，也不能把「不是她的嗓子」放过去。
       const hotDefaultVoice = path.resolve(ROOT, String(tc.cloneRef || '')) === path.resolve(ROOT, DEFAULT_VOICE_REF);
-      const hotCps = (() => {
-        const c = Number(reviewed?.metrics?.chars) || 0;
-        const s = Number(reviewed?.metrics?.speech) || 0;
-        return c > 0 && s > 0 ? c / s : 0;
-      })();
-      const hotNormalSpeed = hotCps === 0 || (hotCps >= 2 && hotCps <= 6.2);
-      const deepCheck = !!baseline || !!calibration || rvCfg.reviewMode === 'full' || !hotDefaultVoice || !hotNormalSpeed;
-      if (!deepCheck) out.checks.push({ name: '深度复核', value: null, skipped: '默认嗓子且语速正常（reviewMode=auto）' });
-      // 默认 auto：只有语速异常（太快=丢字，太慢=被裁狠了/结巴）才跑 ASR。
-      // 每条都跑会让冷启动的转写卡在发送链上几十秒，聊天里等不起。
-      const asrChars = Number(reviewed?.metrics?.chars) || 0;
-      const asrSpeech = Number(reviewed?.metrics?.speech) || 0;
-      const cps = asrChars > 0 && asrSpeech > 0 ? asrChars / asrSpeech : 0;
-      // 非默认嗓子一律跑回读：新学的嗓子最容易念错字/串音，而语速看着正常时 auto 会跳过，
-      // 等于内容没人验（2026-11-27 炫神那次就是这样放过去的）。
-      const isDefaultVoice = path.resolve(ROOT, String(tc.cloneRef || '')) === path.resolve(ROOT, DEFAULT_VOICE_REF);
-      const suspicious = !isDefaultVoice || cps > 6.2 || (cps > 0 && cps < 2);
-      const asrMode = rvCfg.asrCoverage === true ? 'always' : (rvCfg.asrCoverage === false ? 'off' : 'auto');
-      if (asrMode === 'off' || (asrMode === 'auto' && !suspicious)) {
-        out.checks.push({ name: '回读覆盖率', value: null, skipped: asrMode === 'off' ? '未开启' : '语速正常 ' + (cps ? cps.toFixed(1) : '?') + ' 字/秒' });
+      const gates = resolveVoiceReviewGates({
+        reviewed,
+        isDefaultVoice: hotDefaultVoice,
+        forceDeep: !!baseline || !!calibration,
+        cfg: rvCfg,
+      });
+      const { deepCheck, runAsr } = gates;
+      if (!deepCheck) {
+        out.checks.push({ name: '深度复核', value: null, skipped: gates.deepSkip });
+      } else if (gates.degradedNote) {
+        out.checks.push({ name: '语速复核', value: null, skipped: gates.degradedNote });
+      }
+      // 默认 auto：只有语速异常或语速未知才跑 ASR；显式 asrCoverage=false 仍按原语义跳过。
+      if (!runAsr) {
+        out.checks.push({ name: '回读覆盖率', value: null, skipped: gates.asrSkip });
       } else {
         try {
           const tmp16 = path.join(path.dirname(file), 'review16k-' + path.basename(file, path.extname(file)) + '.wav');

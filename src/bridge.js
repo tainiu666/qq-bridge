@@ -1,4 +1,4 @@
-import { resolveFfmpeg } from './ffmpeg-path.js';
+import { resolveFfmpeg, resolveMediaFfmpegPath } from './ffmpeg-path.js';
 import { DEFAULT_VOICE_REF } from './voice-defaults.js';
 import { createSocialReplyScheduler } from './social-reply-scheduler.js';
 import { createSessionRuntime } from './session-runtime.js';
@@ -6040,8 +6040,7 @@ async function main() {
       const got = await makeVideoThumb(videoPath, {
         out,
         width: 360,
-        ffmpegPath: String(cfg.socialV2?.voice?.ffmpegPath || process.env.FFMPEG_PATH
-          || path.join(ROOT, 'tools', 'ffmpeg', 'ffmpeg.exe')),
+        ffmpegPath: resolveMediaFfmpegPath(cfg),
         runProcess: runMediaProcess,
         log: (line) => log(line)
       });
@@ -6252,7 +6251,7 @@ async function main() {
   /** 转 GIF 的默认参数（config 可覆盖）；显式「发 GIF」和自动兜底共用这一份。 */
   function gifOptionsFor(extra = {}) {
     return {
-      ffmpegPath: cfg.socialV2?.voice?.ffmpegPath || process.env.FFMPEG_PATH || null,
+      ffmpegPath: resolveMediaFfmpegPath(cfg),
       maxBytes: Number(cfg.socialV2?.biliVideo?.gifMaxBytes) || 6 * 1024 * 1024,
       maxSeconds: Number(cfg.socialV2?.biliVideo?.gifSeconds) || 8,
       fps: Number(cfg.socialV2?.biliVideo?.gifFps) || undefined,
@@ -7073,7 +7072,7 @@ async function main() {
       gifFrames: m.gifFrames,
       gifTile: m.gifTile,
       timeoutMs: m.normalizeTimeoutMs,
-      ffmpegPath: cfg.socialV2?.voice?.ffmpegPath || process.env.FFMPEG_PATH || null
+      ffmpegPath: resolveMediaFfmpegPath(cfg)
     };
   })();
 
@@ -7090,7 +7089,7 @@ async function main() {
       tileWidth: m.videoTileWidth ?? VIDEO_DEFAULTS.tileWidth,
       // 抽帧临时目录：默认由 video-frames.js 自己挑 state/media-tmp，配置里可显式指定。
       tmpDir: m.videoTmpDir || null,
-      ffmpegPath: cfg.socialV2?.voice?.ffmpegPath || process.env.FFMPEG_PATH || null
+      ffmpegPath: resolveMediaFfmpegPath(cfg)
     };
   })();
 

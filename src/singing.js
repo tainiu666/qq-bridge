@@ -362,7 +362,7 @@ function newestFile(dir, ext) {
 async function findVoiceWindow(file) {
   const dur = await probeSeconds(file);
   try {
-    const { tail } = await run(FFMPEG, ['-hide_banner', '-nostats', '-i', file, '-af', 'silencedetect=noise=-40dB:d=0.35', '-f', 'null', '-'], { tailLines: 1200, timeoutMs: 180000 });
+    const { tail } = await execute(ffmpeg, ['-hide_banner', '-nostats', '-i', file, '-af', 'silencedetect=noise=-40dB:d=0.35', '-f', 'null', '-'], { tailLines: 1200, timeoutMs: 180000 });
     const text = tail.join('\n');
     const starts = [...text.matchAll(/silence_start:\s*(-?[\d.]+)/g)].map((m) => Number(m[1]));
     const ends = [...text.matchAll(/silence_end:\s*(-?[\d.]+)/g)].map((m) => Number(m[1]));
@@ -396,7 +396,7 @@ export function songVoiceWindow(duration, starts, ends) {
   return { start, end, duration: dur };
 }
 
-async function findCutPoints(file, totalSamples, segmentSeconds) {
+async function findCutPoints(file, totalSamples, segmentSeconds, execute = run, ffmpeg = FFMPEG) {
   const total = totalSamples / SONG_RATE;
   const marks = [];
   try {
@@ -752,33 +752,68 @@ async function singSongCore(root, opts, started, onWorkDir) {
   return { ok: true, ...output, costSeconds, inferenceSeconds, voice: voiceUsed, attempts, review: brief, source: sourceInfo, pitchShift, range, tempVoiceRemoved };
 }
 
-export async function exportSongAudio(input, libDir, base, { maxSeconds, segmentSeconds, split }) {
+export async function exportSongAudio(input, libDir, base, { maxSeconds, segmentSeconds, split, execute = run, probe = probeAudio, ffmpeg = FFMPEG } = {}) {
+  if (!base || /[\\/]/.test(base)) throw new Error('非法音频名称');
   const name = base + '.wav';
-  const target = path.join(libDir, name);
   const cap = Math.floor(maxSeconds * SONG_RATE);
   const filters = `loudnorm=I=-16:TP=-1.5:LRA=11,aresample=${SONG_RATE},atrim=end_sample=${cap}`;
-  await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-i', input, '-ac', '2', '-af', filters, target]);
-  const info = await probeAudio(target, { ffmpegPath: FFMPEG, ffprobeOnly: true, tmpDir: libDir });
-  const samples = Math.round(info.duration * SONG_RATE);
-  if (!info.ok || !samples || info.sampleRate !== SONG_RATE || samples > cap) {
-    throw new Error('唱转成品时长校验失败：' + (info.reason || info.duration + 's'));
+  // 全部产物先写到私有临时目录，校验和切分全部通过后才提交到语音库；
+  // 任何一步失败只清临时目录和本次新建的文件，绝不动库里已有音频。
+  fs.mkdirSync(libDir, { recursive: true });
+  const tmp = fs.mkdtempSync(path.join(libDir, '.sing-export-'));
+  const created = [];
+  try {
+    const full = path.join(tmp, name);
+    await execute(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-i', input, '-ac', '2', '-af', filters, full]);
+    const info = await probe(full, { ffmpegPath: ffmpeg, ffprobeOnly: true, tmpDir: tmp });
+    const samples = Math.round(info.duration * SONG_RATE);
+    if (!info.ok || !samples || info.sampleRate !== SONG_RATE || samples > cap) {
+      throw new Error('唱转成品时长校验失败：' + (info.reason || info.duration + 's'));
+    }
+    const seconds = samples / SONG_RATE;
+    const planned = [];
+    const segments = [];
+    if (!split || seconds <= segmentSeconds) {
+      planned.push({ name, temp: full });
+    } else {
+      const cuts = await findCutPoints(full, samples, segmentSeconds, execute, ffmpeg);
+      let start = 0;
+      for (const end of [...cuts, samples]) {
+        const partName = `${base}-${segments.length + 1}.wav`;
+        const temp = path.join(tmp, partName);
+        await execute(ffmpeg, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', (start / SONG_RATE).toFixed(6), '-i', full,
+          '-af', `atrim=end_sample=${end - start}`, temp]);
+        const st = fs.statSync(temp, { throwIfNoEntry: false });
+        if (!st || !st.size) throw new Error('唱转分段生成失败：' + partName);
+        segments.push({ name: partName, seconds: (end - start) / SONG_RATE, bytes: st.size, start: start / SONG_RATE });
+        planned.push({ name: partName, temp });
+        start = end;
+      }
+    }
+
+    // 整体先查冲突：任一目标已存在就整体放弃，不覆盖、不误删用户已有音频。
+    for (const part of planned) {
+      if (fs.existsSync(path.join(libDir, part.name))) throw new Error('目标音频已存在，拒绝覆盖：' + part.name);
+    }
+    for (const part of planned) {
+      const dest = path.join(libDir, part.name);
+      try { fs.linkSync(part.temp, dest); }
+      catch (error) {
+        if (!['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS'].includes(error.code)) throw error;
+        fs.copyFileSync(part.temp, dest, fs.constants.COPYFILE_EXCL);
+      }
+      created.push(dest);
+    }
+    const bytes = segments.length ? segments.reduce((sum, part) => sum + part.bytes, 0) : fs.statSync(path.join(libDir, name)).size;
+    return { name: segments.length ? segments[0].name : name, seconds, bytes, segments };
+  } catch (error) {
+    for (const file of created) {
+      try { fs.unlinkSync(file); } catch {}
+    }
+    throw error;
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
   }
-  const seconds = samples / SONG_RATE;
-  const segments = [];
-  if (!split || seconds <= segmentSeconds) return { name, seconds, bytes: fs.statSync(target).size, segments };
-  const cuts = await findCutPoints(target, samples, segmentSeconds);
-  let start = 0;
-  for (const end of [...cuts, samples]) {
-    const partName = `${base}-${segments.length + 1}.wav`;
-    const file = path.join(libDir, partName);
-    await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', (start / SONG_RATE).toFixed(6), '-i', target,
-      '-af', `atrim=end_sample=${end - start}`, file]);
-    segments.push({ name: partName, seconds: (end - start) / SONG_RATE, bytes: fs.statSync(file).size, start: start / SONG_RATE });
-    start = end;
-  }
-  fs.unlinkSync(target);
-  const bytes = segments.reduce((sum, part) => sum + part.bytes, 0);
-  return { name: segments[0].name, seconds, bytes, segments };
 }
 
 /**

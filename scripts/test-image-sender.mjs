@@ -1,3 +1,8 @@
+import { resolveMediaFfmpegPath } from '../src/ffmpeg-path.js';
+// 两个真实存在的文件供路径校验。转码调用由夹具拦截。
+const fixtureConfig = process.execPath;
+const fixtureEnv = process.argv[1];
+const fallbackPath = resolveMediaFfmpegPath({}, process.env);
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -8,8 +13,8 @@ import { createMessageSendQueue } from '../src/message-send-queue.js';
 const STATE_DIR = path.join('/virtual', 'state');
 const BOT = { id: 'fake-bot-not-connected' };
 const SEND_TIMEOUT_MS = 15000;
-const FFMPEG_SOCIAL = '/virtual/bin/ffmpeg-social';
-const FFMPEG_LEGACY = '/virtual/bin/ffmpeg-legacy';
+const FFMPEG_SOCIAL = fixtureConfig;
+const FFMPEG_LEGACY = fixtureEnv;
 const KEY_ERROR = '会话 key 格式应为 group:群号 或 private:QQ号';
 const IMG_TAG_IN = path.join(STATE_DIR, '_qq_img_in_');
 const IMG_TAG_OUT = path.join(STATE_DIR, '_qq_img_out_');
@@ -509,7 +514,7 @@ test('超限格式识别：GIF/WebP/JPEG/PNG 按各自扩展名落临时输入�
 
 test('ffmpeg 路径优先级：socialV2 > voice > 裸 ffmpeg', async () => {
   const cases = [
-    { cfg: {}, file: 'ffmpeg' },
+    { cfg: {}, file: fallbackPath },
     { cfg: { voice: { ffmpegPath: FFMPEG_LEGACY } }, file: FFMPEG_LEGACY },
     { cfg: { socialV2: { voice: { ffmpegPath: FFMPEG_SOCIAL } }, voice: { ffmpegPath: FFMPEG_LEGACY } }, file: FFMPEG_SOCIAL },
   ];

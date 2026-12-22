@@ -571,7 +571,7 @@ async function learnVoiceInto(root, { name, src, onLog, pipeTimeoutMs, separate 
     const fitted = fitPromptToAudio(prompt, refSeconds);
     if (fitted && fitted !== prompt) { onLog('[voice] 参考原话按音频对齐截断：' + fitted.slice(0, 30) + '…'); prompt = fitted; }
     // 安装前验收：真合成一句 → 声学自检 + ASR 回读覆盖率。不过就不装，旧嗓子不动。
-    let verify = await verifyReferenceBySynth(root, {
+    let verify = await verifyLearnedReference(root, {
       refPath: stageRef,
       promptText: prompt,
       workDir: work,
@@ -586,7 +586,7 @@ async function learnVoiceInto(root, { name, src, onLog, pipeTimeoutMs, separate 
         await encodeRef(windows[0].origFile, stageRef);
         const q2 = gradeReference(stageRef, { root, ffmpegPath: FFMPEG });
         if (!q2.ok) onLog('[voice] 原段质检也没过：' + (q2.reasons[0] || ''));
-        else verify = await verifyReferenceBySynth(root, {
+        else verify = await verifyLearnedReference(root, {
           refPath: stageRef,
           promptText: prompt,
           workDir: work,
@@ -650,4 +650,14 @@ async function learnVoiceInto(root, { name, src, onLog, pipeTimeoutMs, separate 
   const seconds = await probeSeconds(outRef);
   // work/ 的清理由 learnAndInstall 的 finally 统一做（成功/失败一视同仁），这里不再重复删。
   return { name, bytes: size, seconds: Math.round(seconds * 10) / 10, prompt, source: isUrl ? 'url' : 'file', aux: (fs.existsSync(outAux1) ? 1 : 0) + (fs.existsSync(outAux2) ? 1 : 0), roles: windows.map((w) => w.role || 'ref'), worstRisk: sampleMetaOut?.summary?.worstRisk ?? 'unknown' };
+}
+
+/**
+ * 学嗓验证统一入口：按参考原话语种选择验收语言。
+ * 首验与“分离失败回退原段”重验都必须经过这里，避免写死 zh。
+ */
+export function verifyLearnedReference(root, opts = {}) {
+  const { lang, ...rest } = opts;
+  const verifyLang = lang || detectPromptLang(rest.promptText);
+  return verifyReferenceBySynth(root, { ...rest, lang: verifyLang });
 }

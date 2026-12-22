@@ -1,4 +1,4 @@
-import { resolveFfmpeg } from '../ffmpeg-path.js';
+import { resolveMediaFfmpegPath } from '../ffmpeg-path.js';
 import { albumQuietNotice } from '../album-delivery.js';
 
 export function createVideoWorkers(deps) {
@@ -20,7 +20,7 @@ export function createVideoWorkers(deps) {
     const { url, asGif, delivery } = item;
     const dir = path.join(STATE_DIR, 'bili');
     const python = biliPythonPath();
-    const ffmpegPath = resolveFfmpeg({ ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null });
+    const ffmpegPath = resolveMediaFfmpegPath(cfg);
     const cookieFile = defaultCookiesFileFor(url) || '';
     const requireAudio = !asGif;
     log('[video] ' + key + ' stage=download result=start platform=bilibili url=' + String(url).slice(0, 120));
@@ -394,7 +394,7 @@ export function createVideoWorkers(deps) {
               cookieFile: ytCk,
               maxBytes: BILI_LIMITS.maxBytes,
               maxDurationSec: BILI_LIMITS.maxDurationSec,
-              ffmpegPath: resolveFfmpeg({ ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null })
+              ffmpegPath: resolveMediaFfmpegPath(cfg)
             });
             if (yt.ok) {
               // 上面已排除 bilibili：此分支只收非 B 平台，不探测音轨（允许合法静音）。

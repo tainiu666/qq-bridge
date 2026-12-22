@@ -1,3 +1,8 @@
+import { resolveMediaFfmpegPath } from '../src/ffmpeg-path.js';
+// 两个真实存在的文件供路径校验。转码调用由夹具拦截。
+const fixtureConfig = process.execPath;
+const fixtureEnv = process.argv[1];
+const fallbackPath = resolveMediaFfmpegPath({}, {});
 // 视频抽帧路由离线回归：只用合成数据、假下载器、假抽帧器，不联网、不启动 ffmpeg。
 // 运行：node --test scripts/test-video-frames-route.mjs
 import assert from 'node:assert/strict';
@@ -411,14 +416,14 @@ test('通用下载参数、cookiesFromBrowser 与抽帧选项按原优先级整�
         videoEnabled: true, videoMaxBytes: 20 * 1024 * 1024, videoFrames: 6, videoMaxSeconds: 8,
         videoCols: 4, videoRows: 2, videoTileWidth: 480, videoTmpDir: '/fake/tmp', ytdlpPath: '/fake/yt-dlp',
       },
-      voice: { ffmpegPath: '/fake/cfg-ffmpeg' },
+      voice: { ffmpegPath: fixtureConfig },
     },
   };
   const args = [];
   const gridArgs = [];
   const r = createRoute(t, {
     cfg,
-    env: { FFMPEG_PATH: '/fake/env-ffmpeg' },
+    env: { FFMPEG_PATH: fixtureEnv },
     downloadVideo: async (url, opts) => { args.push(opts); return { ok: true, buffer: Buffer.from('video'), bytes: 5, title: 't', note: 'n', via: 'v' }; },
     videoToFrameGrid: async (buffer, opts) => { gridArgs.push({ buffer, opts }); return { ok: true, buffer: Buffer.from('img'), mimeType: 'image/png', duration: 3, frames: 6, note: 'g' }; },
   });
@@ -427,7 +432,7 @@ test('通用下载参数、cookiesFromBrowser 与抽帧选项按原优先级整�
   assert.equal(res.status, 200);
   assert.deepEqual(args[0], {
     ytdlpPath: '/fake/yt-dlp',
-    ffmpegPath: '/fake/env-ffmpeg',
+    ffmpegPath: fixtureConfig,
     maxBytes: 5 * 1024 * 1024,
     maxHeight: 720,
     cookiesFromBrowser: 'edge',
@@ -435,7 +440,7 @@ test('通用下载参数、cookiesFromBrowser 与抽帧选项按原优先级整�
   });
   assert.deepEqual(gridArgs[0].opts, {
     frames: 3, maxSeconds: 5, cols: 4, rows: 2, tileWidth: 480,
-    maxBytes: 5 * 1024 * 1024, tmpDir: '/fake/tmp', ffmpegPath: '/fake/env-ffmpeg',
+    maxBytes: 5 * 1024 * 1024, tmpDir: '/fake/tmp', ffmpegPath: fixtureConfig,
   });
   assert.equal(gridArgs[0].buffer.toString(), 'video');
   assert.deepEqual(res.data, {
@@ -451,9 +456,9 @@ test('抽帧选项忽略 undefined、null、空字符串但保留 0，nullish �
   });
   const res = await post(r.router, { url: 'https://example.com/v.mp4', frames: 0 });
   assert.equal(res.status, 200);
-  assert.deepEqual(r.calls.grid[0].opts, { frames: 0, maxSeconds: 7, cols: 0, maxBytes: DEFAULT_MAX });
-  assert.equal('ffmpegPath' in r.calls.grid[0].opts, false);
-  assert.equal(r.calls.download[0].opts.ffmpegPath, null);
+  assert.deepEqual(r.calls.grid[0].opts, { frames: 0, maxSeconds: 7, cols: 0, maxBytes: DEFAULT_MAX, ffmpegPath: fallbackPath });
+  assert.equal(r.calls.grid[0].opts.ffmpegPath, fallbackPath);
+  assert.equal(r.calls.download[0].opts.ffmpegPath, fallbackPath);
 
   const r2 = createRoute(t, { cfg: { socialV2: { media: { videoFrames: 5 } } } });
   await post(r2.router, { url: 'https://example.com/v.mp4', frames: '' });
@@ -515,7 +520,7 @@ test('X 直链下载同样受 maxBytes 上限约束', async (t) => {
   assert.equal(r.calls.grid[0].opts.maxBytes, 2 * 1024 * 1024);
 });
 
-test('ffmpegPath 优先级：环境变量 > 配置 > null，并同步传给下载与抽帧', async (t) => {
+test('ffmpegPath 优先级：配置 > 环境变量 > 自带或 PATH，并同步传给下载与抽帧', async (t) => {
   const seen = [];
   const grid = [];
   const mk = (cfg, env) => createRoute(t, {
@@ -524,16 +529,16 @@ test('ffmpegPath 优先级：环境变量 > 配置 > null，并同步传给下�
     downloadVideo: async (url, opts) => { seen.push(opts.ffmpegPath); return { ok: true, buffer: Buffer.from('v'), bytes: 1 }; },
     videoToFrameGrid: async (buffer, opts) => { grid.push(opts); return { ok: true, buffer: Buffer.from('i'), mimeType: 'image/jpeg' }; },
   });
-  const a = mk({ voice: { ffmpegPath: '/cfg/ff' } }, { FFMPEG_PATH: '/env/ff' });
+  const a = mk({ voice: { ffmpegPath: fixtureConfig } }, { FFMPEG_PATH: fixtureEnv });
   await post(a.router, { url: 'https://example.com/v.mp4' });
-  const b = mk({ voice: { ffmpegPath: '/cfg/ff' } }, {});
+  const b = mk({ voice: { ffmpegPath: fixtureConfig } }, {});
   await post(b.router, { url: 'https://example.com/v.mp4' });
   const c = mk({ voice: {} }, {});
   await post(c.router, { url: 'https://example.com/v.mp4' });
-  assert.deepEqual(seen, ['/env/ff', '/cfg/ff', null]);
-  assert.equal(grid[0].ffmpegPath, '/env/ff');
-  assert.equal(grid[1].ffmpegPath, '/cfg/ff');
-  assert.equal('ffmpegPath' in grid[2], false);
+  assert.deepEqual(seen, [fixtureConfig, fixtureConfig, fallbackPath]);
+  assert.equal(grid[0].ffmpegPath, fixtureConfig);
+  assert.equal(grid[1].ffmpegPath, fixtureConfig);
+  assert.equal(grid[2].ffmpegPath, fallbackPath);
 });
 
 test('通用下载失败时回落第三方代理一次，读取并清理缓存文件后采用结果', async (t) => {

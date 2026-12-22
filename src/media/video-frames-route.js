@@ -1,3 +1,4 @@
+import { resolveMediaFfmpegPath } from '../ffmpeg-path.js';
 // 外链视频抽帧路由：从 bridge.js 整体迁出的 POST /api/media/video-frames。
 //
 // 只负责 HTTP 入口的 URL 校验、参数整理、X/B站/抖音取流分流与回退、响应拼装；
@@ -46,7 +47,7 @@ export function registerVideoFramesRoutes(on, deps = {}) {
         return;
       }
     }
-    const ffmpegPath = env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null;
+    const ffmpegPath = resolveMediaFfmpegPath(cfg, env);
     const hard = Math.max(1024 * 1024, Number(md.videoMaxBytes) || VIDEO_DEFAULTS.maxBytes);
     const maxBytes = Math.max(1024 * 1024, Math.min(hard, Number(body?.maxBytes) || hard));
     const xLink = isXStatusLinkV2(target);

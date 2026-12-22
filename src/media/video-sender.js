@@ -1,4 +1,4 @@
-import { resolveFfmpeg } from '../ffmpeg-path.js';
+import { resolveMediaFfmpegPath } from '../ffmpeg-path.js';
 import { checkGroupMedia, inspectAfterRetry } from './video-history.js';
 
 export function createVideoSender(deps) {
@@ -164,7 +164,7 @@ export function createVideoSender(deps) {
       // 明确被拒绝才降级。GIF 也明确失败时才尝试抽帧。
       try {
         const gif = await videoToGif(filePath, {
-          ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null,
+          ffmpegPath: resolveMediaFfmpegPath(cfg),
           maxBytes: Number(cfg.socialV2?.biliVideo?.gifMaxBytes) || 6 * 1024 * 1024,
           maxSeconds: Number(cfg.socialV2?.biliVideo?.gifSeconds) || 8
         });
@@ -177,7 +177,7 @@ export function createVideoSender(deps) {
       } catch (error) { log('[video] 转 GIF 异常：' + (error?.message ?? error)); }
       const framePaths = [];
       try {
-        const ffmpeg = resolveFfmpeg({ ffmpegPath: process.env.FFMPEG_PATH || cfg.voice?.ffmpegPath || null });
+        const ffmpeg = resolveMediaFfmpegPath(cfg);
         const duration = Number(meta.duration) || 0;
         const stops = duration > 1 ? [0.15, 0.5, 0.85].map((p) => (duration * p).toFixed(2)) : ['0'];
         const dir = path.join(STATE_DIR, 'bili');

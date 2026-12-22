@@ -1,3 +1,8 @@
+import { resolveMediaFfmpegPath } from '../src/ffmpeg-path.js';
+// 两个真实存在的文件供路径校验。转码调用由夹具拦截。
+const fixtureConfig = process.execPath;
+const fixtureEnv = process.argv[1];
+const fallbackPath = resolveMediaFfmpegPath({}, {});
 // 离线路由回归：只使用假下载器、假 GIF 转换、假投递账本与假 QQ 回执。
 // 不启动子进程、不连接任何服务；合成素材写入 .dispatch-tmp 并在用例结束后清理。
 import assert from 'node:assert/strict';
@@ -36,10 +41,10 @@ function makeFixture(t, mutate = () => {}) {
     gifOptions: [], policies: [], policyReturns: [], ids: [], gif: [], fileIds: [], tracked: [], preview: [], logs: [],
     ensure: 0, xDirect: [], douyin: [], download: [], cookies: [], allowed: [], results: [],
   };
-  const cfg = { socialV2: { media: { ytdlpPath: 'fixture-ytdlp' }, voice: { ffmpegPath: 'cfg-ffmpeg' } } };
+  const cfg = { socialV2: { media: { ytdlpPath: 'fixture-ytdlp' }, voice: { ffmpegPath: fixtureConfig } } };
   let mode = 'reserved2';
   const deps = {
-    fs, path, crypto, env: { FFMPEG_PATH: 'env-ffmpeg' }, cfg, ROOT: root, STATE_DIR: stateDir,
+    fs, path, crypto, env: { FFMPEG_PATH: fixtureEnv }, cfg, ROOT: root, STATE_DIR: stateDir,
     get currentMode() { return mode; },
     canonicalV2Key: (value) => { calls.canonical.push(value); return /^(?:group|private):\d+$/.test(value) ? value : ''; },
     agentTokenOk: (key, token) => { calls.tokens.push({ key, token }); return token === 'good-token'; },
@@ -55,7 +60,7 @@ function makeFixture(t, mutate = () => {}) {
       calls.allowed.push({ file, roots });
       return file.includes('blocked') ? { ok: false, error: '只允许工作区或桥接 state 的视频文件' } : { ok: true, path: file };
     },
-    gifOptionsFor: (extra) => { calls.gifOptions.push(extra); return { ffmpegPath: 'env-ffmpeg', maxBytes: 6 * 1024 * 1024, maxSeconds: 8, fps: undefined, ...extra }; },
+    gifOptionsFor: (extra) => { calls.gifOptions.push(extra); return { ffmpegPath: fixtureConfig, maxBytes: 6 * 1024 * 1024, maxSeconds: 8, fps: undefined, ...extra }; },
     gifDeliveryPolicy: (opts) => {
       calls.policies.push(opts);
       const policy = { format: 'gif', gifVariant: 'fixture-policy' };
@@ -219,7 +224,7 @@ test('GIF 参数整理：合法值原样传递，startSec 缺省 0，policy 与�
   const first = await fx.call({ body: { key: KEY, path: fx.source, send: false, width: 480, fps: 12, seconds: 8, maxBytes: 6291456, startSec: 2.5 } });
   assert.equal(first.status, 200);
   assert.deepEqual(fx.calls.gifOptions[0], { width: 480, fps: 12, maxSeconds: 8, maxBytes: 6291456, startSec: 2.5 });
-  const expectedOpts = { ffmpegPath: 'env-ffmpeg', maxBytes: 6291456, maxSeconds: 8, fps: 12, width: 480, startSec: 2.5 };
+  const expectedOpts = { ffmpegPath: fixtureConfig, maxBytes: 6291456, maxSeconds: 8, fps: 12, width: 480, startSec: 2.5 };
   assert.deepEqual(fx.calls.policies[0], expectedOpts);
   assert.deepEqual(fx.calls.gif.at(-1).opts, expectedOpts);
   assert.equal(first.data.startSec, 2.5);
@@ -332,7 +337,7 @@ test('通用链接下载：200MB 上限、yt-dlp/ffmpeg/cookie 参数、临时�
   assert.deepEqual(fx.calls.cookies, [url]);
   assert.equal(fx.calls.download.length, 1);
   assert.equal(fx.calls.download[0].url, url);
-  assert.deepEqual(fx.calls.download[0].opts, { ytdlpPath: 'fixture-ytdlp', ffmpegPath: 'env-ffmpeg', maxBytes: MAX_DOWNLOAD_BYTES, maxHeight: 720, timeoutMs: 180000, cookiesFile: 'fixture-cookies.txt' });
+  assert.deepEqual(fx.calls.download[0].opts, { ytdlpPath: 'fixture-ytdlp', ffmpegPath: fixtureConfig, maxBytes: MAX_DOWNLOAD_BYTES, maxHeight: 720, timeoutMs: 180000, cookiesFile: 'fixture-cookies.txt' });
   assert.equal(fx.calls.xDirect.length, 0);
   assert.equal(fx.calls.douyin.length, 0);
   const tempInput = fx.calls.ids[0].file;
@@ -362,10 +367,10 @@ test('通用链接下载：200MB 上限、yt-dlp/ffmpeg/cookie 参数、临时�
   assert.deepEqual(fx.calls.logs, []);
 });
 
-test('下载 ffmpeg 路径优先级：env 优先、其次 config、都缺省为 null；cookie 缺失传 undefined', async (t) => {
+test('下载 ffmpeg 路径优先级：config 优先、其次 env、都缺省用自带或 PATH；cookie 缺失传 undefined', async (t) => {
   const fromConfig = makeFixture(t, (f) => {
     f.deps.env = {};
-    f.deps.cfg = { socialV2: { voice: { ffmpegPath: 'cfg-ffmpeg' } } };
+    f.deps.cfg = { socialV2: { voice: { ffmpegPath: fixtureConfig } } };
     f.deps.resolveCookiesFileFor = async (url) => { f.calls.cookies.push(url); return {}; };
   });
   const url = 'https://example.com/video.mp4';
@@ -373,7 +378,7 @@ test('下载 ffmpeg 路径优先级：env 优先、其次 config、都缺省为 
   assert.equal(r1.status, 200);
   const opts1 = fromConfig.calls.download[0].opts;
   assert.equal(opts1.ytdlpPath, undefined);
-  assert.equal(opts1.ffmpegPath, 'cfg-ffmpeg');
+  assert.equal(opts1.ffmpegPath, fixtureConfig);
   assert.equal(opts1.maxBytes, MAX_DOWNLOAD_BYTES);
   assert.equal(opts1.maxHeight, 720);
   assert.equal(opts1.timeoutMs, 180000);
@@ -387,7 +392,7 @@ test('下载 ffmpeg 路径优先级：env 优先、其次 config、都缺省为 
   assert.equal(r2.status, 200);
   const opts2 = none.calls.download[0].opts;
   assert.equal(opts2.ytdlpPath, undefined);
-  assert.equal(opts2.ffmpegPath, null);
+  assert.equal(opts2.ffmpegPath, fallbackPath);
   assert.equal(opts2.maxBytes, MAX_DOWNLOAD_BYTES);
   assert.equal(opts2.maxHeight, 720);
   assert.equal(opts2.timeoutMs, 180000);

@@ -336,7 +336,7 @@ export function asciiRefPath(root, refPath) {
 }
 
 /** 单次合成 + 声学自检 +（可选）ASR 回读覆盖率。 */
-async function verifyOnce(root, { refPath, promptText, dir, text, reviewCfg, ttsCfg, transcribe, onLog, lang }) {
+async function verifyOnce(root, { refPath, promptText, dir, text, reviewCfg, ttsCfg, transcribe, onLog, lang, reviewAudio = reviewVoiceAudio, trimAudio = trimVoiceSilence }) {
   const out = path.join(dir, 'verify-' + Date.now().toString(36) + '.wav');
   const body = {
     text, text_lang: lang || 'zh', ref_audio_path: asciiRefPath(root, refPath), prompt_text: promptText, prompt_lang: lang || 'zh',
@@ -381,11 +381,11 @@ async function verifyOnce(root, { refPath, promptText, dir, text, reviewCfg, tts
   // 生产发送会先硬切首尾静音（bridge 的 trimVoiceSilence），验收必须走同一步：
   // 否则模型随机吐 10 秒开头空白时，验收判死而实际发送是好的（2026-11-27 实测）。
   try {
-    await trimVoiceSilence(out, { ffmpegPath: resolveFfmpeg(), keepHead: 0.15, keepTail: 0.3 });
+    await trimAudio(out, { ffmpegPath: resolveFfmpeg(), keepHead: 0.15, keepTail: 0.3 });
   } catch {}
   try {
-    const review = await reviewVoiceAudio(out, {
-      text, lang: 'zh',
+    const review = await reviewAudio(out, {
+      text, lang,
       ffmpegPath: resolveFfmpeg(),
       cfg: reviewCfg
     });
@@ -462,6 +462,7 @@ export async function verifyReferenceBySynth(root, opts = {}) {
         refPath, promptText, dir, text, reviewCfg, ttsCfg,
         transcribe: opts.transcribe,
         lang: verifyLang,
+        reviewAudio: opts.deps?.reviewAudio, trimAudio: opts.deps?.trimAudio,
         onLog
       });
       results.push({ 字数: text.length, 第几次: t, ...r });

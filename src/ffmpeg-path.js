@@ -42,7 +42,7 @@ export function resolveFfmpeg(input = {}, options = {}) {
   }
   const candidates = [
     explicitPath,
-    envVar ? process.env[envVar] : null,
+    envVar ? (options.env ?? process.env)[envVar] : null,
     FFMPEG_PROJECT_EXE
   ];
   for (const candidate of candidates) {
@@ -55,4 +55,9 @@ export function resolveFfmpeg(input = {}, options = {}) {
   }
   // 交给 spawn 按 PATH 找；绝不再回退到不存在的候选路径。
   return 'ffmpeg';
+}
+
+// 媒体工具和语音配置使用同一优先级，兼容旧版 voice 字段。
+export function resolveMediaFfmpegPath(cfg, env = process.env) {
+  return resolveFfmpeg(cfg?.socialV2?.voice?.ffmpegPath || cfg?.voice?.ffmpegPath, { env });
 }

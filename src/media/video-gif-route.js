@@ -1,3 +1,4 @@
+import { resolveMediaFfmpegPath } from '../ffmpeg-path.js';
 // 视频转 GIF 路由：从 bridge.js 抽离的 POST /api/media/video-gif。
 //
 // 只负责 HTTP 入口的鉴权顺序、参数整理、输入准备、临时文件生命周期与响应拼装；
@@ -58,13 +59,13 @@ export function registerVideoGifRoutes(on, deps = {}) {
     if (invalid) { sendJson({ ok: false, error: invalid.error }, 400); return; }
     const [width, fps, seconds, startSecValue, maxBytes] = checks.map((check) => check.value);
     const startSec = startSecValue ?? 0;
-    const gifOpts = gifOptionsFor({
+    const gifOpts = { ...gifOptionsFor({
       ...(width !== undefined ? { width } : {}),
       ...(fps !== undefined ? { fps } : {}),
       ...(seconds !== undefined ? { maxSeconds: seconds } : {}),
       ...(maxBytes !== undefined ? { maxBytes } : {}),
       startSec,
-    });
+    }), ffmpegPath: resolveMediaFfmpegPath(cfg, env) };
     const policy = gifDeliveryPolicy(gifOpts);
     ensurePendingVideoLoaded();
     function useExistingGifDelivery(ids) {
@@ -95,7 +96,7 @@ export function registerVideoGifRoutes(on, deps = {}) {
         } else if (!dl?.ok && !(xLink && (dl?.kind === 'photos' || dl?.kind === 'none'))) {
           dl = await downloadVideo(srcUrl, {
             ytdlpPath: md.ytdlpPath,
-            ffmpegPath: env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null,
+            ffmpegPath: gifOpts.ffmpegPath,
             maxBytes,
             maxHeight: 720,
             timeoutMs: 180000,
