@@ -180,6 +180,7 @@ class QAServer(ThreadingHTTPServer):
         self.started_at = started_at
         self.idle_ms = idle_ms_value
         self.last_active = time.time()
+        self.sheet_slots = threading.BoundedSemaphore(2)
         self.active_requests = 0
         self.stop_requested = False
 
@@ -370,6 +371,15 @@ class Handler(BaseHTTPRequestHandler):
                     boxes.append(",".join(str(int(v)) for v in b))
             if boxes:
                 cmd.append(option + ";".join(boxes[:4]))
+        if not self.server.sheet_slots.acquire(timeout=15):
+            self._send(200, {"ok": False, "sheet": None, "busy": True, "error": "sheet busy"})
+            return
+        try:
+            self._render_sheet(cmd, out)
+        finally:
+            self.server.sheet_slots.release()
+
+    def _render_sheet(self, cmd, out):
         try:
             r = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), capture_output=True, text=True, timeout=300,
                                encoding="utf-8", errors="replace")

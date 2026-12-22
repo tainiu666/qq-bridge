@@ -447,6 +447,9 @@ def sheet(path, hands=None, faces=None, handoff=False):
             "faces": list(faces or []),
             "handoff": bool(handoff),
         }, timeout=180.0)
+        if isinstance(res, dict) and res.get("busy"):
+            print("QA sheet worker busy, skipping sheet", file=sys.stderr)
+            return None
         if isinstance(res, dict) and res.get("ok"):
             return out_jpg if (res.get("sheet") and os.path.exists(out_jpg)) else None
     cmd = [PY, os.path.join(ROOT, "tools", "audit_sheet.py"), path, "--out=" + out_jpg]

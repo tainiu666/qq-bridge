@@ -32,6 +32,17 @@ test('Python路径、冷暖与超时回退统计', async () => {
     assert.equal((await speakerSimilarityEres('ref.wav', ['g.wav'], opts)).ok, true);
     let s = getWorkerStats();
     assert.equal(s.cold.eres, 1); assert.equal(s.warm.eres, 1);
+    const oldLimit = process.env.VOICE_WORKER_MAX_QUEUE;
+    process.env.VOICE_WORKER_MAX_QUEUE = '1';
+    try {
+      const [first, over] = await Promise.all([1, 2].map(() => speakerSimilarityEres('ref.wav', ['g.wav'], opts)));
+      assert.ok(first.ok);
+      assert.equal(over.code, 'WORKER_QUEUE_FULL');
+      assert.equal(getWorkerStats().rejected, 1);
+    } finally {
+      if (oldLimit === undefined) delete process.env.VOICE_WORKER_MAX_QUEUE;
+      else process.env.VOICE_WORKER_MAX_QUEUE = oldLimit;
+    }
     await stopVoiceWorker(); resetWorkerStats();
     process.env.STUB_SLEEP = '4';
     assert.equal((await speakerSimilarityEres('ref.wav', ['g.wav'], { ...opts, timeoutMs: 800 })).ok, true);

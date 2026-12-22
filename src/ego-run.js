@@ -2,6 +2,9 @@
 // 四个调用点原先各自 spawn(exe, ['nodejs']) 并处理超时/输出封顶/退出详情；
 // 这里集中实现，调用点通过 options 保留各自原有上限与错误文案。
 import { spawn } from 'node:child_process';
+import { createBudget, runBounded } from './resource-budget.js';
+
+const browserBudget = createBudget(2);
 
 // 各调用点显式传自己的原上限；默认取常用安全值，避免无意放大内存。
 export const DEFAULT_OUT_LIMIT = 4000000;
@@ -38,13 +41,26 @@ function withCode(result, code) {
  */
 export function runEgo(exe, script, timeoutMs, options = {}) {
   const opts = options || {};
+  const start = performance.now();
+  const duration = Math.max(1, Math.min(2147483647, Math.floor(Number(timeoutMs)) || 1));
+  const timeout = AbortSignal.timeout(duration);
+  const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
+  const expired = () => withCode({ ok: false, out: '', err: timeoutMessage }, opts.timeoutCode);
+  const timeoutMessage = typeof opts.timeoutMessage === 'function'
+    ? String(opts.timeoutMessage(timeoutMs))
+    : String(opts.timeoutMessage === undefined ? 'ego 超时' : opts.timeoutMessage);
+  return runBounded(browserBudget, () => {
+    const left = Math.ceil(duration - (performance.now() - start));
+    return left <= 0 ? expired() : executeEgo(exe, script, left, opts, timeoutMessage);
+  }, { signal, pending: 32 }).catch(error => timeout.aborted ? expired() :
+    withCode({ ok: false, out: '', err: String(error?.message || error) }, error?.code || opts.errorEventCode));
+}
+
+function executeEgo(exe, script, timeoutMs, opts, timeoutMessage) {
   const outLimit = limitOf(opts.outLimit, DEFAULT_OUT_LIMIT);
   const errLimit = limitOf(opts.errLimit, DEFAULT_ERR_LIMIT);
   const exitDetail = opts.exitDetail !== false;
   const exitDetailTail = limitOf(opts.exitDetailTail, DEFAULT_EXIT_DETAIL_TAIL);
-  const timeoutMessage = typeof opts.timeoutMessage === 'function'
-    ? String(opts.timeoutMessage(timeoutMs))
-    : String(opts.timeoutMessage === undefined ? 'ego 超时' : opts.timeoutMessage);
   return new Promise((resolve) => {
     let child;
     try { child = spawn(exe, ['nodejs'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }

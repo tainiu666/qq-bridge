@@ -22,12 +22,20 @@ export function resolvePython(explicit) {
   return 'python';
 }
 
+function envInt(name, def, min = 1) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= min ? Math.floor(n) : def;
+}
+const maxQueue = () => envInt('VOICE_WORKER_MAX_QUEUE', 32, 1);
+const minSpawnMs = () => envInt('VOICE_WORKER_MIN_SPAWN_MS', 1000, 0);
+let queued = 0;
+let lastSpawnAt = 0;
 let active = null;
 let chain = Promise.resolve();
 let seq = 0;
 
 const zero = () => ({ eres: 0, cam: 0, mos: 0 });
-const freshStats = () => ({ spawns: 0, cold: zero(), warm: zero(), timeouts: zero(), fallbacks: zero(), fallbackTimeouts: zero(), lastFallback: null });
+const freshStats = () => ({ spawns: 0, rejected: 0, cold: zero(), warm: zero(), timeouts: zero(), fallbacks: zero(), fallbackTimeouts: zero(), lastFallback: null });
 let stats = freshStats();
 export const getWorkerStats = () => JSON.parse(JSON.stringify(stats));
 export const resetWorkerStats = () => { stats = freshStats(); };
@@ -96,18 +104,21 @@ function killWorker(w) {
   try { w.child.stdin.end(); } catch {}
 }
 
-function ensureWorker(py) {
+async function ensureWorker(py) {
   if (active && active.alive) {
     if (active.py === py) return active;
     killWorker(active);
   }
+  const delay = lastSpawnAt + minSpawnMs() - Date.now();
+  if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+  lastSpawnAt = Date.now();
   const w = startWorker(py);
   active = w;
   return w;
 }
 
-function requestWorker(py, op, params, timeoutMs) {
-  const w = ensureWorker(py);
+async function requestWorker(py, op, params, timeoutMs) {
+  const w = await ensureWorker(py);
   return new Promise((resolve, reject) => {
     if (!w.alive) return reject(new Error('worker 不可用'));
     const id = ++seq;
@@ -126,7 +137,12 @@ function requestWorker(py, op, params, timeoutMs) {
 }
 
 function serial(task) {
-  const run = chain.then(task, task);
+  if (queued >= maxQueue()) {
+    stats.rejected++;
+    return Promise.resolve({ ok: false, reason: '语音评测队列已满', code: 'WORKER_QUEUE_FULL' });
+  }
+  queued++;
+  const run = chain.then(task, task).finally(() => { queued--; });
   chain = run.then(() => {}, () => {});
   return run;
 }

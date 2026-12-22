@@ -17,18 +17,31 @@ const LIMITS = {
 
 /** 读 wav 头：采样率/声道/位数/采样数，用于校验候选时长没变。 */
 export function wavInfo(file) {
+  let fd;
   try {
-    const buf = fs.readFileSync(file);
-    if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return null;
+    fd = fs.openSync(file, 'r');
+    const total = fs.fstatSync(fd).size;
+    if (total < 44) return null;
+    const read = (pos, len) => {
+      const buf = Buffer.alloc(len);
+      return fs.readSync(fd, buf, 0, len, pos) === len ? buf : null;
+    };
+    const head = read(0, 12);
+    if (!head || head.toString('ascii', 0, 4) !== 'RIFF' || head.toString('ascii', 8, 12) !== 'WAVE') return null;
     let off = 12, fmt = null, dataBytes = 0;
-    while (off + 8 <= buf.length) {
-      const id = buf.toString('ascii', off, off + 4);
-      const size = buf.readUInt32LE(off + 4);
+    for (let chunks = 0; off + 8 <= total && chunks < 4096; chunks++) {
+      const hdr = read(off, 8);
+      if (!hdr) return null;
+      const id = hdr.toString('ascii', 0, 4);
+      const size = hdr.readUInt32LE(4);
       if (id === 'fmt ') {
-        fmt = { format: buf.readUInt16LE(off + 8), channels: buf.readUInt16LE(off + 10),
-          sampleRate: buf.readUInt32LE(off + 12), bits: buf.readUInt16LE(off + 22) };
+        if (size < 16 || off + 24 > total) return null;
+        const b = read(off + 8, 16);
+        if (!b) return null;
+        fmt = { format: b.readUInt16LE(0), channels: b.readUInt16LE(2),
+          sampleRate: b.readUInt32LE(4), bits: b.readUInt16LE(14) };
       } else if (id === 'data') {
-        dataBytes = Math.min(size, buf.length - off - 8);
+        dataBytes = Math.min(size, total - off - 8);
         break;
       }
       off += 8 + size + (size % 2);
@@ -38,6 +51,10 @@ export function wavInfo(file) {
     return { ...fmt, dataBytes, samples, seconds: samples / (fmt.sampleRate || 1) };
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
   }
 }
 

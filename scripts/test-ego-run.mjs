@@ -32,6 +32,14 @@ try {
     assert.equal(parseMarker({ out: '__M__not-json', err: '' }, '__M__'), null);
   });
 
+  await check('runEgo 排队计入超时且不启动过期任务', async () => {
+    const running = [1, 2].map(() => runEgo(process.execPath, 'setTimeout(()=>{}, 150)', 10000));
+    const late = await runEgo(process.execPath, "require('fs').writeFileSync('late','1')", 30, { timeoutCode: 'late' });
+    assert.equal(late.code, 'late');
+    assert.ok((await Promise.all(running)).every(r => r.ok));
+    assert.equal(fs.existsSync('late'), false);
+  });
+
   await check('runEgo 收集 stdout/stderr 并返回 ok/code', async () => {
     const r = await runEgo(process.execPath, "console.log('out-line'); console.error('err-line'); console.log('__M__' + JSON.stringify({ ok: true, n: 2 }));", 10000);
     assert.equal(r.ok, true);
