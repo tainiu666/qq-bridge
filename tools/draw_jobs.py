@@ -223,19 +223,34 @@ def reparse(file=None):
 
 
 @_locked_index
+def get_jobs(job_ids, file=None):
+    """按 id 顺序批量查询；单次索引校验，缺失跳过、重复去重。"""
+    merged, _, tail = _index_state(resolve_jobs_file(file))
+    tail_id = str(tail['id']) if tail else None
+    seen = set()
+    out = []
+    for job_id in job_ids or ():
+        if not job_id:
+            continue
+        jid = str(job_id)
+        if jid in seen:
+            continue
+        seen.add(jid)
+        base = merged.get(jid)
+        if base is None and tail_id != jid:
+            continue
+        rec = dict(base) if base is not None else {}
+        if tail_id == jid:
+            rec.update({k: v for k, v in tail.items() if k in _JOB_FIELDS})
+        out.append(copy.deepcopy(rec))
+    return out
+
+
 def get_job(job_id, file=None):
     if not job_id:
         return None
-    merged, order, tail = _index_state(resolve_jobs_file(file))
-    jid = str(job_id)
-    base = merged.get(jid)
-    hit = bool(tail) and str(tail.get('id')) == jid
-    if base is None and not hit:
-        return None
-    out = dict(base) if base is not None else {}
-    if hit:
-        out.update({k: v for k, v in tail.items() if k in _JOB_FIELDS})
-    return copy.deepcopy(out)
+    found = get_jobs([job_id], file=file)
+    return found[0] if found else None
 
 
 def append_job(record, file=None):
@@ -903,19 +918,17 @@ def main(argv=None):
     for parser in (p_status, p_pending, p_rec):
         parser.add_argument('--file', default=argparse.SUPPRESS, help='台账文件（默认 env QQB_DRAW_JOBS_FILE 或 state/draw-jobs.jsonl）')
     p_status.add_argument('--json', action='store_true')
-    p_status.add_argument('--id', default=None)
+    p_status.add_argument('--id', action='append', default=None)
     p_status.add_argument('--pending', action='store_true')
     p_pending.add_argument('--json', action='store_true')
-    p_pending.add_argument('--id', default=None)
+    p_pending.add_argument('--id', action='append', default=None)
     p_rec.add_argument('--comfy-url', default=None)
     p_rec.add_argument('--budget-ms', type=int, default=RECONCILE_BUDGET_MS)
     p_rec.add_argument('--json', action='store_true')
     args = ap.parse_args(argv)
     file = resolve_jobs_file(args.file)
     if args.command in ('status', 'pending'):
-        jobs = load_jobs(file)
-        if getattr(args, 'id', None):
-            jobs = [j for j in jobs if j.get('id') == args.id]
+        jobs = get_jobs(args.id, file) if args.id else load_jobs(file)
         if args.command == 'pending' or getattr(args, 'pending', False):
             jobs = [j for j in jobs if j.get('status') in PENDING_STATUSES]
         if args.json:

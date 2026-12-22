@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import importlib.util, json, os, tempfile
+import contextlib, io, importlib.util, json, os, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,4 +53,39 @@ with tempfile.TemporaryDirectory() as td:
     with p.open('a', encoding='utf-8') as f:
         f.write('mitted"}\n')
     assert dj.get_job('h', p)['status'] == 'submitted'
+    p3 = Path(td) / 'batch.jsonl'
+    p3.write_text(line({'id': 'r1', 'status': 'submitted', 'at': 8}) +
+                  line({'id': 'r2', 'prompt_id': 'pr2', 'status': 'submitted', 'at': 9}), encoding='utf-8')
+    assert [j['id'] for j in dj.get_jobs(['r2', 'r1', 'r2', 'missing', ''], p3)] == ['r2', 'r1']
+    got = dj.get_jobs(['r1'], p3)[0]
+    got['status'] = 'mutated'
+    assert dj.get_jobs(['r1'], p3)[0]['status'] == 'submitted'
+    assert dj.get_job('r2', p3)['prompt_id'] == 'pr2'
+    raw = p3.read_bytes()
+    assert len(b'submitted') == len(b'completed')
+    p3.write_bytes(raw.replace(b'submitted', b'completed', 1))
+    assert len(p3.read_bytes()) == len(raw)
+    assert [j['status'] for j in dj.get_jobs(['r1', 'r2'], p3)] == ['completed', 'submitted']
+    with p3.open('a', encoding='utf-8') as f:
+        f.write('{"id":"r3","status":"sub')
+    assert [j['id'] for j in dj.get_jobs(['r3', 'r2'], p3)] == ['r2']
+    with p3.open('a', encoding='utf-8') as f:
+        f.write('mitted"}\n')
+    assert [j['id'] for j in dj.get_jobs(['r3', 'r2'], p3)] == ['r3', 'r2']
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert dj.main(['--file', str(p3), 'status', '--id', 'r2', '--id', 'r1', '--json']) == 0
+    assert [j['id'] for j in json.loads(buf.getvalue())['jobs']] == ['r2', 'r1']
+
+    p4 = Path(td) / 'one-pass.jsonl'
+    p4.write_text(line({'id': 'x', 'status': 'submitted'}) +
+                  line({'id': 'y', 'status': 'submitted'}), encoding='utf-8')
+    calls = []
+    orig = dj._index_state
+    dj._index_state = lambda path: (calls.append(path) or orig(path))
+    try:
+        assert [j['id'] for j in dj.get_jobs(['x', 'y'], p4)] == ['x', 'y']
+    finally:
+        dj._index_state = orig
+    assert calls == [p4.resolve()]
 print('test_draw_jobs_index ok')

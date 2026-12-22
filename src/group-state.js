@@ -320,7 +320,9 @@ export function createGroupState({
   function saveSocialV2State() {
     if (!socialV2Writable) return false;
     try {
-      const rows = new Map();
+      const changes = new Map();
+      const removed = [];
+      const now = Date.now();
       let dirty = savedPaused !== socialV2.paused || savedRows.size !== socialV2.conversations.size;
       const sendLimit = sendHistoryLimit(cfg.socialV2?.send);
       for (const [key, st] of socialV2.conversations) {
@@ -336,8 +338,8 @@ export function createGroupState({
           agentToken: st.agentToken,
           bootstrapSent: st.bootstrapSent,
           ...(st.needsSessionBootstrap ? { needsSessionBootstrap: true } : {}),
-          wakeTimes: normalizeWakeTimesV2(st.wakeTimes),
-          directedWakeTimes: normalizeWakeTimesV2(st.directedWakeTimes),
+          wakeTimes: normalizeWakeTimesV2(st.wakeTimes, now),
+          directedWakeTimes: normalizeWakeTimesV2(st.directedWakeTimes, now),
           sendTimes: snapshotTail(st.sendTimes, sendLimit),
           stickerCollectTimes: Array.isArray(st.stickerCollectTimes) ? snapshotTail(st.stickerCollectTimes, 500) : [],
           lastIncomingAt: st.lastIncomingAt || 0,
@@ -369,18 +371,25 @@ export function createGroupState({
         // Callers may mutate nested fields in place. Compare values, never references.
         const text = JSON.stringify(row);
         const previous = savedRows.get(key);
-        if (previous?.text === text) rows.set(key, previous);
-        else {
+        if (previous?.text !== text) {
           dirty = true;
-          rows.set(key, { text, member: JSON.stringify(String(key)) + ':' + text });
+          changes.set(key, { text, member: JSON.stringify(String(key)) + ':' + text });
         }
       }
       if (!dirty) return true;
-      const members = Array.from(rows.values(), row => row.member);
+      // Nothing enters the committed cache until the complete snapshot is durable.
+      for (const key of savedRows.keys()) {
+        if (!socialV2.conversations.has(key)) removed.push(key);
+      }
+      const members = [];
+      for (const key of socialV2.conversations.keys()) {
+        members.push((changes.get(key) ?? savedRows.get(key)).member);
+      }
       const snapshot = '{"paused":' + JSON.stringify(socialV2.paused) + ',"conversations":{' + members.join(',') + '}}';
       atomicWriteTextSynced(SOCIAL_V2_FILE, snapshot);
       // Commit cached versions only after fsync + rename. A failed save remains dirty.
-      savedRows = rows;
+      for (const key of removed) savedRows.delete(key);
+      for (const [key, value] of changes) savedRows.set(key, value);
       savedPaused = socialV2.paused;
       return true;
     } catch (error) {

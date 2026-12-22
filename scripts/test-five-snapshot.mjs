@@ -60,6 +60,15 @@ test('nested changes, failed saves and deletions cannot disappear behind cached 
   reject = false;
   assert.ok(state.saveSocialV2State());
   assert.equal(disk.conversations[key].recentMessages[0].text, 'new');
+  state.socialV2.conversations.delete(key);
+  const next = state.getSocialV2State('group:99');
+  next.unread.push({ text: 'replacement' });
+  reject = true;
+  assert.equal(state.saveSocialV2State(), false);
+  reject = false;
+  assert.ok(state.saveSocialV2State());
+  assert.deepEqual(Object.keys(disk.conversations), ['group:99']);
+  assert.equal(disk.conversations['group:99'].unread[0].text, 'replacement');
   state.socialV2.conversations.clear();
   assert.ok(state.saveSocialV2State());
   assert.deepEqual(disk.conversations, {});
