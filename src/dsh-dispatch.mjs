@@ -1,4 +1,7 @@
 import path from 'node:path';
+import net from 'node:net';
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const DISPATCH_PRESET = 'ops-ptc';
 
@@ -247,7 +250,51 @@ async function defaultModelSelection(api) {
   return modelSetting?.value;
 }
 
+// 只对新会话的建单阶段限流。已建会话继续并发，进程退出时系统释放管道锁。
+export async function withDispatchAdmission(root, work, { timeoutMs = 120000 } = {}) {
+  const key = createHash('sha256').update(path.resolve(root).toLowerCase()).digest('hex').slice(0, 24);
+  const name = process.platform === 'win32' ? '\\\\.\\pipe\\qqb-create-' + key
+    : process.platform === 'linux' ? '\0qqb-create-' + key : path.join(root, '.dispatch-create.sock');
+  const started = performance.now();
+  for (;;) {
+    const server = net.createServer(socket => socket.destroy());
+    const locked = await new Promise((resolve, reject) => {
+      server.once('error', e => e.code === 'EADDRINUSE' ? resolve(false) : reject(e));
+      server.listen(name, () => resolve(true));
+    });
+    if (locked) {
+      const admitted = performance.now();
+      try {
+        return await work(Math.round(admitted - started));
+      } finally {
+        // 慢请求给桥接探活留出间隔。正常请求无需额外冷却。
+        const elapsed = performance.now() - admitted;
+        if (elapsed > 1000) await delay(Math.min(3000, Math.round(elapsed / 2)));
+        await new Promise(done => server.close(done));
+      }
+    }
+    if (performance.now() - started >= timeoutMs) throw Error('DSH 建单排队超时，请用原任务 ID recover');
+    await delay(100 + Math.random() * 150);
+  }
+}
+
 export async function deliverDispatch(api, job, save) {
+  if (job.sessionReady || !job.workspaceRoot || job.paused || job.messages.every(m => m.accepted)) {
+    return deliverNow(api, job, save);
+  }
+  return withDispatchAdmission(job.workspaceRoot, async waitMs => {
+    const timings = { waitMs };
+    const timed = kind => async (method, args) => {
+      const start = performance.now();
+      try { return await api[kind](method, args); }
+      finally { timings[method] = (timings[method] ?? 0) + Math.round(performance.now() - start); }
+    };
+    await deliverNow({ get base() { return api.base; }, read: timed('read'), write: timed('write') }, job, save);
+    return timings;
+  });
+}
+
+async function deliverNow(api, job, save) {
   if (job.paused || job.messages.every((message) => message.accepted)) return;
   await assertDispatchRoute(api, job);
   if (!job.sessionReady) {

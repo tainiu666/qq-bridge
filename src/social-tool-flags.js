@@ -44,6 +44,11 @@ export const VOICE_INPUT_TOOLS = Object.freeze([
   'qq_listen_voice', 'qq_asmr_search', 'qq_asmr_tracks', 'qq_asmr_learn', 'qq_asmr_styles'
 ]);
 
+export function isSocialToolEnabled(name, flag, flags, voiceOutputEnabled) {
+  if (flag && flags?.[flag] === false) return false;
+  return !VOICE_OUTPUT_TOOLS.includes(name) || voiceOutputEnabled === true;
+}
+
 export function isVoiceOutputEnabled(voice) {
   return voice?.enabled === true || voice?.enabled === 'true';
 }

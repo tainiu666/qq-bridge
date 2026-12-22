@@ -160,7 +160,7 @@ console.log('## 共享库符号完整性（防"用了但没 import"）');
     if (!fs.existsSync(entryFile)) continue;
     const src = fs.readFileSync(entryFile, 'utf8');
     // 独立工具经 ../qq-bridge/src/ 引用共享库，桥接侧经 ./ 或 ../src/，两种都要认
-    const importedBlock = [...src.matchAll(/import\s*\{([^}]*)\}\s*from\s*'[^']*(?:send-voice-lib|voice-core)\.js'/g)]
+    const importedBlock = [...src.matchAll(/import\s*\{([^}]*)\}\s*from\s*'[^']*(?:send-voice-lib|voice-core|ffmpeg-path)\.js'/g)]
       .map((m) => m[1]).join(',');
     const missing = symbols.filter((sym) => {
       const used = new RegExp(`(?<![\\w.$])${sym}\\s*[(,)\\[]`).test(src);

@@ -51,6 +51,8 @@ node scripts/dsh-dispatch.mjs resume <任务ID> --task '继续检查旧数据'
 node scripts/dsh-dispatch.mjs recover <任务ID>
 ```
 
+同一共享工作区的新会话按顺序建单，已接单的任务和已有会话的补充消息仍可并发。建单耗时超过 1 秒时，下一单会额外等待本次耗时的一半，最多 3 秒。排队超过 120 秒时用已输出的任务 ID 执行 recover，不要重复 start。dispatched 事件的 timingsMs 包含排队时间 waitMs 和各 RPC 的累计毫秒数，可用于区分模型目录、创建会话与提交提示的耗时。
+
 `followup` 把补充要求排在该派工会话的下一轮，当前回合继续执行。多条 `--task` 合并成一条排队消息、一次 RPC。`steer` 直接向该派工的原会话发送 Harness `mode: steer`，用于优先催促当前回合，回执丢失后会用同一请求 ID 和模式重投。`steer` 需要已建立且未暂停的会话，不能带 `--defer`，也不能绕过本地待合并草稿。只有显式调用 `pause` 才会暂停本单，它会暂存脚本发出的待办；暂停期间可用 `--defer` 暂存草稿，`resume` 时一次合并发出。`resume` 在原会话继续。
 
 监看遇到本机端口变化会重新发现已登录的 Harness，并按原会话 ID 接回。如果中断发生在建会话或等待接单回执时，`recover` 会沿用已保存的会话 ID 和请求 ID。Harness 按请求 ID 去重。`--base` 可提供一个本机端口作为探测起点。

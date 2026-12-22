@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// run-upgrade-tests.mjs — 逐个隔离跑 scripts/ 下的 test-upgrade-*.mjs 与 test-four-*.mjs
+// run-upgrade-tests.mjs — 逐个隔离跑 scripts/ 下的 test-upgrade-*.mjs 与 test-four-*.mjs / test-five-*.mjs
 //
 // 用法:
 //   node scripts/run-upgrade-tests.mjs                 # 全跑（默认单测上限 600 秒）
@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const SELF = path.basename(fileURLToPath(import.meta.url));
-const PATTERNS = [/^test-upgrade-.*\.mjs$/, /^test-four-.*\.mjs$/];
+const PATTERNS = [/^test-upgrade-.*\.mjs$/, /^test-four-.*\.mjs$/, /^test-five-.*\.mjs$/];
 
 function arg(name, def) {
   const i = process.argv.indexOf('--' + name);
@@ -36,7 +36,7 @@ const files = fs.readdirSync(HERE)
   .filter(f => f !== SELF && PATTERNS.some(re => re.test(f)))
   .sort();
 
-if (!files.length) { console.error('没有匹配的 test-upgrade-*.mjs / test-four-*.mjs'); process.exit(1); }
+if (!files.length) { console.error('没有匹配的 test-upgrade-*.mjs / test-four-*.mjs / test-five-*.mjs'); process.exit(1); }
 if (LIST) {
   for (const f of files) console.log(f);
   console.log('共 ' + files.length + ' 个');

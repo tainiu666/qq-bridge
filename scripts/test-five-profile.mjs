@@ -1,5 +1,5 @@
 // 离线回归：profile 队列、renderWithCookies 排队/释放、失败不泄漏锁。
-// 运行：node scripts/test-web-read-profile-lock.mjs
+// 运行：node scripts/test-five-profile.mjs
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';

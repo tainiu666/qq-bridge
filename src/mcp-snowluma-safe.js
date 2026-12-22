@@ -20,7 +20,7 @@ import { z } from 'zod';
 // 在 MCP 里拦会连「安全拒绝理由」都拿不到，反而让模型无法把话说清楚。
 import { SENSITIVE_RE } from './sensitive.js';
 import { serializeModelData } from './qq-model-view.js';
-import { isVoiceOutputEnabled, normalizeSocialToolFlags, VOICE_INPUT_TOOLS, VOICE_OUTPUT_TOOLS } from './social-tool-flags.js';
+import { isSocialToolEnabled, isVoiceOutputEnabled, normalizeSocialToolFlags, VOICE_INPUT_TOOLS, VOICE_OUTPUT_TOOLS } from './social-tool-flags.js';
 import { VIDEO_CLIP_LIMITS } from './video-clip.js';
 // 梗百科（本地 SQLite 词库）：不联网、不跨会话，直接读写本仓库 state/memewiki/memes.db。
 // 2026-12-07 起不再依赖第三方插件 dsh-memewiki —— 那个插件换机后没装过，
@@ -510,8 +510,7 @@ const disabledTools = [];
   const registerTool = server.registerTool.bind(server);
   server.tool = (name, ...rest) => {
     const flag = TOOL_CONFIG_FLAGS[name];
-    const outputDisabled = flag === 'sendVoice' && !voiceOutputEnabled && VOICE_OUTPUT_TOOLS.includes(name);
-    if (outputDisabled || (flag && socialTools[flag] === false)) {
+    if (!isSocialToolEnabled(name, flag, socialTools, voiceOutputEnabled)) {
       disabledTools.push(`${name}(${flag})`);
       return undefined;
     }

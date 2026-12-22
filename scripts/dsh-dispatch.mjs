@@ -177,8 +177,8 @@ async function main() {
       provider: options.provider ?? 'magpie', model: options.model ?? 'opencode-go/deepseek-v4.1-flash' });
     emit('created', { jobId: job.id, sessionId: job.sessionId, workspaceTitle: job.workspaceTitle, title: job.title,
       preset: DISPATCH_PRESET, support: (job.support ?? []).map((entry) => entry.name), subagents: job.subagents });
-    await files.lock(job.id, () => deliverDispatch(api, job, (data) => files.save(data)));
-    emit('dispatched', { jobId: job.id, sessionId: job.sessionId, workspaceTitle: job.workspaceTitle, base: api.base, preset: DISPATCH_PRESET });
+    const timingsMs = await files.lock(job.id, () => deliverDispatch(api, job, (data) => files.save(data)));
+    emit('dispatched', { timingsMs, jobId: job.id, sessionId: job.sessionId, workspaceTitle: job.workspaceTitle, base: api.base, preset: DISPATCH_PRESET });
     if (options.watch) return watch(files, job, api, options);
     return;
   }

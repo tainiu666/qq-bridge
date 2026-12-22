@@ -37,7 +37,7 @@ async function exclusive(root){
 }
 const OP='ops-current.json',CANCEL='ops-cancel.json';
 export const cancelRequested=(root,id)=>readState(root,CANCEL)?.target===id;
-export async function operate(root,action,attempt,work,ack=()=>{}){
+export async function operate(root,action,attempt,work,ack=()=>{},{cancelWaitMs=120000}={}){
   if(!actions.includes(action))throw Error('未知动作');
   fs.mkdirSync(state(root,''),{recursive:true});
   attempt ||= randomUUID();
@@ -50,10 +50,23 @@ export async function operate(root,action,attempt,work,ack=()=>{}){
     if(!cancelLock)return busy();
     try{
       if(currentOperation(root)?.attempt!==previous.attempt)return busy();
+      const startedAt=Date.now();
       atomic(root,CANCEL,{target:previous.attempt,attempt,pid:process.pid});
       ack({ok:true,attempt});accepted=true;
-      for(let i=0;!release&&i<600;i++){await delay(200);release=await exclusive(root)}
-      if(!release)throw Error('取消启动超时，检查启动进程');
+      const deadline=startedAt+cancelWaitMs;
+      while(!release && Date.now()<deadline){
+        await delay(Math.min(200,deadline-Date.now()));
+        release=await exclusive(root);
+      }
+      if(!release){
+        const marker=readState(root,CANCEL);
+        if(marker?.attempt===attempt && marker.target===previous.attempt)fs.rmSync(state(root,CANCEL),{force:true});
+        // 启动进程仍持锁，不能用停止失败覆盖它的当前状态。
+        const failed={action,attempt,pid:process.pid,startedAt,finishedAt:Date.now(),
+          phase:'done',running:false,result:'failed',detail:'取消启动超时，检查启动进程'};
+        fs.appendFileSync(state(root,'ops-history.jsonl'),JSON.stringify(failed)+'\n');
+        return 1;
+      }
     }finally{await cancelLock()}
   }
   if(!release)return busy();
