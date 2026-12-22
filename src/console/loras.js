@@ -10,46 +10,59 @@ export function registerLorasRoutes(on, deps) {
   // 目录优先级与 tools/lora_watch.py 一致：cfg.loraDir > cfg.imageGen.loraDir > 默认
   const resolveLoraDir = () => cfg.loraDir || cfg.imageGen?.loraDir || 'F:/Comfy-Desktop/ComfyUI-Shared/models/loras';
 
-  on('GET', '/api/loras/list', ({ sendJson }) => {
-    const loraDir = resolveLoraDir();
+  const scans = new Map();
+  let generation = 0;
+  on('GET', '/api/loras/list', async ({ sendJson }) => {
+    const dir = resolveLoraDir();
+    let pending = scans.get(dir);
+    if (!pending) {
+      pending = scan(dir, generation);
+      scans.set(dir, pending);
+    }
+    try {
+      sendJson(await pending);
+    } catch (error) {
+      sendJson({ ok: false, error: '读取 LoRA 目录失败：' + (error?.message || error) }, 500);
+    } finally {
+      if (scans.get(dir) === pending) scans.delete(dir);
+    }
+  });
+
+  async function scan(loraDir, version) {
     const GENERIC_TAGS = new Set(['1girl', 'solo', 'long hair', 'breasts', 'looking at viewer', 'smile', 'bangs', 'large breasts', 'blush', 'navel', 'nipples', 'nude', 'pussy', 'dress', 'hair ornament', 'jewelry', 'blue eyes', 'red eyes', 'purple eyes', 'brown hair', 'blonde hair', 'grey hair', 'pink hair', 'purple hair', 'white dress', 'masterpiece']);
-    let manualRank = {};
-    try {
-      manualRank = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'lora-rank.json'), 'utf8'));
-    } catch { /* 没有人工排名就用启发式 */ }
-    try {
+    {
       // 【2026-11-30】LoRA 已按「角色/作品」「非角色/用途」分子目录存放，
       // 只 readdir 一层会让模型只看得到顶层文件、子目录里的一条都看不见。
       // 递归收集，file 保留相对路径（ComfyUI 的 lora_name 就是这个形式），
       // cn/人工排名仍按 basename 查表。
-      const walkLoras = (dir, prefix = '') => {
+      const walkLoras = async (dir, prefix = '') => {
         const out = [];
         let ents = [];
-        try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+        try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return out; }
         for (const e of ents) {
           // 必须用系统分隔符：ComfyUI 的 lora_name 在 Windows 上是「角色\鸣潮\x.safetensors」，
           // 用正斜杠拼出来的名字传给 comfy_draw 会报 "Value not in list"。
           const rel = prefix ? prefix + path.sep + e.name : e.name;
-          if (e.isDirectory()) out.push(...walkLoras(path.join(dir, e.name), rel));
+          if (e.isDirectory()) out.push(...await walkLoras(path.join(dir, e.name), rel));
           else if (/\.(safetensors|pt|ckpt|bin)$/i.test(e.name)) out.push({ rel, name: e.name });
         }
         return out;
       };
-      const files = walkLoras(loraDir);
+      const files = await walkLoras(loraDir);
       const statByRel = new Map();
       // 控制台 25s 自动刷新：目录指纹没变就直接回缓存，别每次都重读 73 个文件的头。
       // 指纹 = 每个文件的 路径+大小+mtime，外加三张表的 mtime（改中文名/触发词要能立刻生效）。
-      const dirSig = (() => {
-        const parts = [];
+      const dirSig = await (async () => {
+        const parts = [loraDir];
         for (const f of files) {
           try {
-            const st = fs.statSync(path.join(loraDir, f.rel));
+            const st = await fs.promises.stat(path.join(loraDir, f.rel));
             statByRel.set(f.rel, st);
-            parts.push(f.rel + ':' + st.size + ':' + Math.round(st.mtimeMs));
+            parts.push(f.rel + ':' + st.size + ':' + st.mtimeMs);
           } catch { parts.push(f.rel); }
         }
-        for (const extra of ['lora-cn.json', 'lora-triggers.json', 'lora-meta.json', 'lora-trigger-overrides.json']) {
-          try { parts.push(extra + ':' + Math.round(fs.statSync(path.join(STATE_DIR, extra)).mtimeMs)); } catch {}
+        for (const extra of ['lora-rank.json', 'lora-cn.json', 'lora-triggers.json', 'lora-meta.json', 'lora-trigger-overrides.json']) {
+          try { parts.push(extra + ':' + (await fs.promises.stat(path.join(STATE_DIR, extra))).mtimeMs); } catch {}
         }
         const str = parts.join('|');
         let acc = 0;
@@ -57,13 +70,16 @@ export function registerLorasRoutes(on, deps) {
         return files.length + ':' + acc;
       })();
       const cachedList = listCache;
-      if (cachedList && cachedList.sig === dirSig && Date.now() - cachedList.at < 600000) {
-        sendJson({ ...cachedList.payload, cached: true, ageMs: Date.now() - cachedList.at });
-        return;
+      if (cachedList && cachedList.payload.dir === loraDir && cachedList.sig === dirSig && Date.now() - cachedList.at < 600000) {
+        return { ...cachedList.payload, cached: true, ageMs: Date.now() - cachedList.at };
       }
+      let manualRank = {};
+      try {
+        manualRank = JSON.parse(await fs.promises.readFile(path.join(STATE_DIR, 'lora-rank.json'), 'utf8'));
+      } catch { /* 没有人工排名就用启发式 */ }
       let cnMap = {};
       try {
-        cnMap = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'lora-cn.json'), 'utf8'));
+        cnMap = JSON.parse(await fs.promises.readFile(path.join(STATE_DIR, 'lora-cn.json'), 'utf8'));
       } catch { /* 没标注就留空 */ }
       // 控制台「LoRA 角色表」用的触发词：调校表（tools/comfy_flow.py LORA_TUNING，
       // 由 tools/lora_watch.py 每次同步导出）> lora-meta.json 训练词 > 训练标签兜底。
@@ -71,21 +87,21 @@ export function registerLorasRoutes(on, deps) {
       // 大小写对不上就会静默回落到训练标签（实测露西被当成 side ponytail）。
       let triggerMap = {};
       try {
-        for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'lora-triggers.json'), 'utf8')))) {
+        for (const [k, v] of Object.entries(JSON.parse(await fs.promises.readFile(path.join(STATE_DIR, 'lora-triggers.json'), 'utf8')))) {
           triggerMap[String(k).toLowerCase()] = v;
         }
       } catch { /* 还没导出过就回落训练词 */ }
       // 控制台手填的触发词（最高优先级，永不被 lora_sync 覆盖）
       let triggerOverride = {};
       try {
-        for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'lora-trigger-overrides.json'), 'utf8')))) {
+        for (const [k, v] of Object.entries(JSON.parse(await fs.promises.readFile(path.join(STATE_DIR, 'lora-trigger-overrides.json'), 'utf8')))) {
           triggerOverride[String(k).toLowerCase()] = v;
         }
       } catch { /* 没手填就跳过 */ }
       const metaTriggerMap = {};
       let metaAll = {};
       try {
-        metaAll = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'lora-meta.json'), 'utf8'));
+        metaAll = JSON.parse(await fs.promises.readFile(path.join(STATE_DIR, 'lora-meta.json'), 'utf8'));
         for (const [k, v] of Object.entries(metaAll)) metaTriggerMap[String(k).toLowerCase()] = String(v?.triggers || '');
       } catch { /* 没表就只用调校表 */ }
       const pickTrigger = (file, baseName, tags) => {
@@ -111,25 +127,25 @@ export function registerLorasRoutes(on, deps) {
       const out = [];
       for (const { rel: file, name: baseName } of files) {
         const full = path.join(loraDir, file);
-        const st = statByRel.get(file) ?? fs.statSync(full);
+        const st = statByRel.get(file) ?? await fs.promises.stat(full);
         let outputName = '';
         let base = '';
         let topTags = [];
         let dim = 0;
         try {
-          const fd = fs.openSync(full, 'r');
+          const fd = await fs.promises.open(full, 'r');
           // 【2026-11-18 修·P2】原来 closeSync 写在读取之后的直线上：文件损坏 / readSync 抛错 /
           // 长度字段异常时会跳出，fd 永不关闭；扫两轮几百个 LoRA 就可能撞 EMFILE，
           // 把整个桥接的 fs 操作（含状态落盘）一起拖死。改成 try/finally 必关。
           let lenBuf, head;
           try {
             lenBuf = Buffer.alloc(8);
-            fs.readSync(fd, lenBuf, 0, 8, 0);
+            await fd.read(lenBuf, 0, 8, 0);
             const len = Number(lenBuf.readBigUInt64LE(0));
             head = Buffer.alloc(Math.min(len, 2 * 1024 * 1024));
-            fs.readSync(fd, head, 0, head.length, 8);
+            await fd.read(head, 0, head.length, 8);
           } finally {
-            try { fs.closeSync(fd); } catch {}
+            try { await fd.close(); } catch {}
           }
           const meta = JSON.parse(head.toString('utf8').replace(/\u0000+$/, '')).__metadata__ || {};
           outputName = String(meta.ss_output_name || '');
@@ -248,12 +264,10 @@ export function registerLorasRoutes(on, deps) {
         ok: true, dir: loraDir, count: out.length, duplicates, loras: out,
         updatedAt: Date.now(), sig: dirSig,
       };
-      listCache = { sig: dirSig, at: Date.now(), payload };
-      sendJson(payload);
-    } catch (error) {
-      sendJson({ ok: false, error: `读取 LoRA 目录失败：${error?.message || error}` }, 500);
+      if (version === generation) listCache = { sig: dirSig, at: Date.now(), payload };
+      return payload;
     }
-  });
+  }
   // ── LoRA 触发词手填（控制台卡片上的「补」按钮）────────────────────
   // 只写 state/lora-trigger-overrides.json，不碰模型文件；优先级高于调校表和训练词。
 
@@ -275,6 +289,8 @@ export function registerLorasRoutes(on, deps) {
     if (trigger) map[key] = trigger;
     else delete map[key];
     fs.writeFileSync(store, JSON.stringify(map, null, 1), 'utf8');
+    generation++;
+    scans.clear();
     listCache = null;
     sendJson({ ok: true, file: key, trigger });
   });

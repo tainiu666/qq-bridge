@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 // 联网搜索（MCP `web_search` 的实现）。
 //
 // 设计目标：**优先复用 DSH 原本的联网搜索能力**，而不是自己抓 Bing 的搜索结果页。
@@ -436,10 +437,12 @@ export async function bingSearch(query, config = defaultConfig) {
   return parseBingHtml(res.body, maxResults);
 }
 
-const cache = new Map(); // `${provider}|${query}` -> { at, value }
+const cache = new Map();
+const inFlight = new Map();
 
 export function clearSearchCache() {
   cache.clear();
+  inFlight.clear();
 }
 
 /**
@@ -513,10 +516,29 @@ export async function webSearch(query, options = {}) {
   if (!q) throw new Error('查询词为空');
   const config = { ...loadSearchConfig(options.root ?? process.cwd()), ...(options.config ?? {}) };
   const wanted = options.provider ?? config.provider;
-  const cacheKey = `${wanted}|${q}|${config.maxResults}`;
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.value;
+  const cacheKey = createHash('sha256').update(JSON.stringify([
+    options.root ?? process.cwd(), wanted, q, config,
+  ])).digest('hex');
+  const now = Date.now();
+  for (const [key, entry] of cache) {
+    if (now - entry.at >= CACHE_TTL_MS) cache.delete(key);
+  }
+  if (cache.has(cacheKey)) return structuredClone(cache.get(cacheKey).value);
+  if (inFlight.has(cacheKey)) return structuredClone(await inFlight.get(cacheKey));
+  const request = searchUncached(q, config, wanted);
+  if (inFlight.size >= CACHE_MAX_ENTRIES) return request;
+  inFlight.set(cacheKey, request);
+  try {
+    const value = await request;
+    // A cache clear during the request invalidates its right to publish.
+    if (inFlight.get(cacheKey) === request) storeResult(cacheKey, value);
+    return structuredClone(value);
+  } finally {
+    if (inFlight.get(cacheKey) === request) inFlight.delete(cacheKey);
+  }
+}
 
+async function searchUncached(q, config, wanted) {
   const attemptDeepSeek = async (_remaining, deadlineMs) => {
     const results = await deepseekSearch(q, { ...config, deadlineMs });
     return { query: q, provider: 'deepseek', results };
@@ -548,9 +570,12 @@ export async function webSearch(query, options = {}) {
   if (Array.isArray(value.results) && value.results.length === 0) {
     value = { ...value, note: [value.note, '没有搜到结果（可换个说法/加限定词；仍为空就不要再重复搜索）'].filter(Boolean).join('；') };
   }
+  return value;
+}
+
+function storeResult(cacheKey, value) {
   cache.set(cacheKey, { at: Date.now(), value });
   if (cache.size > CACHE_MAX_ENTRIES) {
     for (const key of [...cache.keys()].slice(0, cache.size - CACHE_MAX_ENTRIES)) cache.delete(key);
   }
-  return value;
 }

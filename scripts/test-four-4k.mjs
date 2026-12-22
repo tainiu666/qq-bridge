@@ -552,9 +552,15 @@ await test('hidden idle console skips polling and resumes on visibility', async 
   poll.run();
   assert.equal(backend.to('/api/state').length, 0);
   assert.equal(backend.to('/api/logs').length, 0);
+  assert.equal(vm.runInContext('pollDelay()', poll.context), 60000);
+  poll.sandbox.pendingOperation = { action: 'start' };
+  assert.equal(vm.runInContext('pollDelay()', poll.context), 5000);
+  poll.sandbox.pendingOperation = null;
   poll.document.hidden = false;
   poll.document.dispatchEvent({ type: 'visibilitychange' });
   await waitFor(() => poll.renderCalls.length === 1, 'resume console');
+  assert.equal(vm.runInContext('pollDelay()', poll.context), 5000);
+  assert.equal(vm.runInContext('lastActivity -= 61000; pollDelay()', poll.context), 15000);
   assert.equal(backend.to('/api/state').length, 1);
   assert.equal(backend.to('/api/logs').length, 1);
 });

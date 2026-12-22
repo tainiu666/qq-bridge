@@ -56,6 +56,13 @@ function blockDefaultDir(fsImpl, root) {
   };
   return new Proxy(fsImpl, {
     get(target, prop) {
+      if (prop === 'promises') return blockDefaultDir(target.promises, root);
+      if (['readFile', 'open', 'stat', 'readdir'].includes(prop)) {
+        return async (p, ...args) => {
+          if (isBlocked(p)) throw new Error('fixture blocked default directory');
+          return target[prop](p, ...args);
+        };
+      }
       if (prop === 'existsSync') {
         return (p) => (isBlocked(p) ? false : target.existsSync(p));
       }
@@ -87,21 +94,34 @@ async function testListDirPriority() {
     let reads = 0, stats = 0;
     let routes = registerRoutes({ loraDir: dirLora, imageGen: { loraDir: dirImageGen } }, stateDir, {
       ...fs,
-      readFileSync(file, ...args) {
-        if (file === meta) reads++;
-        return fs.readFileSync(file, ...args);
-      },
-      statSync(file, ...args) {
-        if (String(file).endsWith('.safetensors')) stats++;
-        return fs.statSync(file, ...args);
+      promises: {
+        ...fs.promises,
+        readFile(file, ...args) {
+          if (file === meta) reads++;
+          return fs.promises.readFile(file, ...args);
+        },
+        stat(file, ...args) {
+          if (String(file).endsWith('.safetensors')) stats++;
+          return fs.promises.stat(file, ...args);
+        }
       }
     });
-    let res = await invoke(routes.get('GET /api/loras/list'));
+    const list = routes.get('GET /api/loras/list');
+    let [res, concurrent] = await Promise.all([invoke(list), invoke(list)]);
+    assert.deepEqual(concurrent.payload, res.payload);
     assert.equal(res.status, 200);
     assert.equal(res.payload.ok, true);
     assert.equal(reads, 1);
     assert.equal(stats, 1);
     assert.equal(res.payload.loras[0].base, 'fixture');
+    assert.equal((await invoke(list)).payload.cached, true);
+    assert.equal(reads, 1);
+    fs.writeFileSync(path.join(stateDir, 'lora-rank.json'), JSON.stringify({
+      'from-lora.safetensors': { score: 7 }
+    }));
+    const updated = await invoke(list);
+    assert.equal(updated.payload.loras[0].rank, 7);
+    assert.equal(reads, 2);
     assert.equal(res.payload.dir, dirLora);
     assert.deepEqual(res.payload.loras.map((x) => x.file), ['from-lora.safetensors']);
 

@@ -64,7 +64,7 @@ let pendingManual = false;
 async function refresh(force = false) {
   // 暂停只停自动轮询：强制请求（手动刷新 / 重试 / R）照常进行
   // Keep tracking operations already in progress while the tab is hidden.
-  if (!force && document.hidden && !pendingOperation && !pendingRestartAttempt) {
+  if (!force && document.hidden && !pendingOperation && !pendingRestartAttempt && !restartRunning) {
     scheduleRefresh();
     return { ok: false, skipped: true };
   }
@@ -328,12 +328,23 @@ $('#btnDshRestart').onclick = () => act('dshRestart');
 $('#btnDshPause').onclick = () => act('dshPause');
 $('#btnDshResume').onclick = () => act('dshResume');
 // 2026-12-08：轮询改成「有界退避 + 自调度」。
-// 正常前台 5 秒、后台 15 秒；连续失败按 2→4→8→16→30 秒退避，恢复后立刻回到 5 秒。
+// 前台 5 秒、闲置 15 秒、隐藏且空闲时只检查是否恢复；连续失败按 2→4→8→16→30 秒退避，恢复后立刻回到 5 秒。
 let refreshTimer = null;
 let failStreak = 0;
+let lastActivity = Date.now();
+function markActivity() {
+  const idle = Date.now() - lastActivity >= 60000;
+  lastActivity = Date.now();
+  if (idle && !document.hidden && !paused && !refreshing) void refresh();
+}
+for (const event of ['pointerdown', 'keydown', 'scroll']) {
+  document.addEventListener(event, markActivity, { passive: true });
+}
 function pollDelay() {
   if (failStreak > 0) return Math.min(30000, 2000 * Math.pow(2, Math.min(failStreak - 1, 4)));
-  return document.hidden ? 15000 : 5000;
+  if (pendingOperation || pendingRestartAttempt || restartRunning) return 5000;
+  if (document.hidden) return 60000;
+  return Date.now() - lastActivity >= 60000 ? 15000 : 5000;
 }
 function scheduleRefresh() {
   // 只留一个 timer：清掉旧的再设。visibilitychange / 暂停恢复 / 动作后刷新
@@ -344,6 +355,7 @@ function scheduleRefresh() {
   refreshTimer = setTimeout(() => { refreshTimer = null; void refresh(); }, pollDelay());
 }
 document.addEventListener('visibilitychange', () => {
+  lastActivity = Date.now();
   if (document.hidden) scheduleRefresh();
   else void refresh();
 });

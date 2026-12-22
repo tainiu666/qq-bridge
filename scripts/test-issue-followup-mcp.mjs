@@ -299,11 +299,24 @@ test('#17 empty search results include diagnostics on first and cached reads', a
   try {
     searchModule.clearSearchCache();
     const options = { root: fixtureRoot, provider: 'bing', config: { maxResults: 8 } };
-    const first = await searchModule.webSearch('fixture empty search', options);
+    const [first, concurrent] = await Promise.all([1, 2].map(() =>
+      searchModule.webSearch('fixture empty search', options)));
+    assert.deepEqual(first, concurrent);
+    assert.notEqual(first, concurrent);
+    concurrent.results.push('fixture');
     const cached = await searchModule.webSearch('fixture empty search', options);
     assert.deepEqual(first.results, []);
     assert.match(first.note, /没有搜到结果/);
     assert.equal(cached.note, first.note);
     assert.equal(requests, 2, 'RSS and HTML fallback run once, then cache the diagnostic');
+    assert.deepEqual(cached.results, []);
+    await searchModule.webSearch('fixture empty search', { ...options, config: { maxResults: 8, timeoutMs: 10000 } });
+    assert.equal(requests, 4, 'different configurations are isolated');
+    searchModule.clearSearchCache();
+    const stale = searchModule.webSearch('fixture empty search', options);
+    searchModule.clearSearchCache();
+    await stale;
+    await searchModule.webSearch('fixture empty search', options);
+    assert.equal(requests, 8, 'an invalidated in-flight result cannot refill the cache');
   } finally { fs.rmSync(fixtureRoot, { recursive: true, force: true }); }
 });
