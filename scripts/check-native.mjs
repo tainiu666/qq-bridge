@@ -11,6 +11,7 @@ const cases = [
 ];
 const probe = createNativeProbe();
 try {
+  assert.equal((await probe.request(Buffer.alloc(0), 0)).toString(), 'qq-perf/1');
   for (const html of cases) {
     const result = await probe.compare(html);
     assert.ok(result.available && result.equal, 'mismatch for ' + html.slice(0, 45));
@@ -38,4 +39,10 @@ for (const source of [
     assert.equal(result.equal, false);
     assert.equal(result.available, source.endsWith('97]))'));
   } finally { mock.close(); }
+}
+
+for (const [op, bytes] of [[0, 1], [2, 1], [3, 64 * 32 * 3], [255, 0]]) {
+  const invalid = createNativeProbe();
+  try { await assert.rejects(invalid.request(Buffer.alloc(bytes), op)); }
+  finally { invalid.close(); }
 }

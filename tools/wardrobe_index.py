@@ -162,7 +162,7 @@ def source_version(path):
     return [2, os.path.abspath(path), st.st_size, st.st_mtime_ns, st.st_ino]
 
 
-def cached_palette(cache, stem, path, im, need_hair=False):
+def cached_palette(cache, stem, path, im, need_hair=False, worker=None):
     """按(size,mtime_ns)复用色板；版本不符或条目残缺则重算。"""
     ver = source_version(path)
     old = cache.get(stem)
@@ -172,15 +172,36 @@ def cached_palette(cache, stem, path, im, need_hair=False):
             return isinstance(rows, list) and all(isinstance(v, (tuple, list)) and len(v) == 3 for v in rows)
         if valid(pal) and (not need_hair or valid(old.get("hair"))):
             return pal, old.get("hair")
-    pal = palette(im)
-    hair = palette(im, 0.0, 0.34) if need_hair else None
+    def compute(hair):
+        def original():
+            return palette(im, 0.0, 0.34) if hair else palette(im)
+        return worker.compute(im, hair, original) if worker else original()
+    pal = compute(False)
+    hair = compute(True) if need_hair else None
     cache[stem] = {"ver": ver, "pal": pal}
     if need_hair:
         cache[stem]["hair"] = hair
     return pal, hair
 
 
+def color_label(r, g, b):
+    return cn_color(*rgb2hsv(r, g, b))
+
+
 def main():
+    mode = os.environ.get("QQB_PALETTE_MODE", "python")
+    worker = None
+    if mode in ("native", "shadow"):
+        from native_palette import NativePalette
+        worker = NativePalette(color_label, mode)
+    try:
+        return build_index(worker)
+    finally:
+        if worker:
+            worker.close()
+
+
+def build_index(worker=None):
     names = [f for f in os.listdir(SRC) if f.lower().endswith(".png")]
     names.sort()
     entries = []
@@ -210,7 +231,7 @@ def main():
             if mo:
                 code = mo.group(1).upper()
                 kind, cn = OUTFIT[code]
-                pal, _ = cached_palette(cache, stem, path, im)
+                pal, _ = cached_palette(cache, stem, path, im, worker=worker)
                 entries.append({
                     "n": stem, "k": kind, "c": cn, "i": int(mo.group(2)),
                     "w": w, "h": h, "pal": [list(p) for p in pal],
@@ -218,7 +239,7 @@ def main():
                 })
             else:
                 if mf:
-                    pal, hair = cached_palette(cache, stem, path, im, True)
+                    pal, hair = cached_palette(cache, stem, path, im, True, worker=worker)
                     entries.append({
                         "n": stem, "k": "face", "c": "人像面部",
                         "w": w, "h": h, "pal": [list(p) for p in pal],

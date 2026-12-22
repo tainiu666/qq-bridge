@@ -1,0 +1,102 @@
+"""Opt-in palette accelerator. One child and one outstanding frame per index build."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+from PIL import Image
+
+BINARY = Path(__file__).resolve().parents[1] / "native/qq-perf/target/release" / (
+    "qq-perf.exe" if os.name == "nt" else "qq-perf")
+
+
+def decode(data, pixels, label):
+    result = []
+    denominator = None
+    used = 0
+    previous = pixels
+    for entry in data.decode("ascii").split(",") if data else []:
+        if not re.fullmatch(r"#[0-9A-F]{6}:[0-9]+:[0-9]+", entry):
+            raise ValueError("invalid palette")
+        color, n, total = entry.split(":")
+        n, total = int(n), int(total)
+        used += n
+        if (len(result) >= 3 or not 0 < used <= total <= pixels or n > previous
+                or n * 100 < 6 * total or denominator not in (None, total)):
+            raise ValueError("invalid bucket")
+        denominator, previous = total, n
+        result.append((color, round(n / total, 3), label(*bytes.fromhex(color[1:]))))
+    return result
+
+
+class NativePalette:
+    def __init__(self, label, mode="shadow", command=None, timeout=3):
+        self.label, self.mode = label, mode
+        self.command = command or [BINARY]
+        self.timeout = timeout
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.child = None
+        self.disabled = False
+        self.calls = 0
+
+    def _exchange(self, op, payload):
+        # Include pipe writes in the deadline, also for a child that stops reading.
+        child = self.child
+
+        def transact():
+            child.stdin.write(struct.pack(">BI", op, len(payload)) + payload)
+            child.stdin.flush()
+            size, = struct.unpack(">I", child.stdout.read(4))
+            if size > 128:
+                raise ValueError("oversized response")
+            data = child.stdout.read(size)
+            if len(data) != size:
+                raise EOFError("truncated response")
+            return data
+
+        return self.pool.submit(transact).result(timeout=self.timeout)
+
+    def close(self):
+        self.disabled = True
+        if self.child is not None:
+            child, self.child = self.child, None
+            try:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                print("palette cleanup incomplete", file=sys.stderr)
+            if child.poll() is not None:
+                for stream in (child.stdin, child.stdout):
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        self.pool.shutdown(wait=False)
+
+    def compute(self, image, hair, baseline):
+        if self.disabled:
+            return baseline()
+        try:
+            if self.child is None:
+                self.child = subprocess.Popen(
+                    self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if self._exchange(0, b"") != b"qq-perf/1":
+                    raise ValueError("protocol mismatch")
+            raw = image.convert("RGB").resize((64, 96), Image.Resampling.BILINEAR).tobytes()
+            value = decode(self._exchange(3 if hair else 2, raw), 2048 if hair else 6144, self.label)
+            self.calls += 1
+        except (OSError, ValueError, EOFError, TimeoutError, struct.error, RuntimeError) as exc:
+            print("palette fallback", type(exc).__name__, file=sys.stderr)
+            self.close()
+            return baseline()
+        if self.mode == "native":
+            return value
+        expected = baseline()
+        if value != expected:
+            print("palette mismatch, disabling worker", file=sys.stderr)
+            self.close()
+        return expected

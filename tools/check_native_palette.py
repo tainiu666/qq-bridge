@@ -55,6 +55,44 @@ def check(palette):
     print("palette samples matched", len(images))
 
 
+def check_worker(palette, label):
+    from native_palette import NativePalette, decode
+    for packet in (b"#123456:0:0", b"#123456:2:1", b"#112233:3:4,#223344:2:4", b"junk"):
+        try:
+            decode(packet, 6144, label)
+        except ValueError:
+            continue
+        raise AssertionError("invalid bucket accepted")
+    worker = NativePalette(label, "native")
+    try:
+        for i, im in enumerate(samples()):
+            for hair in (False, True):
+                expected = palette(im, 0, 0.34 if hair else 1)
+                actual = worker.compute(im, hair, lambda: None)
+                assert actual == expected, (i, hair, actual, expected)
+        assert worker.calls == 68
+    finally:
+        worker.close()
+    print("full and hair labels matched", worker.calls)
+
+    shadow = NativePalette(label)
+    try:
+        assert shadow.compute(im, True, lambda: ["different"]) == ["different"]
+        assert shadow.disabled and shadow.calls == 1
+    finally:
+        shadow.close()
+
+    for command in ([str(BINARY) + ".absent"],
+                    [sys.executable, "-c", "import time;time.sleep(10)"],
+                    [sys.executable, "-c", "import sys;sys.stdout.buffer.write(bytes([0,0,0,1,48]))"]):
+        worker = NativePalette(label, "native", command, timeout=0.5)
+        try:
+            assert worker.compute(im, False, lambda: "fallback") == "fallback"
+            assert worker.disabled
+        finally:
+            worker.close()
+
+
 def bench(palette):
     image = list(samples())[8]
     start_time = time.perf_counter()
@@ -97,7 +135,8 @@ def bench(palette):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["REFS_OUT"] = tmp
-        from wardrobe_index import palette
+        from wardrobe_index import palette, color_label
         check(palette)
+        check_worker(palette, color_label)
         if "--bench" in sys.argv:
             bench(palette)

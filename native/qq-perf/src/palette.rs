@@ -23,10 +23,15 @@ fn bucket(rgb: &[u8]) -> Option<usize> {
     Some((h * 12.) as usize % 12 * 16 + bin(s) * 4 + bin(v))
 }
 
-// Only full-height, pre-resized RGB input. Stable ties follow first occurrence.
-pub fn extract(data: &[u8]) -> String {
+const WIDTH: usize = 64;
+const HEIGHT: usize = 96;
+const HAIR_ROWS: usize = 32; // wardrobe_index.palette(im, 0.0, 0.34)
+
+// Pre-resized 64x96 RGB input. Background uses all four frame corners.
+// Stable ties follow first occurrence.
+fn extract_rows(data: &[u8], rows: usize) -> String {
     let bg = [0, 1, 2].map(|k| {
-        [0, 63, 95 * 64, 96 * 64 - 1]
+        [0, WIDTH - 1, (HEIGHT - 1) * WIDTH, HEIGHT * WIDTH - 1]
             .iter()
             .map(|i| data[i * 3 + k] as f64)
             .sum::<f64>()
@@ -35,7 +40,7 @@ pub fn extract(data: &[u8]) -> String {
     let mut sums = [[0usize; 4]; 192];
     let mut order = Vec::new();
     let mut total = 0;
-    for rgb in data.chunks_exact(3) {
+    for rgb in data[..rows * WIDTH * 3].chunks_exact(3) {
         if (0..3).map(|i| (rgb[i] as f64 - bg[i]).powi(2)).sum::<f64>() < 324. {
             continue;
         }
@@ -61,4 +66,82 @@ pub fn extract(data: &[u8]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",")
+}
+
+pub fn extract(data: &[u8]) -> String {
+    extract_rows(data, HEIGHT)
+}
+
+pub fn extract_hair(data: &[u8]) -> String {
+    extract_rows(data, HAIR_ROWS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(fill: [u8; 3]) -> Vec<u8> {
+        fill.iter()
+            .copied()
+            .cycle()
+            .take(WIDTH * HEIGHT * 3)
+            .collect()
+    }
+
+    fn set_px(buf: &mut [u8], x: usize, y: usize, rgb: [u8; 3]) {
+        let i = (y * WIDTH + x) * 3;
+        buf[i..i + 3].copy_from_slice(&rgb);
+    }
+
+    #[test]
+    fn hair_uses_top_rows_and_keeps_denominator() {
+        let mut buf = image([128, 128, 128]);
+        for y in HAIR_ROWS..HEIGHT {
+            for x in 0..WIDTH {
+                set_px(&mut buf, x, y, [0, 255, 0]);
+            }
+        }
+        set_px(&mut buf, 0, HEIGHT - 1, [128, 128, 128]);
+        set_px(&mut buf, WIDTH - 1, HEIGHT - 1, [128, 128, 128]);
+        for idx in 64..194 {
+            let (y, x) = (idx / WIDTH, idx % WIDTH);
+            set_px(&mut buf, x, y, [200, 0, 0]);
+        }
+        assert_eq!(extract_hair(&buf), "#C80000:130:130");
+    }
+
+    #[test]
+    fn hair_background_uses_all_four_corners() {
+        let mut buf = image([0, 0, 0]);
+        for y in HAIR_ROWS..HEIGHT {
+            for x in 0..WIDTH {
+                set_px(&mut buf, x, y, [255, 255, 255]);
+            }
+        }
+        assert_eq!(extract_hair(&buf), "#000000:2048:2048");
+    }
+
+    #[test]
+    fn extract_still_counts_full_frame() {
+        let mut buf = image([128, 128, 128]);
+        for y in 0..HAIR_ROWS {
+            for x in 0..WIDTH {
+                set_px(&mut buf, x, y, [200, 0, 0]);
+            }
+        }
+        for y in HAIR_ROWS..HEIGHT {
+            for x in 0..WIDTH {
+                set_px(&mut buf, x, y, [0, 0, 255]);
+            }
+        }
+        for (x, y) in [
+            (0, 0),
+            (WIDTH - 1, 0),
+            (0, HEIGHT - 1),
+            (WIDTH - 1, HEIGHT - 1),
+        ] {
+            set_px(&mut buf, x, y, [128, 128, 128]);
+        }
+        assert_eq!(extract(&buf), "#0000FF:4094:6140,#C80000:2046:6140");
+    }
 }

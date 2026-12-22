@@ -15,12 +15,20 @@ fn main() -> io::Result<()> {
         }
         input.read_exact(&mut frame[1..])?;
         let len = u32::from_be_bytes(frame[1..].try_into().unwrap()) as usize;
-        if len > MAX_INPUT || !(frame[0] == 1 || (frame[0] == 2 && len == 64 * 96 * 3)) {
+        if len > MAX_INPUT
+            || !((frame[0] == 0 && len == 0)
+                || frame[0] == 1
+                || (matches!(frame[0], 2 | 3) && len == 64 * 96 * 3))
+        {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut data = vec![0; len];
         input.read_exact(&mut data)?;
-        let text = if frame[0] == 2 {
+        let text = if frame[0] == 0 {
+            "qq-perf/1".to_owned()
+        } else if frame[0] == 3 {
+            palette::extract_hair(&data)
+        } else if frame[0] == 2 {
             palette::extract(&data)
         } else {
             let html = std::str::from_utf8(&data).map_err(|_| io::ErrorKind::InvalidData)?;
