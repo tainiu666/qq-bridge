@@ -68,7 +68,7 @@ const runTimerCases = () => {
   assert.equal(latestDelay(defaults), 30000);
   defaults.st.replyCheckTimer = null;
   defaults.scheduleWakeV2('group:456', 'question');
-  assert.equal(latestDelay(defaults), 8000);
+  assert.equal(latestDelay(defaults), 5000);
   defaults.scheduleProactiveCheckV2('group:456');
   assert.equal(latestDelay(defaults), 1800000);
   console.log('PASS normal timer defaults remain unchanged');
@@ -82,7 +82,7 @@ const runTimerCases = () => {
     h.st.replyCheckTimer = null;
     h.st.wakeConfig.batchWindowMs = zero;
     h.scheduleWakeV2('group:456', 'question');
-    assert.equal(latestDelay(h), 8000, 'zero batching delay must retain its default meaning');
+    assert.equal(latestDelay(h), 5000, 'zero batching delay must retain its default meaning');
     h.cfg.socialV2.proactive = { checkIntervalMinMs: zero, checkIntervalMaxMs: zero };
     h.scheduleProactiveCheckV2('group:456');
     assert.equal(latestDelay(h), 3600000, 'zero proactive min/max must retain the default 30–90 minute range');

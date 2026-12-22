@@ -438,6 +438,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   const setStickerEntries = (next) => { stickerEntries = Array.isArray(next) ? next : []; };
   const getStickerEntries = () => stickerEntries;
   return {
+    closeGroupMirror: () => groupState.closeMirror(),
     syncInstalledPreset, installedPresetYaml, ensureSession, ensureSlangLearnerSession, runSlangResearch, resolvePresetName, deliverPrompt, drainPromptQueue,
     applyHealedTokens, reportTurnFailure, recordVoiceSentV2, rediscoverDshBase, checkDsh,
     getSlangEntries: () => slangEntries,
@@ -668,6 +669,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
       timers.clear();
       // Windows cannot remove a SQLite file with a live data_version reader.
       optionalModules.exports.closeRevisionDb?.();
+      bridge.closeGroupMirror();
       fs.rmSync(temp, { recursive: true, force: true });
     },
   };
