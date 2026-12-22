@@ -21,6 +21,7 @@ export function createGroupWakeDelivery(deps) {
     // 或已有排队/在途 prompt，则不再投递新的候选唤醒，避免“思维链进行中又塞入一个 question 唤醒”。
     if (opts.requireDelivery && !deps.dshReady) return 'skipped';
     if (isConversationBusyV2(key, st, earlyScope)) {
+      if (opts.recovery) return 'skipped';
       const seq = wakeReasonSeq(reason) || opts.seq || st.lastUnreadSeq || 0;
       if (isDirectedWakeReason(reason) && cfg.socialV2?.steerWhileBusy !== false) {
         const token = st.agentToken;
@@ -36,8 +37,20 @@ export function createGroupWakeDelivery(deps) {
       }
       if (seq > 0 && (st.modelSeenSeqs?.has(seq) || seq <= (Number(st.maxDeliveredSeq) || 0))) return 'skipped';
     }
+    // 定时器触发后，建会话、离线排队、展开媒体都可能跨过重启。
+    // 只保存有原消息的普通唤醒，静默检查、手动调用不转为自动任务。
+    const seq = wakeReasonSeq(reason);
+    const track = seq > 0 && !opts.requireDelivery && !opts.silent;
+    if (track) {
+      st.dispatchingWakes ??= new Map();
+      st.dispatchingWakes.set(seq, { reason, seq, owner: earlyScopeOwner, due: Date.now() });
+      if (st.dispatchingWakes.size > 20) st.dispatchingWakes.delete(st.dispatchingWakes.keys().next().value);
+    }
     const wake = beginWakeV2(key, st, reason, opts, earlyScopeOwner);
-    if (wake.status) return wake.status;
+    if (wake.status) {
+      if (track) st.dispatchingWakes.delete(seq);
+      return wake.status;
+    }
     const wakeScopeOwner = earlyScopeOwner;
     const promptText = '';
     log(`[reserved2] 唤醒 ${slotKeyForScope(baseKeyOfConv(key), earlyScope)}（${reason}）`);
@@ -49,10 +62,12 @@ export function createGroupWakeDelivery(deps) {
       const wakeScope = wakeScopeOwner ? 'owner' : 'guest';
       // 【2026-11-13】支持静默唤醒：只把她叫醒补看/补上下文，本回合的输出不往 QQ 转发。
       // 用于「积压几十条未读、但不想让群里看到她刷一串回复」。
-      const result = await deliverPrompt(key, promptText, { wakeReason: reason, scope: wakeScope, requireDelivery: opts.requireDelivery, silent: opts?.silent === true });
+      const result = await deliverPrompt(key, promptText, { wakeReason: reason, scope: wakeScope, requireDelivery: opts.requireDelivery, silent: opts?.silent === true,
+        ...(opts.recovery ? { recovery: opts.recovery } : {}) });
       // 唤醒这一刻最清楚「这个槽现在是谁、哪个人格」，顺手把 GUI 里的会话标题同步过去。
       syncSessionTitle(key, wakeScopeOwner, earlyScope);
       if (result?.ok === false || result?.skipped) {
+        if (track) st.dispatchingWakes.delete(seq);
         pendingWakeKeys.delete(wakeSlotKey);
         disarmPendingWakeLease(wakeSlotKey);
         wake.rollback();
@@ -64,10 +79,12 @@ export function createGroupWakeDelivery(deps) {
         log(`[reserved2] 唤醒已入队 ${key}（${reason}），等待 DSH 恢复后补投`);
         return 'queued';
       } else {
+        if (track) st.dispatchingWakes.delete(seq);
         wake.delivered();
         return 'delivered';
       }
     } catch (error) {
+      if (track) st.dispatchingWakes.delete(seq);
       pendingWakeKeys.delete(wakeSlotKey);
       disarmPendingWakeLease(wakeSlotKey);
       wake.rollback();

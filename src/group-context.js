@@ -87,6 +87,38 @@ export function groupLinks(recent, { replyId, userId, address, plain, now }) {
   return { previousBySender: prev.seq, threadSeq: prev.threadSeq || prev.seq };
 }
 
+// 同人后续补一句时，只有确实接在原来话题上才算「实质补充」。
+// 纯无关插话、明确转向第三人、主动换题的都不该让整批回复被拦下重读。
+const supplementLead = /^(?:还有|另外|顺便|对了|再(?:说|补充|加|强调)|补充(?:一下|一句)?|追加|更正|纠正|刚才说的|上面说的|我是说|应该说)/u;
+const thirdPartyTurn = /(?:^|[，,。！!？?；;\s])(?:你们|你俩|你们俩|大家|各位|楼上|楼下|他俩|他们|她们|几位)(?:[，,：:\s]*)(?:觉得|怎么看|来|帮|说说|看看|说|聊|上|打|一起|呢)|(?:^|[，,。！!？?；;\s])(?:找|问|叫|让|跟)(?:他|她|他们|她们)(?:去|聊|说|吧|呢)?|@[^\s@，,。！!？?]{1,24}|(?:^|[，,：:\s])[^\s，,：:。！!？?]{1,10}[，,：:]\s*(?:你|您)(?:来|帮|看看|说说|觉得|怎么看|呢|试试)/u;
+const topicStopChars = new Set('的了呢吗吧啊呀嘛哦嗯我你他她它们在是有就不都很也还要会这那个些和与及把被给让对跟向从到为以于之其而且但是因为所以如果可能应该已经一下一是不没别'.split(''));
+function topicBigrams(text) {
+  const set = new Set();
+  const s = String(text || '').toLowerCase().replace(/[^\p{Script=Han}a-z0-9]+/gu, ' ').trim();
+  for (const chunk of s.split(/\s+/u)) {
+    if (/^[a-z0-9]+$/u.test(chunk)) { if (chunk.length >= 2) set.add(chunk); continue; }
+    const han = chunk.match(/\p{Script=Han}/gu) || [];
+    for (let i = 0; i + 1 < han.length; i++) {
+      if (topicStopChars.has(han[i]) && topicStopChars.has(han[i + 1])) continue;
+      set.add(han[i] + han[i + 1]);
+    }
+  }
+  return set;
+}
+function sameTopic(targetText, text) {
+  const a = topicBigrams(targetText);
+  for (const gram of topicBigrams(text)) if (a.has(gram)) return true;
+  const prior = subjects.filter(re => re.test(targetText));
+  return prior.length > 0 && prior.some(re => re.test(text));
+}
+function substantiveSupplement(target, text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (changesSubject(target.plain || target.text, t)) return false;
+  if (thirdPartyTurn.test(t)) return false;
+  return supplementLead.test(t) || sameTopic(target.plain || target.text, t);
+}
+
 export function relevantGroupUpdate(target, m, previous) {
   const text = m.plain || m.text || '';
   const same = !!target.userId && m.userId === target.userId;
@@ -96,8 +128,17 @@ export function relevantGroupUpdate(target, m, previous) {
   if (m.address === 'discussion') return false;
   const correcting = m.correction || groupCorrection(text);
   if (m.address === 'other') return linked && correcting;
-  if (linked) return true;
-  if (same) return correcting || !changesSubject(target.plain || target.text, text);
+  // previousBySender 只说明 45 秒内同一人又说话，不能当作主动引用。
+  if (linked && (m.replyToSeq || !m.previousBySender)) return true;
+  if (m.previousAddress === 'other') return false;
+  if (same) {
+    if (correcting || /^(?:不对|改成|说错|等等|算了|其实|是指|应该是|要|不要|换成|用|别|先不|不用|加上|只要|记得|最好|请|能不能|可以|[0-9])/u.test(text.trim())) return true;
+    if (m.address === 'name' || m.address === 'self' || m.quoteTargetIsSelf || m.hasMedia || m.hasForward) return true;
+    // 很短的后续参数（如颜色、尺寸、时间）可能是原请求不可少的补充。
+    if (linked && text.trim() && text.trim().length <= 8 && !thirdPartyTurn.test(text)
+        && !/^(?:哈+|嘿+|[笑乐]死我了|[6]+|嗯+|好[的吧]?)[！!。~～]*$/u.test(text.trim())) return true;
+    return substantiveSupplement(target, text);
+  }
   return /^人家是/u.test(text) && previous?.seq > target.seq && !previous.recalled
     && /偷懒|弄错|搞错|做错|不对/u.test(previous.plain || previous.text);
 }

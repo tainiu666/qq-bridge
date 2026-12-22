@@ -5799,9 +5799,9 @@ function fillV2Config(config) {
     document.getElementById('v2WakeHint').value = w.recommendedHint || '';
     document.getElementById('v2SleepMinMs').value = (w.sleepMinMs ?? 60000) / 1000;
     document.getElementById('v2SleepMaxMs').value = Math.round((w.sleepMaxMs || 0) / 1000);
-    document.getElementById('v2MaxWakeMin').value = w.maxWakePerMinute ?? 1;
-    document.getElementById('v2MaxWakeHour').value = w.maxWakePerHour ?? 12;
-    document.getElementById('v2BatchWindowMs').value = w.batchWindowMs ?? 8000;
+    document.getElementById('v2MaxWakeMin').value = w.maxWakePerMinute ?? 4;
+    document.getElementById('v2MaxWakeHour').value = w.maxWakePerHour ?? 60;
+    document.getElementById('v2BatchWindowMs').value = w.batchWindowMs ?? 5000;
     document.getElementById('v2NoActionLimit').value = w.noActionLimit ?? 3;
     document.getElementById('v2MaxWakeConfigReminders').value = w.maxWakeConfigReminders ?? 2;
     document.getElementById('v2PreSleepWaitEnabled').checked = w.preSleepWaitEnabled !== false;
@@ -5861,6 +5861,12 @@ function readV2Form() {
     const value = document.getElementById(name).valueAsNumber;
     return Number.isFinite(value) ? Math.max(0, Math.round(value)) : fallback;
   }
+  function wakeLimit(name, fallback) {
+    const raw = document.getElementById(name).value;
+    if (raw == null || String(raw).trim() === '') return fallback;
+    const value = Number(raw);
+    return Number.isFinite(value) ? Math.max(0, Math.round(value)) : fallback;
+  }
   const tools = {};
   document.querySelectorAll('[data-v2-tool]').forEach(el => { tools[el.dataset.v2Tool] = el.checked; });
   const preSleepWaitMin = document.getElementById('v2PreSleepWaitMin').valueAsNumber;
@@ -5887,9 +5893,9 @@ function readV2Form() {
       recommendedHint: document.getElementById('v2WakeHint').value,
       sleepMinMs: milliseconds('v2SleepMinMs', 60) * 1000,
       sleepMaxMs: (Math.round(Number(document.getElementById('v2SleepMaxMs').value) || 0)) * 1000,
-      maxWakePerMinute: Math.round(Number(document.getElementById('v2MaxWakeMin').value) || 0),
-      maxWakePerHour: Math.round(Number(document.getElementById('v2MaxWakeHour').value) || 0),
-      batchWindowMs: Math.round(Number(document.getElementById('v2BatchWindowMs').value) || 8000),
+      maxWakePerMinute: wakeLimit('v2MaxWakeMin', 4),
+      maxWakePerHour: wakeLimit('v2MaxWakeHour', 60),
+      batchWindowMs: wakeLimit('v2BatchWindowMs', 5000),
       noActionLimit: Math.round(Number(document.getElementById('v2NoActionLimit').value) || 3),
       maxWakeConfigReminders: Math.round(Number(document.getElementById('v2MaxWakeConfigReminders').value) || 2)
     },

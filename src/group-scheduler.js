@@ -88,6 +88,7 @@ export function createGroupScheduler({
     if (!st.pendingWakeReasons.some(r => r && r.reason === base && r.seq === seq)) {
       st.pendingWakeReasons.push({ reason: base, seq, owner });
       if (st.pendingWakeReasons.length > 20) st.pendingWakeReasons.splice(0, st.pendingWakeReasons.length - 20);
+      saveSocialV2State();
     }
     log(`[reserved2] 会话繁忙，暂存唤醒原因 ${key}（${wakeReasonWithSeq(base, seq)}，槽=${scope}，原因=${busyReasonV2(key, st, scope)}）`);
     return 'queued';
@@ -108,6 +109,7 @@ export function createGroupScheduler({
     const directedGroup = key.startsWith('group:') && isDirectedWakeReason(reason);
     const directedBatchMs = groupWakePolicy.DIRECTED_BATCH_MS;
     if (st.pendingWakeTimer) {
+      let pendingChanged = false;
       // 合并窗口内已有待发送唤醒：按优先级升级最终原因，避免先概率后 @ 却仍按概率唤醒。
       const cur = st.pendingWakeReason || reason;
       const pendingDirectedGroup = key.startsWith('group:') && isDirectedWakeReason(cur);
@@ -122,6 +124,7 @@ export function createGroupScheduler({
       })) {
         st.pendingWakeReason = reason;
         st.pendingWakeTrigger = { seq: triggerSeq, owner: triggerOwner };
+        pendingChanged = true;
         log(`[reserved2] 合并窗口内升级唤醒原因 ${key}: ${cur} -> ${reason}`);
       }
       // 【滑动批量窗口】2026-11-01：以前合并只升级原因、不延长定时器 —— 群里节奏一快，
@@ -133,7 +136,11 @@ export function createGroupScheduler({
         if (st.pendingWakeTimer && typeof arm === 'function') {
           // 群里持续来消息时，点名也要尽快交给模型。保留原先更早的投递时点。
           if (key.startsWith('group:') && isDirectedWakeReason(st.pendingWakeReason)) {
-            if (directedGroup && st.pendingWakeDueAt > Date.now() + directedBatchMs) arm(directedBatchMs);
+            if (directedGroup && st.pendingWakeDueAt > Date.now() + directedBatchMs) {
+              arm(directedBatchMs);
+              pendingChanged = true;
+            }
+            if (pendingChanged) saveSocialV2State();
             return;
           }
           // 滑动窗口的封顶公式在 group-wake.js：每来一条 +2 秒，总长封顶 min(3×基础, 基础+12s)。
@@ -145,9 +152,11 @@ export function createGroupScheduler({
           });
           st.pendingWakeExtends = slide.extends;
           arm(slide.delayMs);
+          pendingChanged = true;
           log(`[reserved2] 批量窗口滑动 ${key}：${Math.round(slide.delayMs / 1000)}s`);
         }
       } catch (e) { log(`[reserved2] 批量窗口滑动失败 ${key}：${(e && e.message) || e}`); }
+      if (pendingChanged) saveSocialV2State();
       return;
     }
     // 这一枪该进哪个槽：先用入站带下来的 owner，没有再用 reason 里的 @seq 反查。
@@ -219,6 +228,7 @@ export function createGroupScheduler({
     };
     pendingWakeArmers.set(st, armPendingWake);
     armPendingWake(batchMs);
+    saveSocialV2State();
     log(`[reserved2] 计划唤醒 ${key}（${reason}），${Math.round(batchMs / 1000)}s 后发送`);
   }
 
@@ -493,7 +503,7 @@ export function createGroupScheduler({
       if (!prev || wakePriorityV2(reason) >= wakePriorityV2(prev.reason) && seq >= prev.seq) {
         if (prev) clearTimeout(prev.timer);
         const due = Math.min(prev?.due ?? Infinity, now + waitMs);
-        const item = { reason, seq, due, timer: null };
+        const item = { reason, seq, due, timer: null, owner: earlyScopeOwner === true };
         item.timer = setTimeout(() => {
           if (retries.get(lane) !== item) return;
           retries.delete(lane);
@@ -503,6 +513,7 @@ export function createGroupScheduler({
         }, Math.max(1, due - now));
         item.timer.unref?.();
         retries.set(lane, item);
+        saveSocialV2State();
       }
       log(`[reserved2] 唤醒频率超限，${Math.round(waitMs / 1000)}s 后重试 ${key}（${reason}）`);
       return { status: 'queued' };
@@ -573,6 +584,7 @@ export function createGroupScheduler({
     st.pendingWakeTimer = null;
     st.pendingWakeReason = null;
     st.pendingWakeTrigger = null;
+    saveSocialV2State();
   }
 
   function clearSocialV2Timers(key) {
@@ -584,7 +596,12 @@ export function createGroupScheduler({
     }
     const st = socialV2.conversations.get(key);
     if (!st) return;
-    cancelPendingWakeV2(st);
+    // 清空路径不在这里单独落盘：下面统一清理后只保存一次。
+    pendingWakeArmers.delete(st);
+    if (st.pendingWakeTimer) clearTimeout(st.pendingWakeTimer);
+    st.pendingWakeTimer = null;
+    st.pendingWakeReason = null;
+    st.pendingWakeTrigger = null;
     if (st.sleepTimer) {
       clearTimeout(st.sleepTimer);
       st.sleepTimer = null;
@@ -600,6 +617,9 @@ export function createGroupScheduler({
     for (const retry of st.rateLimitRetries?.values() || []) clearTimeout(retry.timer);
     st.rateLimitRetries?.clear();
     if (Array.isArray(st.pendingWakeReasons)) st.pendingWakeReasons.length = 0;
+    st.restartWakes = [];
+    st.dispatchingWakes?.clear();
+    saveSocialV2State();
   }
 
   return {

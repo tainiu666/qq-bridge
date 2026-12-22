@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import path from 'node:path';
 import { writeFileSync } from 'node:fs';
 import test from 'node:test';
+import { createGroupScheduler } from '../src/group-scheduler.js';
 import { groupAddress, groupLinks, inferLikelyAddressee } from '../src/group-context.js';
 import { createMessageOutboundPolicy } from '../src/message-outbound-policy.js';
 import { bridgeHarness, startFixtureQqTurn } from './audit-bridge-harness.mjs';
@@ -22,6 +23,29 @@ import {
 } from '../src/group-wake.js';
 
 const key = 'group:456';
+test('普通唤醒分钟或小时额度已满时，明确点名仍走独立额度', () => {
+  const wake = { maxWakePerMinute: 4, maxWakePerHour: 60, maxDirectedPerMinute: 10, maxDirectedPerHour: 60 };
+  const triggers = { anyMessage: true, atMention: true, nameMention: true };
+  for (const times of [Array(4).fill(Date.now()), Array(60).fill(Date.now() - 90000)]) {
+    const st = { wakeTimes: [...times], directedWakeTimes: [], wakeConfig: createDefaultWakeConfig(wake) };
+    const { beginWakeV2 } = createGroupScheduler({
+      cfg: { socialV2: { wake } }, socialV2: { conversations: new Map([[key, st]]) },
+      beforeWake() {}, saveSocialV2State() {}
+    });
+    const run = input => beginWakeV2(key, st, evaluateWakeTrigger({ triggers, ...input }), { requireDelivery: true }, false);
+    assert.equal(run({}).status, 'skipped');
+    for (const input of [{ address: 'name' }, { quoteTargetIsSelf: true },
+      { event: { self_id: 42, message: [{ type: 'at', data: { qq: '42' } }] } }]) {
+      const request = run(input);
+      assert.equal(st.directedWakeTimes.length, 1);
+      request.rollback();
+      assert.equal(st.directedWakeTimes.length, 0);
+      assert.deepEqual(st.wakeTimes, times);
+    }
+    st.directedWakeTimes = Array(10).fill(Date.now());
+    assert.equal(run({ address: 'name' }).status, 'skipped');
+  }
+});
 async function fixture(t, options = {}) {
   const h = await bridgeHarness({ ...options, globals: { countMemeWiki: () => 0, memePrefetchText: () => '', ...options.globals } });
   t.after(() => h.close());
@@ -233,6 +257,7 @@ test('1% 改 3% 时整批不发、不消耗额度、不冒充已读，补读后�
   const r = await send(1, ['才吃一个点', '饭量算克制的']);
   assert.equal(r.status, 409);
   assert.equal(r.code, 'qq_context_changed');
+  assert.deepEqual(r.reread, { tool: 'qq_get_unread_messages', args: { afterSeq: 1, limit: 30 }, targetSeq: 1, autoReplay: false });
   assert.equal(r.sent, 0);
   assert.equal(count(), 0);
   assert.equal(st.sendTimes.length, 0);
@@ -574,7 +599,7 @@ test('默认唤醒配置受 config 推荐值约束，定时截止可被注入的
   assert.deepEqual(createDefaultWakeConfig({}, { now, random: () => 0 }), {
     mode: 'diving', infinite: true, sleepUntil: null,
     triggers: { atMention: true, nameMention: true, speakerIds: [], keywords: [], question: true, poke: true, anyMessage: false, probability: 0 },
-    batchWindowMs: 8000, lastWakeAt: 0, wakeCount: 0, noActionCount: 0, confirmedAt: 0, confirmedBy: 'default'
+    batchWindowMs: 5000, lastWakeAt: 0, wakeCount: 0, noActionCount: 0, confirmedAt: 0, confirmedBy: 'default'
   });
   const finite = createDefaultWakeConfig({ recommendedDefaultInfinite: false, recommendedSleepMinMs: 900000, recommendedSleepMaxMs: 900000, sleepMinMs: 5000 }, { now: 0, random: () => 0 });
   assert.deepEqual([finite.infinite, finite.sleepUntil], [false, new Date(900000).toISOString()]);
@@ -655,7 +680,7 @@ test('唤醒原因的 seq 后缀只加给消息类原因，定时器类原样保
   assert.deepEqual([isTimerWakeReason('timeout@seq3'), isTimerWakeReason('catchup')], [true, false]);
 });
 
-test('触发判定的顺序：私聊 > 点名 > 关键词 > 追问 > 盯人 > 概率', () => {
+test('触发判定的顺序：私聊 > 拒绝 > 定向 > anyMessage > 关键词 > 追问 > 盯人 > 概率', () => {
   const atEvent = { self_id: 10002, user_id: 123, message: [{ type: 'at', data: { qq: '10002' } }] };
   assert.equal(evaluateWakeTrigger({ kind: 'private' }), 'private');
   assert.equal(evaluateWakeTrigger({ address: 'declined', triggers: { anyMessage: true } }), null);
@@ -676,10 +701,33 @@ test('触发判定的顺序：私聊 > 点名 > 关键词 > 追问 > 盯人 > �
   assert.equal(evaluateWakeTrigger({ triggers: { probability: 0.5 }, random: () => 0.4 }), 'probability');
   assert.equal(evaluateWakeTrigger({ triggers: { probability: 0.5 }, random: () => 0.6 }), null);
   assert.equal(evaluateWakeTrigger({ triggers: { anyMessage: true }, random: () => 0.99 }), 'anyMessage');
+
+  // 直接组合：全开时 @/引用自己/叫名字走定向，仍先于 anyMessage 与关键词。
+  const allOn = {
+    atMention: true, nameMention: true, keywords: ['猫'], question: true,
+    speakerIds: ['789'], anyMessage: true, probability: 1
+  };
+  assert.equal(evaluateWakeTrigger({ triggers: allOn, event: atEvent, plainText: '猫', random: () => 0 }), 'atMention');
+  assert.equal(evaluateWakeTrigger({ triggers: allOn, quoteTargetIsSelf: true, plainText: '猫', random: () => 0 }), 'atMention');
+  assert.equal(evaluateWakeTrigger({ triggers: allOn, address: 'name', plainText: '猫', random: () => 0 }), 'nameMention');
+  // 定向关闭或无定向信号：anyMessage 普通兜底仍在关键词之前。
+  assert.equal(evaluateWakeTrigger({ triggers: { ...allOn, atMention: false, nameMention: false }, plainText: '猫', random: () => 0 }), 'anyMessage');
+  assert.equal(evaluateWakeTrigger({ triggers: { ...allOn, atMention: false, nameMention: false }, quoteTargetIsSelf: true, plainText: '猫', random: () => 0 }), 'anyMessage');
+  // 明确拒绝：不升级定向，也不落普通兜底。
+  assert.equal(evaluateWakeTrigger({ triggers: allOn, address: 'declined', event: atEvent, quoteTargetIsSelf: true, random: () => 0 }), null);
+  // 明确发给别人：@自己/引用自己不得升级定向，只保留 anyMessage 兜底。
+  assert.equal(evaluateWakeTrigger({ triggers: allOn, address: 'other', event: atEvent, plainText: '猫', random: () => 0 }), 'anyMessage');
+  assert.equal(evaluateWakeTrigger({ triggers: allOn, address: 'discussion', quoteTargetIsSelf: true, plainText: '猫', random: () => 0 }), 'anyMessage');
+  assert.equal(evaluateWakeTrigger({ triggers: allOn, recentMessages: [{ previousAddress: 'other' }], quoteTargetIsSelf: true, plainText: '猫', random: () => 0 }), 'anyMessage');
+  // 关闭 anyMessage 后，发给别人的引用自己不会冒出普通兜底。
+  assert.equal(evaluateWakeTrigger({
+    triggers: { ...allOn, anyMessage: false, keywords: [], question: false, probability: 0 },
+    address: 'other', quoteTargetIsSelf: true
+  }), null);
 });
 
 test('批量窗口夹取、点名 2 秒上限、滑动封顶与合并升级', () => {
-  assert.deepEqual([batchWindowMsOf({}), batchWindowMsOf({ batchWindowMs: 10 }), batchWindowMsOf({ batchWindowMs: 5000 })], [8000, 1000, 5000]);
+  assert.deepEqual([batchWindowMsOf({}), batchWindowMsOf({ batchWindowMs: 10 }), batchWindowMsOf({ batchWindowMs: 5000 })], [5000, 1000, 5000]);
   assert.deepEqual([directedBatchMs(5000, true), directedBatchMs(1500, true), directedBatchMs(5000, false)], [2000, 1500, 5000]);
   assert.deepEqual(slideBatchDelayMs({ baseMs: 8000, initialMs: 8000 }), { extends: 1, capMs: 20000, delayMs: 10000 });
   assert.deepEqual(slideBatchDelayMs({ baseMs: 8000, initialMs: 8000, extends: 9 }), { extends: 10, capMs: 20000, delayMs: 20000 });

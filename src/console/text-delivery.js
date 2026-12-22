@@ -45,7 +45,8 @@ export function createTextDelivery({
       saveSocialV2State();
     }
     if (isGroupReplyCancellation(error)) {
-      sendJson({ ok: false, key, code: error.code, sent: 0, updateSeq: error.updateSeq, error: error.message }, 409);
+      sendJson({ ok: false, key, code: error.code, sent: 0, updateSeq: error.updateSeq,
+        ...(error.code === 'qq_context_changed' && error.reread ? { reread: error.reread } : {}), error: error.message }, 409);
       return;
     }
     if (!delivery) {

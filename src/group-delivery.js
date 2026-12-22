@@ -3,6 +3,14 @@ import { findV2MessageBySeq, unreadMessagesV2 } from './group-history.js';
 import { isGroupReplyCancellation } from './group-send-policy.js';
 import { confirmedMessageId } from './video-delivery.js';
 
+function contextChangedError({ read, readTool, readArgs, updateSeq, targetSeq }) {
+  const message = `整批未发。先调 ${read} 补读到 seq=${updateSeq}，结合原话判断。仍需回答时改写后再发送一次，不要原样重试。明确拒绝、撤回、已答、回执未知时禁止补发。`;
+  return Object.assign(new Error(message), {
+    code: 'qq_context_changed', updateSeq,
+    reread: { tool: readTool, args: readArgs, targetSeq, autoReplay: false }
+  });
+}
+
 export function createGroupDelivery({
   getMode, getSocialV2State, v2ToolEnabled, canonicalV2Key, incomingRef, recalledMessageRefs,
   resolveReplyAudienceV2, captureSendGuard, messageSendQueue, sendAddressOfKey, onebotSend,
@@ -45,13 +53,14 @@ export function createGroupDelivery({
     if (!update) return null;
     // 连同纠正之前的铺垫一起补读，保证该页包含触发拦截的消息。
     const start = unread.find(m => m.seq > target.seq && m.seq >= update.seq - 9 && !shown(m)) ?? update;
+    const readTool = canReadUnread ? 'qq_get_unread_messages' : 'qq_get_recent_messages';
+    const readArgs = canReadUnread ? { afterSeq: start.seq - 1, limit: 30 } : { limit: 30 };
     const read = canReadUnread
-      ? `qq_get_unread_messages(afterSeq=${start.seq - 1}, limit=30)`
+      ? `qq_get_unread_messages(afterSeq=${readArgs.afterSeq}, limit=30)`
       : 'qq_get_recent_messages(limit=30)';
     log(`[群聊] ${key} 回复 seq=${target.seq} 前有未展示的补充 seq=${update.seq}，整批未发`);
     // 只告诉调用方如何补读。未真正读到正文前不能推进 modelSeenSeqs 或已读水位。
-    return Object.assign(new Error(`整批未发。先调 ${read} 查看含 seq=${update.seq} 的补充，结合原话重新判断是否回复。不要原样重试。`),
-      { code: 'qq_context_changed', updateSeq: update.seq });
+    return contextChangedError({ read, readTool, readArgs, updateSeq: update.seq, targetSeq: target.seq });
   }
 
   function sendMessagesV2(key, messages, delays, replyToMessageId, atUserId = null, audience = resolveReplyAudienceV2(key, { replyToMessageId, atUserId })) {

@@ -52,6 +52,34 @@ const { normalizeSpeakerIds: normalizeSpeakerIdsV2, pickWakeTriggers: pickWakeTr
 const WAKE_BUCKET_LIMIT = 200;
 const WAKE_BUCKET_TTL_MS = 60 * 60 * 1000;
 
+// 重启唤醒检查点：只恢复约定的白名单字段，不重新创建计时器。
+const RESTART_WAKE_REASONS = new Set([
+  'anyMessage', 'atMention', 'nameMention', 'private', 'poke', 'videoClip',
+  'question', 'probability', 'keyword', 'speaker', 'bootstrap',
+]);
+
+export function normalizeRestartWakesV2(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const { reason, seq, owner, due } = raw;
+    if (!RESTART_WAKE_REASONS.has(reason)) continue;
+    if (!Number.isSafeInteger(seq) || seq <= 0) continue;
+    if (typeof owner !== 'boolean') continue;
+    if (!Number.isFinite(due) || due <= 0) continue;
+    out.push({ reason, seq, owner, due });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+export function clampMaxDeliveredSeqV2(value, lastUnreadSeq) {
+  const limit = Number.isSafeInteger(lastUnreadSeq) && lastUnreadSeq > 0 ? lastUnreadSeq : 0;
+  if (!Number.isSafeInteger(value) || value <= 0) return 0;
+  return Math.min(value, limit);
+}
+
 export function normalizeWakeTimesV2(value, now = Date.now()) {
   if (!Array.isArray(value)) return [];
   const out = [];
@@ -78,7 +106,8 @@ export function createGroupState({
   shadow = process.env.QQ_BRIDGE_TEST_LIVE !== '0' && (process.env.QQB_GROUP_SQLITE === undefined
     ? existsSync(new URL('../state/performance/group-shadow.enabled', import.meta.url))
     : process.env.QQB_GROUP_SQLITE === 'shadow'),
-  canonicalV2Key, baseKeyOfConv, configWakeConfigForV2, scheduleProactiveCheckV2, setupSleepTimerV2, clearTimeout
+  canonicalV2Key, baseKeyOfConv, configWakeConfigForV2, scheduleProactiveCheckV2, setupSleepTimerV2, clearTimeout,
+  captureWakeCheckpoint = (st) => st.restartWakes ?? []
 }) {
   const socialV2 = {
     conversations: new Map(), // key -> state
@@ -186,6 +215,8 @@ export function createGroupState({
         preSleepWaitAccumMs: 0,
         lastUnreadSeq: 0,
         lastReadThroughSeq: 0,
+        maxDeliveredSeq: 0,
+        restartWakes: [],
         modelSeenSeqs: new Set(),
         // 轻量记忆分槽：owner=群里管理员那一路，guest=群友那一路（私聊两槽等价，只写 owner）。
         memory: { owner: emptyMemoryBucket(), guest: emptyMemoryBucket() }
@@ -294,6 +325,8 @@ export function createGroupState({
             lastUnreadSeq: Number(val.lastUnreadSeq) || 0,
             lastReadThroughSeq: Number.isSafeInteger(val.lastReadThroughSeq) && val.lastReadThroughSeq >= 0
               ? Math.min(val.lastReadThroughSeq, Number(val.lastUnreadSeq) || 0) : 0,
+            maxDeliveredSeq: clampMaxDeliveredSeqV2(val.maxDeliveredSeq, Number(val.lastUnreadSeq) || 0),
+            restartWakes: normalizeRestartWakesV2(val.restartWakes),
             // 与 saveSocialV2State 对应：把落盘的「已展示」序号还原成 Set，
             // 否则重启后每轮补看都会从头再补一遍同一批消息。
             modelSeenSeqs: new Set((Array.isArray(val.modelSeenSeqs) ? val.modelSeenSeqs : [])
@@ -402,6 +435,8 @@ export function createGroupState({
           preSleepWaitAccumMs: st.preSleepWaitAccumMs || 0,
           lastUnreadSeq: st.lastUnreadSeq || 0,
           lastReadThroughSeq: st.lastReadThroughSeq || 0,
+          maxDeliveredSeq: clampMaxDeliveredSeqV2(st.maxDeliveredSeq, st.lastUnreadSeq || 0),
+          restartWakes: captureWakeCheckpoint(st),
           // 【2026-11-13 修·补看死循环】modelSeenSeqs 之前**完全没进这个落盘对象**，
           // 读回时又被硬编码成空 Set ⇒ 「哪些消息已经展示给她」永远为空：
           // 每轮补看都判定「这 100 条全都没看过」，于是每 10 秒重排一次 catchup，

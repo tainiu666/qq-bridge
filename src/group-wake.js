@@ -47,7 +47,7 @@ export const DIRECTED_BATCH_MS = 2000;
 /** 批量窗口边界：1 秒 ~ 1 小时，与 boundedTimerDelay 的约束一致。 */
 export const BATCH_MIN_MS = 1000;
 export const BATCH_MAX_MS = 3600000;
-export const BATCH_FALLBACK_MS = 8000;
+export const BATCH_FALLBACK_MS = 5000;
 
 /** 「收尾/告别」语气：主人说了就算自然结束，不用等她等满观察窗口。 */
 export const EXPLICIT_END_RE = /(?:(?:不聊了|不说了|晚安|睡了|先睡了|先下了|拜拜|再见|先走了|我走了|撤了|我去忙|先忙了|下次再聊|下次聊|散了吧|就到这|先这样|就这样吧|睡觉了|我去洗澡|我去吃饭了)[吧啦喽哟哦啊呀]*|^(?:下了|88|886))[\s。！!…~～]*$/u;
@@ -124,7 +124,7 @@ export function createDefaultWakeConfig(wakeConfig = {}, { now = Date.now(), ran
       anyMessage: defaultMode === 'active',
       probability: Math.min(1, Math.max(0, Number(w.recommendedProbability) || 0))
     },
-    batchWindowMs: Math.max(1000, Number(w.batchWindowMs) || 8000),
+    batchWindowMs: Math.max(1000, Number(w.batchWindowMs) || BATCH_FALLBACK_MS),
     lastWakeAt: 0,
     wakeCount: 0,
     noActionCount: 0,
@@ -315,8 +315,9 @@ export function isTimerWakeReason(reason) {
  *
  * 顺序即业务语义，别调换：
  *   · 私聊永远直呼（不参与群里的「别人在聊」判断）；
- *   · 明确点名（@/引用自己）优先于任何概率；
- *   · 明确发给别人的补句不能升级成「问她」；
+ *   · 明确拒绝不唤醒；明确点名（@/引用自己/叫名字）优先于 anyMessage 与任何概率；
+ *   · anyMessage 是定向之后的普通兜底（仍在关键词之前），定向关闭或未命中时接管；
+ *   · 明确发给别人的对话不升级定向，也不升级成「问她」；
  *   · 概率只在「没有指向别人」时才掷骰子。
  */
 export function evaluateWakeTrigger({
@@ -333,19 +334,24 @@ export function evaluateWakeTrigger({
   random = Math.random
 } = {}) {
   if (kind === 'private') return 'private';
+  // 明确拒绝：直接不唤醒，不能借点名/视频/普通兜底升级成定向。
+  if (address === 'declined') return null;
   if (videoClipEnabled && hasVideoClipDirective) return 'videoClip';
   const tr = triggers || {};
-  if (address === 'declined') return null;
   const latest = Array.isArray(recentMessages) ? recentMessages.at(-1) : undefined;
   const addressedToOther = address === 'other' || address === 'discussion'
     || (!address && latest?.previousAddress === 'other');
-  if (tr.anyMessage) return 'anyMessage';
-  if (tr.atMention) {
-    const atSelf = Array.isArray(event?.message)
-      && event.message.some((seg) => seg?.type === 'at' && String(seg.data?.qq) === String(event?.self_id ?? ''));
-    if (atSelf || quoteTargetIsSelf) return 'atMention';
+  // 定向判断先于普通兜底：全开时 @/引用/点名仍然拿到定向原因与 2 秒额度。
+  // 明确发给别人的对话不升级定向；定向关闭或未命中时再走 anyMessage 兜底。
+  if (!addressedToOther) {
+    if (tr.atMention) {
+      const atSelf = Array.isArray(event?.message)
+        && event.message.some((seg) => seg?.type === 'at' && String(seg.data?.qq) === String(event?.self_id ?? ''));
+      if (atSelf || quoteTargetIsSelf) return 'atMention';
+    }
+    if (tr.nameMention && address === 'name') return 'nameMention';
   }
-  if (tr.nameMention && address === 'name') return 'nameMention';
+  if (tr.anyMessage) return 'anyMessage';
   if (Array.isArray(tr.keywords) && tr.keywords.length) {
     const lower = asText(plainText).toLowerCase();
     for (const kw of tr.keywords) {
@@ -377,7 +383,7 @@ export function boundedDelayMs(value, fallback = 0, min = 0, max = BATCH_MAX_MS)
   return Math.min(max, Math.max(min, Math.round(Number.isFinite(n) ? n : fallback)));
 }
 
-/** 批量窗口：配置里的 batchWindowMs，缺省 8 秒，夹在 1 秒 ~ 1 小时。 */
+/** 批量窗口：配置里的 batchWindowMs，缺省 5 秒，夹在 1 秒 ~ 1 小时。 */
 export function batchWindowMsOf(wakeConfig, fallback = BATCH_FALLBACK_MS) {
   return boundedDelayMs(Number(wakeConfig?.batchWindowMs) || fallback, fallback, BATCH_MIN_MS, BATCH_MAX_MS);
 }

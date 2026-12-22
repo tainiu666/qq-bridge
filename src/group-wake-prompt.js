@@ -14,6 +14,15 @@ export function createGroupWakePrompt(deps) {
     process,
   } = deps;
 
+  // 【群聊互动优先级】reserved2 群聊正常与兜底唤醒共用：明确 @自己 / 点名 / 引用自己并追问
+  // 优先于其他闲聊；先处理未答问题再潜水，同时保留拒绝、他人对话、已答、不刷屏与工具禁用的边界。
+  const GROUP_INTERACTION_PRIORITY_TEXT = '先看最新补充。有人明确@你、点名你或引用你的话继续追问，优先回答还没答的问题，再考虑潜水。对方明确拒绝、在跟别人聊或已得到回答时，不抢答、不重复。别刷屏，只用已启用的工具。';
+  function groupPriorityLineFor(key) {
+    return String(key).startsWith('group:')
+      ? '【互动优先级·先答未答】' + GROUP_INTERACTION_PRIORITY_TEXT + '\n\n'
+      : '';
+  }
+
   function buildWakePromptV2(key, reason, forcedScopeOwner = null) {
     const compactGroup = usesCompactGroupWakeV2(key, reason);
     const reasonBase = String(reason ?? '').replace(/@seq\d+$/, '');
@@ -231,7 +240,7 @@ export function createGroupWakePrompt(deps) {
       : '【收尾·两选一】查看完当前消息后，用 qq_set_wake_config 设置下次唤醒，或用 qq_mark_read 确认已读。\n\n';
     const toolNameLine = '【工具名·逐字复制】MCP 工具名前缀是 mcp__snowluma__（是 luma，不是 luna）；工具名逐字照抄，拼错会被白名单直接拒绝、白烧一轮。\n\n';
     const lookupHint = '';
-    const base = toolNameLine + roleLine + identityLine + officialLookLine + tokenLine + initialPromptLine + antiAiLine + pathLine + approvalLine + proactiveLine + stickerLine + voiceLine + replyLine + statusLine + emotionLine + wakeLine + slotLine + memoryLine + memberAliasHintV2(key) + participationLine + preSleepLine + stickerNudge + timeSenseLine + (compactGroup ? '' : lookupHint) + wakeCloseNudge + groupReplyLine;
+    const base = toolNameLine + roleLine + identityLine + officialLookLine + tokenLine + initialPromptLine + antiAiLine + pathLine + approvalLine + proactiveLine + stickerLine + voiceLine + replyLine + groupPriorityLineFor(key) + statusLine + emotionLine + wakeLine + slotLine + memoryLine + memberAliasHintV2(key) + participationLine + preSleepLine + stickerNudge + timeSenseLine + (compactGroup ? '' : lookupHint) + wakeCloseNudge + groupReplyLine;
     // 唤醒原因里的那条消息本身多旧：`atMention@seq194` 这种形态能反查到原消息。
     const triggeredAgo = triggeredMsg ? describeAge(triggeredMsg.time, Date.now()) : '';
     const triggeredLine = triggeredAgo ? `（触发这条是 ${triggeredAgo} 前发的${triggeredMsg?.sender ? `，来自「${triggeredMsg.sender}」` : ''}，不是刚刚）` : '';
@@ -329,7 +338,7 @@ export function createGroupWakePrompt(deps) {
     const closeLine = v2ToolEnabled('waitMessages')
       ? '收尾二选一：用 qq_set_wake_config 设置下次唤醒，或用 qq_mark_read 确认已读。等待工具返回 needWait=true 时按返回建议观察后再收尾；已满足无需再等。'
       : '收尾二选一：用 qq_set_wake_config 设置下次唤醒，或用 qq_mark_read 确认已读。';
-    return `${roleLine}${identityLine}${tokenLine}【唤醒】${key}\n原因：${reason}\n（完整唤醒提示词构建失败，这里用精简唤醒提示。先照常看未读、该回就回，别把这段复述出去。）\n${closeLine}`;
+    return `${roleLine}${identityLine}${tokenLine}【唤醒】${key}\n原因：${reason}\n（完整唤醒提示词构建失败，这里用精简唤醒提示。先照常看未读、该回就回，别把这段复述出去。）\n${groupPriorityLineFor(key)}${closeLine}`;
   }
 
   function buildWakePromptSafeV2(key, reason, forcedOwner = null) {

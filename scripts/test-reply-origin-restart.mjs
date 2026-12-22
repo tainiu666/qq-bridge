@@ -123,6 +123,25 @@ await test('silent / rejected 投递：不落盘也不放行', async () => {
   assert.equal(rejected.exportState().open[SID], undefined, 'rejected 不落盘');
 });
 
+await test('提交前写入待处理来源，拒绝时立即撤销，正文不落盘', async () => {
+  const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
+  try {
+    h.reverse.set(SID, KEY);
+    const file = path.join(h.temp, 'state', 'reply-origins.json');
+    const read = () => JSON.parse(fs.readFileSync(file, 'utf8')).pending;
+    let rpc;
+    h.api.sessions.prompt = async ({ requestId }) => {
+      rpc = requestId;
+      assert.ok(read().some(p => p.rpcId === rpc && p.sessionId === SID));
+      assert.ok(!fs.readFileSync(file, 'utf8').includes('private-fixture'));
+      return { result: { ok: false } };
+    };
+    await h.submitBridgePrompt(SID, [{ type: 'text', text: 'private-fixture' }]);
+    assert.ok(rpc);
+    assert.ok(!read().some(p => p.rpcId === rpc));
+  } finally { await h.close(); }
+});
+
 await test('真实桥接：来源变化后落盘 state/reply-origins.json（只含白名单字段）', async () => {
   const h = await bridgeHarness({ config: { sendDelayMs: 0 } });
   try {
@@ -317,6 +336,17 @@ await test('恢复来源不能覆盖已观察到的桌面插话', async () => {
     if (finished) assert.equal(replay.completed.get('T'), null);
     assert.equal(tracker.exportState().open[SID], undefined);
   }
+});
+
+await test('截断快照遇到冲突来源或未确认的桌面输入时不放行', async () => {
+  const tracker = createReplyOriginTracker();
+  const record = rpcId => ({ turn: 'T', origin: { sessionId: SID, rpcId, at: Date.now() } });
+  tracker.hydrate({ open: { [SID]: record('one') }, recent: { [SID]: [record('two')] } });
+  assert.equal(tracker.restore(SID, undefined), '');
+  assert.equal(tracker.snapshot(SID, [evEnd(1, 'T')]).completed.get('T'), null);
+  const legacy = createReplyOriginTracker();
+  legacy.hydrate({ recent: { [SID]: [record(undefined)] } });
+  assert.equal(legacy.snapshot(SID, [evInput(1, 'desktop'), evEnd(2, 'T')]).completed.get('T'), null);
 });
 
 await test('旧版在途记录恢复后保留已处理首条输入的状态', async () => {

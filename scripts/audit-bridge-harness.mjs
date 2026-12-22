@@ -216,6 +216,7 @@ const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本�
   "../src/console/loras.js",
   "../src/console/tokens.js",
     "../src/group-context.js", "../src/group-history.js", "../src/group-state.js", "../src/group-scheduler.js",
+    "../src/wake-checkpoint.js", "../src/wake-recovery.js", "../src/wake-resume.js",
    "../src/meme-wiki.js", "../src/draw-gate.js", "../src/draw-prompt.js", "../src/lookup.js",
   "../src/http-client.js", "../src/voice-clone.js", "../src/voice-plan.js", "../src/voice-review.js", "../src/voice-quality.js", "../src/singing.js",
   "../src/selfcheck.js", "../src/bili-video.js", "../src/dyx-video.js", "../src/dyx-video-ego.js", "../src/x-video-fx.js", "../src/x-policy.js", "../src/x-fetch-pipeline.js", "../src/ytdlp-video.js", "../src/ytdlp-merge.js",
@@ -455,6 +456,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     // 而 harness 把 setInterval 桩成空实现，测试只能手动推 tick —— 三个符号都交出来。
     queueAutoCloseV2, maybeAutoCloseV2, socialLoopTick,
     buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, evaluateWakeTriggerV2, socialV2,
+    scheduleWakeV2, saveSocialV2State, deferBusyWakeV2,
     prefetchForward, forwardHintsForWake, forwardHints, deliverPromptNow,
     syncStickerLibrary, listStickersForV2, getStickerImageData, resolveStickerEntry,
     refreshMode, modeAllowed, trackTurnEvent, replayPendingWakeReasonsV2,

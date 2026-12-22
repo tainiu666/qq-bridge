@@ -1,4 +1,5 @@
 import { defaultQueueMetrics } from './queue-metrics.js';
+import { planWakeRecovery } from './wake-recovery.js';
 
 export function createMessagePromptQueue(deps) {
   const {
@@ -103,15 +104,49 @@ export function createMessagePromptQueue(deps) {
     }
     // 媒体解析成功后再标记退场，避免解析异常时残留退场标记。
     if (!isCurrentSession(slotKeyForScope(key, opts?.scope ?? 'guest'), sessionId)) throw new Error('投递前会话已重置或权限已变化');
+    // 建会话和准备媒体期间可能已经标读、撤回或切换会话。只在提交前认领一次。
+    let claimed;
+    if (wakeState && !opts.recovery && wakeState.dispatchingWakes?.delete(wakeReasonSeq(opts.wakeReason))) {
+      saveSocialV2State();
+    }
+    if (opts.recovery) {
+      const { state, seq, owner } = opts.recovery;
+      if (wakeBlocked() || !deps.dshReady || !isSessionAllowedInCurrentMode(key) ||
+          state !== wakeState || socialV2.conversations.get(canonicalV2Key(key)) !== state ||
+          state.agentToken !== wakeToken || state.pendingWakeTimer) return skipWake();
+      const { keep, next } = planWakeRecovery(state);
+      if (!next || next.seq !== seq || next.owner !== owner || next.reason + '@seq' + seq !== opts.wakeReason) return skipWake();
+      // 同一快照里的多个待唤醒序号只提交一次。不能把未展示的其它任务一并清掉。
+      const covered = new Set([seq]);
+      for (const msg of wakeSnapshot?.messages ?? []) covered.add(msg.seq);
+      for (const msg of wakeSnapshot?.recent ?? []) covered.add(msg.seq);
+      claimed = keep.filter(item => covered.has(item.seq));
+      state.restartWakes = keep.filter(item => !covered.has(item.seq));
+      // 先确认移除已落盘。请求抛错时 DSH 可能已经接单，只有明确拒绝才可重新排队。
+      if (saveSocialV2State() === false) {
+        state.restartWakes = keep;
+        return skipWake();
+      }
+    }
     if (opts.farewell) social.exitingSessions.add(sessionId);
     let accepted;
     try {
       accepted = await submitBridgePrompt(sessionId, content, opts);
     } catch (error) {
+      if (claimed) log(`[reserved2] 恢复唤醒提交结果未确认，停止自动重投 seq=${opts.recovery.seq}`);
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       throw error;
     }
     if (!accepted.result.ok) {
+      if (claimed && accepted.result.ok === false && !wakeBlocked() && isSessionAllowedInCurrentMode(key) &&
+          socialV2.conversations.get(canonicalV2Key(key)) === wakeState && wakeState.agentToken === wakeToken) {
+        for (const item of claimed) {
+          if (!wakeState.restartWakes.some(other => item.seq === other.seq)) {
+            wakeState.restartWakes.push({ ...item, due: Date.now() + 60000 });
+          }
+        }
+        saveSocialV2State();
+      }
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       const errText = `${accepted.result.error.code}: ${accepted.result.error.message}`;
       const safeErrText = shouldAuditKey(key) && SENSITIVE_RE.test(errText) ? '（含敏感信息，已隐藏）' : errText;

@@ -93,6 +93,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { groupAddress, groupCorrection } from './group-context.js';
 import { createGroupState } from './group-state.js';
 import { createGroupScheduler } from './group-scheduler.js';
+import { captureWakeCheckpoint } from './wake-checkpoint.js';
+import { planWakeRecovery } from './wake-recovery.js';
+import { resumePendingWake } from './wake-resume.js';
 import {
   createGroupHistory, unreadMessagesV2, unreadCountV2, readThroughSeqV2,
   acknowledgeMessagesV2, noteModelMessagesV2, findV2MessageBySeq
@@ -1190,9 +1193,9 @@ function loadConfig(file = readJsonSafe(CONFIG_JSON_FILE, null, true), { startup
         recommendedQuestion: true,
         recommendedPoke: true,
         recommendedHint: '【想睡先等一轮，别急着潜水】想潜水就调 qq_set_wake_config：光靠群里安静不算数，必须你自己 qq_wait_for_messages(purpose="messages", timeoutMs=180000) 等一轮：等到人就来接话，等满 180 秒没人说话再设潜水；没等够会被挡回来（needWait=true），挡回来就再等一轮——桥接不会替你等、也不会替你收尾，没有任何兜底通道。\n【被挡回来就再等一轮】返回 needWait=true 说明还没等够：立刻调 qq_wait_for_messages(purpose="messages", timeoutMs=180000) 等一轮——等到人就来接话，等满 180 秒都没人说话再收尾。等不到就继续等，别反复重试，也别指望桥接替你收尾。\n【设置内容】潜水时长推荐 5~60 分钟，普通消息概率 0.15；@/名字/关键词/提问/拍一拍 建议一直开着。想等某个特定的人，加 triggers.speakerIds。\n这条只供你内部参考，不要复述，也不要原样发到群里。',
-        batchWindowMs: 8000,
-        maxWakePerMinute: 1,
-        maxWakePerHour: 12,
+        batchWindowMs: 5000,
+        maxWakePerMinute: 4,
+        maxWakePerHour: 60,
         // 【2026-11-13】定向唤醒（@/叫名字/拍一拍/私聊）单独配额：有人明确找她时不能因为
         // 「群里今天聊太多把额度吃满了」就不理人。两个桶分开计数，互不挤占。
         maxDirectedPerMinute: 10,
@@ -3478,18 +3481,29 @@ async function main() {
   const v2LastTurnEndAt = new Map();
   const canReplyToQQ = (origin) => Boolean(origin && !origin.silent);
 
+  // 先持久化提交凭据，再交给 DSH，避免 800ms 去抖窗口内重启丢失来源。
+  function registerBridgeOrigin(requestId, origin) {
+    replyOrigins.register(requestId, origin);
+    saveReplyOrigins();
+  }
+
+  function rejectBridgeOrigin(requestId) {
+    replyOrigins.reject(requestId);
+    saveReplyOrigins();
+  }
+
   async function submitBridgePrompt(sessionId, content, opts = {}) {
     const requestId = crypto.randomUUID();
-    replyOrigins.register(requestId, {
+    registerBridgeOrigin(requestId, {
       sessionId, silent: Boolean(opts.silent), wakeReason: opts.wakeReason ?? '', at: Date.now(),
       farewell: Boolean(opts.farewell), wakeFollowup: Boolean(opts.wakeFollowup)
     });
     try {
       const result = await api.sessions.prompt({ sessionId, mode: 'queue', requestId, content });
-      if (!result?.result?.ok) replyOrigins.reject(requestId);
+      if (!result?.result?.ok) rejectBridgeOrigin(requestId);
       return result;
     } catch (error) {
-      replyOrigins.reject(requestId);
+      rejectBridgeOrigin(requestId);
       throw error;
     }
   }
@@ -3644,11 +3658,11 @@ async function main() {
         if (livePending.length >= PENDING_SUBMIT_LIMIT) break;
         livePending.push(item);
       }
-      const payload = { version: 1, savedAt: Date.now(), open: liveOpen, recent: liveRecent, pending: livePending };
+      const payload = { version: 1, open: liveOpen, recent: liveRecent, pending: livePending };
       const json = JSON.stringify(payload);
-      if (json === replyOriginLastJson) return; // 内容没变就不写（防写放大）
+      if (json === replyOriginLastJson) return;
+      atomicWriteJson(REPLY_ORIGIN_FILE, { ...payload, savedAt: Date.now() });
       replyOriginLastJson = json;
-      atomicWriteJson(REPLY_ORIGIN_FILE, payload);
     } catch (error) {
       // 写不进去只丢「重启后认回来源」这一层，绝不影响主链路。
       log('回复来源落盘失败（重启后可能丢一轮来源）：' + (error?.message ?? error));
@@ -6073,14 +6087,14 @@ async function main() {
     const requestId = crypto.randomUUID();
     steeringSlots.add(slot);
     try {
-      replyOrigins.register(requestId, { sessionId, at: now });
+      registerBridgeOrigin(requestId, { sessionId, at: now });
       unwrap(await api.sessions.prompt({ sessionId, requestId, mode: 'steer', content: [{ type: 'text', text }] },
         AbortSignal.timeout(STEER_REQUEST_TIMEOUT_MS)), 'session.steer');
-      if (!isCurrentSession(slot, sessionId)) { replyOrigins.reject(requestId); return false; }
+      if (!isCurrentSession(slot, sessionId)) { rejectBridgeOrigin(requestId); return false; }
       lastSteerAt.set(slot, now);
       return true;
     } catch (error) {
-      replyOrigins.reject(requestId);
+      rejectBridgeOrigin(requestId);
       throw error;
     } finally {
       steeringSlots.delete(slot);
@@ -6570,7 +6584,8 @@ async function main() {
           beforePosting?.();
         });
       } catch (error) {
-        if (!looksLikeUnknownSendError(error)) throw error;
+        // 补读指令可能提及“回执”，发送前的结构化取消必须先于文本推断。
+        if (isGroupReplyCancellation(error) || !looksLikeUnknownSendError(error)) throw error;
       }
       if (confirmedMessageId(sent) === null) {
         log('[voice] ' + key + ' 标记语音回执未确认，请先核对会话消息');
@@ -7823,6 +7838,7 @@ async function main() {
   const { ensureMemoryBucket: memoryBucketOf, memoryBucketSnapshot } = groupMemoryPolicy;
   const { formatMemoryV2, formatMemoryBucketV2 } = groupMemoryPolicy.createMemoryPrompt(sanitizeUntrustedText);
   const groupState = createGroupState({
+    captureWakeCheckpoint,
     cfg, fs, SOCIAL_V2_FILE, atomicWriteTextSynced, rememberAgentToken, log,
     canonicalV2Key, baseKeyOfConv, configWakeConfigForV2, clearTimeout,
     scheduleProactiveCheckV2: key => scheduleProactiveCheckV2(key),
@@ -8063,7 +8079,10 @@ async function main() {
   }
 
   loadSocialV2State();
-  lifecycle.setGroupSaver(saveSocialV2State);
+  lifecycle.setGroupSaver(() => {
+    if (replyOriginTimer) saveReplyOrigins();
+    return saveSocialV2State();
+  });
   // 操作者预写的会话初始提示词（与控制台入口同样在 main() 里；损坏时只读降级，不阻塞启动）。
   loadInitialPrompts();
 
@@ -8285,6 +8304,15 @@ async function main() {
     resumeVideoWorkV2();
     if (dshReady && currentMode === 'reserved2' && !socialV2.paused && cfg.socialV2?.enabled !== false) {
       for (const [key, st] of socialV2.conversations) {
+        if (st.restartWakes?.length) {
+          if (!isSessionAllowedInCurrentMode(key)) continue;
+          if (resumePendingWake(key, st, {
+            planWakeRecovery, saveSocialV2State, isConversationBusyV2, log,
+            sendWakePromptV2: (target, reason, opts) => sendWakePromptV2(target, reason, {
+              ...opts, recovery: { state: st, seq: opts.seq, owner: opts.forcedOwner }
+            })
+          })) continue;
+        }
         if ((!st.catchupNeeded && !st.pendingCatchup?.length) || st.pendingWakeTimer || Date.now() < (st.catchupRetryAt || 0)) continue;
         if (!isConversationBusyV2(key, st)) scheduleCatchupWakeV2(key);
       }
