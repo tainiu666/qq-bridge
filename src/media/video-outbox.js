@@ -18,6 +18,7 @@ export function createVideoOutbox(deps) {
   const PENDING_VIDEO_FILE = path.join(STATE_DIR, 'pending-video.json');
   let pendingVideoLoaded = false;
   const downloads = createVideoDownloadScheduler({
+    budget: deps.downloadBudget,
     videoDelivery, gifDeliveryPolicy, hasClipIntent, autoMediaAllowed, notifyVideoGate,
     videoPlatformName, savePendingVideoV2, log,
     getLimits: () => cfg.socialV2?.biliVideo,

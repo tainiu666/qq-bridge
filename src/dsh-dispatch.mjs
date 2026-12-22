@@ -1,5 +1,7 @@
 import path from 'node:path';
 import net from 'node:net';
+import fs from 'node:fs';
+import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -259,6 +261,24 @@ async function defaultModelSelection(api) {
 }
 
 // 只对新会话的建单阶段限流。已建会话继续并发，进程退出时系统释放管道锁。
+function sharedInFlight(dir, ttl) {
+  let n = 0, names = [];
+  try { names = fs.readdirSync(dir); } catch { return 0; }
+  for (const name of names) {
+    const m = /^(\d+)-(\d+)-[a-z0-9]+\.ticket$/.exec(name);
+    if (!m) continue;
+    const f = path.join(dir, name);
+    const age = Date.now() - +m[2];
+    let ok = age >= 0 && age <= ttl;
+    if (ok && +m[1] !== process.pid) {
+      try { process.kill(+m[1], 0); } catch (e) { ok = e.code === 'EPERM'; }
+    }
+    if (ok) n++;
+    else { try { fs.rmSync(f, { force: true }); } catch {} }
+  }
+  return n;
+}
+
 const admissionInFlight = new Map();
 
 export function dispatchBackoffMs({ probeMs = 0, elapsedMs = 0, inFlight = 1 } = {}) {
@@ -273,12 +293,19 @@ export function dispatchBackoffMs({ probeMs = 0, elapsedMs = 0, inFlight = 1 } =
 
 // 只对新会话的建单阶段限流。已建会话继续并发，进程退出时系统释放管道锁。
 export async function withDispatchAdmission(root, work, {
-  timeoutMs = 120000, now = () => performance.now(), sleep = delay
+  timeoutMs = 120000, now = () => performance.now(), sleep = delay,
+  ticketDir, ticketTtlMs = 300000
 } = {}) {
   const key = path.resolve(root).toLowerCase();
+  const id = createHash('sha256').update(key).digest('hex').slice(0, 24);
+  const name = process.platform === 'win32' ? '\\\\.\\pipe\\qqb-create-' + id
+    : process.platform === 'linux' ? '\0qqb-create-' + id : path.join(root, '.dispatch-create.sock');
+  const dir = ticketDir ?? path.join(os.tmpdir(), 'qqb-dispatch-wait-' + id);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const ticket = path.join(dir, `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.ticket`);
+  fs.writeFileSync(ticket, '', { mode: 0o600, flag: 'wx' });
   admissionInFlight.set(key, (admissionInFlight.get(key) ?? 0) + 1);
-  const name = process.platform === 'win32' ? '\\\\.\\pipe\\qqb-create-' + createHash('sha256').update(key).digest('hex').slice(0, 24)
-    : process.platform === 'linux' ? '\0qqb-create-' + createHash('sha256').update(key).digest('hex').slice(0, 24) : path.join(root, '.dispatch-create.sock');
+  const inFlight = () => Math.max(admissionInFlight.get(key) ?? 0, sharedInFlight(dir, ticketTtlMs));
   const started = now();
   try {
     for (;;) {
@@ -289,17 +316,11 @@ export async function withDispatchAdmission(root, work, {
       });
       if (locked) {
         const admitted = now();
-        const context = {
-          get inFlight() { return admissionInFlight.get(key) ?? 1; },
-          probeMs: 0
-        };
-        try {
-          return await work(Math.round(admitted - started), context);
-        } finally {
-          const backoffMs = dispatchBackoffMs({
-            probeMs: context.probeMs, elapsedMs: now() - admitted, inFlight: Math.max(context.inFlight, admitted - started > 100 ? 2 : 1)
-          });
-          try { if (backoffMs > 0) await sleep(backoffMs); }
+        const context = { get inFlight() { return inFlight(); }, probeMs: 0 };
+        try { return await work(Math.round(admitted - started), context); }
+        finally {
+          const ms = dispatchBackoffMs({ probeMs: context.probeMs, elapsedMs: now() - admitted, inFlight: inFlight() });
+          try { if (ms > 0) await sleep(ms); }
           finally { await new Promise(done => server.close(done)); }
         }
       }
@@ -310,6 +331,7 @@ export async function withDispatchAdmission(root, work, {
     const left = (admissionInFlight.get(key) ?? 1) - 1;
     if (left <= 0) admissionInFlight.delete(key);
     else admissionInFlight.set(key, left);
+    try { fs.rmSync(ticket, { force: true }); } catch {}
   }
 }
 

@@ -52,7 +52,15 @@ function readTail(file, maxBytes) {
  * @param {number} [options.stdoutLimit=65536] stdout 保留字符数上限（0=ignore）
  * @param {string|null} [options.stderrFile=null] stderr 重定向到该文件路径
  */
+import { runBounded, transcodeBudget } from './resource-budget.js';
+
 export function runFfmpeg(command, args, options = {}) {
+  return runBounded(transcodeBudget, () => executeFfmpeg(command, args, options), { signal: options?.signal })
+    .catch(error => ({ ok: false, status: null, signal: null, stdout: '', stderr: String(error?.message ?? error),
+      error, code: error?.code ?? null, timedOut: false, spawnFailed: false, spawnThrew: false }));
+}
+
+function executeFfmpeg(command, args, options = {}) {
   const {
     timeoutMs = 300000,
     killSignal = 'SIGKILL',

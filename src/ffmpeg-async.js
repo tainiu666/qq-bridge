@@ -2,7 +2,14 @@ import { execFile } from 'node:child_process';
 
 const MAX_PROCESS_OUTPUT_BYTES = 256 * 1024;
 
-export function runMediaProcess(command, args, {
+import { runBounded, transcodeBudget } from './resource-budget.js';
+
+export function runMediaProcess(command, args, options = {}) {
+  return runBounded(transcodeBudget, () => executeMedia(command, args, options), { signal: options.signal })
+    .catch(error => ({ status: -1, stdout: '', stderr: String(error?.message ?? error), error }));
+}
+
+function executeMedia(command, args, {
   timeoutMs = 30_000,
   maxBuffer = MAX_PROCESS_OUTPUT_BYTES,
   execFileImpl = execFile

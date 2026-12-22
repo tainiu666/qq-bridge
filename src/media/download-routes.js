@@ -68,6 +68,11 @@ export function createDownloadRoutes(deps = {}) {
       'C:/Program Files/Git/bin/bash.exe',
     ];
     const bash = bashCandidates.find((candidate) => fs.existsSync(candidate)) || 'bash';
+    const release = deps.downloadBudget?.tryAcquire();
+    if (deps.downloadBudget && !release) {
+      sendJson({ ok: false, error: '下载资源已满，请稍后重试' }, 429);
+      return;
+    }
     const job = { id: `dl-${Date.now()}`, key, type, source, filename: name, state: 'running', startedAt: Date.now(), tail: [] };
     jobs.unshift(job);
     if (jobs.length > DOWNLOAD_MAX_JOBS) jobs.pop();
@@ -80,6 +85,7 @@ export function createDownloadRoutes(deps = {}) {
         env: modelsDirForDl ? { ...process.env, COMFY_MODELS_DIR: String(modelsDirForDl) } : process.env,
       });
     } catch (error) {
+      release?.();
       job.state = 'failed';
       job.finishedAt = Date.now();
       sendJson({ ok: false, error: `起不来下载进程：${error?.message ?? error}` }, 500);
@@ -91,6 +97,7 @@ export function createDownloadRoutes(deps = {}) {
       // spawn 失败时 Node 走异步 error 事件；必须监听，否则会打挂整个桥接进程。
       child.on('error', (error) => {
         if (closed) return;
+        release?.();
         if (job.state === 'running') {
           job.state = 'failed';
           job.finishedAt = Date.now();
@@ -102,6 +109,7 @@ export function createDownloadRoutes(deps = {}) {
     job.pid = child?.pid;
     dlTimer = scheduleTimer(() => {
       if (closed || job.state !== 'running') return;
+      release?.();
       job.state = 'failed';
       job.finishedAt = Date.now();
       job.timeout = true;
@@ -116,6 +124,7 @@ export function createDownloadRoutes(deps = {}) {
       child.on('close', async (code) => {
         if (closed) return;
         closed = true;
+        release?.();
         try { cancelTimer(dlTimer); } catch { /* 定时器已触发 */ }
         if (job.state === 'running') {
           job.state = code === 0 ? 'done' : 'failed';

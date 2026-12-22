@@ -451,28 +451,53 @@ function hasSearchResults(value) {
  * auto 模式兜底链：DeepSeek 抛错或返回 0 条都算失败 → 搜狗+百度 → Bing。
  * 纯编排，便于离线用桩验证；不自己发请求。
  */
-export async function autoSearchFallback(attemptDeepSeek, attemptCn, attemptBing) {
+export async function autoSearchFallback(attemptDeepSeek, attemptCn, attemptBing, options = {}) {
+  const budgetMs = Number(options.budgetMs);
+  const limited = Number.isFinite(budgetMs) && budgetMs > 0;
+  const deadline = limited ? Date.now() + budgetMs : Infinity;
+  let exhausted = false;
+  const runStage = async (fn, label) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      exhausted = true;
+      throw Object.assign(new Error(`总预算 ${budgetMs}ms 已用尽（跳过${label}）`), { code: 'BUDGET' });
+    }
+    if (!limited) return fn(Infinity);
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        exhausted = true;
+        reject(Object.assign(new Error(`总预算 ${budgetMs}ms 已用尽（${label}超时）`), { code: 'BUDGET' }));
+      }, remaining);
+
+    });
+    try {
+      return await Promise.race([Promise.resolve().then(() => fn(remaining)), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   let deepError;
   try {
-    const value = await attemptDeepSeek();
+    const value = await runStage(attemptDeepSeek, 'DeepSeek 搜索');
     if (hasSearchResults(value)) return value;
     deepError = Object.assign(new Error('搜索无结果'), { code: 'EMPTY' });
   } catch (error) {
     deepError = error;
   }
-  const reason = deepError?.code === 'NO_KEY'
-    ? '未配置 DeepSeek 搜索凭据'
-    : deepError?.code === 'EMPTY'
-      ? 'DeepSeek 搜索无结果'
-      : `DeepSeek 搜索不可用：${deepError?.message ?? deepError}`;
+  const reason = deepError?.code === 'NO_KEY' ? '未配置 DeepSeek 搜索凭据'
+    : deepError?.code === 'EMPTY' ? 'DeepSeek 搜索无结果'
+    : `DeepSeek 搜索不可用：${deepError?.message ?? deepError}`;
+  if (exhausted) throw new Error(`${reason}；总预算 ${budgetMs}ms 已用尽，未再尝试后续引擎`);
   try {
-    const value = await attemptCn();
+    const value = await runStage(attemptCn, '中文引擎');
     if (!hasSearchResults(value)) throw new Error('中文引擎无结果');
     return { ...value, fallbackFrom: 'deepseek', note: `${reason}，已改用搜狗+百度` };
   } catch (cnError) {
+    if (exhausted) throw new Error(`${reason}；中文引擎失败：${cnError?.message ?? cnError}；总预算 ${budgetMs}ms 已用尽，未再尝试 Bing`);
     let value;
     try {
-      value = await attemptBing();
+      value = await runStage(attemptBing, 'Bing 兜底');
     } catch (bingError) {
       throw new Error(`${reason}；中文引擎失败：${cnError?.message ?? cnError}；Bing 兜底也失败：${bingError?.message ?? bingError}`);
     }
@@ -510,7 +535,7 @@ export async function webSearch(query, options = {}) {
   } else if (wanted === 'bing') {
     value = await attemptBing();
   } else {
-    value = await autoSearchFallback(attemptDeepSeek, attemptCn, attemptBing);
+    value = await autoSearchFallback(attemptDeepSeek, attemptCn, attemptBing, { budgetMs: config.totalTimeoutMs || (config.timeoutMs || DEFAULT_TIMEOUT_MS) + 15000 });
   }
   // 空结果必须显式说明：以前直接返回 `results: []`，模型分不清「真没搜到」和
   // 「搜索接口静默失效」，会一直换关键词重试（issue #17）。现在给出可操作的下一步。

@@ -1,3 +1,4 @@
+import { createBudget } from './resource-budget.js';
 import { VIDEO_DEDUPE_MS, videoSourceId } from './video-delivery.js';
 
 const VIDEO_FAIL_COOLDOWN_MS = 60 * 1000;
@@ -6,15 +7,29 @@ const MAX_WAITING_LINKS = 16;
 // 每个会话每通道最多两个任务并行下载，按启动顺序交接。成品交接后不再参与下载恢复，但仍占用通道直到任务退出。
 export function createVideoDownloadScheduler({
   videoDelivery, gifDeliveryPolicy, hasClipIntent, autoMediaAllowed, notifyVideoGate,
-  videoPlatformName, savePendingVideoV2, log, getLimits, ttlMs, workers,
+  videoPlatformName, savePendingVideoV2, log, getLimits, ttlMs, workers, budget = createBudget(4), maxPending = 128,
 }) {
   const videoLinkPending = new Map();
   const videoLinkActive = new Map();
   const videoLinkDrainTimers = new Map();
-  const full = k => (videoLinkActive.get(k)?.length ?? 0) >= 2;
+  const full = k => budget.full || (videoLinkActive.get(k)?.length ?? 0) >= 2;
   const videoSenderHits = new Map();
   const recent = { bili: new Map(), dyx: new Map() };
   const videoFailCooldown = new Map();
+
+  // Give other lanes first choice when a slot opens. Each pass takes at
+  // most one item per lane, skipping paused and quota-limited senders.
+  let lastGranted = '';
+  budget.onAvailable(() => {
+    if (budget.full) return;
+    const lanes = [...videoLinkPending.keys()];
+    const startAt = lanes.indexOf(lastGranted) + 1;
+    for (const k of [...lanes.slice(startAt), ...lanes.slice(0, startAt)]) {
+      if (budget.full) break;
+      const [key, lane] = k.split('|');
+      drainVideoLinkQueue(key, lane, true);
+    }
+  });
 
   function snapshot() {
     function serialize(queueKey, item) {
@@ -170,6 +185,11 @@ export function createVideoDownloadScheduler({
     if (!record) return;
     const list = liveVideoLinks(k);
     if (list.some(item => item.delivery === record)) return true;
+    if (!queuedItem && [...videoLinkPending.values()].reduce((n, items) => n + items.length, 0) >= maxPending) {
+      videoDelivery.release(record);
+      notifyVideoGate(key, '全局下载队列已满，本条未入队，请稍后重试。');
+      return false;
+    }
     if (list.length >= MAX_WAITING_LINKS) {
       videoDelivery.release(record);
       log('[video] ' + k + ' 链接排队已满，未加入本条');
@@ -208,12 +228,12 @@ export function createVideoDownloadScheduler({
     return item;
   }
 
-  function drainVideoLinkQueue(key, lane) {
+  function drainVideoLinkQueue(key, lane, single = false) {
     const queueKey = key + '|' + lane;
     if (full(queueKey) || !autoMediaAllowed(key, lane)) return;
     let next;
     while (!full(queueKey) && (next = videoLinkShift(key, lane))) {
-      if (start(key, lane, next.url, next.senderId, next.asGif, next)) continue;
+      if (start(key, lane, next.url, next.senderId, next.asGif, next)) { if (single) return; continue; }
       if (videoLinkPending.get(queueKey)?.includes(next)) return;
       videoDelivery.release(next.delivery);
       savePendingVideoV2();
@@ -300,6 +320,14 @@ export function createVideoDownloadScheduler({
     const slots = videoLinkActive.get(queueKey) ?? [];
     const turn = slots.at(-1)?.done;
     const { promise: done, resolve } = Promise.withResolvers();
+    const release = budget.tryAcquire();
+    if (!release) {
+      rollbackQuota();
+      cache.delete(jobId);
+      videoDelivery.release(delivery);
+      return false;
+    }
+    lastGranted = queueKey;
     const slot = { item, done, detached: false };
     slots.push(slot);
     videoLinkActive.set(queueKey, slots);
@@ -329,10 +357,11 @@ export function createVideoDownloadScheduler({
         if (turn) await turn;
         slots.shift();
         if (!slots.length) videoLinkActive.delete(queueKey);
+        release();
         resolve();
         if (delivery.status !== 'queued') videoDelivery.release(delivery);
         if (!slot.detached) savePendingVideoV2();
-        drainVideoLinkQueue(key, lane);
+        // The shared budget wakes pending lanes after this turn.
       }
     }
   }

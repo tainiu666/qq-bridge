@@ -1,8 +1,15 @@
 import { readDrawStats } from '../draw-stats.js';
+import { createPerfHooks } from '../perf-hooks.js';
+import { downloadBudget, transcodeBudget } from '../resource-budget.js';
 import { queueMetricsSnapshot } from '../queue-metrics.js';
 import { getAsyncWriteStats } from '../config-store.js';
 
+let perf;
 export function registerStatusRoutes(on, deps) {
+  if (!perf) {
+    perf = createPerfHooks();
+    perf.start();
+  }
   const {
     fs, path, ROOT, netStatusSnapshot, readRoleState, bootSnapshot, socialV2, cfg, snowlumaHealthSnapshot,
     readActivityTail, isAgentCall, canonicalV2Key, agentTokenOk, isSessionAllowedInCurrentMode,
@@ -59,6 +66,8 @@ export function registerStatusRoutes(on, deps) {
       snowluma: snowlumaHealthSnapshot(),
       hookWatchdog: deps.hookWatchdogRef ? deps.hookWatchdogRef.snapshot() : null,
       queueMetrics: queueMetricsSnapshot(),
+      performance: perf.snapshot(),
+      resources: { downloads: downloadBudget.snapshot(), transcodes: transcodeBudget.snapshot() },
       asyncStorage: getAsyncWriteStats(),
       activity: readActivityTail(100)
     });

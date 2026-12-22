@@ -6,9 +6,17 @@ import { defaultQueueMetrics } from './queue-metrics.js';
  * A batch owns its conversation until it settles. Awaited child sends reuse
  * that slot. Background workers must start outside the batch via runDetached.
  */
-export function createMessageSendQueue({ keyOf = key => String(key ?? ''), metrics = defaultQueueMetrics } = {}) {
+function lim(v, name) {
+  if (v == null || v === Infinity) return Infinity;
+  if (!Number.isInteger(v) || v < 1) throw new RangeError(name);
+  return v;
+}
+
+export function createMessageSendQueue({ keyOf = key => String(key ?? ''), metrics = defaultQueueMetrics, maxPending = Infinity } = {}) {
+  const limit = lim(maxPending, 'maxPending');
   const tails = new Map();
   const activeConversation = new AsyncLocalStorage();
+  let pending = 0, backlog = 0, peakPending = 0;
 
   function canonicalKey(key) {
     return String(keyOf(key) ?? '');
@@ -40,8 +48,14 @@ export function createMessageSendQueue({ keyOf = key => String(key ?? ''), metri
   function enqueue(key, operation) {
     const canonical = canonicalKey(key);
     if (owns(canonical)) return Promise.resolve().then(operation);
+    if (pending >= limit) {
+      return Promise.reject(Object.assign(new Error(`message-send queue full (${pending}/${limit})`), { code: 'QUEUE_FULL' }));
+    }
     const handle = metrics.enqueue('message-send');
+    pending += 1; backlog += 1;
+    if (pending > peakPending) peakPending = pending;
     const run = () => {
+      backlog -= 1;
       const execution = metrics.start(handle);
       const owner = { key: canonical, active: true };
       return activeConversation.run(owner, async () => {
@@ -56,6 +70,8 @@ export function createMessageSendQueue({ keyOf = key => String(key ?? ''), metri
       });
     };
     const result = current(key).then(run);
+    const release = () => { pending -= 1; };
+    result.then(release, release);
     // Keep the queue usable after a rejected transport operation while returning
     // the original rejection to the caller that owns this send.
     remember(key, result.then(() => undefined, () => undefined));
@@ -71,6 +87,9 @@ export function createMessageSendQueue({ keyOf = key => String(key ?? ''), metri
     remember,
     enqueue,
     runDetached,
-    get size() { return tails.size; }
+    get size() { return tails.size; },
+    get pending() { return pending; },
+    get backlog() { return backlog; },
+    get peakPending() { return peakPending; }
   };
 }

@@ -190,6 +190,7 @@ import { VIDEO_DEDUPE_MS, createVideoDeliveryTracker, videoFileId, videoSourceId
 import { fetchGallery, downloadGalleryUrls } from './gallery-dl.js';
 import { xTweetMediaEgo } from './x-tweet-ego.js';
 import { downloadDouyinVideo, isDouyinUrl, makePlayCache, pairPlayUrls, resolveDouyinUrl, douyinAwemeId, douyinPostKind, downloadDouyinImages } from './douyin.js';
+import { downloadBudget } from './resource-budget.js';
 import { createVideoDownloadScheduler } from './video-download-scheduler.js';
 import { createAlbumDelivery } from './album-delivery.js';
 import { createMediaDelivery, videoDeliveryResult, looksLikeUnknownSendError } from './media-delivery.js';
@@ -4960,7 +4961,7 @@ async function main() {
       browseBackendForV2, douyinPlayCache, downloadDouyinVideo, downloadVideo,
       biliPartNumber, fetchVideoViaDyx, videoToFrameGrid, log,
     });
-    registerDownloadRoutes(routes.on, {
+    registerDownloadRoutes(routes.on, { downloadBudget,
       cfg, sendToQQ, agentTokenOk, isLiveAgentToken, normalizeConvKeyInput, v2SessionAllowed,
       spawn, fs, path, os, logger: log,
     });
@@ -5702,7 +5703,7 @@ async function main() {
   // 需要保序的只有**同一个会话内部**：`sendToQQ` 的"先文字后表情"、`sendBurst` 的
   // 条间间隔，都是同一 key 内的顺序要求。跨 key 没有任何顺序语义，不需要串。
   const conversationKey = key => canonicalV2Key(key) ?? baseKeyOfConv(String(key ?? ''));
-  const messageSendQueue = createMessageSendQueue({ keyOf: conversationKey });
+  const messageSendQueue = createMessageSendQueue({ keyOf: conversationKey, maxPending: 512 });
   // 发送回执按实际提交顺序记账，撤回与上下文、媒体来源去重分别维护。
   const outboundMessageLedger = createOutboundMessageLedger({ canonicalKey: conversationKey });
   const { qqHttpPaceGate, qqNoteRiskReply, varyIfRepeated, rememberSentText, clear: clearRecentSentTexts } =
@@ -6177,7 +6178,7 @@ async function main() {
     autoVideoAllowed, ensurePendingVideoLoaded, notifyVideoGate, autoMediaAllowed, resumeVideoWorkV2,
     flushReadyVideosV2, flushBiliPendingV2, sendReadyVideo, getActiveVideo,
   } = createVideoOutbox({
-    path, STATE_DIR, createVideoDownloadScheduler, videoDelivery,
+    path, STATE_DIR, createVideoDownloadScheduler, videoDelivery, downloadBudget,
     gifDeliveryPolicy: (...args) => gifDeliveryPolicy(...args), videoPlatformName, log, cfg,
     runBiliDownload: job => runBiliDownload(job), runDyxDownload: job => runDyxDownload(job), fs,
     canonicalV2Key, videoSourceId, readJsonSafe, videoDeliveryFile, sanitizeVideoUrl, extractBiliUrls,
