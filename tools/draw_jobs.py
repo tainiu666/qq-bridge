@@ -267,7 +267,10 @@ def _sqlite_jobs(path, ids):
 def get_jobs(job_ids, file=None):
     """按 id 顺序批量查询；单次索引校验，缺失跳过、重复去重。"""
     path = resolve_jobs_file(file)
-    if os.environ.get('QQB_DRAW_SQLITE') == '1':
+    mode = os.environ.get('QQB_DRAW_SQLITE')
+    if mode is None and os.environ.get('QQ_BRIDGE_TEST_LIVE') != '0' and path == DEFAULT_JOBS_FILE:
+        mode = '1' if (REPO_ROOT / 'state/performance/draw-index.enabled').is_file() else '0'
+    if mode == '1':
         job_ids = list(job_ids or ())
         try:
             merged, tail = _sqlite_jobs(path, job_ids)

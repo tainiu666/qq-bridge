@@ -176,7 +176,7 @@ import { downloadWithYtDlp, ytdlpPlatform } from './ytdlp-video.js';
 import { createQqVideoPreparation } from './qq-video-preparation.js';
 import { hasAudioStreamAsync } from './ytdlp-merge.js';
 import { runMediaProcess } from './ffmpeg-async.js';
-import { videoToFrameGrid, looksLikeVideo } from './video-frames.js';
+import { videoToFrameGrid, looksLikeVideo, VIDEO_DEFAULTS } from './video-frames.js';
 import { dumpEgoCookiesNetscape } from './ego-cookies.js';
 // 智能体「自己上网看」：贴吧这类必须过 JS 挑战的站点走 headless 浏览器，外链视频走 yt-dlp+抽帧。
 import { readPage, findBrowser } from './web-read.js';

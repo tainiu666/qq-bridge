@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
 // The JSON checkpoint remains authoritative during migration. Each mirror
@@ -74,7 +75,9 @@ export function snapshotTail(value, limit) {
 
 export function createGroupState({
   cfg, fs, SOCIAL_V2_FILE, atomicWriteTextSynced, rememberAgentToken, log,
-  shadow = process.env.QQB_GROUP_SQLITE === 'shadow' && process.env.QQ_BRIDGE_TEST_LIVE !== '0',
+  shadow = process.env.QQ_BRIDGE_TEST_LIVE !== '0' && (process.env.QQB_GROUP_SQLITE === undefined
+    ? existsSync(new URL('../state/performance/group-shadow.enabled', import.meta.url))
+    : process.env.QQB_GROUP_SQLITE === 'shadow'),
   canonicalV2Key, baseKeyOfConv, configWakeConfigForV2, scheduleProactiveCheckV2, setupSleepTimerV2, clearTimeout
 }) {
   const socialV2 = {

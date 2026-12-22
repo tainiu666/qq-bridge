@@ -1,4 +1,5 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { join, isAbsolute } from 'node:path';
 import { createRequire } from 'node:module';
 
@@ -20,7 +21,14 @@ function reserve(directory, name, limit) {
   }
 }
 
-export function createBudget(limit, name = '', directory = process.env.QQB_RESOURCE_DIR) {
+function localResourceDirectory() {
+  if (process.env.QQB_RESOURCE_DIR !== undefined) return process.env.QQB_RESOURCE_DIR;
+  if (process.env.QQ_BRIDGE_TEST_LIVE === '0') return;
+  const root = new URL('../state/performance/', import.meta.url);
+  if (existsSync(new URL('shared-slots.enabled', root))) return fileURLToPath(new URL('slots/', root));
+}
+
+export function createBudget(limit, name = '', directory = name ? localResourceDirectory() : undefined) {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('invalid resource limit');
   const shared = Boolean(directory && name);
   if (shared) {

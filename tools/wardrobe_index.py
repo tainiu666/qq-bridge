@@ -2,11 +2,33 @@
 """扫描 F:\\ai\\originals 服装/姿势参考库，生成索引 + 缩略图。"""
 import tempfile
 import os, re, json, sys, time, colorsys
-from PIL import Image
+
+
+def palette_mode():
+    if "QQB_PALETTE_MODE" in os.environ:
+        return os.environ["QQB_PALETTE_MODE"]
+    flag = os.path.join(ROOT, "state", "performance", "native-palette.enabled")
+    return "native" if os.environ.get("QQ_BRIDGE_TEST_LIVE") != "0" and os.path.isfile(flag) else "python"
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+try:
+    from PIL import Image
+except ModuleNotFoundError as exc:
+    # refs_watch can be running under the TTS venv without Pillow. Delegate
+    # just the CLI build to the local DSH Python, keeping the watcher's env.
+    if exc.name != "PIL" or __name__ != "__main__" or palette_mode() != "native":
+        raise
+    import subprocess
+    python = os.path.join(os.path.expanduser("~"), ".dsh", "dsh-runtimes",
+                          "dsh-primary-runtime", "dependencies", "python", "python.exe")
+    if not os.path.isfile(python) or os.path.samefile(python, sys.executable):
+        raise
+    sys.exit(subprocess.call([python, "-B", os.path.abspath(__file__), *sys.argv[1:]],
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from refs_index_util import search_text
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 兼容 refs_watch 对临时目录重建：可用环境变量覆盖源目录/输出目录，默认行为不变。
 SRC = os.environ.get("REFS_WARDROBE_SRC") or r"F:\ai\originals"
 OUT = os.environ.get("REFS_OUT") or os.path.join(ROOT, "refs")
@@ -196,7 +218,7 @@ def color_label(r, g, b):
 
 
 def main():
-    mode = os.environ.get("QQB_PALETTE_MODE", "python")
+    mode = palette_mode()
     worker = None
     if mode in ("native", "shadow"):
         from native_palette import NativePalette
@@ -206,6 +228,9 @@ def main():
     finally:
         if worker:
             worker.close()
+            stats = worker.snapshot()
+            print("palette mode=%s calls=%d fallbacks=%d" %
+                  (mode, stats["calls"], stats["fallbacks"]), file=sys.stderr)
 
 
 def build_index(worker=None):
