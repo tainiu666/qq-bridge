@@ -64,7 +64,7 @@ export function createEmotionReplay(root,warning=()=>{}) {
   function schedule() {
     clearTimeout(timer);
     if (disk && entries.length) {
-      timer=setTimeout(()=>{prune();persist();},Math.max(1000,Math.min(...entries.map(e=>e.view.at))-oldest()+100));
+      timer=setTimeout(()=>{timer=null;prune();persist(true);},Math.max(1000,Math.min(...entries.map(e=>e.view.at))-oldest()+100));
       timer.unref();
     }
   }

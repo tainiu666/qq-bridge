@@ -12,6 +12,9 @@ CLI：
   python tools/draw_jobs.py reconcile [--comfy-url URL] [--budget-ms 5000] [--json]
 """
 import argparse
+import copy
+import functools
+import threading
 import contextlib
 import errno
 import http.client
@@ -132,53 +135,107 @@ def _append_line(event, file):
         return False
 
 
+_INDEX_CACHE = {}
+_INDEX_LOCK = threading.RLock()
+
+
+def _fold_line(merged, order, raw):
+    raw = str(raw or '').strip()
+    if not raw:
+        return None
+    try:
+        rec = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(rec, dict) or not rec.get('id'):
+        return None
+    jid = str(rec['id'])
+    if jid not in merged:
+        merged[jid] = {}
+        order.append(jid)
+    merged[jid].update({k: v for k, v in rec.items() if k in _JOB_FIELDS})
+    return rec
+
+
 def parse_jobs_lines(lines):
     """按 id 折叠事件行；坏行/半行跳过，不抛异常。"""
-    merged = {}
-    order = []
+    merged, order = {}, []
     for raw in lines:
-        line = str(raw or '').strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        jid = rec.get('id')
-        if not jid:
-            continue
-        jid = str(jid)
-        if jid not in merged:
-            merged[jid] = {}
-            order.append(jid)
-        merged[jid].update({k: v for k, v in rec.items() if k in _JOB_FIELDS})
+        _fold_line(merged, order, raw)
     return [merged[j] for j in order]
 
 
-def load_jobs(file=None):
-    path = resolve_jobs_file(file)
+def _index_state(path):
+    # Compare exact prefixes on change, even after same-size in-place rewrites.
+    # Cache only complete lines. A writer may still be appending the final row.
+    key = str(path)
     try:
-        with open(path, encoding='utf-8-sig', errors='replace') as f:
-            lines = f.readlines()
-    except (FileNotFoundError, OSError):
-        return []
-    return parse_jobs_lines(lines)
+        with open(path, 'rb') as f:
+            # A same-length rewrite may retain the last timestamp on Windows.
+            ent = _INDEX_CACHE.get(key)
+            data = f.read()
+    except OSError:
+        _INDEX_CACHE.pop(key, None)
+        return {}, [], None
+    if not ent or not data.startswith(ent['prefix']):
+        ent = dict(merged={}, order=[], offset=0)
+    offset = ent['offset']
+    end = data.rfind(b'\n') + 1
+    encoding = 'utf-8' if offset else 'utf-8-sig'
+    for line in data[offset:end].decode(encoding, errors='replace').splitlines():
+        _fold_line(ent['merged'], ent['order'], line)
+    tail = _fold_line({}, [], data[end:].decode('utf-8' if end else 'utf-8-sig', errors='replace'))
+    ent.update(prefix=data[:end], offset=end)
+    _INDEX_CACHE[key] = ent
+    while len(_INDEX_CACHE) > 4:
+        _INDEX_CACHE.pop(next(iter(_INDEX_CACHE)))
+    return ent['merged'], ent['order'], tail
 
 
+def _locked_index(fn):
+    @functools.wraps(fn)
+    def guarded(*args, **kwargs):
+        with _INDEX_LOCK:
+            return fn(*args, **kwargs)
+    return guarded
+
+
+@_locked_index
+def load_jobs(file=None):
+    merged, order, tail = _index_state(resolve_jobs_file(file))
+    out = [dict(merged[j]) for j in order]
+    if tail:
+        jid = str(tail['id'])
+        patch = {k: v for k, v in tail.items() if k in _JOB_FIELDS}
+        hit = next((j for j in out if str(j.get('id')) == jid), None)
+        if hit is None:
+            out.append(patch)
+        else:
+            hit.update(patch)
+    return copy.deepcopy(out)
+
+
+@_locked_index
 def reparse(file=None):
-    """重新读取并折叠原始台账行（容忍坏行/半行），不写盘。"""
+    """强制重建索引并折叠原始台账行（容忍坏行/半行），不写盘。"""
+    _INDEX_CACHE.pop(str(resolve_jobs_file(file)), None)
     return load_jobs(file)
 
 
+@_locked_index
 def get_job(job_id, file=None):
     if not job_id:
         return None
-    for job in load_jobs(file):
-        if job.get('id') == job_id:
-            return job
-    return None
+    merged, order, tail = _index_state(resolve_jobs_file(file))
+    jid = str(job_id)
+    base = merged.get(jid)
+    hit = bool(tail) and str(tail.get('id')) == jid
+    if base is None and not hit:
+        return None
+    out = dict(base) if base is not None else {}
+    if hit:
+        out.update({k: v for k, v in tail.items() if k in _JOB_FIELDS})
+    return copy.deepcopy(out)
 
 
 def append_job(record, file=None):

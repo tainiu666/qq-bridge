@@ -45,7 +45,12 @@ export function createBridgeLifecycle({
         settle('timeout');
       }
       Promise.resolve().then(flushAsyncWrites).then(
-        () => settle('flushed'),
+        result => {
+          if (result?.ok === false) {
+            safely(() => log(prefix + '异步写入未确认文件数', result.unconfirmedFiles), '退出日志写入失败');
+            settle('failed');
+          } else settle('flushed');
+        },
         error => {
           safely(() => log(prefix + '等待异步写入失败:', error?.message ?? error), '退出日志写入失败');
           settle('failed');

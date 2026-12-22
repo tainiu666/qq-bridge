@@ -158,7 +158,22 @@ const roundMs = (value) => Math.round(value * 1000) / 1000;
 export function createAsyncConfigWriter(options = {}) {
   const execute = typeof options?.writeText === 'function' ? options.writeText : writeCoreAsync;
   const queues = new Map();
+  const failedKeys = new Set(); // 最近一次写失败、尚未被后续成功写覆盖的文件
+  let lastFailure = null; // { code, at }，不含路径/内容
   let stats = emptyStats();
+
+  function snapshot(onlyKey = null) {
+    let activeFiles = 0, runningFiles = 0, pendingFiles = 0, drainWaiters = 0;
+    for (const [key, q] of queues) {
+      if (onlyKey && key !== onlyKey) continue;
+      if (q.running || q.pending) activeFiles += 1;
+      if (q.running) runningFiles += 1;
+      if (q.pending) pendingFiles += 1;
+      drainWaiters += q.drainWaiters.length;
+    }
+    const unconfirmedFiles = onlyKey ? (failedKeys.has(onlyKey) ? 1 : 0) : failedKeys.size;
+    return { activeFiles, runningFiles, pendingFiles, drainWaiters, unconfirmedFiles };
+  }
 
   function activeFileCount() {
     let count = 0;
@@ -186,8 +201,11 @@ export function createAsyncConfigWriter(options = {}) {
           try {
             await execute(q.file, batch.text, { synced: batch.synced });
             stats.succeeded += 1;
+            failedKeys.delete(key);
           } catch (error) {
             stats.failed += 1;
+            lastFailure = { code: /^E[A-Z0-9_]{1,24}$/.test(error?.code) ? error.code : 'ERROR', at: Date.now() };
+            failedKeys.add(key);
             failure = error;
           }
           const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
@@ -250,16 +268,45 @@ export function createAsyncConfigWriter(options = {}) {
   }
 
   async function flush(file) {
-    if (file !== undefined && file !== null) {
-      await flushFile(path.resolve(file));
-      return;
+    const onlyKey = file !== undefined && file !== null ? path.resolve(file) : null;
+    const failedBefore = stats.failed;
+    if (onlyKey) {
+      await flushFile(onlyKey);
+    } else {
+      for (;;) {
+        const keys = [];
+        for (const [key, q] of queues) if (q.running || q.pending) keys.push(key);
+        if (keys.length === 0) break;
+        await Promise.all(keys.map(flushFile));
+      }
     }
-    for (;;) {
-      const keys = [];
-      for (const [key, q] of queues) if (q.running || q.pending) keys.push(key);
-      if (keys.length === 0) return;
-      await Promise.all(keys.map(flushFile));
-    }
+    const snap = snapshot(onlyKey);
+    return {
+      ok: snap.activeFiles === 0 && snap.unconfirmedFiles === 0,
+      failed: stats.failed - failedBefore,
+      ...snap,
+      lastFailureCode: lastFailure?.code ?? null,
+    };
+  }
+
+  function diagnostics() {
+    const snap = snapshot();
+    return {
+      started: stats.started,
+      succeeded: stats.succeeded,
+      failed: stats.failed,
+      coalesced: stats.coalesced,
+      activeFiles: snap.activeFiles,
+      runningFiles: snap.runningFiles,
+      pendingFiles: snap.pendingFiles,
+      drainWaiters: snap.drainWaiters,
+      unconfirmedFiles: snap.unconfirmedFiles,
+      lastFailureCode: lastFailure?.code ?? null,
+      lastFailureAt: lastFailure?.at ?? 0,
+      totalDurationMs: roundMs(stats.totalDurationMs),
+      maxDurationMs: roundMs(stats.maxDurationMs),
+      lastDurationMs: roundMs(stats.lastDurationMs),
+    };
   }
 
   function getStats() {
@@ -279,7 +326,7 @@ export function createAsyncConfigWriter(options = {}) {
     stats = emptyStats();
   }
 
-  return { writeJson, writeText, flush, getStats, resetStats };
+  return { writeJson, writeText, flush, diagnostics, getStats, resetStats };
 }
 
 const defaultAsyncWriter = createAsyncConfigWriter();
@@ -296,6 +343,8 @@ export function atomicWriteTextAsync(file, text, options) {
 export function flushAsyncWrites(file) {
   return defaultAsyncWriter.flush(file);
 }
+
+export function getAsyncWriteDiagnostics() { return defaultAsyncWriter.diagnostics(); }
 
 export function getAsyncWriteStats() {
   return defaultAsyncWriter.getStats();

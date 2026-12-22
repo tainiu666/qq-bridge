@@ -2,7 +2,7 @@ import { readDrawStats } from '../draw-stats.js';
 import { createPerfHooks } from '../perf-hooks.js';
 import { downloadBudget, transcodeBudget } from '../resource-budget.js';
 import { queueMetricsSnapshot } from '../queue-metrics.js';
-import { getAsyncWriteStats } from '../config-store.js';
+import { getAsyncWriteStats, getAsyncWriteDiagnostics } from '../config-store.js';
 
 let perf;
 export function registerStatusRoutes(on, deps) {
@@ -69,6 +69,7 @@ export function registerStatusRoutes(on, deps) {
       performance: perf.snapshot(),
       resources: { downloads: downloadBudget.snapshot(), transcodes: transcodeBudget.snapshot() },
       asyncStorage: getAsyncWriteStats(),
+      writeQueue: getAsyncWriteDiagnostics(),
       activity: readActivityTail(100)
     });
   });

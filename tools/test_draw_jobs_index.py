@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+import importlib.util, json, os, tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location('draw_jobs', ROOT / 'tools' / 'draw_jobs.py')
+dj = importlib.util.module_from_spec(spec); spec.loader.exec_module(dj)
+
+def line(rec):
+    return json.dumps(rec, ensure_ascii=False, separators=(',', ':')) + '\n'
+
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td) / 'jobs.jsonl'
+    a = {'id': 'a', 'prompt_id': 'pa', 'status': 'submitted', 'at': 1}
+    p.write_text(line(a) + line({'id': 'a', 'status': 'completed', 'files': ['x.png']}) + '\n\n bad\n', encoding='utf-8')
+    jobs = dj.load_jobs(p)
+    assert [j['id'] for j in jobs] == ['a'] and jobs[0]['status'] == 'completed'
+    off = dj._INDEX_CACHE[str(p.resolve())]['offset']
+    with p.open('a', encoding='utf-8') as f:
+        f.write(line({'id': 'b', 'status': 'submitted', 'prompt_id': 'pb', 'at': 2}))
+    assert [j['id'] for j in dj.load_jobs(p)] == ['a', 'b']
+    assert dj._INDEX_CACHE[str(p.resolve())]['offset'] > off
+    raw = line({'id': 'c', 'status': 'submitted', 'prompt_id': 'pc', 'at': 3})
+    with p.open('a', encoding='utf-8') as f:
+        f.write(raw[:len(raw) // 2])
+    assert [j['id'] for j in dj.load_jobs(p)] == ['a', 'b']
+    with p.open('a', encoding='utf-8') as f:
+        f.write(raw[len(raw) // 2:])
+    assert dj.load_jobs(p)[-1]['id'] == 'c'
+
+    p2 = Path(td) / 'tail.jsonl'
+    d = {'id': 'd', 'status': 'submitted', 'at': 4}
+    p2.write_text(line(a) + json.dumps(d, separators=(',', ':')), encoding='utf-8')
+    assert [j['id'] for j in dj.load_jobs(p2)] == ['a', 'd']
+    assert dj._INDEX_CACHE[str(p2.resolve())]['offset'] == p2.read_bytes().index(b'\n') + 1
+    with p2.open('a', encoding='utf-8') as f:
+        f.write('\n')
+    assert [j['id'] for j in dj.load_jobs(p2)] == ['a', 'd']
+    assert dj._INDEX_CACHE[str(p2.resolve())]['offset'] == p2.stat().st_size
+
+    p.write_text(line({'id': 'e', 'status': 'submitted', 'at': 5}), encoding='utf-8')
+    assert [j['id'] for j in dj.load_jobs(p)] == ['e']
+    tmp = Path(td) / 'new.tmp'
+    tmp.write_text(line({'id': 'f', 'status': 'submitted', 'at': 6}), encoding='utf-8')
+    os.replace(tmp, p)
+    assert [j['id'] for j in dj.load_jobs(p)] == ['f']
+    p.write_text(line({'id': 'g', 'status': 'submitted', 'at': 7}), encoding='utf-8')
+    assert [j['id'] for j in dj.load_jobs(p)] == ['g']
+    got = dj.get_job('g', p); got['status'] = 'mutated'
+    assert dj.get_job('g', p)['status'] == 'submitted' and dj.get_job('nope', p) is None
+    with p.open('a', encoding='utf-8') as f:
+        f.write('{"id":"h","status":"sub')
+    with p.open('a', encoding='utf-8') as f:
+        f.write('mitted"}\n')
+    assert dj.get_job('h', p)['status'] == 'submitted'
+print('test_draw_jobs_index ok')

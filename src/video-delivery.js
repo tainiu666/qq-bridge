@@ -206,6 +206,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
   // 图集续发账本：albums 存「哪组图发过哪几张」，albumNotes 存「哪条说明消息属于哪组图」。
   // 两者都不含原始直链，只留 albumId 与 URL 指纹，和上面 records/events 的脱敏口径一致。
   let albums = [];
+  const albumIndex = new Map();
   let albumNotes = [];
   let loaded = false;
   let loadFailed = false;
@@ -243,6 +244,8 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
       return eventIdOk(row.eventId) && activeEventIds.has(row.eventId) && at - row.at < ACTIVE_MS;
     }).slice(-MAX_EVENTS);
     albums = albums.filter((row) => row && typeof row.k === 'string' && at - Number(row.at || 0) < ALBUM_MS);
+    albumIndex.clear();
+    for (const row of albums) if (!albumIndex.has(row.k)) albumIndex.set(row.k, row);
     const liveAlbumKeys = new Set(albums.map(row => row.k));
     albumNotes = albumNotes.filter((row) => row && row.id && liveAlbumKeys.has(row.k)
       && typeof row.k === 'string' && at - Number(row.at || 0) < ALBUM_MS);
@@ -652,8 +655,9 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     const id = String(albumId ?? '');
     if (!ALBUM_SCOPE_RE.test(s) || !id) return null;
     const k = s + '|' + id;
-    let row = albums.find((x) => x.k === k);
-    if (!row) { row = { k, at: now(), total: 0, items: [] }; albums.push(row); }
+    let row = albumIndex.get(k);
+    if (row && now() - row.at >= ALBUM_MS) { prune(); row = albumIndex.get(k); }
+    if (!row) { row = { k, at: now(), total: 0, items: [] }; albums.push(row); albumIndex.set(k, row); }
     return row;
   }
   function albumBegin(scope, albumId, { total = 0 } = {}) {
@@ -668,11 +672,11 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
   }
   function albumFind(scope, albumId) {
     load();
-    prune();
     const s = String(scope ?? '');
     const id = String(albumId ?? '');
     if (!ALBUM_SCOPE_RE.test(s) || !id) return null;
-    return albums.find((x) => x.k === s + '|' + id) || null;
+    const row = albumIndex.get(s + '|' + id);
+    return row && now() - row.at < ALBUM_MS ? row : null;
   }
   // 旧账本只保存指纹。再次看到媒体 ID 时，合并同会话、同图集下的旧扩展名记录。
   function albumImageHash(scope, albumId, url) {

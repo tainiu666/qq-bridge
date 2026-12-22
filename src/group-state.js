@@ -15,11 +15,23 @@ const WAKE_BUCKET_TTL_MS = 60 * 60 * 1000;
 
 export function normalizeWakeTimesV2(value, now = Date.now()) {
   if (!Array.isArray(value)) return [];
-  return value
-    .map((t) => Number(t))
-    .filter((t) => Number.isFinite(t) && t > 0 && t <= now && now - t < WAKE_BUCKET_TTL_MS)
-    .sort((a, b) => a - b)
-    .slice(-WAKE_BUCKET_LIMIT);
+  const out = [];
+  let ordered = true;
+  let previous = -Infinity;
+  for (const raw of value) {
+    const t = Number(raw);
+    if (!Number.isFinite(t) || t <= 0 || t > now || now - t >= WAKE_BUCKET_TTL_MS) continue;
+    if (t < previous) ordered = false;
+    previous = t;
+    out.push(t);
+  }
+  if (!ordered) out.sort((a, b) => a - b);
+  return out.length > WAKE_BUCKET_LIMIT ? out.slice(-WAKE_BUCKET_LIMIT) : out;
+}
+
+// 快照对象只活到紧随其后的同步 JSON.stringify，未超上限时无需复制数组。
+export function snapshotTail(value, limit) {
+  return value.length > limit ? value.slice(-limit) : value;
 }
 
 export function createGroupState({
@@ -302,17 +314,19 @@ export function createGroupState({
     }
   }
 
-  let lastSocialV2Snapshot = null;
+  let savedRows = new Map();
+  let savedPaused;
 
   function saveSocialV2State() {
     if (!socialV2Writable) return false;
     try {
-      const obj = { paused: socialV2.paused, conversations: Object.create(null) };
+      const rows = new Map();
+      let dirty = savedPaused !== socialV2.paused || savedRows.size !== socialV2.conversations.size;
       const sendLimit = sendHistoryLimit(cfg.socialV2?.send);
       for (const [key, st] of socialV2.conversations) {
-        obj.conversations[key] = {
+        const row = {
           wakeConfig: st.wakeConfig,
-          recentMessages: st.recentMessages.slice(-200),
+          recentMessages: snapshotTail(st.recentMessages, 200),
           unread: st.unread,
           pendingCatchup: st.pendingCatchup || [],
           catchupNeeded: st.catchupNeeded === true,
@@ -324,8 +338,8 @@ export function createGroupState({
           ...(st.needsSessionBootstrap ? { needsSessionBootstrap: true } : {}),
           wakeTimes: normalizeWakeTimesV2(st.wakeTimes),
           directedWakeTimes: normalizeWakeTimesV2(st.directedWakeTimes),
-          sendTimes: st.sendTimes.slice(-sendLimit),
-          stickerCollectTimes: Array.isArray(st.stickerCollectTimes) ? st.stickerCollectTimes.slice(-500) : [],
+          sendTimes: snapshotTail(st.sendTimes, sendLimit),
+          stickerCollectTimes: Array.isArray(st.stickerCollectTimes) ? snapshotTail(st.stickerCollectTimes, 500) : [],
           lastIncomingAt: st.lastIncomingAt || 0,
           preSleepWaitSatisfiedAt: st.preSleepWaitSatisfiedAt || 0,
           preSleepWaitObservedAt: st.preSleepWaitObservedAt || 0,
@@ -352,15 +366,22 @@ export function createGroupState({
           },
           seenForwardIds: Array.from(seenForwardIds.get(key) || []).slice(-1000)
         };
+        // Callers may mutate nested fields in place. Compare values, never references.
+        const text = JSON.stringify(row);
+        const previous = savedRows.get(key);
+        if (previous?.text === text) rows.set(key, previous);
+        else {
+          dirty = true;
+          rows.set(key, { text, member: JSON.stringify(String(key)) + ':' + text });
+        }
       }
-      // 只序列化一次：这份文本既用来判「内容有没有变」，也直接落盘（compact 形态）
-      const snapshot = JSON.stringify(obj);
-      if (snapshot === lastSocialV2Snapshot) return true;
+      if (!dirty) return true;
+      const members = Array.from(rows.values(), row => row.member);
+      const snapshot = '{"paused":' + JSON.stringify(socialV2.paused) + ',"conversations":{' + members.join(',') + '}}';
       atomicWriteTextSynced(SOCIAL_V2_FILE, snapshot);
-      // 2026-11-05 审计修复：先记快照再写盘，一旦写盘抛错，下次同样的内容会被
-      // `snapshot === lastSocialV2Snapshot` 直接 return 跳过 ⇒ readThroughSeq / sleepUntil /
-      // wakeConfig 只活在内存里，重启后重复唤醒、睡眠截止倒退。写成功后才认这个快照。
-      lastSocialV2Snapshot = snapshot;
+      // Commit cached versions only after fsync + rename. A failed save remains dirty.
+      savedRows = rows;
+      savedPaused = socialV2.paused;
       return true;
     } catch (error) {
       log('保存 socialV2 状态失败:', error?.message ?? error);
