@@ -358,12 +358,17 @@ export function createEmotionReplay(root,warning=()=>{}) {
     // 无法安全重算时，丢弃同群可能带有原文的后续检查点，保留无原文的诊断信息。
     invalidate(key,messageId) {
       const index=entries.findIndex(e=>e.key===key && e.messageId===messageId);
+      const referenced=u=>u?.strikes?.some(s=>s.messageId===messageId)
+        || u?.bond?.memories?.some(m=>m.messageId===messageId)
+        || u?.episodes?.items?.some(m=>m.messageId===messageId)
+        || u?.concern?.messageId===messageId
+        || (Array.isArray(u?.episodes?.noFollowBy) && u.episodes.noFollowBy.includes(messageId))
+        || Object.values(u?.episodes?.mutedBy||{}).some(by=>Array.isArray(by) && by.includes(messageId))
+        || Object.values(u?.episodes?.blockedBy||{}).some(rec=>Array.isArray(rec?.by) && rec.by.includes(messageId));
       let changed=index>=0;
       for (const e of entries.slice(Math.max(0,index))) {
         if (e.key!==key || !e.checkpoint) continue;
-        if (index<0 && !Object.values(e.checkpoint.state.users).some(u=>
-          u.strikes?.some(s=>s.messageId===messageId) || u.bond?.memories?.some(m=>m.messageId===messageId) ||
-          u.episodes?.items?.some(m=>m.messageId===messageId) || u.concern?.messageId===messageId)) continue;
+        if (index<0 && !Object.values(e.checkpoint.state.users).some(referenced)) continue;
         bytes-=e.size;
         e.size=4; bytes+=4;
         e.checkpoint=null;
@@ -372,6 +377,7 @@ export function createEmotionReplay(root,warning=()=>{}) {
       }
       this.forget(key,messageId);
       return changed;
+
     },
     forget(key, messageId) {
       const index = entries.findIndex((entry) => entry.key === key && entry.messageId === messageId);

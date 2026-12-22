@@ -2,7 +2,7 @@
 const declined = /(?:没(?:有)?|不是|并不是|又没|别|不用|不需要)(?:在|让|找)?(?:问|叫|喊|找|跟|和|请)?\s*@?$/u;
 const callStart = /^(?:你(?!们)|请|帮|麻烦|来|快|给我|看看|在吗|在不在|能不能|能否|可以|怎么|为啥|为什么|说说|讲讲|画|发个|查一下|听我|别|停|出来)/u;
 const punctuation = /[，,：:、。！？!?~～\s]/gu;
-const directDecline = /^(?:我\s*)?(?:没(?:有)?问你|不是(?:在)?问你|没叫你|不用你回|别插嘴|别回了|不要回)/u;
+const directDecline = /^(?:我\s*)?(?:你\s*)?(?:没(?:有)?问你|不是(?:在)?问你|没叫你|不用(?:你)?回|别插嘴|别回了|不要回|别说话)/u;
 
 export function groupAddress(text, nickname, self, other) {
   if (other && !self) return 'other';
@@ -66,6 +66,7 @@ export function groupLinks(recent, { replyId, userId, address, plain, now }) {
     const seq = quoted.isSelf ? quoted.inReplyToSeq : quoted.seq;
     if (!seq) return {};
     const original = quoted.isSelf ? recent.findLast(m => m.seq === seq) : quoted;
+    if (original?.recalled) return {};
     return { replyToSeq: seq, threadSeq: original?.threadSeq || seq };
   }
   if (!userId || address) return {};

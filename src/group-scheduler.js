@@ -433,7 +433,7 @@ export function createGroupScheduler({
         now: Date.now(),
         emotionInitiative
       });
-      if (idle >= idleThreshold && random() < prob && !isConversationBusyV2(key, st)) {
+      if (idle >= idleThreshold && random() < prob && !isConversationBusyV2(key, st, scopeOwnerFor(key, 'proactiveCheck') ? 'owner' : 'guest')) {
         void sendWakePromptV2(key, 'proactiveCheck').catch((error) => log(`[reserved2] proactive 唤醒异常 ${key}:`, error?.message ?? error));
       }
       scheduleProactiveCheckV2(key);

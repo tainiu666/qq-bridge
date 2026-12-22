@@ -1,52 +1,77 @@
 export function createStickerRuntime(deps) {
   if (!deps || typeof deps !== 'object') throw new TypeError('createStickerRuntime 需要 deps 对象');
 
-  // force=true 时忽略 TTL 强制刷新；失败时返回 null（调用方决定是否使用缓存）。
-  async function syncStickerLibrary(force = false) {
+  let inFlight = null;    // 强刷/刷新共用的在途 Promise，避免同刻多次打网关
+  let lastFailure = null; // { stage, error, wsError, via } 或 null
+
+  function fail(stage, error, wsError = null, via = null) {
+    const message = error?.message ?? String(error);
+    lastFailure = { stage, error: message, wsError, via };
+    deps.log(`[sticker] 同步收藏表情失败（stage=${stage}${via ? `, via=${via}` : ''}${wsError ? `, ws=${wsError}` : ''}）: ${message}`);
+    return null; // 保持旧契约：失败返回 null，调用方用缓存
+  }
+
+  async function runSync() {
     const cfg = deps.cfg;
-    if (cfg.socialV2?.sticker?.enabled === false) return null;
-    const rawTtl = Number(cfg.socialV2?.sticker?.syncTtlMs);
-    const ttl = Number.isFinite(rawTtl) ? Math.max(0, rawTtl) : 60000;
-    const now = Date.now();
-    const syncedAt = deps.getStickerSyncedAt();
-    if (!force && syncedAt && now - syncedAt < ttl) {
-      return { entries: deps.getStickerEntries(), syncedAt, fromCache: true };
-    }
     try {
       const count = Math.min(500, Math.max(1, Number(cfg.socialV2?.sticker?.maxListCount) || 100));
       let response;
       let via = 'ws';
+      let wsError = null;
       try {
         response = await deps.bot.request('fetch_custom_face_detail', { count });
         if (!response || response.status !== 'ok' || response.retcode !== 0) {
           throw new Error(`fetch_custom_face_detail 失败: ${response?.wording || response?.retcode || 'unknown'}`);
         }
-      } catch (wsError) {
+      } catch (error) {
+        wsError = error?.message ?? String(error);
         // WS 失败 ⇒ 立刻用 HTTP 再问一次同一个 action（语义相同，token 可能不同但同一账号）。
-        deps.log(`[sticker] WS 同步不可用（${wsError?.message ?? wsError}），改走 OneBot HTTP 兜底`);
-        response = await deps.onebotHttpAction('fetch_custom_face_detail', { count });
+        deps.log(`[sticker] WS 同步不可用（${wsError}），改走 OneBot HTTP 兜底`);
         via = 'http';
+        try {
+          response = await deps.onebotHttpAction('fetch_custom_face_detail', { count });
+        } catch (httpError) {
+          return fail('http', httpError, wsError);
+        }
       }
       // 只有拿到合法数组才允许合并；data 缺失/异常时不能拿空数组清空本地 QQ 表情库。
-      if (!Array.isArray(response.data)) {
-        throw new Error('fetch_custom_face_detail 返回 data 不是数组，已放弃同步');
+      if (!Array.isArray(response?.data)) {
+        return fail('data', new Error(`${via} fetch_custom_face_detail 返回 data 不是数组，已放弃同步`), wsError, via);
       }
       const fetched = response.data;
       deps.setStickerEntries(deps.mergeStickerLibrary(deps.getStickerEntries(), fetched, { complete: fetched.length < count }));
+      await deps.saveStickerStoreSafe(true);
       deps.setStickerSyncedAt(Date.now());
-      await deps.saveStickerStoreSafe();
+      lastFailure = null;
       deps.log(`[sticker] 已同步 QQ 收藏表情 ${fetched.length} 个（本地库 ${deps.getStickerEntries().length} 条，via ${via}）`);
       return { entries: deps.getStickerEntries(), syncedAt: deps.getStickerSyncedAt(), fromCache: false, via };
     } catch (error) {
-      deps.log(`[sticker] 同步收藏表情失败: ${error?.message ?? error}`);
-      return null;
+      return fail('store', error);
     }
   }
+
+  // force=true 时忽略 TTL 强制刷新；并发调用共用同一个在途请求（强刷去重）。
+  // 失败时返回 null（调用方决定是否使用缓存），原因见 lastStickerSyncFailure()。
+  async function syncStickerLibrary(force = false) {
+    if (deps.cfg.socialV2?.sticker?.enabled === false) return null;
+    if (inFlight) return inFlight;
+    if (!force) {
+      const rawTtl = Number(deps.cfg.socialV2?.sticker?.syncTtlMs);
+      const ttl = Number.isFinite(rawTtl) ? Math.max(0, rawTtl) : 60000;
+      const syncedAt = deps.getStickerSyncedAt();
+      if (syncedAt && Date.now() - syncedAt < ttl) {
+        return { entries: deps.getStickerEntries(), syncedAt, fromCache: true };
+      }
+    }
+    inFlight = runSync().finally(() => { inFlight = null; });
+    return inFlight;
+  }
+
 
   async function sendStickerV2Now(key, stickerRef, options, assertSendAllowed) {
     // 发送前强制同步一次，确保“刚新增的表情能立即用、刚删除的表情不会继续发”。
     const synced = await syncStickerLibrary(true);
-    const entry = deps.resolveStickerEntry(synced?.entries ?? deps.getStickerEntries(), stickerRef);
+    const entry = deps.resolveStickerEntry(synced?.entries ?? deps.getStickerEntries(), stickerRef, key);
     const url = entry.url;
     if (!url) throw new Error(`表情 ${entry.id} 没有可发送的图片地址`);
     const [kind, id] = deps.sendAddressOfKey(key);
@@ -91,5 +116,5 @@ export function createStickerRuntime(deps) {
     return { entry: deps.stickerForScope(updated.entry, key), messageId: delivery.messageId };
   }
 
-  return { syncStickerLibrary, sendStickerV2Now };
+  return { syncStickerLibrary, sendStickerV2Now, lastStickerSyncFailure: () => lastFailure };
 }

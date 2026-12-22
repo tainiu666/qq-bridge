@@ -31,6 +31,7 @@ export const MEMORY_LIMITS = Object.freeze({
   thoughtTextChars: 200,
   motivationChars: 50,
   traitChars: 50,
+  targetChars: 64,
   participants: 10,
   traits: 10,
   // 时间窗
@@ -285,6 +286,28 @@ export function formatMemoryBucketText(bucket, { now = Date.now(), sanitize = id
  * 依赖注入：redact（令牌脱敏，桥接有真实令牌表）、truncate（按显示宽度截断）。
  * @returns {boolean} 是否处理了这条（false = state 无效、类别未知或目标非法）
  */
+/** 特质统一入口：去空白、去重、逐条截断，并按上限裁剪；append 与 edit 共用。 */
+function normalizeTraitList(list, limit = MEMORY_LIMITS.traits) {
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const trait = asText(raw).trim().slice(0, MEMORY_LIMITS.traitChars);
+    if (!trait || out.includes(trait)) continue;
+    out.push(trait);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/** 成员印象条目上限的唯一实现：超出时按 lastSeenAt 从旧到新淘汰；append 与 edit 共用。 */
+function pruneImpressions(bucket) {
+  const entries = Object.entries(bucket.memberImpressions || {});
+  if (entries.length <= MEMORY_LIMITS.memberImpressions) return;
+  entries.sort((a, b) => (Number(a[1]?.lastSeenAt) || 0) - (Number(b[1]?.lastSeenAt) || 0));
+  for (let i = 0; i < entries.length - MEMORY_LIMITS.memberImpressions; i += 1) {
+    delete bucket.memberImpressions[entries[i][0]];
+  }
+}
+
 export function appendMemory(state, category, content, extra = {}, scope = 'guest', options = {}) {
   if (!state || typeof state !== 'object') return false;
   const now = Number.isFinite(options.now) ? options.now : Date.now();
@@ -294,9 +317,12 @@ export function appendMemory(state, category, content, extra = {}, scope = 'gues
   const text = redact(asText(content)).trim();
   const cat = asText(category).trim();
   pruneMemoryBucket(bucket, now);
+  // 判重与落库必须用同一份截断后文本，否则超长内容每次重记都会因前后不等被当成新条目。
+  const sameText = (t, stored) => t && asText(t.text).trim() === stored;
 
   if (cat === 'activeTopic' && text) {
-    const existing = bucket.activeTopics.find((t) => t && asText(t.text) === text);
+    const topicText = truncate(text, MEMORY_LIMITS.topicTextChars);
+    const existing = bucket.activeTopics.find((t) => sameText(t, topicText));
     if (existing) {
       existing.lastMentionAt = now;
       if (Array.isArray(extra.participants)) {
@@ -308,7 +334,7 @@ export function appendMemory(state, category, content, extra = {}, scope = 'gues
       }
     } else {
       bucket.activeTopics.push({
-        text: truncate(text, MEMORY_LIMITS.topicTextChars),
+        text: topicText,
         lastMentionAt: now,
         participants: Array.isArray(extra.participants)
           ? extra.participants.map((p) => redact(asText(p))).slice(0, MEMORY_LIMITS.participants)
@@ -323,14 +349,15 @@ export function appendMemory(state, category, content, extra = {}, scope = 'gues
   }
 
   if (cat === 'pendingThought' && text) {
-    const existing = bucket.pendingThoughts.find((t) => t && asText(t.text) === text);
+    const thoughtText = truncate(text, MEMORY_LIMITS.thoughtTextChars);
+    const existing = bucket.pendingThoughts.find((t) => sameText(t, thoughtText));
     if (existing) {
       existing.createdAt = now;
       existing.expiresAt = computeThoughtExpiresAt(extra.expiresAtMs, now);
       if (extra.motivation) existing.motivation = redact(asText(extra.motivation)).slice(0, MEMORY_LIMITS.motivationChars);
     } else {
       bucket.pendingThoughts.push({
-        text: text.slice(0, MEMORY_LIMITS.thoughtTextChars),
+        text: thoughtText,
         createdAt: now,
         expiresAt: computeThoughtExpiresAt(extra.expiresAtMs, now),
         motivation: redact(asText(extra.motivation || 'curiosity')).slice(0, MEMORY_LIMITS.motivationChars)
@@ -343,24 +370,22 @@ export function appendMemory(state, category, content, extra = {}, scope = 'gues
   }
 
   if (cat === 'memberImpression') {
-    const target = asText(extra.target).trim();
+    const target = asText(extra.target).trim().slice(0, MEMORY_LIMITS.targetChars);
     if (!target || UNSAFE_KEYS.has(target)) return false;
-    const old = bucket.memberImpressions[target] || {};
-    const traits = Array.isArray(old.traits) ? old.traits.slice(0, MEMORY_LIMITS.traits) : [];
-    if (text && !traits.includes(text.slice(0, MEMORY_LIMITS.traitChars))) traits.push(text.slice(0, MEMORY_LIMITS.traitChars));
+    const old = Object.prototype.hasOwnProperty.call(bucket.memberImpressions, target) ? bucket.memberImpressions[target] : null;
+    const own = old && typeof old === 'object' ? old : {};
+    const traits = normalizeTraitList(own.traits);
+    const trait = text ? text.slice(0, MEMORY_LIMITS.traitChars) : '';
+    if (trait && !traits.includes(trait)) {
+      traits.push(trait);
+      if (traits.length > MEMORY_LIMITS.traits) traits.splice(0, traits.length - MEMORY_LIMITS.traits);
+    }
     bucket.memberImpressions[target] = {
       traits,
-      interactionCount: (Number(old.interactionCount) || 0) + 1,
+      interactionCount: (Number(own.interactionCount) || 0) + 1,
       lastSeenAt: now
     };
-    const entries = Object.entries(bucket.memberImpressions);
-    if (entries.length > MEMORY_LIMITS.memberImpressions) {
-      // 超上限按「最久没互动」淘汰，而不是按插入顺序：一个刷屏的人不该把老朋友挤掉。
-      entries.sort((a, b) => (Number(a[1]?.lastSeenAt) || 0) - (Number(b[1]?.lastSeenAt) || 0));
-      for (let i = 0; i < entries.length - MEMORY_LIMITS.memberImpressions; i++) {
-        delete bucket.memberImpressions[entries[i][0]];
-      }
-    }
+    pruneImpressions(bucket);
     return true;
   }
 
@@ -399,43 +424,49 @@ export function refreshTopicMentions(st, text) {
 
 export function updateMemory(st, scope, { category, oldContent, newContent, target, cleanNewExtra }) {
   const mem = ensureMemoryBucket(st, scope);
+  const extra = cleanNewExtra && typeof cleanNewExtra === 'object' ? cleanNewExtra : {};
   if (category === 'activeTopic' && Array.isArray(mem.activeTopics)) {
     const idx = mem.activeTopics.findIndex((t) => String(t?.text ?? '') === oldContent);
     if (idx < 0) { return { error: '找不到要编辑的 activeTopic', status: 404 }; }
-    if (newContent !== undefined) mem.activeTopics[idx].text = newContent.slice(0, 200);
-    if (cleanNewExtra.pendingQuestion !== undefined) mem.activeTopics[idx].pendingQuestion = String(cleanNewExtra.pendingQuestion).slice(0, 200);
-    if (Array.isArray(cleanNewExtra.participants)) mem.activeTopics[idx].participants = cleanNewExtra.participants.map(String).slice(0, 10);
+    if (newContent !== undefined) mem.activeTopics[idx].text = String(newContent).slice(0, MEMORY_LIMITS.topicTextChars);
+    if (extra.pendingQuestion !== undefined) mem.activeTopics[idx].pendingQuestion = String(extra.pendingQuestion).slice(0, MEMORY_LIMITS.pendingQuestionChars);
+    if (Array.isArray(extra.participants)) mem.activeTopics[idx].participants = extra.participants.map(String).slice(0, MEMORY_LIMITS.participants);
   } else if (category === 'pendingThought' && Array.isArray(mem.pendingThoughts)) {
     const idx = mem.pendingThoughts.findIndex((t) => String(t?.text ?? '') === oldContent);
     if (idx < 0) { return { error: '找不到要编辑的 pendingThought', status: 404 }; }
-    if (newContent !== undefined) mem.pendingThoughts[idx].text = newContent.slice(0, 200);
-    if (cleanNewExtra.motivation !== undefined) mem.pendingThoughts[idx].motivation = String(cleanNewExtra.motivation).slice(0, 50);
-    if (cleanNewExtra.expiresAtMs !== undefined) mem.pendingThoughts[idx].expiresAt = computeThoughtExpiresAt(cleanNewExtra.expiresAtMs);
+    if (newContent !== undefined) mem.pendingThoughts[idx].text = String(newContent).slice(0, MEMORY_LIMITS.thoughtTextChars);
+    if (extra.motivation !== undefined) mem.pendingThoughts[idx].motivation = String(extra.motivation).slice(0, MEMORY_LIMITS.motivationChars);
+    if (extra.expiresAtMs !== undefined) mem.pendingThoughts[idx].expiresAt = computeThoughtExpiresAt(extra.expiresAtMs);
   } else if (category === 'memberImpression' && mem.memberImpressions && typeof mem.memberImpressions === 'object') {
-    const oldTarget = target;
-    if (['__proto__', 'constructor', 'prototype'].includes(oldTarget)) { return { error: '非法的群友名字', status: 400 }; }
-    // 必须命中**已有**条目（own property）：否则任意 target 都能凭空建一条，
-    // 而 'toString'/'valueOf' 这类名字会从 Object.prototype 上取到继承来的函数，
-    // 往函数对象上写 traits —— JSON.stringify 又会把它整个丢掉（静默数据丢失）。
+    const oldTarget = String(target ?? '');
+    if (UNSAFE_KEYS.has(oldTarget)) { return { error: '非法的群友名字', status: 400 }; }
     if (!Object.prototype.hasOwnProperty.call(mem.memberImpressions, oldTarget)) {
       return { error: '找不到要编辑的群友印象（新印象请用 qq_memory_append 添加）', status: 404 };
     }
     const im = mem.memberImpressions[oldTarget];
-    const newTarget = String(cleanNewExtra.target || oldTarget).trim().slice(0, 64);
-    if (!newTarget || ['__proto__', 'constructor', 'prototype'].includes(newTarget)) { return { error: '非法的群友名字', status: 400 }; }
-    if (newContent !== undefined) {
-      im.traits = newContent.split(/[,，、]/).map((s) => s.trim()).filter(Boolean).slice(0, 20);
+    const newTarget = String(extra.target || oldTarget).trim().slice(0, MEMORY_LIMITS.targetChars);
+    if (!newTarget || UNSAFE_KEYS.has(newTarget)) { return { error: '非法的群友名字', status: 400 }; }
+    im.traits = normalizeTraitList(newContent !== undefined ? String(newContent).split(/[,，、]/) : im.traits);
+    if (extra.interactionCount !== undefined) im.interactionCount = Math.max(0, Number(extra.interactionCount) || 0);
+    if (newTarget !== oldTarget) {
+      const existingTarget = Object.prototype.hasOwnProperty.call(mem.memberImpressions, newTarget) ? mem.memberImpressions[newTarget] : null;
+      if (existingTarget && typeof existingTarget === 'object' && existingTarget !== im) {
+        // 改名撞到已有条目：合并特质（仍受上限约束）与互动次数，不静默覆盖丢记录。
+        existingTarget.traits = normalizeTraitList([
+          ...(Array.isArray(im.traits) ? im.traits : []),
+          ...(Array.isArray(existingTarget.traits) ? existingTarget.traits : [])
+        ]);
+        existingTarget.interactionCount = (Number(existingTarget.interactionCount) || 0) + (Number(im.interactionCount) || 0);
+        existingTarget.lastSeenAt = Math.max(Number(existingTarget.lastSeenAt) || 0, Number(im.lastSeenAt) || 0);
+        delete mem.memberImpressions[oldTarget];
+      } else {
+        delete mem.memberImpressions[oldTarget];
+        mem.memberImpressions[newTarget] = im;
+      }
+    } else {
+      mem.memberImpressions[newTarget] = im;
     }
-    if (cleanNewExtra.interactionCount !== undefined) im.interactionCount = Math.max(0, Number(cleanNewExtra.interactionCount) || 0);
-    if (newTarget !== oldTarget) delete mem.memberImpressions[oldTarget];
-    mem.memberImpressions[newTarget] = im;
-    // 与控制台/AI 的 append 路径保持一致：条目数上限 50，超了按 lastSeenAt 淘汰最旧，
-    // 否则 memory-update 能无限塞名字（每次 1MB 请求 → 状态文件与每轮 prompt 一起膨胀）。
-    const impressionEntries = Object.entries(mem.memberImpressions);
-    if (impressionEntries.length > 50) {
-      impressionEntries.sort((a, b) => (Number(a[1]?.lastSeenAt) || 0) - (Number(b[1]?.lastSeenAt) || 0));
-      for (let i = 0; i < impressionEntries.length - 50; i += 1) delete mem.memberImpressions[impressionEntries[i][0]];
-    }
+    pruneImpressions(mem);
   }
   return null;
 }

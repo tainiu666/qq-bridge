@@ -20,6 +20,7 @@ export function registerStickersRoutes(on, deps) {
   on('POST', '/api/stickers/sync', async ({ sendJson }) => {
     try {
       const synced = await syncStickerLibrary(true);
+      if (!synced) return sendJson({ ok: false, error: '收藏表情同步不可用，已保留缓存' }, 503);
       sendJson({ ok: true, total: synced?.entries?.length ?? deps.stickerEntries.length, syncedAt: synced?.syncedAt ?? deps.stickerSyncedAt });
     } catch (error) {
       sendJson({ ok: false, error: `同步表情失败：${error?.message ?? error}` }, 500);

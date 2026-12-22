@@ -23,7 +23,7 @@ export function registerGroupStickerRoutes(on, deps) {
     if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
     if (req.headers['x-agent-token'] && !v2ToolEnabled('getStickerImage')) { sendJson({ ok: false, error: '工具未启用：qq_get_sticker_image' }, 403); return; }
     try {
-      const entry = stickerForScope(await getStickerImageData(stickerId), key);
+      const entry = stickerForScope(await getStickerImageData(stickerId, key), key);
       const fetched = await safeFetchBuffer(entry.url, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
       const dims = getImageDimensions(fetched.buffer);
       if (dims && dims.width * dims.height > MAX_MEDIA_PIXELS) {

@@ -2309,27 +2309,29 @@ async function main() {
   // 为什么要有这一层（2026-10-26 实测）：模型 11:17 发表情时把备注名「无语」当 stickerId 传，
   // 老代码直接抛「找不到表情 无语」，看起来像表情库坏了，实际只是引用方式不对。
   // 兜底也失败时把候选「备注=id」列出来让它自己挑，而不是永远同一句报错。
-  function resolveStickerEntry(entries, ref) {
+  function resolveStickerEntry(entries, ref, currentKey = '') {
     const byId = findSticker(entries, ref);
     if (byId) return byId;
-    const byText = findStickerByText(entries, ref);
+    const byText = findStickerByText(entries, ref, currentKey);
     if (byText.entry) return byText.entry;
     if (byText.candidates.length) {
       const list = byText.candidates.map((e) => `${e.desc || e.localNote || '(无备注)'}=${e.id}`).join('、');
       throw new Error(`找不到 id 为「${ref}」的表情；按备注名相近的有：${list}。请用其中某个 id 重试`);
     }
     throw new Error(`找不到表情 ${ref}，请先用 qq_list_stickers 获取有效 id`);
+
+
   }
 
   // 取单个表情的图片字节（多模态用）。
-  async function getStickerImageData(stickerId) {
+  async function getStickerImageData(stickerId, currentKey = '') {
     const synced = await syncStickerLibrary(false);
     try {
-      return resolveStickerEntry(synced?.entries ?? stickerEntries, stickerId);
+      return resolveStickerEntry(synced?.entries ?? stickerEntries, stickerId, currentKey);
     } catch {
       // 本地没有时，尝试强制刷新一次再找（收藏可能在会话过程中新增）
       const forced = await syncStickerLibrary(true);
-      return resolveStickerEntry(forced?.entries ?? stickerEntries, stickerId);
+      return resolveStickerEntry(forced?.entries ?? stickerEntries, stickerId, currentKey);
     }
   }
 

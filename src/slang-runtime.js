@@ -37,6 +37,7 @@ export function createSlangRuntime(deps) {
       }
       let added = 0;
       let updated = 0;
+      let skipped = 0;
       const researchCandidates = [];
       const thresholds = Array.isArray(deps.cfg.slang?.inferenceThresholds) ? deps.cfg.slang.inferenceThresholds.map(Number).filter(Boolean) : [2, 4, 8];
       const candidates = deps.dedupeSlangCandidates(items, messages, { key });
@@ -49,6 +50,9 @@ export function createSlangRuntime(deps) {
           source: 'ai',
           scope: deps.canonicalV2Key(key) || 'global',
         });
+        if (!result || !result.entry) continue;
+        // 被拒绝的条目 upsert 会原样返回，不计入新增/更新。
+        if (result.skipped) { skipped += 1; continue; }
         if (result.created) added += 1; else updated += 1;
         if (deps.shouldQueueSlangResearch(result.entry, result.previousCount, thresholds)) {
           researchCandidates.push(result.entry);
@@ -57,7 +61,7 @@ export function createSlangRuntime(deps) {
       const win = deps.slangWindows.get(key) ?? [];
       deps.slangWindows.set(key, win.slice(messages.length));
       await deps.saveSlangStore();
-      deps.log(`黑话提取：${key} 新增 ${added} 条，更新 ${updated} 条`);
+      deps.log(`黑话提取：${key} 新增 ${added} 条，更新 ${updated} 条${skipped ? `，跳过 ${skipped} 条` : ''}`);
       if (researchCandidates.length && deps.cfg.slang?.autoResearch !== false) {
         deps.queueSlangTask(() => runSlangResearch(researchCandidates));
       }
@@ -122,6 +126,7 @@ export function createSlangRuntime(deps) {
       const output = await deps.waitLearnerTurn(sessionId);
       const results = deps.parseResearchJson(output);
       const seenResearch = new Set();
+      let updatedCount = 0;
       for (const r of results) {
         const contentKey = deps.normalizeSlangContentKey(r.content);
         if (!contentKey || seenResearch.has(contentKey)) continue;
@@ -149,11 +154,12 @@ export function createSlangRuntime(deps) {
           const mergedSources = [...new Set([...(Array.isArray(entry.sources) ? entry.sources : []), ...r.sources.map((s) => String(s ?? '').trim()).filter(Boolean)])];
           entry.sources = mergedSources.slice(-10);
         }
+        updatedCount += 1;
         entry.lastInferenceCount = entry.count;
         entry.updatedAt = new Date().toISOString();
       }
       await deps.saveSlangStore();
-      deps.log(`黑话研究：已更新 ${results.length} 条候选解释`);
+      deps.log(`黑话研究：已更新 ${updatedCount}/${results.length} 条候选解释`);
     } catch (error) {
       if (/会话|session|not found|404/i.test(String(error?.message ?? error))) {
         deps.invalidateSlangLearnerSession();

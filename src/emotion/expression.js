@@ -298,9 +298,11 @@ export function decideExpression(input = {}) {
     else if (mood === '害羞') initiative -= 0.03 * intensity;
   }
   if (bd) {
+    // 清分后字段归零代表「尚未建立关系」：按中性 50 计，不能当疏离拉低主动性。
+    const bf = (k) => (bd.resetAt ? Math.max(50, bondField(k)) : bondField(k));
     const bondScore = (
-      bondField('trust') * 0.2 + bondField('familiarity') * 0.2 + bondField('comfort') * 0.2
-      + bondField('intimacy') * 0.15 + bondField('respect') * 0.1 + (100 - bondField('disappointment')) * 0.15
+      bf('trust') * 0.2 + bf('familiarity') * 0.2 + bf('comfort') * 0.2
+      + bf('intimacy') * 0.15 + bf('respect') * 0.1 + (100 - bf('disappointment')) * 0.15
     ) / 100;
     initiative += (bondScore - 0.5) * 0.2;
   }

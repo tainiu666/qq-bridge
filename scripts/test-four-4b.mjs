@@ -255,7 +255,7 @@ test('抽取成功：写入候选、保留晚到消息、按阈值排队并执�
   assert.equal(calls.save, 2);
   assert.equal(state.slangResearchingIds.size, 0);
   assert.deepEqual(state.slangWindows.get(key), [late]);
-  assert.ok(calls.log.some((args) => args[0] === '黑话研究：已更新 0 条候选解释'));
+  assert.ok(calls.log.some((args) => args[0] === '黑话研究：已更新 0/0 条候选解释'));
 });
 
 test('抽取：解析无候选时推进窗口但不保存、不排队', async () => {
@@ -388,7 +388,7 @@ test('研究：多 scope 先分批再逐批递归研究，null 候选被忽略',
   assert.deepEqual(calls.buildResearchPrompt[1], [b1]);
   assert.equal(calls.save, 2);
   assert.equal(state.slangResearchingIds.size, 0);
-  assert.ok(calls.log.some((args) => args[0] === '黑话研究：已更新 0 条候选解释'));
+  assert.ok(calls.log.some((args) => args[0] === '黑话研究：已更新 0/0 条候选解释'));
 });
 
 test('研究：跳过已在研究集合中的候选，结束后只清理本轮添加的 id', async () => {
@@ -536,7 +536,7 @@ test('研究成功：按内容与 scope 匹配、去重、保护人工/已处理
   assert.ok(calls.log.some((args) => args[0] === '黑话研究：黑话二 已被人工处理，保留原条目'));
   assert.ok(calls.log.some((args) => args[0] === '黑话研究：黑话三 已被人工处理，保留原条目'));
   assert.ok(calls.log.some((args) => args[0] === '黑话研究：黑话四 未确认，保留候选待后续研究'));
-  assert.ok(calls.log.some((args) => args[0] === '黑话研究：已更新 9 条候选解释'));
+  assert.ok(calls.log.some((args) => args[0] === '黑话研究：已更新 2/9 条候选解释'));
 });
 
 test('研究：等待或模型错误时清理 id，仅会话类错误触发失效', async () => {

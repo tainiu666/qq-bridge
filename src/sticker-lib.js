@@ -236,10 +236,13 @@ export function findSticker(entries, ref) {
 // findSticker 只认 id/md5/URL，于是每次都以「找不到表情 无语」收场——看起来像表情库坏了。
 // 这里补一层文本兜底：先精确比 desc/localNote，再退化成包含匹配；
 // 唯一命中就返回 entry，多个命中返回候选列表（让模型自己挑 id，别替它瞎选）。
-export function findStickerByText(entries, text) {
+export function findStickerByText(entries, text, currentKey = '') {
   const raw = String(text ?? '').trim().toLowerCase();
   if (!raw) return { entry: null, candidates: [] };
-  const list = (Array.isArray(entries) ? entries : []).map(normalizeStickerEntry).filter(Boolean);
+  // 先按当前会话裁剪备注再匹配：别群私有备注不能当检索词，也不能进候选清单。
+  const list = (Array.isArray(entries) ? entries : [])
+    .map((e) => stickerForScope(e, currentKey))
+    .filter(Boolean);
   const exact = list.filter((e) =>
     [e.desc, e.localNote].some((v) => String(v ?? '').trim().toLowerCase() === raw)
   );
@@ -249,7 +252,6 @@ export function findStickerByText(entries, text) {
   if (partial.length === 1) return { entry: partial[0], candidates: partial };
   return { entry: null, candidates: partial.slice(0, 8) };
 }
-
 /** QQ 收藏元数据共享；某个会话写下的认知只能在该会话读取。 */
 export function stickerForScope(entry, currentKey = '') {
   const sticker = normalizeStickerEntry(entry);

@@ -209,10 +209,16 @@ export function formatEmotionPrompt(store, convKey, cfg, opts) {
   const moodText = renderMoodPrompt(plan?.snapshot || snap, c, { ownerLabel: opts?.ownerLabel, group, ownerReply });
   const u = target && store.users[emotionKey(convKey,target)];
   const proactive = !!opts?.followUpUserId;
-  const blocked=u?.episodes?.noFollow || u?.episodes?.muted?.length || u?.episodes?.items?.some(m=>m.status==='blocked');
+  const epItems = Array.isArray(u?.episodes?.items) ? u.episodes.items : [];
+  const blocked = u?.episodes?.noFollow || u?.episodes?.muted?.length || epItems.some(m => m && m.status === 'blocked');
   const conflict = u?.repair && normalizeRepair(u.repair,now).stage !== 'steady';
   if (c.v31 && plan && !ownerReply && u?.episodes && (!proactive || !conflict)) {
-    const pending = proactive ? {...u.episodes,items:u.episodes.items.filter(m=>m.status==='blocked' || m.at>(u.episodes.lastFollowedAt || 0))} : u.episodes;
+    const pending = {
+      ...u.episodes,
+      items: proactive
+        ? epItems.filter(m => m && (m.status === 'blocked' || (Number(m.at) || 0) > (u.episodes.lastFollowedAt || 0)))
+        : epItems
+    };
     const cue = recallEpisodes(pending,{text:opts?.text || ' ',at:now,proactive});
     if (proactive) {
       const care = cue.split('\n').find(line=>line.startsWith('【主动关心】'));
