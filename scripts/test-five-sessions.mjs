@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mergeRecoveredSessionState } from '../src/session-state-merge.js';
+import { mergeRecoveredSessionState, parseSessionStateText } from '../src/session-state-merge.js';
 
 test('合并磁盘旧映射与运行期新映射，运行期同 key 覆盖', () => {
   const runtime = {
@@ -79,4 +79,14 @@ test('运行期清理过的策略不会从磁盘回来；工作区代际取较�
   assert.deepEqual(merged.sessions, {});
   assert.deepEqual(merged.sessionPolicies, {});
   assert.equal(merged.workspaceEpoch, 5);
+});
+
+test('启动和只读恢复共用校验，拒绝损坏的表，兼容 BOM 及旧文件', () => {
+  for (const raw of ['{','null','{}','{"sessions":[]}','{"sessions":null}','{"sessions":{"a":1}}',
+    '{"sessions":{},"sessionPolicies":[]}', '{"sessions":{},"workspaceEpoch":-1}']) {
+    assert.equal(parseSessionStateText(raw).ok, false, raw);
+  }
+  assert.deepEqual(parseSessionStateText('\ufeff{"sessions":{"a":"s"}}').state, {
+    sessions: {a:'s'}, sessionPolicies: {}
+  });
 });

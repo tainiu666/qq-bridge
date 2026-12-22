@@ -5,6 +5,7 @@ export function registerSessionActionRoutes(on, deps) {
     resetChatWorkspace,
   } = deps;
   let workspaceResetInFlight = null;
+  let pendingPersistence = null;
   const sessionResetsInFlight = new Set();
 
   on('POST', '/api/session/retitle', async ({ readBody, sendJson }) => {
@@ -70,6 +71,16 @@ export function registerSessionActionRoutes(on, deps) {
       sendJson({ ok: false, busy: true, code: 'busy', error: '有会话正在重置，等它完成再试' }, 409);
       return;
     }
+    if (pendingPersistence) {
+      if (!deps.persistWorkspaceState()) {
+        sendJson(pendingPersistence, 500);
+        return;
+      }
+      const { archivedCount, stoppedCount } = pendingPersistence;
+      pendingPersistence = null;
+      sendJson({ ok: true, persisted: true, retriedSave: true, archivedCount, stoppedCount });
+      return;
+    }
     const task = resetChatWorkspace();
     workspaceResetInFlight = task;
     let result;
@@ -79,7 +90,8 @@ export function registerSessionActionRoutes(on, deps) {
       workspaceResetInFlight = null;
     }
     if (!result.ok) {
-      // 明确失败 + 部分结果：本地映射/令牌/日志一点没动，原地下次重试即可。
+      // 远端已完成、本地状态已清空时，重试只能保存当前内存，避免归档新会话。
+      if (result.code === 'local_save_failed') pendingPersistence = result;
       log('控制台：清空工作区未完成 —— ' + result.error);
       sendJson({
         ok: false,

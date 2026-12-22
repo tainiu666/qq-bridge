@@ -86,7 +86,19 @@ export async function runWorkspaceReset({
     };
   }
 
-  try { bumpEpoch(); } catch (error) { log('清空工作区：代际推进失败（继续清理本地）：' + messageOf(error)); }
-  clearLocal();
+  const localError = (code, error) => ({ ok: false, code, error, archivedCount, stoppedCount, candidates });
+  try { bumpEpoch(); }
+  catch (error) {
+    log('清空工作区：代际推进失败：' + messageOf(error));
+    return localError('epoch_failed', '远端已处理，本地代际推进失败，未清空本地状态');
+  }
+  try {
+    if (clearLocal() === false) {
+      return localError('local_save_failed', '远端已归档，内存已清空，本地保存失败。修复磁盘后再次点击只会重试保存，请勿重启');
+    }
+  } catch (error) {
+    log('清空工作区：本地清理失败：' + messageOf(error));
+    return localError('local_clear_failed', '远端已处理，本地清理未完成，请核对状态和备份');
+  }
   return { ok: true, archivedCount, stoppedCount, candidates };
 }

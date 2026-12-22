@@ -5,6 +5,25 @@ export function registerMemoryRoutes(on, deps) {
     memoryBucketSnapshot, formatMemoryBucketV2, memoryBucketOf
   } = deps;
 
+  // 记忆写入口统一收尾：saveSocialV2State() 返回布尔值。
+  // true=已落盘（或内容未变无需写盘）；false=落盘失败/未启用。
+  // 此时内存里的改动已经生效，必须回 500 并标明「内存成功、落盘失败」，不能继续报 ok:true。
+  const commitMemoryWrite = (sendJson, { key, category, scope, memory, content }) => {
+    const extra = content === undefined ? {} : { content };
+    if (saveSocialV2State() !== false) {
+      sendJson({ ok: true, persisted: true, key, category, scope, ...extra, memory });
+      return true;
+    }
+    sendJson({
+      ok: false,
+      persisted: false,
+      inMemory: true,
+      error: '记忆已在内存中生效，但落盘失败；进程重启后可能丢失，请先检查磁盘，勿重复追加',
+      key, category, scope, ...extra, memory
+    }, 500);
+    return false;
+  };
+
   on('POST', '/api/socialV2/memory-append', async ({ req, readBody, sendJson }) => {
     const body = await readBody();
     const key = String(body.key ?? '').trim();
@@ -20,8 +39,7 @@ export function registerMemoryRoutes(on, deps) {
     const st = getSocialV2State(key);
     const scope = memoryScopeFor(key, req.headers['x-agent-token'], body.scope);
     appendMemoryV2(st, category, content, extra, scope);
-    saveSocialV2State(); // 记忆写完立刻落盘：以前这里不存，进程被杀就丢
-    sendJson({ ok: true, key, category, scope, content, memory: formatMemoryV2(st, scope) });
+    commitMemoryWrite(sendJson, { key, category, scope, content, memory: formatMemoryV2(st, scope) });
   });
 
   on('POST', '/api/socialV2/memory-update', async ({ req, readBody, sendJson }) => {
@@ -53,8 +71,7 @@ export function registerMemoryRoutes(on, deps) {
       category, oldContent, newContent, target, cleanNewExtra
     });
     if (failure) { sendJson({ ok: false, error: failure.error }, failure.status); return; }
-    saveSocialV2State();
-    sendJson({ ok: true, key, category, scope, memory: formatMemoryV2(st, scope) });
+    commitMemoryWrite(sendJson, { key, category, scope, memory: formatMemoryV2(st, scope) });
   });
 
   on('GET', '/api/socialV2/memory', ({ req, url, sendJson }) => {
@@ -111,8 +128,7 @@ export function registerMemoryRoutes(on, deps) {
     const st = getSocialV2State(key);
     const scope = memoryScopeFor(key, req.headers['x-agent-token'], body.scope);
     groupMemoryPolicy.removeMemory(st, scope, category, content, target);
-    saveSocialV2State();
-    sendJson({ ok: true, key, category, scope, memory: formatMemoryV2(st, scope) });
+    commitMemoryWrite(sendJson, { key, category, scope, memory: formatMemoryV2(st, scope) });
   });
 
   on('POST', '/api/socialV2/memory-clear', async ({ req, readBody, sendJson }) => {
@@ -135,13 +151,11 @@ export function registerMemoryRoutes(on, deps) {
     }
     if (clearScope === 'all') {
       for (const name of ['owner', 'guest']) clearOne(memoryBucketOf(st, name));
-      saveSocialV2State();
-      sendJson({ ok: true, key, category: category || 'all', scope: 'all', memory: '' });
+      commitMemoryWrite(sendJson, { key, category: category || 'all', scope: 'all', memory: '' });
       return;
     }
     const scope = memoryScopeFor(key, req.headers['x-agent-token'], clearScope);
     clearOne(memoryBucketOf(st, scope));
-    saveSocialV2State();
-    sendJson({ ok: true, key, category: category || 'all', scope, memory: formatMemoryV2(st, scope) });
+    commitMemoryWrite(sendJson, { key, category: category || 'all', scope, memory: formatMemoryV2(st, scope) });
   });
 }

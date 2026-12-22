@@ -288,7 +288,7 @@ export function createGroupState({
   let lastSocialV2Snapshot = null;
 
   function saveSocialV2State() {
-    if (!socialV2Writable) return;
+    if (!socialV2Writable) return false;
     try {
       const obj = { paused: socialV2.paused, conversations: Object.create(null) };
       const sendLimit = sendHistoryLimit(cfg.socialV2?.send);
@@ -337,12 +337,13 @@ export function createGroupState({
       }
       // 只序列化一次：这份文本既用来判「内容有没有变」，也直接落盘（compact 形态）
       const snapshot = JSON.stringify(obj);
-      if (snapshot === lastSocialV2Snapshot) return;
+      if (snapshot === lastSocialV2Snapshot) return true;
       atomicWriteTextSynced(SOCIAL_V2_FILE, snapshot);
       // 2026-11-05 审计修复：先记快照再写盘，一旦写盘抛错，下次同样的内容会被
       // `snapshot === lastSocialV2Snapshot` 直接 return 跳过 ⇒ readThroughSeq / sleepUntil /
       // wakeConfig 只活在内存里，重启后重复唤醒、睡眠截止倒退。写成功后才认这个快照。
       lastSocialV2Snapshot = snapshot;
+      return true;
     } catch (error) {
       log('保存 socialV2 状态失败:', error?.message ?? error);
       return false;

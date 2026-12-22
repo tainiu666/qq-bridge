@@ -44,7 +44,7 @@ import { registerGroupMembersRoutes } from './console/group-members.js';
 import { createGroupDelivery } from './group-delivery.js';
 import { createTextDelivery, reportUnconfirmedSend } from './console/text-delivery.js';
 import { isGroupReplyCancellation } from './group-send-policy.js';
-import { mergeRecoveredSessionState } from './session-state-merge.js';
+import { mergeRecoveredSessionState, parseSessionStateText, validateSessionState } from './session-state-merge.js';
 import { registerGroupSendRoutes } from './console/group-send.js';
 import { registerGroupStickerRoutes } from './console/group-stickers.js';
 import { registerGalleryRoutes } from './console/gallery.js';
@@ -1396,57 +1396,56 @@ function loadState() {
     if (error?.code !== 'ENOENT') {
       stateWritable = false;
       log(`⚠️ sessions.json 读取失败，已降级为「只读不写」（不会覆盖原文件）：${error?.message ?? error}`);
+      return false;
     }
-    return;
+    return true;
   }
-  let loaded = null;
-  if (raw.trim() !== '') {
-    try {
-      const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
-      loaded = JSON.parse(text);
-    } catch (error) {
-      state = { sessions: {}, sessionPolicies: {} };
-      stateWritable = false;
-      log(`⚠️ sessions.json 内容损坏，已降级为「只读不写」（不会覆盖原文件，请先备份再修复）：${error?.message ?? error}`);
-      return;
-    }
+  const parsed = parseSessionStateText(raw);
+  if (!parsed.ok) {
+    state = { sessions: {}, sessionPolicies: {} };
+    stateWritable = false;
+    log('⚠️ sessions.json 内容损坏或结构非法，已降级为「只读不写」（不会覆盖原文件，请先备份再修复）：' + parsed.reason);
+    return false;
   }
-  if (loaded && loaded.sessions && typeof loaded.sessions === 'object') state = loaded;
-  else state = { sessions: {} };
-  if (!state.sessionPolicies || typeof state.sessionPolicies !== 'object' || Array.isArray(state.sessionPolicies)) state.sessionPolicies = {};
+  state = parsed.state;
+  return true;
 }
+
 let stateReadRetryAt = 0;
+/** 返回 true 表示本次已成功落盘；false 表示只读降级、结构非法或写盘失败（磁盘原文件未被覆盖）。 */
 function saveState() {
-  // 统一走原子写：固定 `.tmp` 名 + 无 mode 的手写版本会在外部进程（杀软/备份）
-  // 占住 sessions.json.tmp 时抛 EPERM，且写出的文件权限与其它 state 文件不一致。
   if (!stateWritable) {
-    // 【2026-11-18 修·P1】只读降级原来一旦进入就直到重启：文件被修好/退锁也不恢复，
-    // 运行期新建的会话映射全在内存里。这里每分钟试着重读一次，读得动就自动解除降级。
-    if (Date.now() < stateReadRetryAt) return;
+    // 只读降级期间每分钟试着重读一次，读得动就与运行期内存态合并后解除降级。
+    if (Date.now() < stateReadRetryAt) return false;
     stateReadRetryAt = Date.now() + 60000;
     try {
       const raw = fs.readFileSync(STATE_FILE, 'utf8');
-      const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
-      const parsed = text.trim() === '' ? { sessions: {} } : JSON.parse(text);
-      if (parsed && parsed.sessions && typeof parsed.sessions === 'object') {
-        if (Array.isArray(parsed.sessions)) return;
-        state = mergeRecoveredSessionState(state, parsed, {
+      const parsed = parseSessionStateText(raw);
+      if (parsed.ok) {
+        state = mergeRecoveredSessionState(state, parsed.state, {
           tombstones: degradedDeletedSessionKeys, resetAll: degradedResetAll
         });
         degradedDeletedSessionKeys.clear();
         degradedResetAll = false;
         stateWritable = true;
         log('✅ sessions.json 已恢复可写（只读降级解除）');
+      } else {
+        log('⚠️ sessions.json 仍损坏/结构非法，保持只读：' + parsed.reason);
       }
     } catch { /* 还没修好，下一分钟再试 */ }
-    if (!stateWritable) return;
+    if (!stateWritable) return false;
   }
-  // 【2026-11-18 修·P1】落盘失败必须只记日志、绝不外抛：原来 saveState 抛错会打断
-  // 「建好 DSH 会话 → 写映射」的后半段，DSH 那边留一个孤儿会话，后续消息全对着它重试。
+  const checked = validateSessionState(state);
+  if (!checked.ok) {
+    log('⚠️ sessions.json 内存态结构非法，拒绝写盘：' + checked.reason);
+    return false;
+  }
   try {
-    atomicWriteJson(STATE_FILE, state);
+    atomicWriteJson(STATE_FILE, checked.state);
+    return true;
   } catch (error) {
     log('⚠️ sessions.json 落盘失败（内存映射保留，稍后重试）：' + (error?.message ?? error));
+    return false;
   }
 }
 
@@ -4689,7 +4688,16 @@ async function main() {
     try { await withTimeout(api.workspace.archiveSession({ sessionId: oldSessionId }), DSH_CONTROL_TIMEOUT_MS, 'archiveSession'); } catch {}
   }
 
+  function persistWorkspaceState() {
+    const groupsSaved = saveSocialV2State();
+    const sessionsSaved = saveState();
+    return groupsSaved && sessionsSaved;
+  }
+
   function resetChatWorkspace() {
+    if (!stateWritable) return Promise.resolve({
+      ok: false, code: 'state_readonly', error: '会话映射处于只读保护，请先修复文件并恢复可写状态'
+    });
     // 本地清理只在「备份 + 列表 + 停 + 归档」全部成功之后才由 runWorkspaceReset 调用：
     // 失败时映射、令牌、待办与活动日志一律原样保留，页面能看清哪一步没成。
     const clearLocal = () => {
@@ -4723,7 +4731,6 @@ async function main() {
       socialV2.conversations.clear();
       CONVERSATION_TOKENS.clear();
       KNOWN_AGENT_TOKENS.clear();
-      saveSocialV2State();
       if (!stateWritable) degradedResetAll = true;
       state.sessions = {};
       state.sessionPolicies = {};
@@ -4739,8 +4746,9 @@ async function main() {
       v2TurnStartAt.clear();
       restoredTurnSessions.clear();
       toolCallNames.clear();
-      saveState();
-      try { fs.writeFileSync(ACTIVITY_LOG, ''); } catch {}
+      const persisted = persistWorkspaceState();
+      try { fs.writeFileSync(ACTIVITY_LOG, ''); } catch (err) { log('清空活动日志失败', err.message); }
+      return persisted;
     };
     return runWorkspaceReset({
       api,
@@ -4748,7 +4756,11 @@ async function main() {
       withTimeout,
       timeoutMs: DSH_CONTROL_TIMEOUT_MS,
       isUnderState: cwd => isWorkspaceStatePath(cwd, STATE_DIR),
-      backup: () => { backupLocalFile(SOCIAL_V2_FILE); },
+      backup: () => {
+        const at = new Date();
+        backupLocalFile(SOCIAL_V2_FILE, at, { separate: true });
+        backupLocalFile(STATE_FILE, at, { separate: true });
+      },
       clearLocal,
       bumpEpoch: () => {
         sessionEpoch++;
@@ -5254,7 +5266,7 @@ async function main() {
     registerSessionActionRoutes(routes.on, {
       baseKeyOfConv, convScopeOf, slotKeyForScope, slotTitleOf, sessionTitleCache, withTimeout, api,
       DSH_CONTROL_TIMEOUT_MS, saveState, log, anySessionIdFor, resetConversation, groupState,
-      resetChatWorkspace,
+      resetChatWorkspace, persistWorkspaceState,
       get state() { return state; },
     });
     registerRestartRoutes(routes.on, {

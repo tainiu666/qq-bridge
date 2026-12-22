@@ -4,19 +4,35 @@ import crypto from 'node:crypto';
 
 const BACKUP_INFIX = '.bak-';
 const SAFETY_INFIX = '.pre-restore-';
-const TIMESTAMP_PATTERN = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})$/;
+const TIMESTAMP_PATTERN = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(?:\.([1-9]\d{0,8}))?$/;
 
-export function backupLocalFile(file, now = new Date()) {
+export function backupLocalFile(file, now = new Date(), options = {}) {
   const pad = value => String(value).padStart(2, '0');
   const date = String(now.getFullYear()) + pad(now.getMonth() + 1) + pad(now.getDate());
   const time = pad(now.getHours()) + pad(now.getMinutes());
-  const backup = file + '.bak-' + date + '-' + time;
+  const base = file + '.bak-' + date + '-' + time;
+
+  if (options?.separate === true) {
+    for (let sequence = 1; sequence <= 10000; sequence += 1) {
+      const backup = base + '.' + sequence;
+      try {
+        fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
+        return backup;
+      } catch (error) {
+        if (error.code === 'EEXIST') continue;
+        if (error.code === 'ENOENT' && !fs.existsSync(file)) return null;
+        throw error;
+      }
+    }
+    throw new Error('could not allocate a unique backup name');
+  }
+
   try {
-    fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
-    return backup;
+    fs.copyFileSync(file, base, fs.constants.COPYFILE_EXCL);
+    return base;
   } catch (error) {
     // Keep the first snapshot of each minute so multiple saves cannot overwrite it.
-    if (error.code === 'EEXIST') return backup;
+    if (error.code === 'EEXIST') return base;
     if (error.code === 'ENOENT' && !fs.existsSync(file)) return null;
     throw error;
   }
@@ -36,10 +52,19 @@ function isValidBackupTimestamp(timestamp) {
   return month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23 && minute <= 59;
 }
 
-function backupTimestampOf(targetBase, backupBase) {
+function backupIdentityOf(targetBase, backupBase) {
   if (!backupBase.startsWith(targetBase + BACKUP_INFIX)) return null;
-  const timestamp = backupBase.slice(targetBase.length + BACKUP_INFIX.length);
-  return isValidBackupTimestamp(timestamp) ? timestamp : null;
+  const suffix = backupBase.slice(targetBase.length + BACKUP_INFIX.length);
+  const match = TIMESTAMP_PATTERN.exec(suffix);
+  if (!match || !isValidBackupTimestamp(suffix)) return null;
+  return {
+    timestamp: `${match[1]}${match[2]}${match[3]}-${match[4]}${match[5]}`,
+    sequence: match[6] ? Number(match[6]) : 0,
+  };
+}
+
+function backupTimestampOf(targetBase, backupBase) {
+  return backupIdentityOf(targetBase, backupBase)?.timestamp ?? null;
 }
 
 export function listBackups(file) {
@@ -53,9 +78,10 @@ export function listBackups(file) {
     throw error;
   }
   const backups = [];
+  const sequences = new Map();
   for (const name of names) {
-    const timestamp = backupTimestampOf(base, name);
-    if (timestamp === null) continue;
+    const identity = backupIdentityOf(base, name);
+    if (identity === null) continue;
     const backupPath = path.join(dir, name);
     let stat;
     try {
@@ -65,9 +91,19 @@ export function listBackups(file) {
     }
     // Only regular files that are not symlinks count as legal backups.
     if (stat.isSymbolicLink() || !stat.isFile()) continue;
-    backups.push({ path: backupPath, name, timestamp, size: stat.size, mtimeMs: stat.mtimeMs });
+    backups.push({
+      path: backupPath,
+      name,
+      timestamp: identity.timestamp,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    });
+    sequences.set(name, identity.sequence);
   }
-  backups.sort((a, b) => (a.timestamp < b.timestamp ? 1 : a.timestamp > b.timestamp ? -1 : 0));
+  backups.sort((a, b) => {
+    if (a.timestamp !== b.timestamp) return a.timestamp < b.timestamp ? 1 : -1;
+    return (sequences.get(b.name) ?? 0) - (sequences.get(a.name) ?? 0);
+  });
   return backups;
 }
 

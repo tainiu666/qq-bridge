@@ -208,6 +208,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
   let albums = [];
   let albumNotes = [];
   let loaded = false;
+  let loadFailed = false;
   const keys = (values) => [...new Set(values.filter((value) => typeof value === 'string' && value))];
   const eventIdOk = (value) => typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
   const newEventId = () => crypto.randomBytes(8).toString('hex');
@@ -267,6 +268,11 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     if (!file) return;
     try {
       const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const lists = ['records', 'events', 'albums', 'sources', 'albumNotes', 'recoveryReceipts'];
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved) ||
+          lists.some(key => key in saved && !Array.isArray(saved[key]))) {
+        throw new Error('发送账本结构无效');
+      }
       if (Array.isArray(saved.recoveryReceipts)) {
         for (const row of saved.recoveryReceipts) keepRecoveryReceipt(row);
       }
@@ -315,20 +321,25 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
         .filter((row) => row && row.id !== undefined && row.id !== null && String(row.id) !== '' && typeof row.k === 'string')
         .map((row) => ({ id: String(row.id), k: row.k, at: Number(row.at) || 0 }));
     } catch (error) {
-      if (error.code !== 'ENOENT') log('[video] 读取发送记录失败：' + (error.code || error.message));
+      if (error.code !== 'ENOENT') {
+        loadFailed = true;
+        log('[video] 读取发送记录失败，停止写回：' + (error.code || error.message));
+      }
     }
     prune();
   }
   function save() {
-    if (!file || !write) return;
+    load();
+    if (loadFailed) return false;
+    if (!file || !write) return true;
     prune();
     try {
       const persisted = records.filter(row => FINAL.has(row.status) || row.status === 'sending'
         || row.variantId === 'clip-intent'
         || row.ids.some(id => String(id).startsWith('clip-intent:'))).slice(-MAX_HISTORY);
-      write(file, { records: persisted, recoveryReceipts, sources, events, albums, albumNotes });
+      return write(file, { records: persisted, recoveryReceipts, sources, events, albums, albumNotes }) !== false;
     }
-    catch (error) { log('[video] 保存发送记录失败：' + (error.code || error.message)); }
+    catch (error) { log('[video] 保存发送记录失败：' + (error.code || error.message)); return false; }
   }
   function lookup(key, ids, own, { format, gifVariant, acceptLegacyGif = false } = {}) {
     load();
@@ -506,6 +517,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     return true;
   }
   function finish(record, result, mediaType = DEFAULT_MEDIA_TYPE) {
+    load();
     const note = result.status === 'unconfirmed' ? 'QQ 回执未确认'
       : result.status === 'fallback' ? '已发出替代预览'
         : result.status === 'failed' ? '视频与替代预览均未发出'
@@ -598,6 +610,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
   // 显式提前退出的路径（lookup 命中就直接 return，走不到 claim）用这个补记账；
   // 「攒视频」这类仅查询仍然只调 lookup，不产生任何副作用。
   function recordDedupe(record, ids, reason, mediaType = DEFAULT_MEDIA_TYPE) {
+    load();
     if (!record || typeof record !== 'object') return false;
     const identities = keys([...(Array.isArray(record.ids) ? record.ids : []), ...(Array.isArray(ids) ? ids : [])]);
     pushEvent('deduped', record.key, identities, dedupeNote(reason, record.status), mediaType);
@@ -610,10 +623,10 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
    * 这里绝不发送、绝不动去重账本，写盘失败也只影响这条事件。
    */
   function recordMedia({ scope, ids = [], status, mediaType = DEFAULT_MEDIA_TYPE, note = '' } = {}) {
+    load();
     if (!EVENT_STATUS.has(status) || !MEDIA_TYPES.has(mediaType)) return false;
     pushEvent(status, scope, Array.isArray(ids) ? ids : [], note, mediaType);
-    save();
-    return true;
+    return save();
   }
   /** 只清展示用事件账本：保留进行中的投递与去重/发送/图集账本，返回清除与保留条数。 */
   function clearEvents() {
