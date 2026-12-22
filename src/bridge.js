@@ -176,7 +176,7 @@ import { downloadWithYtDlp, ytdlpPlatform } from './ytdlp-video.js';
 import { createQqVideoPreparation } from './qq-video-preparation.js';
 import { hasAudioStreamAsync } from './ytdlp-merge.js';
 import { runMediaProcess } from './ffmpeg-async.js';
-import { videoToFrameGrid, VIDEO_DEFAULTS, looksLikeVideo } from './video-frames.js';
+import { readLocalVideo, videoToFrameGrid, VIDEO_DEFAULTS, looksLikeVideo } from './video-frames.js';
 import { dumpEgoCookiesNetscape } from './ego-cookies.js';
 // 智能体「自己上网看」：贴吧这类必须过 JS 挑战的站点走 headless 浏览器，外链视频走 yt-dlp+抽帧。
 import { readPage, findBrowser } from './web-read.js';
@@ -7365,9 +7365,12 @@ async function main() {
           const fetched = await safeFetchRawBuffer(String(data.url), max);
           if (fetched?.buffer?.length) return fetched;
         }
-        if (typeof data.file === 'string' && data.file && fs.existsSync(data.file) && isSafeLocalMediaPath(data.file)) {
-          const stat = fs.statSync(data.file);
-          if (stat.size > 0 && stat.size <= max) return { buffer: fs.readFileSync(data.file), mimeType: 'video/mp4' };
+        if (typeof data.file === 'string' && data.file && isSafeLocalMediaPath(data.file)) {
+          const local = await fs.promises.realpath(data.file);
+          if (isSafeLocalMediaPath(local)) {
+            const buffer = await readLocalVideo(local, max);
+            if (buffer) return { buffer, mimeType: 'video/mp4' };
+          }
         }
         failures.push(`get_file 没有可用地址（retcode=${j?.retcode ?? '?'}）`);
       } catch (error) {

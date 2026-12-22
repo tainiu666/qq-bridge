@@ -8,6 +8,7 @@
 
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import { runBounded, transcodeBudget } from './resource-budget.js'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -48,7 +49,11 @@ export function frameTempBases(opts = {}) {
 }
 
 /** 跑一次 ffmpeg，返回 { ok, code, stderr, error }（stderr 用来探时长）。 */
-function runFfmpegCapture(ffmpeg, args, timeoutMs = VIDEO_DEFAULTS.timeoutMs, tmpDir = null) {
+function runFfmpegCapture(...args) {
+  return runBounded(transcodeBudget, () => capture(...args))
+}
+
+function capture(ffmpeg, args, timeoutMs = VIDEO_DEFAULTS.timeoutMs, tmpDir = null) {
   return new Promise((resolve) => {
     let child
     try {
@@ -133,7 +138,7 @@ function pickVideoExt(mimeType, file = '') {
 async function extractGridInWorkspace(dir, buffer, o, ffmpeg) {
   const inFile = path.join(dir, 'in' + pickVideoExt(o.mimeType, o.file))
   const outFile = path.join(dir, 'grid.jpg')
-  fs.writeFileSync(inFile, buffer)
+  await fs.promises.writeFile(inFile, buffer)
 
   // 时长未知时仍可抽帧，但回执不把估算当作媒体时长。
   const probe = await runFfmpegCapture(ffmpeg, ['-hide_banner', '-i', inFile], Math.min(o.timeoutMs, 12000), dir)
@@ -170,7 +175,7 @@ async function extractGridInWorkspace(dir, buffer, o, ffmpeg) {
   if (!res.ok || !usable()) {
     return { ok: false, error: `抽帧失败：${String(res.error || res.stderr || '').split('\n').slice(-3).join(' ').slice(-200)}`, duration }
   }
-  const bytes = fs.readFileSync(outFile)
+  const bytes = await fs.promises.readFile(outFile)
   return {
     ok: true,
     buffer: bytes,
@@ -206,8 +211,8 @@ export async function videoToFrameGrid(buffer, opts = {}) {
   for (const base of frameTempBases(o)) {
     let dir = null
     try {
-      fs.mkdirSync(base, { recursive: true })
-      dir = fs.mkdtempSync(path.join(base, 'qqb-video-'))
+      await fs.promises.mkdir(base, { recursive: true })
+      dir = await fs.promises.mkdtemp(path.join(base, 'qqb-video-'))
     } catch (error) {
       failures.push(`建不出来临时目录 ${base}：${String(error?.code || error?.message || error).trim()}`)
       continue
@@ -220,9 +225,28 @@ export async function videoToFrameGrid(buffer, opts = {}) {
     } catch (error) {
       lastError = `抽帧异常：${error?.message ?? error}`
     } finally {
-      try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+      try { await fs.promises.rm(dir, { recursive: true, force: true }) } catch {}
     }
   }
   if (!lastError && failures.length) return { ok: false, error: failures.join('；'), duration }
   return { ok: false, error: lastError || '抽帧失败（没有可用的临时目录）', duration }
+}
+
+// Caller supplies an already resolved and approved local media path.
+// Read exactly the validated length even if the file grows while being read.
+export async function readLocalVideo(file, maxBytes) {
+  const handle = await fs.promises.open(file, 'r')
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || !stat.size || !(stat.size <= maxBytes)) return null
+    const buffer = Buffer.allocUnsafe(stat.size)
+    for (let offset = 0; offset < buffer.length;) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      if (!bytesRead) return null
+      offset += bytesRead
+    }
+    return (await handle.stat()).size === stat.size ? buffer : null
+  } finally {
+    await handle.close()
+  }
 }

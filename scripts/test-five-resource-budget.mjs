@@ -5,8 +5,8 @@ import { createBudget, runBounded } from '../src/resource-budget.js';
 import { createVideoDownloadScheduler } from '../src/video-download-scheduler.js';
 import { createVideoDeliveryTracker } from '../src/video-delivery.js';
 
-test('20 conversations share bounded capacity with manual downloads and recover all slots', async () => {
-  const budget = createBudget(4);
+for (const limit of [2, 4, 8]) test('20 conversations share manual and automatic slots: ' + limit, async () => {
+  const budget = createBudget(limit);
   const manual = budget.tryAcquire();
   const gate = Promise.withResolvers();
   let entered = 0;
@@ -23,14 +23,14 @@ test('20 conversations share bounded capacity with manual downloads and recover 
       : 'https://www.douyin.com/video/' + (7273001230+k*2+i);
     scheduler.start('group:' + (1000+k), lane, url, 5000+k);
   }
-  assert.equal(entered, 3);
+  assert.equal(entered, limit - 1);
   manual(); manual();
   await tick();
-  assert.equal(entered, 4);
+  assert.equal(entered, limit);
   gate.resolve();
   await tick();
   assert.equal(entered, 80);
-  assert.deepEqual(budget.snapshot(), { active: 0, peak: 4, limit: 4 });
+  assert.deepEqual(budget.snapshot(), { active: 0, peak: limit, limit });
   assert.deepEqual(scheduler.snapshot(), { active: [], links: [] });
 });
 test('abort and worker failure return permits without running cancelled work', async () => {

@@ -4,6 +4,9 @@ import os
 from pathlib import Path
 import random
 import struct
+import sys
+import time
+from threading import Timer
 import subprocess
 import tempfile
 
@@ -52,8 +55,49 @@ def check(palette):
     print("palette samples matched", len(images))
 
 
+def bench(palette):
+    image = list(samples())[8]
+    start_time = time.perf_counter()
+    with subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+        def native():
+            worker.stdin.write(frame(image))
+            worker.stdin.flush()
+            return unpack(worker.stdout)
+
+        def baseline():
+            return [(c, r) for c, r, _ in palette(image)]
+
+        deadline = Timer(60, worker.kill)
+        deadline.start()
+        try:
+            first = native()
+            print(dict(firstReplyMs=round((time.perf_counter() - start_time) * 1000, 3)))
+            expected = baseline()
+            assert first == expected
+            for run in range(3):
+                times = [[], []]
+                for i in range(-5, 100):
+                    for j in (i % 2, 1 - i % 2):
+                        fn = (baseline, native)[j]
+                        start = time.perf_counter()
+                        out = fn()
+                        elapsed = (time.perf_counter() - start) * 1000
+                        assert out == expected
+                        if i >= 0:
+                            times[j].append(elapsed)
+                print(dict(round=run + 1, samples=100,
+                           conversionsPerSecond=[round(100000 / sum(t)) for t in times],
+                           pythonP95Ms=round(sorted(times[0])[94], 3),
+                           rustP95Ms=round(sorted(times[1])[94], 3)))
+        finally:
+            deadline.cancel()
+            worker.kill()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["REFS_OUT"] = tmp
         from wardrobe_index import palette
         check(palette)
+        if "--bench" in sys.argv:
+            bench(palette)
