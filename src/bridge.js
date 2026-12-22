@@ -176,7 +176,7 @@ import { downloadWithYtDlp, ytdlpPlatform } from './ytdlp-video.js';
 import { createQqVideoPreparation } from './qq-video-preparation.js';
 import { hasAudioStreamAsync } from './ytdlp-merge.js';
 import { runMediaProcess } from './ffmpeg-async.js';
-import { stageRemoteVideo, readLocalVideo, videoToFrameGrid, VIDEO_DEFAULTS, looksLikeVideo } from './video-frames.js';
+import { stageRemoteVideo, stageLocalVideo, stageBase64Video, videoToFrameGrid, VIDEO_DEFAULTS, looksLikeVideo } from './video-frames.js';
 import { dumpEgoCookiesNetscape } from './ego-cookies.js';
 // 智能体「自己上网看」：贴吧这类必须过 JS 挑战的站点走 headless 浏览器，外链视频走 yt-dlp+抽帧。
 import { readPage, findBrowser } from './web-read.js';
@@ -7334,7 +7334,7 @@ async function main() {
    */
   async function fetchOneBotVideo(media) {
     const failures = [];
-    const max = videoLimits.maxBytes;
+
     const directUrl = String(media.url ?? '').trim();
     if (/^https?:\/\//i.test(directUrl)) {
       try {
@@ -7357,8 +7357,8 @@ async function main() {
         const j = await res.json().catch(() => null);
         const data = j?.data ?? {};
         if (data.base64) {
-          const buf = Buffer.from(String(data.base64), 'base64');
-          if (buf.length > 0 && buf.length <= max) return { buffer: buf, mimeType: 'video/mp4' };
+          try { return await stageBase64Video(data.base64, videoLimits); }
+          catch (error) { failures.push('base64: ' + error.message); }
         }
         if (data.url) {
           return await stageRemoteVideo(String(data.url), videoLimits, safeFetchRawToFile);
@@ -7366,8 +7366,7 @@ async function main() {
         if (typeof data.file === 'string' && data.file && isSafeLocalMediaPath(data.file)) {
           const local = await fs.promises.realpath(data.file);
           if (isSafeLocalMediaPath(local)) {
-            const buffer = await readLocalVideo(local, max);
-            if (buffer) return { buffer, mimeType: 'video/mp4' };
+            return await stageLocalVideo(local, videoLimits);
           }
         }
         failures.push(`get_file 没有可用地址（retcode=${j?.retcode ?? '?'}）`);

@@ -230,6 +230,54 @@ export async function stageRemoteVideo(url, opts, download) {
   }
 }
 
+// Local inputs have already passed the bridge's realpath allowlist. Keep
+// a single source descriptor open, never hand the original path to FFmpeg.
+export function stageLocalVideo(file, opts) {
+  return stageRemoteVideo(file, opts, async (source, target, max) => {
+    const input = await fs.promises.open(source, 'r')
+    try {
+      const before = await input.stat()
+      if (!before.isFile() || !before.size || !(before.size <= max)) throw Error('视频大小不符或超限')
+      const output = await fs.promises.open(target, 'wx', 0o600)
+      try {
+        const chunk = Buffer.allocUnsafe(Math.min(before.size, 256 * 1024))
+        let bytes = 0
+        while (bytes < before.size) {
+          const { bytesRead } = await input.read(chunk, 0, Math.min(chunk.length, before.size - bytes), bytes)
+          if (!bytesRead) throw Error('视频文件被截断')
+          await output.writeFile(chunk.subarray(0, bytesRead))
+          bytes += bytesRead
+        }
+        const after = await input.stat()
+        if (after.size !== bytes || after.mtimeMs !== before.mtimeMs) throw Error('视频读取期间发生变更')
+        return { bytes }
+      } finally { await output.close() }
+    } finally { await input.close() }
+  })
+}
+
+export function stageBase64Video(encoded, opts) {
+  return stageRemoteVideo(encoded, opts, async (source, target, max) => {
+    if (typeof source !== 'string' || !source.length || source.length > Math.ceil(max / 3) * 4 ||
+        source.length % 4 === 1 || /[^a-zA-Z0-9+/_=-]/.test(source) ||
+        (source.includes('=') && (source.length % 4 || !/^={1,2}$/.test(source.slice(source.indexOf('=')))))) {
+      throw Error('视频 Base64 不合法或超限')
+    }
+    const output = await fs.promises.open(target, 'wx', 0o600)
+    let bytes = 0
+    try {
+      const stride = 256 * 1024 // aligned to complete base64 groups
+      for (let offset = 0; offset < source.length; offset += stride) {
+        const chunk = Buffer.from(source.slice(offset, offset + stride), 'base64')
+        bytes += chunk.length
+        if (bytes > max) throw Error('视频大小超限')
+        await output.writeFile(chunk)
+      }
+      return { bytes }
+    } finally { await output.close() }
+  })
+}
+
 async function gridFromSource(buffer, o) {
   if (!o.enabled) return { ok: false, error: '视频抽帧已关闭' }
   const ffmpeg = resolveFfmpeg({ ffmpegPath: o.ffmpegPath ?? null })
