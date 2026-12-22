@@ -75,18 +75,20 @@ function capture(ffmpeg, args, timeoutMs = VIDEO_DEFAULTS.timeoutMs, tmpDir = nu
       clearTimeout(timer)
       resolve(outcome)
     }
-    const timer = setTimeout(() => {
+    let timedOut = false
+    let timer = setTimeout(() => {
+      timedOut = true
+      timer = setTimeout(() => finish({ ok: false, error: `ffmpeg 超时（${Math.round(timeoutMs / 1000)}s）`, stderr }), 5000)
       try { child.kill() } catch {}
-      finish({ ok: false, error: `ffmpeg 超时（${Math.round(timeoutMs / 1000)}s）`, stderr })
     }, timeoutMs)
     child.stdout?.on('data', (d) => { stdout += d })
     child.stderr?.on('data', (d) => { stderr += d })
-    child.on('error', (error) => finish({
+    child.on('error', (error) => !timedOut && finish({
       ok: false,
       error: error?.code === 'ENOENT' ? '找不到 ffmpeg（设置 config.json 的 socialV2.voice.ffmpegPath）' : `ffmpeg 不可用：${error?.message ?? error}`,
       stderr,
     }))
-    child.on('close', (code) => finish({ ok: code === 0, code, stdout, stderr }))
+    child.on('close', (code) => finish(timedOut ? { ok: false, error: 'ffmpeg 超时', stderr } : { ok: code === 0, code, stdout, stderr }))
   })
 }
 
@@ -135,10 +137,10 @@ function pickVideoExt(mimeType, file = '') {
 }
 
 /** 在一个已建好的工作目录里跑「探时长 + 抽帧拼图」；失败只返回原因，不抛。 */
-async function extractGridInWorkspace(dir, buffer, o, ffmpeg) {
-  const inFile = path.join(dir, 'in' + pickVideoExt(o.mimeType, o.file))
+async function extractGridInWorkspace(dir, source, o, ffmpeg) {
+  const inFile = typeof source === 'string' ? source : path.join(dir, 'in' + pickVideoExt(o.mimeType, o.file))
   const outFile = path.join(dir, 'grid.jpg')
-  await fs.promises.writeFile(inFile, buffer)
+  if (typeof source !== 'string') await fs.promises.writeFile(inFile, source)
 
   // 时长未知时仍可抽帧，但回执不把估算当作媒体时长。
   const probe = await runFfmpegCapture(ffmpeg, ['-hide_banner', '-i', inFile], Math.min(o.timeoutMs, 12000), dir)
@@ -199,6 +201,38 @@ export async function videoToFrameGrid(buffer, opts = {}) {
   if (buffer.length > o.maxBytes) {
     return { ok: false, error: `视频超过上限 ${Math.round(o.maxBytes / 1048576)}MB（${Math.round(buffer.length / 1048576)}MB）` }
   }
+  return gridFromSource(buffer, o)
+}
+
+// Only paths created in this private directory can bypass buffer staging.
+export async function stageRemoteVideo(url, opts, download) {
+  const o = { ...VIDEO_DEFAULTS, ...opts }
+  let dir, failure
+  for (const base of frameTempBases(o)) {
+    try {
+      await fs.promises.mkdir(base, { recursive: true })
+      dir = await fs.promises.mkdtemp(path.resolve(base, 'qqb-stream-'))
+      break
+    } catch (error) { failure = error }
+  }
+  if (!dir) throw failure ?? Error('没有可用的临时目录')
+  const file = path.join(dir, 'input.mp4')
+  const cleanup = () => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 2 })
+  try {
+    const result = await download(url, file, o.maxBytes, { minBytes: 1 })
+    const stat = await fs.promises.stat(file)
+    if (!stat.isFile() || !stat.size || stat.size !== result.bytes || stat.size > o.maxBytes) {
+      throw Error('视频大小不符或超限')
+    }
+    return { bytes: stat.size, cleanup, grid: () => gridFromSource(file, o) }
+  } catch (error) {
+    await cleanup()
+    throw error
+  }
+}
+
+async function gridFromSource(buffer, o) {
+  if (!o.enabled) return { ok: false, error: '视频抽帧已关闭' }
   const ffmpeg = resolveFfmpeg({ ffmpegPath: o.ffmpegPath ?? null })
   // 2026-10-31 修：原来裸用 os.tmpdir() + mkdtempSync，本机 TMP 一旦不可写就直接抛异常，
   // 整条抽帧请求变成 500（外观上和「视频看不到」一模一样）。

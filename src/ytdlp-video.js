@@ -12,7 +12,8 @@ import fs from 'node:fs';
 import { resolveBiliPartUrl } from './bili-links.js';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { buildYtDlpDownloadArgs, finalizeDownload, resolveFfmpegDir, YTDLP_FORMAT_1080P } from './ytdlp-merge.js';
+import { finalizeDownloadAsync } from "./media/finish-video.js";
+import { buildYtDlpDownloadArgs, resolveFfmpegDir, YTDLP_FORMAT_1080P } from './ytdlp-merge.js';
 import { buildYtDlpSectionArgs, resolveVideoClipRange } from './video-clip.js';
 import { biliPartNumber, videoSourceId } from './video-delivery.js';
 import { xVideoNumber } from './x-video-fx.js';
@@ -107,7 +108,7 @@ export async function downloadWithYtDlp(url, opts = {}) {
   const ffmpegDir = resolveFfmpegDir(opts.ffmpegPath);
   const runYtDlp = opts.runYtDlp || run;
   const runSync = opts.runSync;
-  const finalize = opts.finalize || finalizeDownload;
+  const finalize = opts.finalize || finalizeDownloadAsync;
   const requireAudio = opts.requireAudio === true;
   const maxBytes = Number(opts.maxBytes) || YTDLP_LIMITS.maxBytes;
   const maxDurationSec = Number(opts.maxDurationSec) || YTDLP_LIMITS.maxDurationSec;
@@ -189,7 +190,7 @@ export async function downloadWithYtDlp(url, opts = {}) {
     // 【2026-12-10 修】交给 finalizeDownload：优先合并好的成品，没有就把纯视频分片
     // 和纯音频分片 -c copy 拼起来，最后 ffprobe 验一次音轨（audio=false 时调用方回落地三方站）。
     const base = path.basename(tpl).replace('.%(ext)s', '');
-    const fin = finalize(outDir, base, { ffmpegDir, requireAudio, log: () => {}, ...(runSync ? { run: runSync } : {}) });
+    const fin = await finalize(outDir, base, { ffmpegDir, requireAudio, log: () => {}, ...(runSync ? { run: runSync } : {}) });
     if (section) {
       for (const name of fs.readdirSync(outDir)) {
         if (name.startsWith(base + '.') && name !== path.basename(fin.file || '')) {

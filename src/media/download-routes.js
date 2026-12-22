@@ -13,6 +13,7 @@ export const DOWNLOAD_MAX_RUNNING = 2;
 export const DOWNLOAD_MAX_JOBS = 30;
 export const DOWNLOAD_MAX_VISIBLE_JOBS = 10;
 export const DOWNLOAD_TAIL_LIMIT = 40;
+export const DOWNLOAD_CLOSE_GRACE_MS = 5000;
 export const DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000;
 
 const MODEL_TYPES = new Set(DOWNLOAD_MODEL_TYPES);
@@ -93,10 +94,11 @@ export function createDownloadRoutes(deps = {}) {
     }
     let closed = false;
     let dlTimer = null;
+    let closeTimer = null;
     if (typeof child?.on === 'function') {
       // spawn 失败时 Node 走异步 error 事件；必须监听，否则会打挂整个桥接进程。
       child.on('error', (error) => {
-        if (closed) return;
+        if (closed || job.timeout) return;
         release?.();
         if (job.state === 'running') {
           job.state = 'failed';
@@ -109,11 +111,18 @@ export function createDownloadRoutes(deps = {}) {
     job.pid = child?.pid;
     dlTimer = scheduleTimer(() => {
       if (closed || job.state !== 'running') return;
-      release?.();
+      if (release) {
+        closeTimer = scheduleTimer(() => {
+          if (closed) return;
+          release();
+          writeLog('[下载] 未收到 close，兜底释放配额', job.id);
+        }, DOWNLOAD_CLOSE_GRACE_MS);
+        closeTimer?.unref?.();
+      }
       job.state = 'failed';
       job.finishedAt = Date.now();
       job.timeout = true;
-      writeLog(`[下载] ${job.id} 超时 ${Math.round(DOWNLOAD_TIMEOUT_MS / 60000)} 分钟未完成，已终止（配额随之释放）`);
+      writeLog(`[下载] ${job.id} 超时 ${Math.round(DOWNLOAD_TIMEOUT_MS / 60000)} 分钟未完成，已请求终止`);
       try { child.kill('SIGKILL'); } catch { /* 进程可能已退出 */ }
     }, DOWNLOAD_TIMEOUT_MS);
     try { dlTimer?.unref?.(); } catch { /* 假定时器可能不提供 unref */ }
@@ -124,6 +133,7 @@ export function createDownloadRoutes(deps = {}) {
       child.on('close', async (code) => {
         if (closed) return;
         closed = true;
+        if (closeTimer) cancelTimer(closeTimer);
         release?.();
         try { cancelTimer(dlTimer); } catch { /* 定时器已触发 */ }
         if (job.state === 'running') {

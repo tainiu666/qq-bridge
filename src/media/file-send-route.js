@@ -1,5 +1,33 @@
 import * as cloudProvenance from '../cloud-provenance.js';
 
+const QQ_IMG_MAX_BYTES = 12 * 1024 * 1024;
+
+// 有界、异步读取；读取期间增长则拒绝，避免同步全量读与超限读入。
+export async function readBoundedImage(fs, abs, maxBytes = QQ_IMG_MAX_BYTES) {
+  const handle = await fs.promises.open(abs, 'r');
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) throw new Error('路径不是文件');
+    if (st.size > maxBytes) {
+      throw new Error(`图片通道只收 ${maxBytes / 1048576}MB 以下的图片（有界读取上限）`);
+    }
+    const buffer = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const { bytesRead } = await handle.read(buffer, offset, st.size - offset, offset);
+      if (!bytesRead) throw new Error('文件在读取期间缩短');
+      offset += bytesRead;
+    }
+    const extra = Buffer.allocUnsafe(1);
+    if ((await handle.read(extra, 0, 1, offset)).bytesRead) {
+      throw new Error('文件在读取期间增长，超过有界读取上限');
+    }
+    return buffer;
+  } finally {
+    await handle.close();
+  }
+}
+
 export function registerFileSendRoutes(on, deps) {
   const {
     videoSourceId, normalizeConvKeyInput, agentTokenOk, v2SessionInterjectionError, isAgentCall,
@@ -166,7 +194,7 @@ export function registerFileSendRoutes(on, deps) {
         if (result.sendStatus === 'unconfirmed') { sendJson({ ok: false, error: result.note, key, ...result }); return; }
         sendJson({ ok: true, key, ...result });
       } else {
-        const buffer = fs.readFileSync(abs);
+        const buffer = await readBoundedImage(fs, abs);
         if (ext === '.gif') {
           const hash = 'file:' + crypto.createHash('sha256').update(buffer).digest('hex');
           const ids = videoDelivery.sourceIds(canonicalV2Key(key), hash);

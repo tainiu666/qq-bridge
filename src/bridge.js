@@ -164,7 +164,7 @@ import { SENSITIVE_RE } from './sensitive.js';
 import { validateFetchUrl } from './safe-fetch.js';
 import { looksLikeUnfinished } from './v2-wait.js';
 import { describeAge, sanitizeUntrustedText } from './qq-model-view.js';
-import { safeFetchBuffer, safeFetchRawBuffer, looksLikeImageBuffer } from './safe-fetch.js';
+import { safeFetchBuffer, safeFetchRawToFile, safeFetchRawBuffer, looksLikeImageBuffer } from './safe-fetch.js';
 import { normalizeImageForModel } from './media-normalize.js';
 import { extractBiliUrls, downloadBiliVideo, cleanupBiliCache, sanitizeVideoUrl, BILI_LIMITS, makeVideoThumb } from './bili-video.js';
 import { fetchVideoViaDyx } from './dyx-video.js';
@@ -176,7 +176,7 @@ import { downloadWithYtDlp, ytdlpPlatform } from './ytdlp-video.js';
 import { createQqVideoPreparation } from './qq-video-preparation.js';
 import { hasAudioStreamAsync } from './ytdlp-merge.js';
 import { runMediaProcess } from './ffmpeg-async.js';
-import { readLocalVideo, videoToFrameGrid, VIDEO_DEFAULTS, looksLikeVideo } from './video-frames.js';
+import { stageRemoteVideo, readLocalVideo, videoToFrameGrid, VIDEO_DEFAULTS, looksLikeVideo } from './video-frames.js';
 import { dumpEgoCookiesNetscape } from './ego-cookies.js';
 // 智能体「自己上网看」：贴吧这类必须过 JS 挑战的站点走 headless 浏览器，外链视频走 yt-dlp+抽帧。
 import { readPage, findBrowser } from './web-read.js';
@@ -7338,9 +7338,7 @@ async function main() {
     const directUrl = String(media.url ?? '').trim();
     if (/^https?:\/\//i.test(directUrl)) {
       try {
-        const fetched = await safeFetchRawBuffer(directUrl, max);
-        if (fetched?.buffer?.length) return fetched;
-        failures.push('url 返回空内容');
+        return await stageRemoteVideo(directUrl, videoLimits, safeFetchRawToFile);
       } catch (error) {
         failures.push(`url: ${error?.message ?? error}`);
       }
@@ -7363,8 +7361,7 @@ async function main() {
           if (buf.length > 0 && buf.length <= max) return { buffer: buf, mimeType: 'video/mp4' };
         }
         if (data.url) {
-          const fetched = await safeFetchRawBuffer(String(data.url), max);
-          if (fetched?.buffer?.length) return fetched;
+          return await stageRemoteVideo(String(data.url), videoLimits, safeFetchRawToFile);
         }
         if (typeof data.file === 'string' && data.file && isSafeLocalMediaPath(data.file)) {
           const local = await fs.promises.realpath(data.file);
@@ -7393,12 +7390,15 @@ async function main() {
       log(`[media] 视频下载失败 ${label}：${error?.message ?? error}`);
       return { error: `视频下载失败：${error?.message ?? error}` };
     }
-    const mb = ((fetched.buffer?.length || 0) / 1048576).toFixed(1);
-    const grid = await videoToFrameGrid(fetched.buffer, {
-      ...videoLimits,
-      mimeType: fetched.mimeType || 'video/mp4',
-      file: media.file
-    });
+    const mb = ((fetched.bytes ?? fetched.buffer?.length ?? 0) / 1048576).toFixed(1);
+    let grid;
+    try {
+      grid = fetched.grid ? await fetched.grid() : await videoToFrameGrid(fetched.buffer, {
+        ...videoLimits, mimeType: fetched.mimeType || 'video/mp4', file: media.file
+      });
+    } finally {
+      if (fetched.cleanup) await fetched.cleanup().catch(error => log('[media] 临时视频清理失败', error.code));
+    }
     if (!grid.ok) {
       log(`[media] 视频抽帧失败 ${label}（${mb}MB）：${grid.error}`);
       return { error: `视频抽帧失败：${grid.error}` };

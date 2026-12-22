@@ -46,7 +46,7 @@ function readTail(file, maxBytes) {
  * @param {string} command
  * @param {string[]} args
  * @param {object} [options]
- * @param {number} [options.timeoutMs=300000] 超时后 kill 并立刻结算
+ * @param {number} [options.timeoutMs=300000] 超时后 kill，等待 close，最多再等 5 秒
  * @param {string} [options.killSignal='SIGKILL'] 超时 kill 信号
  * @param {number} [options.stderrLimit=200000] stderr 保留字符数上限（留尾部）
  * @param {number} [options.stdoutLimit=65536] stdout 保留字符数上限（0=ignore）
@@ -103,7 +103,7 @@ function executeFfmpeg(command, args, options = {}) {
       return;
     }
     if (errFd !== null) { try { fs.closeSync(errFd); } catch {} }
-    let settled = false;
+    let settled = false, timedOut = false;
     let stdout = '';
     let stderr = '';
     let timer = null;
@@ -114,8 +114,9 @@ function executeFfmpeg(command, args, options = {}) {
       resolve({ ...base(), stdout, stderr, ...patch });
     };
     timer = setTimeout(() => {
+      timedOut = true;
+      timer = setTimeout(() => finish({ timedOut: true }), 5000);
       try { child.kill(killSignal); } catch {}
-      finish({ timedOut: true });
     }, timeoutMs);
     if (stdoutLimit > 0 && child.stdout) {
       child.stdout.on('data', (chunk) => {
@@ -132,10 +133,12 @@ function executeFfmpeg(command, args, options = {}) {
       });
     }
     child.on('error', (error) => {
+      if (timedOut) return;
       finish({ error, code: error?.code ?? null, spawnFailed: true });
     });
     child.on('close', (status, signal) => {
       if (usingStderrFile) stderr = readTail(stderrFile, stderrLimit);
+      if (timedOut) return finish({ timedOut: true });
       const code = status ?? null;
       finish({ status: code, signal: signal ?? null, ok: code === 0 });
     });

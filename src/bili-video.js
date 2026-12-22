@@ -12,10 +12,11 @@ import fs from 'node:fs';
 import { resolveBiliPartUrl } from './bili-links.js';
 import { BILI_RE, videoLinkPart, videoSegmentTexts } from './share-card.js';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { finalizeDownloadAsync, probeAudioAsync } from './media/finish-video.js';
+import { spawn } from 'node:child_process';
 import { runMediaProcess } from './ffmpeg-async.js';
 import { downloadViaDyx, siteDownloadUrl } from './dyx-video.js';
-import { buildYtDlpDownloadArgs, finalizeDownload, hasAudioStream, resolveFfmpegDir, YTDLP_FORMAT_1080P } from './ytdlp-merge.js';
+import { buildYtDlpDownloadArgs, resolveFfmpegDir, YTDLP_FORMAT_1080P } from './ytdlp-merge.js';
 import { buildYtDlpSectionArgs, resolveVideoClipRange } from './video-clip.js';
 import { biliPartNumber } from './video-delivery.js';
 
@@ -206,9 +207,9 @@ export async function downloadBiliVideo(url, {
   preferQqAvc = false,
   log,
   runYtDlp = run,
-  runSync = spawnSync,
-  probeAudio = hasAudioStream,
-  finalize = finalizeDownload,
+  runSync,
+  probeAudio = probeAudioAsync,
+  finalize = finalizeDownloadAsync,
   downloadFallback = downloadViaDyx,
   section: requestedSection = null,
   maxBytes = BILI_LIMITS.maxBytes,
@@ -308,7 +309,7 @@ export async function downloadBiliVideo(url, {
       downloadMs: BILI_LIMITS.timeoutMs
     });
     if (!fb?.ok || !fb.file || !fs.existsSync(fb.file)) return { ok: false, error: fb?.error || '未知' };
-    const audio = probeAudio(fb.file, { ffmpegDir, platform: process.platform, run: runSync });
+    const audio = await probeAudio(fb.file, { ffmpegDir, platform: process.platform, run: runSync });
     if (requireAudio && audio !== true) {
       say(audio === false
         ? '[bili] 站点下载代理返回无声视频，已丢弃'
@@ -397,7 +398,7 @@ export async function downloadBiliVideo(url, {
   // 真正的声音在旁边的 .f30280.m4a 里。统一交给 finalizeDownload：优先用合并好的成品，
   // 没有就自己 -c copy 合并，最后再用 ffprobe 验一次音轨。
   const base = path.basename(tpl).replace('.%(ext)s', '');
-  const fin = finalize(outDir, base, { ffmpegDir, requireAudio, log: say, platform: process.platform, run: runSync });
+  const fin = await finalize(outDir, base, { ffmpegDir, requireAudio, log: say, platform: process.platform, run: runSync });
   if (!fin.file) {
     cleanupDownloadParts();
     if (requestedSection) {
