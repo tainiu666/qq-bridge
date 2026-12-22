@@ -90,3 +90,26 @@ test('启动和只读恢复共用校验，拒绝损坏的表，兼容 BOM 及旧
     sessions: {a:'s'}, sessionPolicies: {}
   });
 });
+
+import { createSessionStore } from '../src/session-store.js';
+
+test('session store recovers without resurrecting forgotten or reset sessions', () => {
+  for (const reset of [true, false]) {
+    let state, disk = '{', writes = 0;
+    const store = createSessionStore({
+      fs: { readFileSync: () => disk }, STATE_FILE: 'fixture', log() {},
+      getState: () => state, setState: next => { state = next; },
+      atomicWriteJson(_, value) { writes++; disk = JSON.stringify(value); },
+    });
+    assert.equal(store.loadState(), false);
+    assert.equal(store.writable, false);
+    assert.equal(writes, 0);
+    if (reset) store.reset();
+    else store.forget('a');
+    state.sessions.c = 'live';
+    disk = JSON.stringify({ sessions: { a: 'deleted', b: 'saved' } });
+    assert.ok(store.saveState());
+    assert.equal(writes, 1);
+    assert.deepEqual(JSON.parse(disk).sessions, reset ? { c: 'live' } : { b: 'saved', c: 'live' });
+  }
+});

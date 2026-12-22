@@ -490,7 +490,9 @@ try {
   ok('图集说明按会话+ID 复合键去重', /albumNotes\.filter\(\(x\) => !\(x\.id === id && x\.k\.startsWith\(scopePrefix\)\)\)/.test(deliverySrc));
   ok('本地图与网图都按回执判未确认（ok 不再是常量 true）', (fileSend.match(/ok: rc\.confirmed/g) || []).length >= 2);
   ok('GIF 原样也查回执', /result\.sendStatus === 'sent' \|\| result\.sendStatus === 'fallback'/.test(fileSend));
-  ok('AVIF/HEIF 品牌不当视频', /FTYP_IMAGE_BRANDS/.test(bridge) && /'avif'/.test(bridge) && /'heic'/.test(bridge));
+  const input = fs.readFileSync(path.join(ROOT, 'src/media/onebot-input.js'), 'utf8');
+  ok('AVIF/HEIF 品牌不当视频', bridge.includes('= createOneBotInput(') &&
+    /FTYP_IMAGE_BRANDS/.test(input) && /'avif'/.test(input) && /'heic'/.test(input));
   ok('AVIF 报错说清楚先转 PNG', /QQ 图片通道只收 PNG\/JPEG\/GIF\/WebP/.test(fileSend));
   ok('报错写实际工具名（qq_send_local_image）', /qq_send_local_image 传视频路径/.test(fileSend) && !/qq_send_video/.test(fileSend));
   ok('MCP 回执未确认不报成功', /不算发送成功/.test(mcp));
