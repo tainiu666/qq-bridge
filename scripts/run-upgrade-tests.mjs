@@ -55,7 +55,8 @@ for (const [i, file] of files.entries()) {
   const ms = Date.now() - started;
   const timedOut = Boolean(r.error && r.error.code === 'ETIMEDOUT');
   const ok = !timedOut && !r.error && r.status === 0;
-  const tail = (String(r.stderr || '') + String(r.stdout || '')).trim().split(/\r?\n/).filter(Boolean).slice(-6);
+  const tail = (String(r.stderr || '') + String(r.stdout || '')).trim().split(/\r?\n/).filter(Boolean);
+  if (tail.length > 30) tail.splice(20, tail.length - 30, '…');
   rows.push({ file, ok, timedOut, code: r.status, ms, tail });
   const tag = ok ? 'PASS' : (timedOut ? 'TIME' : 'FAIL');
   console.error('[' + String(i + 1).padStart(String(files.length).length) + '/' + files.length + '] ' + tag + '  ' + file + '  ' + (ms / 1000).toFixed(1) + 's');

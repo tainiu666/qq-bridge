@@ -175,7 +175,7 @@
             config:
               serverName: snowluma
               transport: stdio
-              command: C:\Users\TaiNiu\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe
+              command: node
               args:
                 - E:\qq-bridge\src\mcp-snowluma-safe.js
               env:
@@ -189,7 +189,7 @@
             config:
               serverName: web-search-safe
               transport: stdio
-              command: C:\Users\TaiNiu\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe
+              command: node
               args:
                 - E:\qq-bridge\src\mcp-web-search-safe.js
           - id: mcp-refs
@@ -197,7 +197,7 @@
             config:
               serverName: refs
               transport: stdio
-              command: C:\Users\TaiNiu\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe
+              command: node
               args:
                 - E:\qq-bridge\src\mcp-refs.js
           - id: mcp-comfy
@@ -205,7 +205,7 @@
             config:
               serverName: comfy
               transport: stdio
-              command: C:\Users\TaiNiu\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe
+              command: node
               args:
                 - E:\qq-bridge\src\mcp-comfy.js
               toolCallTimeoutMs: 725000

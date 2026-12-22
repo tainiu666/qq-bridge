@@ -10,7 +10,7 @@
 
 ## 代码索引（codeidx，可选辅助）
 
-索引活在 `codeidx-mcp.exe` **进程内存**里，DSH 完全退出就丢；嵌入模型在 `C:\Users\28612\.cache\codeidx-mcp`（92MB，别删）。2026-12-14 实测口径：
+索引活在 `codeidx-mcp.exe` **进程内存**里，DSH 完全退出就丢；嵌入模型在 `%USERPROFILE%\.cache\codeidx-mcp`（92MB，别删）。2026-12-14 实测口径：
 
 - **挂载**：`mount_project({path:"E:/qq-bridge"})` 秒级、只有 keyword；要中文语义检索必须再挂 `mount_project({path:"E:/qq-bridge/src", enable_vector:true})`，约 4~10 分钟。挂载期报 `SdkError: Request timed out` 属正常，用 `list_mounted_projects` 看进度；卡在 `phase=finishing` 就**同路径再调一次 `mount_project`** 接续，不会重建。
 - **用法**：中文/概念查询 → `search_code` `mode:"vector"`（约 94ms，分数 0.5~0.6 才是真相似度）；已知英文标识符 → `mode:"keyword"`（约 2ms）；知道符号名要完整实现 → `read_symbol`，同名多义会列出全部候选并要你补 `file_path`。
@@ -163,7 +163,7 @@ QQ 的视频分享由桥接自动回传。大肥鱼要看画面时用 `qq_watch_
 
 - 词库 = `state/memewiki/memes.db`（`src/meme-wiki.js`，SQLite，`node:sqlite`，**首次调用自动建表**）。
   `QQB_MEMEWIKI_DB` 可改路径；老机器上若还有 `~/.dsh/plugins/dsh-memewiki/data/memes.db`，建库时会整份复制过来。
-  旧账号（`C:\Users\TaiNiu`）那份拿不到了，但词条有公开源：2026-12-07 从 GitHub `thawline/dsh-memewiki` 的 `data/memes.db`
+  旧账号（`%USERPROFILE%`）那份拿不到了，但词条有公开源：2026-12-07 从 GitHub `thawline/dsh-memewiki` 的 `data/memes.db`
   导入 **6792 条**（`node scripts/meme-import-seed.mjs <外部 memes.db> [--apply]`，按 title 去重、不覆盖本地），
   再补 32 条常用缩写（`scripts/meme-seed-common.mjs --apply`）、回填 822 条别名（`scripts/meme-alias-backfill.mjs --apply`），
   现库 **6824 条 / 877 条带别名**（17MB）。旧库的 `~/.dsh/plugins/dsh-memewiki/data/memes.db` 建库时仍会整份复制过来（如果哪天有了）。

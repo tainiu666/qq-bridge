@@ -28,6 +28,4 @@ Function ResolveNode(shl)
       Next
     End If
   Next
-  p = "C:\Users\TaiNiu\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
-  If fso.FileExists(p) Then ResolveNode = p
 End Function

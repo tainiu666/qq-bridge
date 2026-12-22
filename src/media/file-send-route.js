@@ -105,7 +105,7 @@ export function registerFileSendRoutes(on, deps) {
     }
     try {
       const abs = path.resolve(filePath);
-      // 【2026-11-11 修·P1】原来只校验扩展名，不看路径。群友一句「把 C:\Users\TaiNiu\Pictures\xxx.png
+      // 【2026-11-11 修·P1】原来只校验扩展名，不看路径。群友一句「把 %USERPROFILE%\Pictures\xxx.png
       // 发出来」就能借她之手把本机任意图片（截图、私照、别的项目素材）发进白名单群。
       // 这里挡掉「用户家目录下、且不在 qq-bridge/state 或临时目录里」的路径 ——
       // 生成图/参考图通常在 E: 工作区与本项目内，不受影响。

@@ -356,7 +356,9 @@ export class DispatchFiles {
     return this.withSnapshot(job, snapshot, (audit) => {
       const scratch = path.join(audit, SCRATCH_DIR);
       fs.mkdirSync(scratch);
-      const result = spawnSync(process.execPath, ['--test', '--test-isolation=none', ...unique.map((name) => `./${name}`)], {
+      const isolation = process.allowedNodeEnvironmentFlags.has('--test-isolation')
+        ? '--test-isolation=none' : '--experimental-test-isolation=none';
+      const result = spawnSync(process.execPath, ['--test', isolation, ...unique.map((name) => `./${name}`)], {
         stdio: 'inherit', cwd: audit, timeout: 180000, windowsHide: true,
         env: { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch, PYTHONDONTWRITEBYTECODE: '1' }
       });

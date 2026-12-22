@@ -228,6 +228,80 @@ if (!files.length) {
 const allowRe = rules.allowPaths.map((p) => (p.includes('*') ? globToRe(p) : new RegExp(`^${p.replace(/[.+^${}()|[\]\\]/g, '\\$&')}`)));
 const denyFileRes = rules.denyFiles.map((p) => ({ glob: p, re: globToRe(p) }));
 
+
+// 仅在已核对的源文件中识别项目随附的默认目录。新目录、用户目录和同文件其他规则仍扫描。
+const bundledRoots = new Map([
+  [
+    "E:\\SnowLuma-v2.1.1-win-x64\\",
+    [
+      "手动启动桥接守护.cmd"
+    ]
+  ],
+  [
+    "E:\\SnowLuma\\",
+    [
+      "scripts/hide-console-watch.ps1",
+      "scripts/restart-snowluma.ps1"
+    ]
+  ],
+  [
+    "E:\\qq-bridge\\",
+    [
+      "docs/AGENTS-archive-2026-12-19.md",
+      "dsh/agent-presets/qq-chat-v2-owner/agent.cordis.yml",
+      "dsh/agent-presets/qq-chat-v2/agent.cordis.yml",
+      "plugins/qq-agent-presets/presets/qq-chat-v2-owner.patch.yml",
+      "plugins/qq-agent-presets/presets/qq-chat-v2.patch.yml",
+      "scripts/hide-console-watch.ps1",
+      "scripts/register-manual-tasks.ps1",
+      "scripts/start-console.vbs",
+      "scripts/start-tts.cmd",
+      "src/mcp-refs.js",
+      "tools/refs.py"
+    ]
+  ],
+  [
+    "F:\\Comfy-Desktop\\",
+    [
+      "scripts/stop-all.ps1"
+    ]
+  ],
+  [
+    "F:\\ai\\",
+    [
+      "docs/AGENTS-archive-2026-12-19.md",
+      "docs/DRAW-REFS.md",
+      "tools/pose_fill.py",
+      "tools/refs.py",
+      "tools/refs_watch.py",
+      "tools/wardrobe_index.py"
+    ]
+  ],
+  [
+    "F:\\tts\\",
+    [
+      "scripts/hide-console-watch.ps1",
+      "scripts/start-tts.cmd",
+      "scripts/stop-all.ps1"
+    ]
+  ]
+]);
+const modelStems = new Set([
+  'minimax_h3_fl2va_pruned-UD-Q2_K_XL',
+  'Robertlu1021_kafka_honkai_star_rail_v1', 'Robertlu1021_the_herta_honkai_star_rail_v2',
+  'Robertlu1021_cyrene__demiurge__v2_0_epoch_10', 'DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema_v2',
+  'qwen2_1-femaledVaginus-nsfw-v1_3-fine_L22-31', 'robin_honkai_star_rail_for_IL-000008'
+]);
+function knownFixture(file, rule, value, text, index) {
+  if (rule.name === '本机绝对路径（非系统盘的顶层目录）') return bundledRoots.get(value)?.includes(file);
+  if (rule.name !== '疑似令牌/密钥（高熵串）') return false;
+  if (file === 'docs/MODELS-INVENTORY.md' && /^(?:\.\d+)?\.safetensors\x60/.test(text.slice(index + value.length))) return true;
+  if (modelStems.has(value) && /^(?:docs\/|tools\/|src\/singing\.js$)/.test(file)) return true;
+  if (file !== 'pnpm-lock.yaml') return false;
+  const start = text.lastIndexOf('\n', index) + 1;
+  return /^\s*resolution: \{integrity: sha512-[A-Za-z0-9+/]{86}==\}\s*$/.test(text.slice(start, text.indexOf('\n', index)));
+}
+
 const findings = [];
 for (const rel of files) {
   const normalized = rel.split(path.sep).join('/');
@@ -266,7 +340,7 @@ for (const rel of files) {
       const value = m[0];
       if (m.index === re.lastIndex) re.lastIndex += 1; // 空匹配保护
       if (rule.reject && rule.reject(value)) continue;
-      if (isNoise(value, rule)) continue;
+      if (isNoise(value, rule) || knownFixture(normalized, rule, value, text, m.index)) continue;
       hits += 1;
       const line = text.slice(0, m.index).split('\n').length;
       findings.push({ kind: 'content', rule: rule.name, file: normalized, line, masked: mask(value) });

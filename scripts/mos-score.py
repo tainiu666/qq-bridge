@@ -48,4 +48,4 @@ for p in sys.argv[1:]:
         out.append({'file': p.replace(chr(92), '/').split('/')[-1], 'ok': bool(s), **(s or {})})
     except Exception as e:
         out.append({'file': p, 'ok': False, 'err': str(e)[:120]})
-print(json.dumps(out, ensure_ascii=False))
+print(json.dumps(out, ensure_ascii=True))
