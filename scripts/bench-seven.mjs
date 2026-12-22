@@ -7,14 +7,16 @@ import { runBounded, createBudget } from '../src/resource-budget.js';
 
 if (process.argv[2] === '--fixture' && process.send) {
   const payload = Buffer.alloc(8 * 1024 * 1024, 1);
-  const report = () => process.send({ rss: process.memoryUsage.rss(), marker: payload[0] });
+  const report = () => process.send({ rss: process.memoryUsage.rss(), cpu: process.cpuUsage(), marker: payload[0] });
   const timer = setInterval(report, 25);
   process.once('disconnect', () => clearInterval(timer));
   report();
 } else {
   const child = fork(new URL(import.meta.url), ['--fixture'], { windowsHide: true, execArgv: [] });
-  let treePeak = 0;
-  child.on('message', ({ rss }) => {
+  let treePeak = 0, childCpu = 0, samples = 0;
+  child.on('message', ({ rss, cpu }) => {
+    childCpu = cpu.user + cpu.system;
+    samples++;
     treePeak = Math.max(treePeak, process.memoryUsage.rss() + rss);
   });
   const first = once(child, 'message');
@@ -25,7 +27,8 @@ if (process.argv[2] === '--fixture' && process.send) {
       const hist = monitorEventLoopDelay({ resolution: 2 });
       hist.enable();
       await sleep(10);
-      treePeak = 0;
+      treePeak = samples = 0;
+      const childStart = childCpu;
       const pool = createBudget(4);
       const start = performance.now();
       const cpu = process.cpuUsage();
@@ -44,7 +47,8 @@ if (process.argv[2] === '--fixture' && process.send) {
         queueP95Ms: +waits.toSorted((a,b) => a-b)[94].toFixed(2),
         loopP95Ms: hist.percentile(95) / 1e6, loopP99Ms: hist.percentile(99) / 1e6,
         loopMaxMs: hist.max / 1e6, parentCpuMs: (used.user + used.system) / 1000,
-        sampledTreePeakBytes: treePeak, parentPeakBytes: process.resourceUsage().maxRSS * 1024 }));
+        jobsPerSecond: +(waits.length * 1000 / elapsed).toFixed(2),
+        childCpuMs: (childCpu - childStart) / 1000, samples, sampledTreePeakBytes: treePeak, parentPeakBytes: process.resourceUsage().maxRSS * 1024 }));
     }
   } finally {
     if (child.connected) child.disconnect();

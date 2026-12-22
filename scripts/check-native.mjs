@@ -16,6 +16,11 @@ try {
     const result = await probe.compare(html);
     assert.ok(result.available && result.equal, 'mismatch for ' + html.slice(0, 45));
   }
+  const expected = { hello: 1, html: cases.length, full: 0, hair: 0, pair: 0,
+    bytes: cases.reduce((total, text) => total + Buffer.byteLength(text), 0) };
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(JSON.parse(await probe.request(Buffer.alloc(0), 4)), expected);
+  }
   assert.equal((await probe.compare('a'.repeat(2 ** 21 + 1))).available, false);
 } finally { probe.close(); }
 const absent = createNativeProbe({ binary: executable + '.missing' });
@@ -41,7 +46,7 @@ for (const source of [
   } finally { mock.close(); }
 }
 
-for (const [op, bytes] of [[0, 1], [2, 1], [3, 64 * 32 * 3], [255, 0]]) {
+for (const [op, bytes] of [[0, 1], [4, 1], [2, 1], [3, 64 * 32 * 3], [255, 0]]) {
   const invalid = createNativeProbe();
   try { await assert.rejects(invalid.request(Buffer.alloc(bytes), op)); }
   finally { invalid.close(); }

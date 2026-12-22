@@ -71,6 +71,10 @@ def check_worker(palette, label):
                 actual = worker.compute(im, hair, lambda: None)
                 assert actual == expected, (i, hair, actual, expected)
         assert worker.calls == 68
+        stats = worker.snapshot()
+        assert stats["starts"] == 1 and stats["exchanges"] == 69
+        assert stats["cold_ms"] > 0 and stats["pipe_ms"] > 0
+        assert stats["timeouts"] == stats["fallbacks"] == 0
     finally:
         worker.close()
     print("full and hair labels matched", worker.calls)
@@ -88,7 +92,7 @@ def check_worker(palette, label):
         worker = NativePalette(label, "native", command, timeout=0.5)
         try:
             assert worker.compute(im, False, lambda: "fallback") == "fallback"
-            assert worker.disabled
+            assert worker.disabled and worker.snapshot()["fallbacks"] == 1
         finally:
             worker.close()
 

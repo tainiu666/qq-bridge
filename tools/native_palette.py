@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import time
 import subprocess
 import sys
 from PIL import Image
@@ -40,6 +41,11 @@ class NativePalette:
         self.child = None
         self.disabled = False
         self.calls = 0
+        self._stats = dict(starts=0, timeouts=0, fallbacks=0, exchanges=0,
+                           cold_ms=0.0, pipe_ms=0.0)
+
+    def snapshot(self):
+        return dict(self._stats, calls=self.calls, disabled=self.disabled)
 
     def _exchange(self, op, payload):
         # Include pipe writes in the deadline, also for a child that stops reading.
@@ -56,7 +62,15 @@ class NativePalette:
                 raise EOFError("truncated response")
             return data
 
-        return self.pool.submit(transact).result(timeout=self.timeout)
+        started = time.perf_counter()
+        self._stats["exchanges"] += 1
+        try:
+            return self.pool.submit(transact).result(timeout=self.timeout)
+        except TimeoutError:
+            self._stats["timeouts"] += 1
+            raise
+        finally:
+            self._stats["pipe_ms"] += (time.perf_counter() - started) * 1000
 
     def close(self):
         self.disabled = True
@@ -78,18 +92,23 @@ class NativePalette:
 
     def compute(self, image, hair, baseline):
         if self.disabled:
+            self._stats["fallbacks"] += 1
             return baseline()
         try:
             if self.child is None:
+                self._stats["starts"] += 1
+                started = time.perf_counter()
                 self.child = subprocess.Popen(
                     self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 if self._exchange(0, b"") != b"qq-perf/1":
                     raise ValueError("protocol mismatch")
+                self._stats["cold_ms"] = (time.perf_counter() - started) * 1000
             raw = image.convert("RGB").resize((64, 96), Image.Resampling.BILINEAR).tobytes()
             value = decode(self._exchange(3 if hair else 2, raw), 2048 if hair else 6144, self.label)
             self.calls += 1
         except (OSError, ValueError, EOFError, TimeoutError, struct.error, RuntimeError) as exc:
+            self._stats["fallbacks"] += 1
             print("palette fallback", type(exc).__name__, file=sys.stderr)
             self.close()
             return baseline()
@@ -97,6 +116,7 @@ class NativePalette:
             return value
         expected = baseline()
         if value != expected:
+            self._stats["fallbacks"] += 1
             print("palette mismatch, disabling worker", file=sys.stderr)
             self.close()
         return expected
