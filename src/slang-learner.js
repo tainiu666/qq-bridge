@@ -142,11 +142,15 @@ export function loadSlang(file, { onCorrupt } = {}) {
   return parsed.map(normalizeSlangEntry).filter((e) => e.content);
 }
 
-export function saveSlang(file, entries, { max = SLANG_MAX_ENTRIES } = {}) {
-  const { entries: capped, dropped } = capSlangEntries(
+export function prepareSlangStore(entries, max = SLANG_MAX_ENTRIES) {
+  return capSlangEntries(
     (Array.isArray(entries) ? entries : []).map(normalizeSlangEntry).filter((e) => e?.content),
     max
   );
+}
+
+export function saveSlang(file, entries, { max = SLANG_MAX_ENTRIES } = {}) {
+  const { entries: capped, dropped } = prepareSlangStore(entries, max);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {

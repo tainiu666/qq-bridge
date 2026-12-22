@@ -86,8 +86,6 @@ export function registerWebRoutes(on, deps) {
         return;
       }
     }
-    const browser = findBrowser();
-    if (!browser) { sendJson({ ok: false, error: '没找到 Chrome/Edge，刷不了' }, 502); return; }
     const scrolls = Math.max(1, Math.min(20, Number(body?.scrolls) || 8));
     // 4 分钟内刚搜过同一个东西：直接把上次的结果给他，省得又去撞抖音的限流。
     const cacheKey = crypto.createHash('sha1').update(target + '|' + scrolls).digest('hex').slice(0, 16);
@@ -136,6 +134,20 @@ export function registerWebRoutes(on, deps) {
     if (isDouyinTarget && siteTimeoutMs < baseTimeoutMs) log('[browse] 抖音单次限时 ' + Math.round(siteTimeoutMs / 1000) + 's（原 ' + Math.round(baseTimeoutMs / 1000) + 's）');
     const browseOpts = { cookiesFile: ckFile, profileDir, scrolls, profileUnique: false, screenshot: body?.screenshot !== false, timeoutMs: siteTimeoutMs };
     const browseBackend = xAnonymous ? 'native' : browseBackendForV2(target, cfg);
+    // ego 不依赖本机 Chrome/Edge；只有要走 native（热身/回落）时才查找浏览器，避免在 ego 前强制要求 Chrome。
+    let browser = null;
+    let browserChecked = false;
+    const getBrowser = () => {
+      if (!browserChecked) {
+        browserChecked = true;
+        try { browser = findBrowser() || null; } catch { browser = null; }
+      }
+      return browser;
+    };
+    if (browseBackend !== 'ego' && !getBrowser()) {
+      sendJson({ ok: false, error: '当前是 native 后端，但本机没找到可用的 Chrome/Edge，刷不了' }, 502);
+      return;
+    }
     // 这个 profile 还没在抖音眼里「正常浏览」过时，先回首页逛一圈攒点痕迹，
     // 否则第一次搜索多半被静默拦（过码也没用）。攒够了就记在 wb-trust-<key>.json 里，24 小时内不再热身。
     const trustFile = path.join(STATE_DIR, 'wb-trust-' + profileKey + '.json');
@@ -148,7 +160,7 @@ export function registerWebRoutes(on, deps) {
       try {
         const u = new URL(target);
         const home = u.origin + (/douyin\.com$/i.test(u.hostname) || /\.douyin\.com$/i.test(u.hostname) ? '/discover' : '/');
-        await browseWithCookies(browser, home, { ...browseOpts, scrolls: 2, screenshot: false, timeoutMs: 60000 });
+        await browseWithCookies(getBrowser(), home, { ...browseOpts, scrolls: 2, screenshot: false, timeoutMs: 60000 });
       } catch {}
     }
     let result = null;
@@ -156,15 +168,28 @@ export function registerWebRoutes(on, deps) {
       log('[browse] 后端=ego：' + String(target).slice(0, 120));
       try { result = await browseViaEgo(target, { timeoutMs: siteTimeoutMs, scrolls }); }
       catch (e) { result = { ok: false, error: 'ego 异常：' + (e && e.message ? e.message : e) }; }
-      if (!result || !result.ok) log('[browse] ego 未成，回落 native：' + String((result && result.error) || '').slice(0, 120));
+      if (result && result.wall) log('[browse] ego 撞登录墙，回落 native（带 profile）：' + String(target).slice(0, 110));
+      else if (!result || !result.ok) log('[browse] ego 未成，回落 native：' + String((result && result.error) || '').slice(0, 120));
     }
     if (!result || !result.ok || result.wall) {
-      if (result && result.wall) log('[browse] ego 撞登录墙，回落 native（带 profile）：' + String(target).slice(0, 110));
-      result = await browseWithCookies(browser, target, browseOpts);
+      const nativeBrowser = getBrowser();
+      if (!nativeBrowser) {
+        const reason = result && result.wall
+          ? 'ego 命中登录墙/验证页（不作为正文）'
+          : (result && result.error ? `ego 未成：${String(result.error).slice(0, 100)}` : 'ego 未取到内容');
+        const error = browseBackend === 'ego'
+          ? `${reason}，且本机没找到可用的 Chrome/Edge，无法回落 native`
+          : '本机没找到可用的 Chrome/Edge，native 后端不可用';
+        log(`[browse] 失败 ${target.slice(0, 140)}：${error}`);
+        sendJson({ ok: false, error }, 502);
+        return;
+      }
+      result = await browseWithCookies(nativeBrowser, target, browseOpts);
     }
-    if (!result.ok) {
-      log(`[browse] 失败 ${target.slice(0, 140)}：${result.error || '未知错误'}`);
-      sendJson({ ok: false, error: result.error || '刷站失败' }, 502);
+    if (!result.ok || result.wall) {
+      const error = result.wall ? '页面命中登录墙/验证页（内容不作为正文）' : (result.error || '刷站失败');
+      log(`[browse] 失败 ${target.slice(0, 140)}：${error}`);
+      sendJson({ ok: false, error }, 502);
       return;
     }
     const shotDir = path.join(STATE_DIR, 'browse-shots');

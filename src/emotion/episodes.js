@@ -293,9 +293,35 @@ function mergeStatus(a, b) {
   return 'completed';
 }
 
+function cleanOrigins(v) {
+  if (!Array.isArray(v)) return [];
+  const own = [];
+  for (const raw of v) {
+    const id = cleanMessageId(raw);
+    if (id && !own.includes(id)) own.push(id);
+  }
+  return own;
+}
+
+function normalizeBlockMeta(raw, items) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const it of items) {
+    if (it.status !== 'blocked') continue;
+    const rec = raw[it.id];
+    if (!rec || typeof rec !== 'object') continue;
+    const by = cleanOrigins(rec.by);
+    if (!by.length) continue;
+    const prev = EPISODE_STATUSES.includes(rec.prev) && rec.prev !== 'blocked' ? rec.prev : 'pending';
+    out[it.id] = { by, prev };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 /**
  * 清洗一份 episodes 状态：TTL 过期（pinned/locked/blocked 豁免）、同 messageId/同摘要窗内合并、
  * 去重 id、按重要度/时间淘汰到容量上限；输出只保留约定字段，不改 raw。
+ * 话题限制的来源消息（blockedBy/mutedBy/noFollowBy）只在存在时输出，旧记录照常兼容。
  */
 export function normalizeEpisodes(raw, at) {
   const r = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
@@ -356,6 +382,20 @@ export function normalizeEpisodes(raw, at) {
   const out = { items, updatedAt: nowMs, seq, lastFollowedAt: follow, ...(muted.length?{muted}:{}) };
   if (r.noFollow === true) out.noFollow = true;
   else if (Object.prototype.hasOwnProperty.call(r, 'noFollow')) out.noFollow = false;
+  const blockedBy = normalizeBlockMeta(r.blockedBy, items);
+  if (blockedBy) out.blockedBy = blockedBy;
+  if (out.noFollow === true) {
+    const noFollowBy = cleanOrigins(r.noFollowBy);
+    if (noFollowBy.length) out.noFollowBy = noFollowBy;
+  }
+  if (muted.length && r.mutedBy && typeof r.mutedBy === 'object' && !Array.isArray(r.mutedBy)) {
+    const mutedBy = {};
+    for (const type of muted) {
+      const by = cleanOrigins(r.mutedBy[type]);
+      if (by.length) mutedBy[type] = by;
+    }
+    if (Object.keys(mutedBy).length) out.mutedBy = mutedBy;
+  }
   return out;
 }
 
@@ -526,13 +566,29 @@ function detectStatusChanges(clauses) {
 function blockTopics(state, topics, nowMs, messageId) {
   const items = state.items;
   let changed = false;
+  const record = (it, prev) => {
+    if (!messageId) return;
+    if (!state.blockedBy || typeof state.blockedBy !== 'object') state.blockedBy = {};
+    const cur = state.blockedBy[it.id];
+    if (cur && Array.isArray(cur.by)) {
+      if (!cur.by.includes(messageId)) cur.by.push(messageId);
+      return;
+    }
+    state.blockedBy[it.id] = { by: [messageId], prev };
+  };
   for (const type of topics) {
     let writable = false;
     for (const it of items) {
       if (it.type !== type || it.locked) continue;
       writable = true;
       if (it.status !== 'blocked') {
+        const prev = EPISODE_STATUSES.includes(it.status) && it.status !== 'blocked' ? it.status : 'pending';
         setStatusField(it, 'blocked');
+        record(it, prev);
+        changed = true;
+      } else if (messageId && state.blockedBy?.[it.id]?.by && !state.blockedBy[it.id].by.includes(messageId)) {
+        // 已有来源的阻挡补记本条消息；撤回其中一条时仍保留其他消息的限制。
+        state.blockedBy[it.id].by.push(messageId);
         changed = true;
       }
     }
@@ -542,6 +598,13 @@ function blockTopics(state, topics, nowMs, messageId) {
       // 满额时单独保存话题边界，不改写锁定记忆。
       if (!state.muted?.includes(type)) {
         state.muted=[...(state.muted || []),type];
+        if (messageId) {
+          if (!state.mutedBy || typeof state.mutedBy !== 'object') state.mutedBy = {};
+          state.mutedBy[type] = [messageId];
+        }
+        changed=true;
+      } else if (messageId && Array.isArray(state.mutedBy?.[type]) && !state.mutedBy[type].includes(messageId)) {
+        state.mutedBy[type].push(messageId);
         changed=true;
       }
       continue;
@@ -602,7 +665,14 @@ function applyTopicBoundary(work, clauses, now, messageId) {
       if (REFUSE_RE.test(c)) fallback = true;
     }
     if (global) {
-      if (work.noFollow !== true) { work.noFollow = true; changed = true; }
+      if (work.noFollow !== true) {
+        work.noFollow = true;
+        if (messageId) work.noFollowBy = [messageId];
+        changed = true;
+      } else if (messageId && Array.isArray(work.noFollowBy) && !work.noFollowBy.includes(messageId)) {
+        work.noFollowBy.push(messageId);
+        changed = true;
+      }
     }
     if (fallback || (topics.size === 0 && !global)) {
       let recent = null;
@@ -630,6 +700,10 @@ function applyTopicBoundary(work, clauses, now, messageId) {
       const nextMuted = work.muted.filter((type) => !topics.has(type));
       if (nextMuted.length !== work.muted.length) {
         changed = true;
+        if (work.mutedBy) {
+          for (const type of work.muted) if (topics.has(type)) delete work.mutedBy[type];
+          if (!Object.keys(work.mutedBy).length) delete work.mutedBy;
+        }
         if (nextMuted.length) work.muted = nextMuted; else delete work.muted;
       }
     }
@@ -639,9 +713,13 @@ function applyTopicBoundary(work, clauses, now, messageId) {
       const status = restoreStatusFor(it);
       setStatusField(it, status);
       it.resolved = status === 'completed' ? true : (status === 'pending' ? false : it.resolved);
+      if (work.blockedBy) {
+        delete work.blockedBy[it.id];
+        if (!Object.keys(work.blockedBy).length) delete work.blockedBy;
+      }
       changed = true;
     }
-    if (allowFollow && work.noFollow === true) { work.noFollow = false; changed = true; }
+    if (allowFollow && work.noFollow === true) { work.noFollow = false; delete work.noFollowBy; changed = true; }
     return { handled, changed };
   }
 
@@ -967,8 +1045,67 @@ export function markFollowed(state, at) {
   return s;
 }
 
+function releaseNoFollow(s, id) {
+  if (s.noFollow !== true) return false;
+  if (!Array.isArray(s.noFollowBy) || !s.noFollowBy.includes(id)) return false;
+  const rest = s.noFollowBy.filter((x) => x !== id);
+  if (rest.length) { s.noFollowBy = rest; return true; }
+  s.noFollow = false;
+  delete s.noFollowBy;
+  return true;
+}
+
+function releaseMuted(s, id) {
+  if (!Array.isArray(s.muted) || !s.muted.length) return false;
+  let changed = false;
+  const next = [];
+  for (const type of s.muted) {
+    const by = Array.isArray(s.mutedBy?.[type]) ? s.mutedBy[type] : null;
+    if (!by || !by.includes(id)) { next.push(type); continue; }
+    const rest = by.filter((x) => x !== id);
+    if (rest.length) { s.mutedBy[type] = rest; next.push(type); }
+    else delete s.mutedBy[type];
+    changed = true;
+  }
+  if (!changed) return false;
+  if (next.length) s.muted = next; else delete s.muted;
+  if (s.mutedBy && !Object.keys(s.mutedBy).length) delete s.mutedBy;
+  return true;
+}
+
+function releaseBlocked(s, id) {
+  if (!s.blockedBy || typeof s.blockedBy !== 'object') return false;
+  let changed = false;
+  for (const it of s.items) {
+    if (it.locked) continue;
+    const rec = s.blockedBy[it.id];
+    if (!rec || !Array.isArray(rec.by) || !rec.by.includes(id)) continue;
+    const by = rec.by.filter((x) => x !== id);
+    if (by.length) { rec.by = by; changed = true; continue; }
+    const prev = EPISODE_STATUSES.includes(rec.prev) && rec.prev !== 'blocked' ? rec.prev : 'pending';
+    setStatusField(it, prev);
+    if (prev === 'completed') it.resolved = true;
+    else if (prev === 'pending') it.resolved = false;
+    delete s.blockedBy[it.id];
+    changed = true;
+  }
+  if (!Object.keys(s.blockedBy).length) delete s.blockedBy;
+  return changed;
+}
+
+// 群内撤回只检查有来源关联的成员，避免重写无关的旧记录。
+export function episodeReferencesMessage(state, messageId) {
+  const id = cleanMessageId(messageId);
+  const contains = ids => Array.isArray(ids) && ids.includes(id);
+  return !!id && (contains(state?.noFollowBy)
+    || state?.items?.some?.(item => !item?.locked &&
+      (cleanMessageId(item?.messageId) === id || contains(state.blockedBy?.[item?.id]?.by)))
+    || Object.values(state?.mutedBy ?? {}).some(contains));
+}
+
 /**
  * 按 messageId 撤回自动条目；locked 条目受保护不撤。返回新的 state。
+ * 同时只撤销该消息造成的阻挡/禁言/noFollow 限制，其他消息的限制和旧记录保持不动。
  */
 export function forgetEpisode(state, messageId) {
   const rawAt = num(state?.updatedAt, 0);
@@ -976,8 +1113,36 @@ export function forgetEpisode(state, messageId) {
   const s = normalizeEpisodes(state, now);
   const id = cleanMessageId(messageId);
   if (!id) return s;
-  s.items = s.items.filter((it) => it.locked || it.messageId !== id);
-  return s;
+  let changed = false;
+  const kept = [];
+  for (const it of s.items) {
+    if (it.locked) { kept.push(it); continue; }
+    if (it.messageId === id) {
+      const rec = s.blockedBy && s.blockedBy[it.id];
+      const rest = rec && Array.isArray(rec.by) ? rec.by.filter((x) => x !== id) : [];
+      if (it.status === 'blocked' && rest.length) {
+        // 其他消息也下过限制：保留阻挡标记，改挂在剩余来源消息上，撤回原消息不解除限制。
+        it.messageId = rest[0];
+        rec.by = rest;
+        changed = true;
+        kept.push(it);
+        continue;
+      }
+      if (s.blockedBy) delete s.blockedBy[it.id];
+      changed = true;
+      continue;
+    }
+    kept.push(it);
+  }
+  if (changed) {
+    s.items = kept;
+    if (s.blockedBy && !Object.keys(s.blockedBy).length) delete s.blockedBy;
+  }
+  if (releaseBlocked(s, id)) changed = true;
+  if (releaseMuted(s, id)) changed = true;
+  if (releaseNoFollow(s, id)) changed = true;
+  if (!changed) return s;
+  return normalizeEpisodes(s, now);
 }
 
 function requireManualSummary(raw) {

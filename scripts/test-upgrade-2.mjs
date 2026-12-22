@@ -159,7 +159,8 @@ test('三处已接入生产调用：bridge / 唤醒提示 / 夹具注入', () =>
   assert.doesNotMatch(bridge, /GEN1_ROLE_LINE_RE/, '一代过滤统一走 role-card');
   assert.match(bridge, /from '\.\/social-reply-policy\.js'/);
   assert.match(bridge, /createScheduledGuard\(\{[\s\S]*?kind: 'proactive'/);
-  assert.match(bridge, /evaluateScheduledDelivery\(guard,/);
+  assert.match(bridge, /createSocialReplyScheduler\(\{[^}]*\bevaluateScheduledDelivery\b/);
+  assert.match(readSource('src/social-reply-scheduler.js'), /evaluateScheduledDelivery\(guard,/);
   assert.match(bridge, /formatMemoryBucketText\(bucket, \{[\s\S]*?topic/);
   assert.match(wake, /formatMemoryV2\(st, memoryScope, \{ topic: wakeRelevance\?\.haystack \?\? '' \}\)/);
   assert.match(harness, /import \* as socialReplyPolicy from '\.\.\/src\/social-reply-policy\.js'/);

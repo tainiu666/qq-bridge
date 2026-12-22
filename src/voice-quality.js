@@ -1,3 +1,4 @@
+import { mosResult } from './voice-mos.js';
 // 参考音质检：学嗓子时决定「这段音频配不配当音色锚点」，并做安装前验收。
 //
 // 为什么需要（2026-11-27 实测）：
@@ -260,7 +261,7 @@ export function mosScore(file, opts = {}) {
   const py = opts.pythonPath && fs.existsSync(opts.pythonPath) ? opts.pythonPath : resolvePython(opts.pythonPath);
   let r;
   try {
-    r = spawnSync(py, [script, file], { encoding: 'utf8', timeout: opts.timeoutMs || 120000, windowsHide: true });
+    r = spawnSync(py, ['-B', script, file], { encoding: 'utf8', timeout: opts.timeoutMs || 120000, windowsHide: true });
   } catch (error) {
     return { ok: false, reason: 'python 启动失败：' + String(error?.message ?? error) };
   }
@@ -270,9 +271,7 @@ export function mosScore(file, opts = {}) {
     if (!s.startsWith('[')) continue;
     try {
       const arr = JSON.parse(s);
-      const item = Array.isArray(arr) ? arr[0] : null;
-      if (!item || item.ok === false) return { ok: false, reason: String((item && (item.err || 'MOS 无输出')) || 'MOS 无输出') };
-      return { ok: true, ovrl: Number(item.ovrl_mos), sig: Number(item.sig_mos), bak: Number(item.bak_mos), p808: Number(item.p808_mos) };
+      return mosResult(Array.isArray(arr) ? arr[0] : arr);
     } catch {}
   }
   return { ok: false, reason: '没有输出：' + String(r.stderr || '').slice(-160) };

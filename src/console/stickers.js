@@ -33,7 +33,7 @@ export function registerStickersRoutes(on, deps) {
     const tags = body.tags !== undefined && body.tags !== null ? (Array.isArray(body.tags) ? body.tags.map(String).map((s) => s.trim()).filter(Boolean).slice(0, 20) : []) : undefined;
     const usage = body.usage !== undefined && body.usage !== null ? String(body.usage).trim().slice(0, 200) : undefined;
     if (!stickerId) { sendJson({ ok: false, error: 'stickerId 不能为空' }, 400); return; }
-    const entry = applyStickerNoteV2(stickerId, note, tags, usage);
+    const entry = await applyStickerNoteV2(stickerId, note, tags, usage);
     if (!entry) { sendJson({ ok: false, error: `找不到表情 ${stickerId}` }, 404); return; }
     sendJson({ ok: true, sticker: entry });
   });

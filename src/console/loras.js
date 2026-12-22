@@ -7,9 +7,11 @@ export function registerLorasRoutes(on, deps) {
     cfg, fs, path, STATE_DIR, log
   } = deps;
   let listCache = null;
+  // 目录优先级与 tools/lora_watch.py 一致：cfg.loraDir > cfg.imageGen.loraDir > 默认
+  const resolveLoraDir = () => cfg.loraDir || cfg.imageGen?.loraDir || 'F:/Comfy-Desktop/ComfyUI-Shared/models/loras';
 
   on('GET', '/api/loras/list', ({ sendJson }) => {
-    const loraDir = cfg.loraDir || 'F:/Comfy-Desktop/ComfyUI-Shared/models/loras';
+    const loraDir = resolveLoraDir();
     const GENERIC_TAGS = new Set(['1girl', 'solo', 'long hair', 'breasts', 'looking at viewer', 'smile', 'bangs', 'large breasts', 'blush', 'navel', 'nipples', 'nude', 'pussy', 'dress', 'hair ornament', 'jewelry', 'blue eyes', 'red eyes', 'purple eyes', 'brown hair', 'blonde hair', 'grey hair', 'pink hair', 'purple hair', 'white dress', 'masterpiece']);
     let manualRank = {};
     try {
@@ -259,7 +261,7 @@ export function registerLorasRoutes(on, deps) {
     const body = await readBody();
     const rel = String(body.file ?? '').trim();
     const trigger = String(body.trigger ?? '').trim().slice(0, 120);
-    const root = cfg.loraDir || 'F:/Comfy-Desktop/ComfyUI-Shared/models/loras';
+    const root = resolveLoraDir();
     const absRoot = path.resolve(root);
     const target = path.resolve(root, rel);
     if (!rel || !target.startsWith(absRoot + path.sep) || !fs.existsSync(target)) {

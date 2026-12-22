@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 export function registerImageMessageRoutes(on, deps) {
   const {
     agentTokenOk, v2SessionAllowed, v2ToolEnabled, path, ROOT, fs, mimeFromBuffer, normalizeConvKeyInput,

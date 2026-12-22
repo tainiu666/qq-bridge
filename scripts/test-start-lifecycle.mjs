@@ -771,6 +771,14 @@ await test('start-lifecycle 不导入真实 I/O 模块，导入无副作用', ()
   assert.equal(src.includes('process.env'), false);
 });
 
+await test('QQ 进程数未知时不拉起第二个 QQ', async () => {
+  const h = makeHarness({ psFailure: key => key === 'qq' });
+  const result = await runStartLifecycle(h.deps);
+  assert.equal(result.stages.qq.status, 'failed');
+  assert.match(result.stages.qq.detail, /计数探针失败/);
+  assert.equal(h.events.some(e => e.type === 'spawn' && e.label === 'QQ.exe'), false);
+});
+
 console.log(failed === 0 ? `\n全部通过（${passed} 项）` : `\n${failed} 项失败（${passed} 项通过）`);
 if (failed > 0) process.exit(1);
 

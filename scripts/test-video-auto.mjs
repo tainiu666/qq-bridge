@@ -685,14 +685,14 @@ test('视频转码超过 200MB 时提高 CRF 重试，产物可清理', async ()
   const files = new Map([['C:/fixture/source.mp4', 60 * 1024 * 1024]]);
   const calls = []; const logs = [];
   const fakeFs = {
-    existsSync: (p) => p === 'ffmpeg' || p === 'ffprobe' || files.has(p),
+    existsSync: (p) => p === '/fixture/bin/ffmpeg' || p === '/fixture/bin/ffprobe' || files.has(p),
     statSync: (p) => ({ size: files.get(p) ?? 0 }),
     unlinkSync: (p) => { files.delete(p); },
   };
   const runProcess = async (cmd, args) => {
     calls.push([cmd, args]);
-    if (cmd === 'ffprobe' && args.includes('stream=codec_name')) return { status: 0, stdout: 'av1\n', stderr: '' };
-    if (cmd === 'ffmpeg') {
+    if (cmd === '/fixture/bin/ffprobe' && args.includes('stream=codec_name')) return { status: 0, stdout: 'av1\n', stderr: '' };
+    if (cmd === '/fixture/bin/ffmpeg') {
       const crf = args[args.indexOf('-crf') + 1];
       const out = args[args.length - 1];
       files.set(out, crf === '23' ? 210 * 1024 * 1024 : 180 * 1024 * 1024);
@@ -701,13 +701,13 @@ test('视频转码超过 200MB 时提高 CRF 重试，产物可清理', async ()
     return { status: 1, stdout: '', stderr: 'unexpected' };
   };
   const prep = createQqVideoPreparation({
-    getFfmpegPath: () => 'ffmpeg', runProcess, makeThumbnail: async () => 'thumb.jpg', probeAudio: async () => true,
+    getFfmpegPath: () => '/fixture/bin/ffmpeg', runProcess, makeThumbnail: async () => 'thumb.jpg', probeAudio: async () => true,
     fsImpl: fakeFs, pathImpl: path.posix, now: () => 1000, log: (m) => logs.push(m),
   });
   const prepared = await prep.prepareVideoForQq('C:/fixture/source.mp4', { requireAudio: true });
   assert.equal(prepared.ok, true);
   assert.equal(prepared.transcoded, true);
-  const crfs = calls.filter(([cmd]) => cmd === 'ffmpeg').map(([, args]) => args[args.indexOf('-crf') + 1]);
+  const crfs = calls.filter(([cmd]) => cmd === '/fixture/bin/ffmpeg').map(([, args]) => args[args.indexOf('-crf') + 1]);
   assert.deepEqual(crfs, ['23', '28']);
   assert.equal(files.get(prepared.filePath), 180 * 1024 * 1024);
   assert.match(logs.join('\n'), /超过 200MB 上限（CRF 23）/);
@@ -720,13 +720,13 @@ test('视频转码多次仍超过 200MB 时保留原片且不留超限产物', a
   const files = new Map([['C:/fixture/source.mp4', 60 * 1024 * 1024]]);
   const crfs = []; const logs = [];
   const fakeFs = {
-    existsSync: (p) => p === 'ffmpeg' || p === 'ffprobe' || files.has(p),
+    existsSync: (p) => p === '/fixture/bin/ffmpeg' || p === '/fixture/bin/ffprobe' || files.has(p),
     statSync: (p) => ({ size: files.get(p) ?? 0 }),
     unlinkSync: (p) => { files.delete(p); },
   };
   const runProcess = async (cmd, args) => {
-    if (cmd === 'ffprobe' && args.includes('stream=codec_name')) return { status: 0, stdout: 'hevc\n', stderr: '' };
-    if (cmd === 'ffmpeg') {
+    if (cmd === '/fixture/bin/ffprobe' && args.includes('stream=codec_name')) return { status: 0, stdout: 'hevc\n', stderr: '' };
+    if (cmd === '/fixture/bin/ffmpeg') {
       crfs.push(args[args.indexOf('-crf') + 1]);
       files.set(args[args.length - 1], 230 * 1024 * 1024);
       return { status: 0, stdout: '', stderr: '' };
@@ -734,7 +734,7 @@ test('视频转码多次仍超过 200MB 时保留原片且不留超限产物', a
     return { status: 1, stdout: '', stderr: 'unexpected' };
   };
   const prep = createQqVideoPreparation({
-    getFfmpegPath: () => 'ffmpeg', runProcess, makeThumbnail: async () => 'thumb.jpg', probeAudio: async () => true,
+    getFfmpegPath: () => '/fixture/bin/ffmpeg', runProcess, makeThumbnail: async () => 'thumb.jpg', probeAudio: async () => true,
     fsImpl: fakeFs, pathImpl: path.posix, now: () => 1000, log: (m) => logs.push(m),
   });
   const prepared = await prep.prepareVideoForQq('C:/fixture/source.mp4', { requireAudio: true });

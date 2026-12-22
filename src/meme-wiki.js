@@ -39,6 +39,69 @@ export function memeWikiReady() {
   return Boolean(DatabaseSync) && fs.existsSync(memeWikiDbPath())
 }
 
+// 【2026-12-22】梗库版本号：本进程每次成功增/改/删推进；外部连接写库靠 SQLite data_version 发现。
+// 复用一条只读连接读 data_version，不每次重开库，也不往库里写任何东西。
+let revisionLocal = 0
+let revisionExternal = 0
+let revisionDb = null
+let revisionDbPath = ''
+let revisionDataVersion = null
+
+export function closeRevisionDb() {
+  if (revisionDb) revisionExternal += 1
+  try { revisionDb && revisionDb.close() } catch {}
+  revisionDb = null
+  revisionDbPath = ''
+  revisionDataVersion = null
+}
+
+function readRevisionDataVersion() {
+  if (!DatabaseSync) return null
+  const file = memeWikiDbPath()
+  const resolved = path.resolve(file)
+  if (!fs.existsSync(file)) { closeRevisionDb(); return null }
+  if (revisionDb && revisionDbPath !== resolved) closeRevisionDb()
+  try {
+    if (!revisionDb) {
+      revisionDb = new DatabaseSync(file, { readOnly: true })
+      revisionExternal += 1
+      revisionDbPath = resolved
+      // 聊天热路径只探测版本，遇写锁立即退回上次版本，下一条消息再查。
+      revisionDb.exec('PRAGMA busy_timeout = 0')
+    }
+    const row = revisionDb.prepare('PRAGMA data_version').get()
+    const value = Number(row?.data_version ?? Object.values(row || {})[0])
+    return Number.isFinite(value) ? value : null
+  } catch {
+    // 短时写锁下保留上次的版本基线，下一次再试。
+    return null
+  }
+}
+
+function syncRevisionDataVersion() {
+  const dv = readRevisionDataVersion()
+  if (dv !== null) revisionDataVersion = dv
+}
+
+function noteMemeWikiWrite() {
+  revisionLocal += 1
+  // 本进程刚提交的改动同步成基线，不算外部写入；也避免一次写入多次提交被重复计数。
+  if (revisionDb) syncRevisionDataVersion()
+}
+
+/** 梗库版本号：成功写入或外部连接提交后变化，供上层缓存失效判断。 */
+export function memeWikiRevision() {
+  const dv = readRevisionDataVersion()
+  if (dv !== null) {
+    if (revisionDataVersion === null) revisionDataVersion = dv
+    else if (dv !== revisionDataVersion) {
+      revisionExternal += Math.max(1, Math.abs(dv - revisionDataVersion))
+      revisionDataVersion = dv
+    }
+  }
+  return revisionLocal + revisionExternal
+}
+
 /**
  * 建表 + 老库迁移，幂等，随时可调。
  *
@@ -74,7 +137,12 @@ export function ensureMemeWikiDb() {
     try { db.exec('PRAGMA busy_timeout = 5000') } catch {}
     try { db.exec('PRAGMA journal_mode = WAL') } catch {}
     const total = Number(db.prepare('SELECT COUNT(*) AS n FROM memes').get().n) || 0
-    try { db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('count', ?)").run(String(total)) } catch {}
+    try {
+      const saved = db.prepare("SELECT value FROM meta WHERE key = 'count'").get()
+      if (!saved || String(saved.value) !== String(total)) {
+        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('count', ?)").run(String(total))
+      }
+    } catch {}
     return { ok: true, path: file, total }
   } catch (error) {
     return { ok: false, error: '建库失败：' + (error?.message ?? error) }
@@ -269,7 +337,19 @@ export function removeMemeWiki(title) {
   if (!db) return { ok: false, error: '词库不可写' }
   try {
     const res = db.prepare('DELETE FROM memes WHERE title = ?').run(t)
-    return { ok: true, changed: Number(res.changes) || 0, total: countMemeWiki() }
+    const changed = Number(res.changes) || 0
+    if (changed > 0) {
+      // 顺手维护 meta.count，避免下次读操作兜底补写计数时把只读查询误当成外部写入。
+      try {
+        const n = Number(db.prepare('SELECT COUNT(*) AS n FROM memes').get().n) || 0
+        const saved = db.prepare("SELECT value FROM meta WHERE key = 'count'").get()
+        if (!saved || String(saved.value) !== String(n)) {
+          db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('count', ?)").run(String(n))
+        }
+      } catch {}
+      noteMemeWikiWrite()
+    }
+    return { ok: true, changed, total: countMemeWiki() }
   } catch (error) {
     return { ok: false, error: String(error?.message ?? error) }
   } finally {
@@ -341,8 +421,12 @@ export function addMemeWiki(input = {}) {
     // 顺手维护 meta.count，设置页显示的总数才准
     try {
       const n = Number(db.prepare('SELECT COUNT(*) AS n FROM memes').get().n) || 0
-      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('count', ?)").run(String(n))
+      const saved = db.prepare("SELECT value FROM meta WHERE key = 'count'").get()
+      if (!saved || String(saved.value) !== String(n)) {
+        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('count', ?)").run(String(n))
+      }
     } catch {}
+    noteMemeWikiWrite()
     return { ok: true, existed: Boolean(old), title, total: countMemeWiki() }
   } catch (error) {
     return { ok: false, error: '写入失败：' + (error?.message ?? error) }

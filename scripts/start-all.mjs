@@ -19,6 +19,7 @@ import {
   START_PORTS,
   START_WAITS,
 } from './start-lifecycle.mjs';
+import { requirePwsh7 } from './pwsh-runtime.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const NODE = process.execPath;
@@ -29,19 +30,7 @@ const localConfig = (() => {
 })();
 const bridgePort = resolveBridgePort(localConfig);
 
-// PowerShell 统一走 pwsh 7：5.1 的控制台是 GBK，读没有 BOM 的中文 .ps1 会按 ANSI 解析；
-// WindowsApps 下的 pwsh.exe 是应用执行别名，fs.existsSync 恒 false，所以只能真跑一次探测。
-const PS_EXE = (() => {
-  if (process.env.PWSH_EXE) return process.env.PWSH_EXE;
-  const classic = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
-  try { if (fs.existsSync(classic)) return classic; } catch { /* 忽略无权限 */ }
-  try {
-    const probe = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', 'exit 0'],
-      { windowsHide: true, timeout: 8000, stdio: 'ignore' });
-    if (probe.status === 0) return 'pwsh';
-  } catch { /* 没装 pwsh 就回退 */ }
-  return 'pwsh';
-})();
+// PowerShell 7 的解析与缺失诊断统一在 pwsh-runtime.mjs。
 
 function log(msg) {
   const line = `[${new Date().toLocaleString('sv-SE')}] ${msg}`;
@@ -79,6 +68,7 @@ const waiters = {
 // 守护是唯一桌面启动者，显式启动可解除上次正常退出留下的暂停。
 async function start(ctx,nested=false){
   cancelled=ctx.cancelled;
+  const psExe=requirePwsh7();
   requestDesktop(ROOT);
   const result=await runStartLifecycle({
   cancelled,onStage:(name,status)=>ctx.update('starting','启动阶段 '+name+' · '+status),
@@ -87,7 +77,7 @@ async function start(ctx,nested=false){
   nodeExe: NODE,
   config: localConfig,
   env: process.env,
-  psExe: PS_EXE,
+  psExe,
   log,
   pathExists: (target) => fs.existsSync(target),
   execFileSync,
@@ -120,12 +110,18 @@ async function start(ctx,nested=false){
   if(count<2)missing.push('DSH');
   return {result:failed?'failed':missing.length?'degraded':'ok',detail:missing.length?'未就绪：'+missing.join('、'):'启动完成，服务已就绪'};
 }
-const parent=process.argv.find(a=>a.startsWith('--parent-operation='))?.split('=')[1];
-if(parent){
-  const owner=currentOperation(ROOT);
-  if(!owner?.running||owner.pid!==process.ppid||owner.attempt!==parent||!['restart','restartFull'].includes(owner.action))throw Error('重启执行权已失效');
-  const result=await start({attempt:parent,cancelled:()=>!currentOperation(ROOT)?.running||currentOperation(ROOT)?.attempt!==parent,update:()=>{}},true);
-  if(result.result!=='ok')process.exitCode=1;
-}else{
-  process.exitCode=await operate(ROOT,'start',process.argv.find(a=>a.startsWith('--attempt='))?.slice(10),start,acknowledge);
+// 仅直接运行入口才执行启动；被测试或其它模块 import 时不得触发任何服务操作。
+const invokedDirectly = (() => {
+  try { return path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url); } catch { return false; }
+})();
+if (invokedDirectly) {
+  const parent=process.argv.find(a=>a.startsWith('--parent-operation='))?.split('=')[1];
+  if(parent){
+    const owner=currentOperation(ROOT);
+    if(!owner?.running||owner.pid!==process.ppid||owner.attempt!==parent||!['restart','restartFull'].includes(owner.action))throw Error('重启执行权已失效');
+    const result=await start({attempt:parent,cancelled:()=>!currentOperation(ROOT)?.running||currentOperation(ROOT)?.attempt!==parent,update:()=>{}},true);
+    if(result.result!=='ok')process.exitCode=1;
+  }else{
+    process.exitCode=await operate(ROOT,'start',process.argv.find(a=>a.startsWith('--attempt='))?.slice(10),start,acknowledge);
+  }
 }

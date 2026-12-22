@@ -397,14 +397,9 @@ export function createVideoWorkers(deps) {
               ffmpegPath: resolveFfmpeg({ ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null })
             });
             if (yt.ok) {
-              const audioRequired = ytdlpPlatform(url) === 'bilibili';
-              if (audioRequired && (await probeVideoAudio(yt.file)) !== true) {
-                try { fs.unlinkSync(yt.file); } catch {}
-                log('[dyx] yt-dlp 成品音轨缺失或无法确认，拒绝进入发送队列');
-              } else {
-                got = { ok: true, file: yt.file, bytes: yt.bytes, title: yt.title, author: yt.uploader, durationSec: yt.durationSec, sourceUrl: yt.sourceUrl, source: 'ytdlp', asGif: yt.asGif };
-                log('[dyx] yt-dlp 直连成功 ' + ((yt.bytes || 0) / 1048576).toFixed(2) + 'MB：《' + String(yt.title || '').slice(0, 30) + '》');
-              }
+              // 上面已排除 bilibili：此分支只收非 B 平台，不探测音轨（允许合法静音）。
+              got = { ok: true, file: yt.file, bytes: yt.bytes, title: yt.title, author: yt.uploader, durationSec: yt.durationSec, sourceUrl: yt.sourceUrl, source: 'ytdlp', asGif: yt.asGif };
+              log('[dyx] yt-dlp 直连成功 ' + ((yt.bytes || 0) / 1048576).toFixed(2) + 'MB：《' + String(yt.title || '').slice(0, 30) + '》');
             } else if (yt.stage === 'limit') {
               await sendToQQ(key, '这个视频超过回传限制：' + String(yt.error).slice(0, 100), { ai: true }).catch(() => {});
               return;

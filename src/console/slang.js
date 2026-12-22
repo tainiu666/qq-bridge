@@ -32,7 +32,7 @@ export function registerSlangRoutes(on, deps) {
       evidence: Array.isArray(body.evidence) ? body.evidence : []
     });
     deps.slangEntries.push(entry);
-    saveSlangStore();
+    await saveSlangStore();
     log(`控制台：新增黑话「${content}」`);
     sendJson({ ok: true, entry });
   });
@@ -57,7 +57,7 @@ export function registerSlangRoutes(on, deps) {
       slangSubmitTimes.clear();
       slangResearchingIds.clear();
     }
-    saveSlangStore();
+    await saveSlangStore();
     log(`控制台：清空黑话 ${removedCount} 条${status ? `（${status}）` : ''}`);
     sendJson({ ok: true, removedCount });
   });
@@ -72,7 +72,7 @@ export function registerSlangRoutes(on, deps) {
       deps.slangEntries = deps.slangEntries.filter((e) => !idSet.has(e.id));
       const removedCount = before - deps.slangEntries.length;
       if (!removedCount) { sendJson({ ok: false, error: '没有匹配到要删除的黑话' }, 404); return; }
-      saveSlangStore();
+      await saveSlangStore();
       log(`控制台：批量删除黑话 ${removedCount} 条`);
       sendJson({ ok: true, removedCount });
       return;
@@ -84,7 +84,7 @@ export function registerSlangRoutes(on, deps) {
     if (!status) { sendJson({ ok: false, error: '请提供 ids 或 status' }, 400); return; }
     const removedCount = deps.slangEntries.filter((e) => e.status === status).length;
     deps.slangEntries = deps.slangEntries.filter((e) => e.status !== status);
-    saveSlangStore();
+    await saveSlangStore();
     log(`控制台：批量删除黑话 ${removedCount} 条（${status}）`);
     sendJson({ ok: true, removedCount });
   });
@@ -106,7 +106,7 @@ export function registerSlangRoutes(on, deps) {
       entry.updatedAt = new Date().toISOString();
       confirmedCount++;
     }
-    if (confirmedCount) saveSlangStore();
+    if (confirmedCount) await saveSlangStore();
     log(`控制台：批量确认黑话 ${confirmedCount} 条，跳过 ${skippedCount} 条`);
     sendJson({ ok: true, confirmedCount, skippedCount, skipped: skipped.slice(0, 20) });
   });
@@ -125,7 +125,7 @@ export function registerSlangRoutes(on, deps) {
       entry.updatedAt = new Date().toISOString();
       rejectedCount++;
     }
-    if (rejectedCount) saveSlangStore();
+    if (rejectedCount) await saveSlangStore();
     log(`控制台：批量拒绝黑话 ${rejectedCount} 条`);
     sendJson({ ok: true, rejectedCount });
   });
@@ -151,7 +151,7 @@ export function registerSlangRoutes(on, deps) {
     if (!entry.content) { sendJson({ ok: false, error: '黑话内容不能为空' }, 400); return; }
     entry.updatedAt = new Date().toISOString();
     deps.slangEntries[idx] = entry;
-    saveSlangStore();
+    await saveSlangStore();
     log(`控制台：更新黑话「${entry.content}」`);
     sendJson({ ok: true, entry });
   });
@@ -173,29 +173,29 @@ export function registerSlangRoutes(on, deps) {
     }
     entry.status = SLANG_STATUS.CONFIRMED;
     entry.updatedAt = new Date().toISOString();
-    saveSlangStore();
+    await saveSlangStore();
     log(`控制台：确认黑话「${entry.content}」`);
     sendJson({ ok: true, entry });
   });
 
-  on('POST', /^\/api\/slang\/([^/]+)\/reject$/, ({ sendJson, match }) => {
+  on('POST', /^\/api\/slang\/([^/]+)\/reject$/, async ({ sendJson, match }) => {
     const id = match[1];
     const idx = deps.slangEntries.findIndex((e) => e.id === id);
     if (idx < 0) { sendJson({ ok: false, error: '黑话不存在' }, 404); return; }
     const entry = deps.slangEntries[idx];
     entry.status = SLANG_STATUS.REJECTED;
     entry.updatedAt = new Date().toISOString();
-    saveSlangStore();
+    await saveSlangStore();
     log(`控制台：拒绝黑话「${entry.content}」`);
     sendJson({ ok: true, entry });
   });
 
-  on('DELETE', /^\/api\/slang\/([^/]+)$/, ({ sendJson, match }) => {
+  on('DELETE', /^\/api\/slang\/([^/]+)$/, async ({ sendJson, match }) => {
     const id = match[1];
     const idx = deps.slangEntries.findIndex((e) => e.id === id);
     if (idx < 0) { sendJson({ ok: false, error: '黑话不存在' }, 404); return; }
     const [removed] = deps.slangEntries.splice(idx, 1);
-    saveSlangStore();
+    await saveSlangStore();
     log(`控制台：删除黑话「${removed.content}」`);
     sendJson({ ok: true, removed });
   });
@@ -232,7 +232,13 @@ export function registerSlangRoutes(on, deps) {
     const oldPreset = cfg.slang?.learnerPreset;
     const oldWorkspaceTitle = cfg.slang?.workspaceTitle;
     const configFile = path.join(ROOT, 'config.json');
-    const file = readConfigObject(configFile);
+    let file;
+    try {
+      file = deps.configStore ? { ...(deps.configStore.read() ?? {}) } : readConfigObject(configFile);
+    } catch (error) {
+      sendJson({ ok: false, error: `读取失败：${error?.message ?? error}` }, 500);
+      return;
+    }
     const merged = { ...(file.slang ?? {}), ...body };
     if (typeof merged.enabled === 'boolean') merged.enabled = merged.enabled;
     else if (merged.enabled !== undefined) merged.enabled = merged.enabled === true;
@@ -250,7 +256,17 @@ export function registerSlangRoutes(on, deps) {
       if (!merged.inferenceThresholds.length) merged.inferenceThresholds = [2, 4, 8];
     }
     file.slang = merged;
-    atomicWriteJson(configFile, file);
+    try {
+      if (deps.configStore) {
+        deps.configStore.backup();
+        deps.configStore.write(file);
+      } else {
+        atomicWriteJson(configFile, file);
+      }
+    } catch (error) {
+      sendJson({ ok: false, error: `写入失败：${error?.message ?? error}` }, 500);
+      return;
+    }
     cfg.slang = { ...cfg.slang, ...merged };
     if (body.learnerPreset !== undefined && String(body.learnerPreset ?? '').trim() !== String(oldPreset ?? '')) {
       invalidateSlangLearnerSession();
@@ -319,7 +335,7 @@ export function registerSlangRoutes(on, deps) {
         existing.evidence = mergeEvidence(existing.evidence, [{ key, sender: 'AI提交', text: context.slice(0, 200), time: Date.now() }]);
       }
       existing.updatedAt = new Date().toISOString();
-      saveSlangStore();
+      await saveSlangStore();
       if (cfg.slang?.autoResearch !== false) {
         const thresholds = Array.isArray(cfg.slang?.inferenceThresholds) ? cfg.slang.inferenceThresholds.map(Number).filter(Boolean) : [2, 4, 8];
         if (thresholds.includes(existing.count) && existing.count > (Number(existing.lastInferenceCount) || 0)) {
@@ -339,7 +355,7 @@ export function registerSlangRoutes(on, deps) {
       evidence: context ? [{ key, sender: 'AI提交', text: context.slice(0, 200), time: Date.now() }] : []
     });
     deps.slangEntries.push(entry);
-    saveSlangStore();
+    await saveSlangStore();
     if (cfg.slang?.autoResearch !== false) {
       queueSlangTask(() => runSlangResearch([entry]));
     }

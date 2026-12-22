@@ -129,7 +129,9 @@ def apply_identity(verdict, reasons, warns, identity, min_identity=None):
     min_text = ("%.2f" % float(min_identity)) if want_min else ""
     weak = backend == "classic_cv"
     passed = identity.get("passed")
-    if not isinstance(passed, bool):
+    if want_min and (score is None or not score >= float(min_identity)):
+        passed = False
+    elif not isinstance(passed, bool):
         passed = bool(identity.get("available")) and score is not None and (
             not want_min or score >= float(min_identity))
     gate_reason = ("身份：相似度 %s 低于 --min-identity %s（backend=%s, verdict=%s），硬门槛不通过"

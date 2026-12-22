@@ -158,10 +158,16 @@ export function htmlToText(html) {
  */
 export async function readPage(url, opts = {}) {
   const maxChars = Math.max(500, Math.min(200000, Number(opts.maxChars) || 20000));
+  const dep = opts.deps && typeof opts.deps === 'object' ? opts.deps : {};
+  const validateUrl = dep.validateFetchUrl || validateFetchUrl;
+  const fetchText = dep.safeFetch || safeFetch;
+  const renderPage = dep.renderWithCookies || renderWithCookies;
+  const egoBrowse = dep.browseViaEgo || browseViaEgo;
+  const locateBrowser = dep.findBrowser || findBrowser;
   // validateFetchUrl 返回 { url, ip, addresses }，被拒绝时是 throw —— 两件事都不能当成字符串/null。
   let checked;
   try {
-    checked = await validateFetchUrl(String(url ?? ''));
+    checked = await validateUrl(String(url ?? ''));
   } catch (error) {
     return { ok: false, url: String(url ?? ''), via: 'none', error: `URL 被拒绝：${error?.message ?? error}` };
   }
@@ -171,7 +177,6 @@ export async function readPage(url, opts = {}) {
   // 退回用户默认 profile，被单实例锁抢走后只能 dump 出「新建标签页」。
   const profileDir = String(opts.profileDir || path.join(os.tmpdir(), 'qqb-webread-profile')).replace(/\\/g, '/');
   const render = opts.render !== false;
-  const browser = render ? findBrowser() : null;
   const notes = [];
 
   // 【拟人】走无头兜底时补上同站间隔与随机停顿；backend=ego 时 browseViaEgo 自己已经做过，避免双等。
@@ -191,18 +196,24 @@ export async function readPage(url, opts = {}) {
   // ego 后端优先（共享用户登录态，直接读正文；失败再走原生浏览器/HTTP）
   if (render && opts.backend === 'ego') {
     try {
-      const eg = await browseViaEgo(target, { timeoutMs: opts.timeoutMs || 35000 });
-      if (eg && eg.ok && eg.text) {
-        return { ok: true, url: target, via: 'ego', title: eg.title || '', text: String(eg.text).slice(0, maxChars), chars: Math.min(String(eg.text).length, maxChars), bytes: String(eg.text).length };
+      const eg = await egoBrowse(target, { timeoutMs: opts.timeoutMs || 35000 });
+      const egText = String(eg?.text ?? '');
+      if (eg && eg.ok && egText && (eg.wall === true || CHALLENGE_RE.test(egText.slice(0, 4000)))) {
+        notes.push('ego 命中登录墙/验证页（不作为正文），改走 native/HTTP');
+      } else if (eg && eg.ok && egText) {
+        return { ok: true, url: target, via: 'ego', title: eg.title || '', text: egText.slice(0, maxChars), chars: Math.min(egText.length, maxChars), bytes: egText.length };
+      } else {
+        notes.push('ego 未取到正文：' + String((eg && eg.error) || '').slice(0, 80));
       }
-      notes.push('ego 未取到正文：' + String((eg && eg.error) || '').slice(0, 80));
     } catch (e) { notes.push('ego 异常：' + String((e && e.message) || e).slice(0, 80)); }
   }
 
+  // ego 成功时根本不碰 Chrome；只有要回落到 native 才去找本机浏览器。
+  const browser = render ? locateBrowser() : null;
   if (browser) {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
 
-      const res = await renderWithCookies(browser, target, {
+      const res = await renderPage(browser, target, {
         profileDir,
         timeoutMs: opts.timeoutMs || 35000,
         cookiesFile: opts.cookiesFile,
@@ -233,11 +244,15 @@ export async function readPage(url, opts = {}) {
 
   // 兜底：纯 HTTP（快、无需浏览器；贴吧/小红书这类会拿到验证页文本）
   try {
-    const fetched = await safeFetch(target, maxChars);
+    const fetched = await fetchText(target, maxChars);
     const body = typeof fetched === 'string' ? fetched : String(fetched?.body ?? fetched?.text ?? '');
     const text = /^\s*</.test(body) ? htmlToText(body) : body;
     if (!text) {
       return { ok: false, url: target, via: 'http', error: 'HTTP 抓取无正文', note: notes.join('；') || undefined };
+    }
+    if (CHALLENGE_RE.test(body.slice(0, 4000))) {
+      notes.push('HTTP 路径命中验证页（内容不作为正文）');
+      return { ok: false, url: target, via: 'http', error: 'HTTP 抓取命中登录墙/验证页，未取到正文', note: notes.join('；') || undefined };
     }
     return {
       ok: true,
@@ -246,7 +261,7 @@ export async function readPage(url, opts = {}) {
       text: text.slice(0, maxChars),
       chars: Math.min(text.length, maxChars),
       bytes: body.length,
-      note: [...notes, CHALLENGE_RE.test(body.slice(0, 4000)) ? 'HTTP 路径命中验证页（内容可能不是正文）' : ''].filter(Boolean).join('；') || undefined
+      note: notes.join('；') || undefined
     };
   } catch (error) {
     return { ok: false, url: target, via: 'http', error: `抓取失败：${error?.message ?? error}`, note: notes.join('；') || undefined };

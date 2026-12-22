@@ -1,3 +1,4 @@
+import { mosResult } from './voice-mos.js';
 // CPU 常驻声纹 / MOS worker 客户端：async 版 speakerSimilarityEres / speakerSimilarity / mosScore。
 // 常驻 python 进程（scripts/voice-worker.py）读 JSONL 请求，懒加载并复用 ERes / CAM / MOS；
 // 调用在模块内串行排队；超时或 worker 退出就回收，下次调用重建；worker 失败时异步跑一次原脚本兜底。
@@ -174,9 +175,7 @@ function parseMos(stdout, stderr) {
     if (!s.startsWith('[')) continue;
     try {
       const arr = JSON.parse(s);
-      const item = Array.isArray(arr) ? arr[0] : null;
-      if (!item || item.ok === false) return { ok: false, reason: String((item && (item.err || 'MOS 无输出')) || 'MOS 无输出') };
-      return { ok: true, ovrl: Number(item.ovrl_mos), sig: Number(item.sig_mos), bak: Number(item.bak_mos), p808: Number(item.p808_mos) };
+      return mosResult(Array.isArray(arr) ? arr[0] : arr);
     } catch {}
   }
   return { ok: false, reason: '没有输出：' + String(stderr || '').slice(-160) };
@@ -191,9 +190,7 @@ function fromWorker(kind, raw) {
     if (!raw || !raw.ok || !Array.isArray(raw.scores)) throw new Error('cam 返回格式不对');
     return { ok: true, scores: raw.scores };
   }
-  const item = Array.isArray(raw) ? raw[0] : raw;
-  if (!item || item.ok === false) return { ok: false, reason: String((item && (item.err || 'MOS 无输出')) || 'MOS 无输出') };
-  return { ok: true, ovrl: Number(item.ovrl_mos), sig: Number(item.sig_mos), bak: Number(item.bak_mos), p808: Number(item.p808_mos) };
+  return mosResult(Array.isArray(raw) ? raw[0] : raw);
 }
 
 async function fallback(py, args, kind, timeoutMs) {

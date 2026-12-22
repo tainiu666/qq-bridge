@@ -219,7 +219,10 @@ test('MCP validates/forwards read watermarks and wait purposes against an isolat
   try {
     // Descendant modules resolve the project's dependencies; no credentials,
     // live config or user runtime state are copied into this test fixture.
-    fixture = await fs.mkdtemp(path.join(ROOT, '.tmp-model-view-test-'));
+    await fs.mkdir(path.join(ROOT, '.tmp'), { recursive: true });
+    fixture = await fs.mkdtemp(path.join(ROOT, '.tmp', 'model-view-test-'));
+    assert.equal(path.dirname(path.resolve(fixture)), path.join(ROOT, '.tmp'));
+    assert.ok(path.basename(path.resolve(fixture)).startsWith('model-view-test-'));
     await fs.cp(path.join(ROOT, 'src'), path.join(fixture, 'src'), { recursive: true });
     await fs.writeFile(path.join(fixture, 'config.json'), JSON.stringify({ consolePort: api.address().port }));
     const transport = new StdioClientTransport({
@@ -299,14 +302,12 @@ test('MCP validates/forwards read watermarks and wait purposes against an isolat
       assert.equal(requests.length, before, `invalid throughSeq ${value} must not reach the API`);
     }
   } finally {
-    if (client) await client.close();
-    api.closeAllConnections();
-    await new Promise((resolve) => api.close(resolve));
-    if (fixture) {
-      const resolved = path.resolve(fixture);
-      assert.equal(path.dirname(resolved), ROOT);
-      assert.ok(path.basename(resolved).startsWith('.tmp-model-view-test-'));
-      await fs.rm(resolved, { recursive: true, force: true });
+    try { if (client) await client.close(); } catch { /* 关闭失败也必须继续清理隔离夹具 */ }
+    try {
+      api.closeAllConnections();
+      await new Promise((resolve) => api.close(resolve));
+    } finally {
+      if (fixture) await fs.rm(path.resolve(fixture), { recursive: true, force: true });
     }
   }
 });

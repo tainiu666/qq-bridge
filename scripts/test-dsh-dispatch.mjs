@@ -25,6 +25,22 @@ const dispatchRead = (method) => {
   return { values: {} };
 };
 
+test('派工等待窗口仅接受有界延长值，写入超时不自动重发', async () => {
+  for (const [timeoutMs, expected] of [['60000', 60000], ['oops'], [100], [120001]]) {
+    let writes = 0;
+    const api = createDispatchApi({
+      base: 'http://127.0.0.1:7001', timeoutMs,
+      probe: async (_, options) => {
+        assert.equal(options?.timeoutMs, expected);
+        return true;
+      },
+      createClient: () => ({ async callUnary() { writes++; throw new Error('fixture timeout'); } }),
+    });
+    await assert.rejects(api.write('session/create', {}), /fixture timeout/);
+    assert.equal(writes, 1);
+  }
+});
+
 test('重连后仍向原会话读状态，并重新发现本机端口', async () => {
   const old = 'http://127.0.0.1:7001';
   const current = 'http://127.0.0.1:7002';

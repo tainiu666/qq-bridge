@@ -69,6 +69,8 @@ export function registerGroupForwardRoutes(on, deps) {
       const nestedPreviews = [];
       const nestedIds = [];
       const seenNested = new Set();
+      // 成功读取的嵌套预览消息，媒体同样登记到本会话（见下方 rememberForwardMedia）。
+      const nestedMessages = [];
       for (const m of formatted.messages || []) {
         for (const fid of m.nestedForwardIds || []) {
           if (!seenNested.has(fid) && nestedIds.length < 5) {
@@ -84,15 +86,16 @@ export function registerGroupForwardRoutes(on, deps) {
           for (const nm of nfmt.messages || []) {
             for (const nfid of nm.nestedForwardIds || []) remember(nfid);
           }
+          nestedMessages.push(...(nfmt.messages || []));
           nestedPreviews.push({ id: fid, ...nfmt });
         } catch (error) {
           log(`嵌套转发预览失败 ${key} ${fid}:`, error?.message ?? error);
           nestedPreviews.push({ id: fid, error: '嵌套转发读取失败' });
         }
       }
-      // 把本层出现的媒体登记为「本会话确实见过」，供 qq_get_forward_msg 取图。
-      // 与 seenForwardIds 是同一套思路：只允许取回本会话见过的转发内容。
-      rememberForwardMedia(key, formatted.messages || []);
+      // 把本层以及成功读取的嵌套预览里出现的媒体登记为「本会话确实见过」，供 qq_get_forward_msg 取图。
+      // 与 seenForwardIds 是同一套思路：只允许取回本会话见过的转发内容。读取失败的嵌套不登记。
+      rememberForwardMedia(key, [...(formatted.messages || []), ...nestedMessages]);
       sendJson({ ok: true, key, id, ...formatted, nestedPreviews });
     } catch (error) {
       log(`合并转发查询失败 ${key} ${id}: ${error?.message ?? error}`);

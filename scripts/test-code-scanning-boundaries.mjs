@@ -1,3 +1,4 @@
+import { createSocialReplyScheduler } from '../src/social-reply-scheduler.js';
 import { createGroupScheduler } from '../src/group-scheduler.js';
 // CodeQL 边界回归：真实定时函数配假时钟，真实 HTTP handler 配临时配置与假 DSH。
 // 不读取生产配置、不连接 QQ/DSH、不执行外部程序。
@@ -46,9 +47,11 @@ function timerFixture(random = 0) {
   });
   vm.runInContext([
     section('function boundedTimerDelay(', 'const convKey ='),
-    section('  function scheduleSocialReply(', '  // 全局扫描'),
-    'globalThis.fns = { sleep, scheduleSocialReply, boundedTimerDelay };',
+    'globalThis.fns = { sleep, boundedTimerDelay };',
   ].join('\n'), context);
+  Object.assign(context.fns, createSocialReplyScheduler({
+    ...context, boundedTimerDelay: context.fns.boundedTimerDelay,
+  }));
   const scheduler = createGroupScheduler({ ...context, boundedTimerDelay: context.fns.boundedTimerDelay });
   return { ...context.fns, ...scheduler, cfg: context.cfg, st, timers };
 }

@@ -1,3 +1,7 @@
+import { createSocialReplyScheduler } from './social-reply-scheduler.js';
+import { createSessionRuntime } from './session-runtime.js';
+import { createSlangRuntime } from './slang-runtime.js';
+import { createStickerRuntime } from './sticker-runtime.js';
 import { createGroupWakeDelivery } from './group-wake-delivery.js';
 import { createSessionCreation } from './session-creation.js';
 import { createVoiceSynthesis } from './voice-synthesis.js';
@@ -95,8 +99,8 @@ import {
 import * as groupMemoryPolicy from './group-memory.js';
 import * as groupWakePolicy from './group-wake.js';
 import { backupLocalFile } from './local-backup.js';
-import { addMemeWiki, countMemeWiki, listMemeWiki, memePrefetchText, readMemeMiss, removeMemeWiki } from './meme-wiki.js';
-import { readJsonSafe, atomicWriteJson, atomicWriteTextSynced, atomicWriteText } from './config-store.js';
+import { addMemeWiki, countMemeWiki, listMemeWiki, memePrefetchText, memeWikiRevision, readMemeMiss, removeMemeWiki } from './meme-wiki.js';
+import { readJsonSafe, atomicWriteJsonAsync, flushAsyncWrites, atomicWriteJson, atomicWriteTextSynced, atomicWriteText } from './config-store.js';
 import {
   createRoleStore, applyRoleInjectLimit, sanitizeRoleName, knownPresetName,
   validateRoleName, validateRoleContent, ROLE_NAME_MAX, ROLE_CONTENT_MAX_BYTES,
@@ -203,7 +207,7 @@ import { listenRecord, renderVoiceLine, warmupAsr } from './voice-listen.js';
 import { searchIndex, getTracks, learnStyle, listStyles, getStyle, transcribeFile } from './asmr.js';
 import {
   loadSlang,
-  saveSlang,
+  prepareSlangStore,
   upsertSlangEntry,
   buildSlangContext,
   buildExtractionPrompt,
@@ -222,7 +226,6 @@ import {
 } from './slang-learner.js';
 import {
   loadStickerStore,
-  saveStickerStore,
   mergeStickerLibrary,
   findSticker,
   findStickerByText,
@@ -2239,9 +2242,9 @@ async function main() {
     return cfg.socialV2?.sticker?.enabled !== false;
   }
 
-  function saveStickerStoreSafe() {
+  async function saveStickerStoreSafe() {
     if (!stickerStoreWritable) return; // 读失败时绝不回写，避免把「损坏」当成「空库」落盘
-    try { saveStickerStore(STICKER_FILE, stickerEntries); } catch (error) { log('保存表情库失败:', error?.message ?? error); }
+    try { await atomicWriteJsonAsync(STICKER_FILE, stickerEntries); } catch (error) { log('保存表情库失败:', error?.message ?? error); }
   }
 
   // 从 SnowLuma OneBot 拉取 QQ 账号收藏表情（fetch_custom_face_detail），并合并进本地库。
@@ -2274,44 +2277,18 @@ async function main() {
   }
 
   // force=true 时忽略 TTL 强制刷新；失败时返回 null（调用方决定是否使用缓存）。
-  async function syncStickerLibrary(force = false) {
-    if (cfg.socialV2?.sticker?.enabled === false) return null;
-    const rawTtl = Number(cfg.socialV2?.sticker?.syncTtlMs);
-    const ttl = Number.isFinite(rawTtl) ? Math.max(0, rawTtl) : 60000;
-    const now = Date.now();
-    if (!force && stickerSyncedAt && now - stickerSyncedAt < ttl) {
-      return { entries: stickerEntries, syncedAt: stickerSyncedAt, fromCache: true };
-    }
-    try {
-      const count = Math.min(500, Math.max(1, Number(cfg.socialV2?.sticker?.maxListCount) || 100));
-      let response;
-      let via = 'ws';
-      try {
-        response = await bot.request('fetch_custom_face_detail', { count });
-        if (!response || response.status !== 'ok' || response.retcode !== 0) {
-          throw new Error(`fetch_custom_face_detail 失败: ${response?.wording || response?.retcode || 'unknown'}`);
-        }
-      } catch (wsError) {
-        // WS 失败 ⇒ 立刻用 HTTP 再问一次同一个 action（语义相同，token 可能不同但同一账号）。
-        log(`[sticker] WS 同步不可用（${wsError?.message ?? wsError}），改走 OneBot HTTP 兜底`);
-        response = await onebotHttpAction('fetch_custom_face_detail', { count });
-        via = 'http';
-      }
-      // 只有拿到合法数组才允许合并；data 缺失/异常时不能拿空数组清空本地 QQ 表情库。
-      if (!Array.isArray(response.data)) {
-        throw new Error('fetch_custom_face_detail 返回 data 不是数组，已放弃同步');
-      }
-      const fetched = response.data;
-      stickerEntries = mergeStickerLibrary(stickerEntries, fetched, { complete: fetched.length < count });
-      stickerSyncedAt = Date.now();
-      saveStickerStoreSafe();
-      log(`[sticker] 已同步 QQ 收藏表情 ${fetched.length} 个（本地库 ${stickerEntries.length} 条，via ${via}）`);
-      return { entries: stickerEntries, syncedAt: stickerSyncedAt, fromCache: false, via };
-    } catch (error) {
-      log(`[sticker] 同步收藏表情失败: ${error?.message ?? error}`);
-      return null;
-    }
-  }
+  const { syncStickerLibrary, sendStickerV2Now } = createStickerRuntime({
+    cfg, log, onebotHttpAction, mergeStickerLibrary, saveStickerStoreSafe,
+    resolveStickerEntry, sendAddressOfKey, safeFetchBuffer, get MAX_MEDIA_BYTES() { return MAX_MEDIA_BYTES; }, get MEDIA_FETCH_ALLOW_PORTS() { return MEDIA_FETCH_ALLOW_PORTS; },
+    sleep, markStickerUsed, stickerForScope, mediaBlocked, deliveryError,
+    get bot() { return bot; },
+    get messageTransport() { return messageTransport; },
+    get randInt() { return randInt; },
+    getStickerEntries: () => stickerEntries,
+    setStickerEntries(entries) { stickerEntries = entries; },
+    getStickerSyncedAt: () => stickerSyncedAt,
+    setStickerSyncedAt(at) { stickerSyncedAt = at; },
+  });
 
   // 返回给 AI 的表情列表（带本地认知）。
   async function listStickersForV2(query = '', count = 48, force = false) {
@@ -3113,56 +3090,10 @@ async function main() {
     return messageSendQueue.enqueue(key, () => sendStickerV2Now(key, stickerRef, options, assertSendAllowed));
   }
 
-  async function sendStickerV2Now(key, stickerRef, options, assertSendAllowed) {
-    // 发送前强制同步一次，确保“刚新增的表情能立即用、刚删除的表情不会继续发”。
-    const synced = await syncStickerLibrary(true);
-    const entry = resolveStickerEntry(synced?.entries ?? stickerEntries, stickerRef);
-    const url = entry.url;
-    if (!url) throw new Error(`表情 ${entry.id} 没有可发送的图片地址`);
-    const [kind, id] = sendAddressOfKey(key);
-    const segments = [];
-    const replyToMessageId = options.replyToMessageId;
-    const atUserId = options.atUserId;
-    // 仿真常识：一条消息只能是一张表情，不能在同一气泡里附带文字说明。
-    // 想说的话请用 qq_send_message / qq_reply 作为单独气泡发送。
-    if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
-      const rid = String(replyToMessageId).trim();
-      if (!/^-?[1-9]\d*$/.test(rid)) throw new Error('replyToMessageId 必须是非零整数（消息 id 可能为负数）');
-      segments.push({ type: 'reply', data: { id: rid } });
-    }
-    if (atUserId !== undefined && atUserId !== null && String(atUserId).trim() !== '') {
-      const at = String(atUserId).trim();
-      if (!/^\d+$/.test(at)) throw new Error('atUserId 必须是正整数 QQ 号，且不能为 all');
-      segments.push({ type: 'at', data: { qq: at } });
-    }
-    // 在桥接内完成带 DNS 固定、逐跳校验和大小限制的下载；不能把 URL 交给网关重新抓取。
-    let image;
-    try {
-      image = await safeFetchBuffer(url, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
-    } catch (error) {
-      // 别一失败就甩给「网络异常」：把真实原因带上（超大小上限 / HTTP 状态 / DNS 拦截等），
-      // 模型和群里的人才知道该重发一张小图、还是链路真的不通。
-      throw new Error(`表情 ${entry.id} 的图片下载失败：${error?.message ?? error}`);
-    }
-    segments.push({ type: 'image', data: { file: 'base64://' + image.buffer.toString('base64') } });
-    await sleep(randInt(800, 2000));
-    assertSendAllowed();
-    const delivery = await messageTransport.postOneBot(kind, id, segments, {
-      timeoutMs: 15000, info: { kind: 'sticker', preview: '[表情包]' }, beforeSubmit: ()=>{
-        assertSendAllowed();
-        if (mediaBlocked(key,'sticker',options.audience)) throw Error('表情授权已失效');
-      }
-    });
-    if (delivery.status !== 'sent') throw deliveryError(delivery);
-    // 更新本地使用统计
-    const updated = markStickerUsed(stickerEntries, entry.id, 'sticker');
-    stickerEntries = updated.entries;
-    saveStickerStoreSafe();
-    return { entry: stickerForScope(updated.entry, key), messageId: delivery.messageId };
-  }
+
 
   // 更新本地 AI 认知（含义/标签/用法）。
-  function applyStickerNoteV2(stickerId, note, tags, usage, currentKey = '') {
+  async function applyStickerNoteV2(stickerId, note, tags, usage, currentKey = '') {
     const patch = {};
     if (note !== undefined && note !== null) patch.note = String(note);
     if (tags !== undefined && tags !== null) patch.tags = Array.isArray(tags) ? tags.map(String) : String(tags).split(/[,，\s]+/);
@@ -3177,7 +3108,7 @@ async function main() {
     const updated = applyStickerNote(stickerEntries, stickerId, patch);
     if (!updated.entry) return null;
     stickerEntries = updated.entries;
-    saveStickerStoreSafe();
+    await saveStickerStoreSafe();
     return updated.entry;
   }
 
@@ -3198,7 +3129,7 @@ async function main() {
       updated.entries[idx] = { ...updated.entries[idx], desc: cleanRemark, updatedAt: new Date().toISOString() };
     }
     stickerEntries = updated.entries;
-    saveStickerStoreSafe();
+    await saveStickerStoreSafe();
     return stickerEntries.find((e) => e.id === entry.id) || null;
   }
 
@@ -3251,17 +3182,18 @@ async function main() {
     return { emojiId, entry: stickerForScope(entry, key), remark: cleanRemark };
   }
 
-  function saveSlangStore() {
+  async function saveSlangStore() {
     if (!slangStoreWritable) {
       log('⚠️ 黑话库处于只读降级状态（启动时加载失败），本次改动不落盘');
       return;
     }
     try {
-      const result = saveSlang(SLANG_FILE, slangEntries);
+      const result = prepareSlangStore(slangEntries);
       if (result?.dropped > 0) {
         slangEntries = result.entries;
         log(`黑话库超过 ${SLANG_MAX_ENTRIES} 条上限，已按「已确认优先」丢弃 ${result.dropped} 条最不活跃的词条`);
       }
+      await atomicWriteJsonAsync(SLANG_FILE, result.entries);
     } catch (error) { log('保存黑话库失败:', error?.message ?? error); }
   }
 
@@ -3368,170 +3300,18 @@ async function main() {
     });
   }
 
-  async function runSlangExtraction(key) {
-    if (cfg.slang?.enabled === false) return;
-    if (!dshReady) return;
-    const messages = slangWindows.get(key) ?? [];
-    const min = Math.max(1, Number(cfg.slang?.extractMinMessages ?? 10));
-    if (messages.length < min) return;
+  const { runSlangExtraction, runSlangResearch } = createSlangRuntime({
+    cfg, log, slangWindows, slangResearchingIds, SLANG_STATUS, queueSlangTask, saveSlangStore,
+    ensureSlangLearnerSession, invalidateSlangLearnerSession, waitLearnerTurn, canonicalV2Key,
+    buildExtractionPrompt, buildResearchPrompt, parseExtractionJson, parseResearchJson,
+    normalizeSlangContentKey, normalizeSlangScope, dedupeSlangCandidates, upsertSlangEntry,
+    shouldQueueSlangResearch,
+    get slangEntries() { return slangEntries; },
+    get dshReady() { return dshReady; },
+    get api() { return api; },
+  });
 
-    let sessionId;
-    try {
-      sessionId = await ensureSlangLearnerSession(key);
-    } catch (error) {
-      log(`黑话学习会话创建失败 (${key}):`, error?.message ?? error);
-      return;
-    }
 
-    const promptText = buildExtractionPrompt(messages);
-    try {
-      const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] });
-      if (!accepted.result.ok) {
-        const why = `${accepted.result.error.code}: ${accepted.result.error.message}`;
-        log(`黑话提取被拒 (${key}): ${why}`);
-        // 被拒是「返回错误」而不是抛异常，原来的 catch 里的失效逻辑永远走不到 → 死循环卡在旧会话。
-        if (/session\/not-found|not.?found|404/i.test(why)) {
-          invalidateSlangLearnerSession();
-          log('黑话学习会话已失效：已清掉旧记录，下轮自动重建');
-        }
-        return;
-      }
-      const output = await waitLearnerTurn(sessionId);
-      const items = parseExtractionJson(output);
-      if (!items.length) {
-        log(`黑话提取：${key} 未发现候选`);
-        const win = slangWindows.get(key) ?? [];
-        slangWindows.set(key, win.slice(messages.length));
-        return;
-      }
-      let added = 0;
-      let updated = 0;
-      const researchCandidates = [];
-      const thresholds = Array.isArray(cfg.slang?.inferenceThresholds) ? cfg.slang.inferenceThresholds.map(Number).filter(Boolean) : [2, 4, 8];
-      const candidates = dedupeSlangCandidates(items, messages, { key });
-      for (const candidate of candidates) {
-        const evidence = candidate.evidence;
-        if (!evidence.length) continue;
-        const result = upsertSlangEntry(slangEntries, candidate.content, {
-          evidence,
-          countByEvidence: true,
-          source: 'ai',
-          scope: canonicalV2Key(key) || 'global',
-        });
-        if (result.created) added += 1; else updated += 1;
-        if (shouldQueueSlangResearch(result.entry, result.previousCount, thresholds)) {
-          researchCandidates.push(result.entry);
-        }
-      }
-      const win = slangWindows.get(key) ?? [];
-      slangWindows.set(key, win.slice(messages.length));
-      saveSlangStore();
-      log(`黑话提取：${key} 新增 ${added} 条，更新 ${updated} 条`);
-      if (researchCandidates.length && cfg.slang?.autoResearch !== false) {
-        queueSlangTask(() => runSlangResearch(researchCandidates));
-      }
-    } catch (error) {
-      const errText = String(error?.message ?? error);
-      if (/未正常完成：blocked/.test(errText)) {
-        // 学习输入被运行时安全策略拦截：内容问题，不是会话问题。会话保留，窗口推进，跳过这一批。
-        const win = slangWindows.get(key) ?? [];
-        slangWindows.set(key, win.slice(messages.length));
-        saveSlangStore();
-        log(`黑话提取跳过 (${key}): 本批内容被安全策略拦截，已丢弃该批，会话保留`);
-      } else {
-        if (/session|not found|404|会话(不存在|已失效|已关闭)/i.test(errText)) {
-          invalidateSlangLearnerSession();
-        }
-        log(`黑话提取失败 (${key}):`, errText);
-      }
-    }
-  }
-
-  async function runSlangResearch(candidates) {
-    if (!candidates || !candidates.length) return;
-    if (cfg.slang?.enabled === false) return;
-    if (!dshReady) return;
-    // Keep evidence and model history inside one conversation boundary, even when
-    // the console requests research for candidates from several conversations.
-    const batches = new Map();
-    for (const entry of candidates) {
-      if (!entry) continue;
-      const scope = normalizeSlangScope(entry.scope);
-      if (!batches.has(scope)) batches.set(scope, []);
-      batches.get(scope).push(entry);
-    }
-    if (batches.size > 1) {
-      for (const batch of batches.values()) await runSlangResearch(batch);
-      return;
-    }
-    // 过滤掉已经在研究队列里的候选，避免同一批被重复排队研究。
-    const targets = candidates.filter((e) => e && !slangResearchingIds.has(e.id));
-    if (!targets.length) return;
-    for (const e of targets) slangResearchingIds.add(e.id);
-    let sessionId;
-    try {
-      sessionId = await ensureSlangLearnerSession(targets[0].scope);
-    } catch (error) {
-      for (const e of targets) slangResearchingIds.delete(e.id);
-      log('黑话研究会话创建失败:', error?.message ?? error);
-      return;
-    }
-    const promptText = buildResearchPrompt(targets);
-    try {
-      const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] });
-      if (!accepted.result.ok) {
-        const why = `${accepted.result.error.code}: ${accepted.result.error.message}`;
-        log(`黑话研究被拒: ${why}`);
-        if (/session\/not-found|not.?found|404/i.test(why)) {
-          invalidateSlangLearnerSession();
-          log('黑话学习会话已失效：已清掉旧记录，下轮自动重建');
-        }
-        return;
-      }
-      const output = await waitLearnerTurn(sessionId);
-      const results = parseResearchJson(output);
-      const seenResearch = new Set();
-      for (const r of results) {
-        const contentKey = normalizeSlangContentKey(r.content);
-        if (!contentKey || seenResearch.has(contentKey)) continue;
-        seenResearch.add(contentKey);
-        const target = targets.find((e) => normalizeSlangContentKey(e.content) === contentKey);
-        const entry = target && slangEntries.find((e) => e.id === target.id
-          && normalizeSlangScope(e.scope) === normalizeSlangScope(target.scope));
-        if (!entry) continue;
-        // 排队期间被人工改成 manual / 已确认 / 已拒绝的条目，研究结果不得覆盖。
-        if (entry.source === 'manual' || entry.status !== SLANG_STATUS.CANDIDATE) {
-          log(`黑话研究：${r.content} 已被人工处理，保留原条目`);
-          continue;
-        }
-        // 只有明确确认（confirmed: true）的结果才写入解释字段；
-        // 不确定/未确认的结果保留原状，允许后续再次研究。
-        if (r.confirmed !== true) {
-          log(`黑话研究：${r.content} 未确认，保留候选待后续研究`);
-          continue;
-        }
-        if (r.meaning) entry.meaning = r.meaning;
-        if (r.usage) entry.usage = r.usage;
-        if (r.example) entry.example = r.example;
-        if (r.risk) entry.risk = r.risk;
-        if (Array.isArray(r.sources) && r.sources.length) {
-          const mergedSources = [...new Set([...(Array.isArray(entry.sources) ? entry.sources : []), ...r.sources.map((s) => String(s ?? '').trim()).filter(Boolean)])];
-          entry.sources = mergedSources.slice(-10);
-        }
-        entry.lastInferenceCount = entry.count;
-        entry.updatedAt = new Date().toISOString();
-      }
-      saveSlangStore();
-      log(`黑话研究：已更新 ${results.length} 条候选解释`);
-    } catch (error) {
-      if (/会话|session|not found|404/i.test(String(error?.message ?? error))) {
-        invalidateSlangLearnerSession();
-      }
-      log('黑话研究失败:', error?.message ?? error);
-    } finally {
-      for (const e of targets) slangResearchingIds.delete(e.id);
-    }
-  }
 
   function maybeQueueSlangExtraction(key) {
     if (cfg.slang?.enabled === false) return;
@@ -3619,7 +3399,9 @@ async function main() {
   }
 
   // 上下文相关性缓存：群唤醒、黑话注入共用同一次梗百科预查（同一会话状态只查一次）。
-  const chatRelevanceCache = createRelevanceCache({ prefetchMeme: (text) => memePrefetchText(text), max: 32 });
+  const chatRelevanceCache = createRelevanceCache({
+    prefetchMeme: (text) => memePrefetchText(text), getRevision: memeWikiRevision, max: 32,
+  });
   function resolveChatRelevance(key = '') {
     try {
       const scopeKey = canonicalV2Key(key) || String(key || '');
@@ -4355,22 +4137,23 @@ async function main() {
     }
   }
 
-  // 真正干活的是 retireSessionOne（只管传进来的那一个槽）；retireSession 负责把 base 与 #guest 一起清。
-  function retireSessionOne(key, expected, { preserveConversation = false, keepStoredLog = false } = {}) {
-    const sessionId = state.sessions[key];
-    // 2026-11-05 审计修复：并发场景下这个调用可能晚于「另一个调用刚建好新会话」。
-    // 旧代码无条件 delete，会把刚接上的新映射抹掉（表现为会话反复重建、回复成段丢失）。
-    // 传了 expected 就只在映射仍是那一代时才退役；不传保持旧行为。
-    if (expected !== undefined && sessionId !== expected) {
-      log(`跳过退役 ${key}：映射已换代（期望 ${expected}，实际 ${sessionId ?? '空'}）`);
-      return false;
-    }
+  // 单次退役与批量重置共享清理，不在这里写盘，避免批量重置中途写回旧会话。
+  function detachSession(key, sessionId, preserveConversation = false) {
     delete state.sessions[key];
     delete state.sessionPolicies[key];
     // 按 key 记账的内存态在**有映射和无映射时都要清**：一条被移出白名单、
     // 但从未成功建过会话的 key 同样会留下限流时间戳与失败标记。
     if (!preserveConversation) forgetConversationCaches(key);
-    if (!sessionId) return true;
+    const entry = pending.get(key);
+    if (entry) { clearTimeout(entry.timer); void cancelPendingEntry(entry).catch(() => {}); }
+    pending.delete(key);
+    if (!preserveConversation) {
+      clearSocialV2Timers(key);
+      cancelSocialTimers(key);
+    }
+    disarmPendingWakeLease(key);
+    releasePendingWakeKey(key);
+    if (!sessionId) return;
     reverse.delete(sessionId);
     replyOrigins.forget(sessionId);
     forgetDeliveryCursor(sessionId);
@@ -4387,15 +4170,19 @@ async function main() {
     // 退役的会话要退订：否则 _desiredFollows 只增不减，每次重连都会为它重开一条
     // follow 流并重发一整份历史快照（内存与重连延迟都随会话数线性增长）。
     api.events.forget?.(sessionId);
-    const entry = pending.get(key);
-    if (entry) { clearTimeout(entry.timer); void cancelPendingEntry(entry).catch(() => {}); }
-    pending.delete(key);
-    if (!preserveConversation) {
-      clearSocialV2Timers(key);
-      cancelSocialTimers(key);
+  }
+
+  function retireSessionOne(key, expected, { preserveConversation = false, keepStoredLog = false } = {}) {
+    const sessionId = state.sessions[key];
+    // 2026-11-05 审计修复：并发场景下这个调用可能晚于「另一个调用刚建好新会话」。
+    // 旧代码无条件 delete，会把刚接上的新映射抹掉（表现为会话反复重建、回复成段丢失）。
+    // 传了 expected 就只在映射仍是那一代时才退役；不传保持旧行为。
+    if (expected !== undefined && sessionId !== expected) {
+      log(`跳过退役 ${key}：映射已换代（期望 ${expected}，实际 ${sessionId ?? '空'}）`);
+      return false;
     }
-    disarmPendingWakeLease(key);
-    releasePendingWakeKey(key);
+    detachSession(key, sessionId, preserveConversation);
+    if (!sessionId) return true;
     const st = socialV2.conversations.get(key);
     if (st) {
       // 保留旧 token 在脱敏集合中，但撤销它的调用权限。
@@ -4821,8 +4608,8 @@ async function main() {
     // 以启动时刻为基线，之后靠真实 message 事件推进；钩子若真死，T_qq 继续走而 lastChatAt 冻结，滞后会自然超阈值。
     if (!snowlumaHealth.lastChatAt) snowlumaHealth.lastChatAt = Date.now();
     hookWatchdogRef = createHookWatchdog({
-      httpUrl: String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000'),
-      accessToken: cfg.snowluma?.accessToken || '',
+      httpUrl: () => cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000',
+      accessToken: () => cfg.snowluma?.accessToken || '',
       getGroupIds: () => (cfg.allow?.groups || []),
       getLastChatAt: () => snowlumaHealth.lastChatAt,
       getSelfId: () => selfUserId || '',
@@ -4853,25 +4640,7 @@ async function main() {
   // 管理命令和控制台共享同一条清理路径，调用者负责选定对应的会话槽。
   async function resetConversation(key, oldSessionId) {
     sessionEpoch++;
-    delete state.sessions[key];
-    retireSessionOne(slotKeyForScope(key, 'guest'));
-    modelAppliedSessions.delete(oldSessionId);
-    // 权限元数据必须与映射一起删除，否则会永久残留在 sessions.json 里。
-    delete state.sessionPolicies[key];
-    reverse.delete(oldSessionId);
-    forgetDeliveryCursor(oldSessionId);
-    collectors.delete(oldSessionId);
-    sendToolSucceededSessions.delete(oldSessionId);
-    pendingSendToolCalls.delete(oldSessionId);
-    v2TurnStartAt.delete(oldSessionId);
-    turnLeaseNoted.delete(oldSessionId);
-    toolCallNames.delete(oldSessionId);
-    const pe = pending.get(key);
-    if (pe) {
-      clearTimeout(pe.timer);
-      cancelPendingEntry(pe).catch(() => {});
-    }
-    pending.delete(key);
+    detachSession(key, oldSessionId);
     queued.delete(key);
     queuedHintAt.delete(key);
     sessionPromises.delete(key);
@@ -4881,14 +4650,6 @@ async function main() {
     social.pendingSummaries.delete(key);
     social.states.delete(key);
     social.silentContext.delete(key);
-    social.silentTurns.delete(oldSessionId);
-    social.exitingSessions.delete(oldSessionId);
-    slangWindows.delete(key);
-    slangExtractionCooldowns.delete(key);
-    slangSubmitTimes.delete(key);
-    cancelSocialTimers(key);
-    clearSocialV2Timers(key);
-    releasePendingWakeKey(key);
     wakeConfigUpdatedKeys.delete(key);
     markReadCalledKeys.delete(key);
     wakeConfigMissCount.delete(key);
@@ -5118,27 +4879,9 @@ async function main() {
       drainAllPromptQueues('二代状态已重置');
       for (const key of [...socialV2.conversations.keys()]) {
         const sid = state.sessions[key];
-        if (sid) {
-          delete state.sessions[key];
-          retireSessionOne(slotKeyForScope(key, 'guest'));
-          // 与 retireSession / session-reset / workspace-reset 一致：先让 DSH 停下这个会话的活。
-          // 少了这一步，DSH 会继续跑完在途/排队的 turn（token 照烧、副作用照做），
-          // 而桥接这边已经把所有映射删掉 —— 输出被静默丢弃，agentToken 也已轮换（它的 MCP 发送全部 403）。
-          stopRetiredSessionWork(sid, key);
-          sessionModels.delete(sid);
-          modelAppliedSessions.delete(sid);
-          reverse.delete(sid);
-          forgetDeliveryCursor(sid);
-          collectors.delete(sid);
-          v2TurnStartAt.delete(sid);
-          turnLeaseNoted.delete(sid);
-          toolCallNames.delete(sid);
-          pendingSendToolCalls.delete(sid);
-          sendToolSucceededSessions.delete(sid);
-          // 订阅也要退掉，否则它会在每次重连时被重新 follow 并重发整份快照。
-          api.events.forget?.(sid);
-        }
-        delete state.sessionPolicies[key];
+        detachSession(key, sid);
+        queued.delete(key);
+        if (sid) stopRetiredSessionWork(sid, key);
         forgetAgentToken(key);
         socialV2.conversations.delete(key);
         seenForwardIds.delete(key);
@@ -5372,6 +5115,7 @@ async function main() {
       get lastTtsDegrade() { return lastTtsDegrade; },
     });
     registerRolesRoutes(routes.on, {
+      configStore,
       readRoleState, sanitizeRoleName, fs, path, ROOT, writeRoleState, log, roleSummaries, ROLE_NAME_MAX,
       ROLE_CONTENT_MAX_BYTES, validateRoleName, roleFilePath, readRoleContent, roleWarnings,
       roleCharStats, roleSectionReport, applyRoleInjectLimit, readConfigObject, atomicWriteJson, cfg,
@@ -5386,6 +5130,7 @@ async function main() {
       presetPromptBlockers,
     });
     registerSlangRoutes(routes.on, {
+      configStore,
       cfg, normalizeSlangScope, createSlangEntry, SLANG_STATUS, saveSlangStore, log, slangWindows,
       slangExtractionCooldowns, slangSubmitTimes, slangResearchingIds, queueSlangTask, runSlangExtraction,
       runSlangResearch, path, ROOT, readConfigObject, atomicWriteJson, invalidateSlangLearnerSession,
@@ -8465,132 +8210,14 @@ async function main() {
     return 'failed';
   }
 
-  async function ensureSession(key, scope) {
-    // 同一个会话 key 在群里最多对应两个 DSH 会话：管理员档（原 key）与群友档（key#guest）。
-    // 历史互不可见，才能让「接管理员的话」和「接群友的话」演两套人格而不互相带偏。
-    const slot = slotKeyForScope(key, scope);
-    const epoch = sessionEpoch;
-    const policy = sessionPolicy(slot);
-    if (!isSessionAllowedInCurrentMode(key)) throw new Error(`当前模式不允许会话 ${key}`);
-    let existing = state.sessions[slot];
-    // 升级兼容：旧版本建的会话 id 由 DSH 自生成（session-…），解不出 QQ 会话 key，
-    // 新的执行期闸门会把这类会话的全部带 key 工具调用拒掉（表现为「机器人突然不能用
-    // 任何 QQ 工具」）。这里一次性退役重建；历史仍留在 DSH 里，不会丢。
-    if (existing && !BOUND_SESSION_ID_RE.test(String(existing))) {
-      log(`会话 ${slot} 的 id 不是执行期绑定形态（${existing}），退役并按新规则重建`);
-      retireSession(slot, existing);
-      existing = state.sessions[slot];
-    }
-    if (existing) {
-      // reset/清空工作区期间旧映射可能尚未清理；发现代际不匹配必须丢弃旧会话，防止复活。
-      if (!isCurrentSession(slot, existing)) {
-        retireSession(slot, existing);
-      } else {
-        const applied = await ensureChatModel(existing);
-        // DSH 侧会话已不存在（DSH 重启、异常退出、归档竞态）：本地映射已经失效，
-        // 必须退役并重建，否则每条消息都会对着一个不存在的会话重试 selectModel。
-        if (applied === 'corrupt') {
-          if (epoch !== sessionEpoch || !isCurrentSession(slot, existing)) throw new Error('会话已更换，停止恢复旧会话');
-          retireSessionOne(slot, existing, { preserveConversation: true, keepStoredLog: true });
-          log('[自愈] 当前会话日志损坏，保留旧日志并重新建立会话');
-        } else if (applied === 'not-found') {
-          log(`会话 ${slot} 在 DSH 侧已不存在，退役本地映射并在本次调用中重建`);
-          retireSession(slot, existing);
-        } else {
-          if (epoch !== sessionEpoch || !isCurrentSession(slot, existing)) throw new Error('会话创建期间已重置或权限已变化');
-          return existing;
-        }
-      }
-    }
-    // 并发创建合并、跨代隔离与过期丢弃统一交给纯模块 session-creation.js；
-    // 这里只注入权限、preset 校验、状态提交与归档副作用。
-    return sessionCreation.ensure({
-      slot, epoch, policy,
-      isAllowed: () => isSessionAllowedInCurrentMode(key),
-      isCurrent: () => epoch === sessionEpoch && policy === sessionPolicy(slot),
-      existing: () => {
-        const sid = state.sessions[slot];
-        return sid && isCurrentSession(slot, sid) ? sid : null;
-      },
-      create: async () => {
-        const dir = cfg.sessionCwd ? String(cfg.sessionCwd) : path.join(STATE_DIR, 'agents');
-        fs.mkdirSync(dir, { recursive: true });
-        let sessionId;
-        let lastError = null;
-        const preset = modePreset(key, currentMode, cfg);
-        // 非 closed-agent（chat / reserved / reserved2，会话可能属于 QQ 群）必须 fail-closed：
-        // 拿不到 qq-chat* 就拒绝建会话，绝不让 DSH 用默认 preset（standard）顶上——那会把
-        // bash/文件读写等本地工具暴露给 QQ 群里的任何人（见 RULES.md「无本地工具」）。
-        // closed-agent 仅 owner 私聊、本来就用完整工具面，回退不构成提权。
-        const strictPreset = currentMode !== 'closed-agent';
-        if (strictPreset && !preset) {
-          const wanted = currentMode === 'reserved2' ? (cfg.socialV2?.agentPreset || cfg.agentPreset) : cfg.agentPreset;
-          throw new Error(`拒绝为 ${key} 创建会话：模式 ${currentMode} 需要 preset "${wanted}"，但它不在 DSH 可用清单中（${dshPresetIds.join(', ') || '未知'}）。回退到 DSH 默认 preset 会把本地工具暴露给 QQ 群；请先运行 node scripts/setup-dsh.mjs 并重启 DSH。`);
-        }
-        // 归组：所有 QQ 会话挂到同一个 workspace（幂等创建），GUI 里不再散落「未分组」
-        // 创建顺序有安全含义：
-        //   1) workspace + agentPreset —— 正常路径；
-        //   2) workspace 无 preset     —— 仅 closed-agent 允许的降级（那里本就是完整工具面）；
-        //      群聊模式绝不走这一步：DSH 会给「无 preset 会话」套上默认 preset（standard）。
-        for (const withPreset of strictPreset ? [true] : [true, false]) {
-          try {
-            const wsValue = unwrap(await api.workspace.create({ path: dir }), 'workspace.create');
-            if (wsValue.created && cfg.workspaceTitle) {
-              await api.workspace.rename({ workspaceId: wsValue.workspace.workspaceId, title: cfg.workspaceTitle });
-            }
-            const params = { workspaceId: wsValue.workspace.workspaceId };
-            if (withPreset && preset) params.agentPreset = preset;
-            // 预分配带会话身份的 sessionId：preset 里的 qq-tool-restrict 守卫据此判断
-            // 「这次调用是不是当前会话」，这个值模型看不到也改不了（见 encodeSelfKey）。
-            const boundSessionId = encodeSelfKey(key);
-            if (boundSessionId) params.sessionId = boundSessionId;
-            const value = unwrap(await api.sessions.create(params), 'session.create');
-            sessionId = value.sessionId;
-            if (withPreset && preset) {
-              log(`会话 ${key} 已挂载 preset ${preset}`);
-            } else if (preset) {
-              log(`⚠️ 会话 ${key} 未能挂载 preset ${preset}（${lastError?.message ?? '未知原因'}），已降级为无 preset 会话；请检查 ~/.dsh/.agent-presets/${preset} 后重启 DSH`);
-            }
-            break;
-          } catch (error) {
-            lastError = error;
-          }
-        }
-        if (!sessionId) {
-          throw new Error(`无法为 ${key} 创建 DSH 会话（模式 ${currentMode}，preset ${preset ?? '无'}）：${lastError?.message ?? '未知原因'}。已拒绝退化为 DSH 默认 preset 会话——那会把本地工具暴露给 QQ 群。`);
-        }
-        // 新版 DSH 事件流需要显式 follow 该会话，否则收不到 turn 事件。
-        api.events.follow(sessionId);
-        return sessionId;
-      },
-      commit: async (sessionId) => {
-        state.sessions[slot] = sessionId;
-        state.sessionPolicies[slot] = policy;
-        reverse.set(sessionId, slot);
-        saveState();
-        await ensureChatModel(sessionId);
-        if (epoch !== sessionEpoch || !isCurrentSession(slot, sessionId)) {
-          if (state.sessions[slot] === sessionId) retireSession(slot);
-          throw new Error('会话创建期间已重置或权限已变化');
-        }
-        log(`新会话 ${key} -> ${sessionId}（模式 ${currentMode}，preset: ${modePreset(key, currentMode, cfg) ?? '默认'}）`);
-        return sessionId;
-      },
-      discard: async (sessionId) => {
-        if (state.sessions[slot] === sessionId) {
-          retireSession(slot);
-          return;
-        }
-        try { await withTimeout(api.workspace.archiveSession({ sessionId }), DSH_CONTROL_TIMEOUT_MS, 'archiveSession'); } catch {}
-      },
-      onDiscard: (sessionId) => {
-        log(`会话创建期间发生 reset，丢弃 ${key} 的新会话（${sessionId}）`);
-      },
-      allowedError: () => new Error(`当前模式不允许会话 ${key}`),
-      staleError: () => new Error('会话创建期间已重置或权限已变化'),
-      discardError: () => new Error('会话创建期间已重置，丢弃新会话'),
-    });
-  }
+  const { ensureSession } = createSessionRuntime({
+    getState: () => state, getSessionEpoch: () => sessionEpoch,
+    getCurrentMode: () => currentMode, getDshPresetIds: () => dshPresetIds,
+    slotKeyForScope, sessionPolicy, isSessionAllowedInCurrentMode, modePreset,
+    isCurrentSession, ensureChatModel, retireSession, retireSessionOne,
+    sessionCreation, unwrap, encodeSelfKey, withTimeout, saveState, log,
+    BOUND_SESSION_ID_RE, cfg, api, reverse, STATE_DIR, DSH_CONTROL_TIMEOUT_MS,
+  });
 
   // ── 仿真群友社交引擎（仿真模式，内部标识 reserved） ────────────────────────
   const randInt = (min, max) => {
@@ -9146,53 +8773,10 @@ async function main() {
     return p;
   }
 
-  function scheduleSocialReply(key, promptText, minDelay, maxDelay, label, farewell = false, media = null, guard = null) {
-    const delay = boundedTimerDelay(randInt(
-      boundedTimerDelay(minDelay, 2000), boundedTimerDelay(maxDelay, 8000)
-    ), 2000);
-    log(`社交模式：${label} ${key}，延迟 ${Math.round(delay / 1000)}s 后投递`);
-    const timer = setTimeout(() => {
-      const timers = social.pendingTimers.get(key);
-      if (timers) {
-        timers.delete(timer);
-        if (timers.size === 0) social.pendingTimers.delete(key);
-      }
-      if (guard) {
-        const guards = social.pendingGuards.get(key);
-        if (guards) {
-          guards.delete(guard);
-          if (guards.size === 0) social.pendingGuards.delete(key);
-        }
-        const arr = social.recentMessages.get(key) ?? [];
-        let latestMessageAt = 0;
-        for (const m of arr) {
-          const t = Number(m?.time) || 0;
-          if (t > latestMessageAt) latestMessageAt = t;
-        }
-        const st = social.states.get(key);
-        const verdict = evaluateScheduledDelivery(guard, {
-          cancelled: guard.cancelled === true,
-          sessionExists: !!st,
-          sessionId: String(state.sessions?.[key] ?? ''),
-          phase: st?.phase ?? '',
-          latestMessageAt
-        });
-        if (!verdict.ok) {
-          log(`社交模式：丢弃过时的${label} ${key}（${verdict.reason}）`);
-          return;
-        }
-      }
-      deliverPrompt(key, promptText, { farewell, media: media ?? [] }).catch((error) => log(`社交投递异常 ${key}: ${error?.message ?? error}`));
-    }, delay);
-    const timers = social.pendingTimers.get(key) ?? new Set();
-    timers.add(timer);
-    social.pendingTimers.set(key, timers);
-    if (guard) {
-      const guards = social.pendingGuards.get(key) ?? new Set();
-      guards.add(guard);
-      social.pendingGuards.set(key, guards);
-    }
-  }
+  const { scheduleSocialReply } = createSocialReplyScheduler({
+    social, getState: () => state, log, boundedTimerDelay, randInt, evaluateScheduledDelivery,
+    deliverPrompt: (...args) => deliverPrompt(...args), setTimeout,
+  });
 
   // 全局扫描：驱动观望期主动开话题、活跃期检测、冷场处理、试探回退
   function socialLoopTick() {
@@ -11151,6 +10735,7 @@ async function main() {
 }
 
 const lifecycle = createBridgeLifecycle({
+  flushAsyncWrites,
   process, log, flushEmotionStore:()=>{if (emotionDirty) flushEmotionStore(); else if (emotionWritable) emotionReplay.persist();}, saveState, releaseLock,
   traceExit(code) {
     fs.appendFileSync(path.join(STATE_DIR, 'exit-trace.log'),

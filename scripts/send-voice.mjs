@@ -401,8 +401,8 @@ async function cmdSend() {
           dryRun: false,
           verify: !has('no-verify'),
           readback: has('transcript'),
-          // 音量交给桥接处理（与前端面板、图形界面同一条路径）
-          volume: has('volume') ? Number(val('volume')) : 1,
+          // 音量交给桥接处理（与前端面板、图形界面同一条路径）；未显式传 --volume 时省略，尊重服务端默认
+          ...(has('volume') ? { volume: Number(val('volume')) } : {}),
           normalize: has('normalize'),
           loudness: has('loudness') ? String(val('loudness')) : 'normal',
           source: 'cli'

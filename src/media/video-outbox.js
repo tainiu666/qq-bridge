@@ -34,8 +34,16 @@ export function createVideoOutbox(deps) {
         for (const { delivery, ...item } of list) items.push({ key, ...item });
       }
       const { links, active } = downloads.snapshot();
+      const now = Date.now();
+      const clipIntents = [];
+      for (const [key, sources] of clipIntentSources) {
+        for (const [source, expiresAt] of sources) {
+          if (expiresAt > now) clipIntents.push({ key, source, expiresAt });
+        }
+      }
       const tmp = PENDING_VIDEO_FILE + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify({ version: 3, items, links, active }));
+      // clipIntents 为加法字段：旧版读取方忽略它，旧文件没有它时按空数组恢复。
+      fs.writeFileSync(tmp, JSON.stringify({ version: 3, items, links, active, clipIntents }));
       fs.renameSync(tmp, PENDING_VIDEO_FILE);
     } catch (error) { log('[video] 待发队列落盘失败：' + (error?.message ?? error)); }
   }
@@ -46,6 +54,30 @@ export function createVideoOutbox(deps) {
     let sources = clipIntentSources.get(scope);
     if (!sources) { sources = new Map(); clipIntentSources.set(scope, sources); }
     return sources;
+  }
+
+  /** 重启后只恢复仍在 TTL 内的同源裁剪保护，不改发送账本与未知回执。 */
+  function restoreClipIntents(saved, now) {
+    let restored = 0;
+    for (const entry of Array.isArray(saved) ? saved : []) {
+      const scope = canonicalV2Key(entry?.key);
+      const source = typeof entry?.source === 'string' ? entry.source : '';
+      const savedUntil = Number(entry?.expiresAt);
+      if (!scope || !source || !Number.isFinite(savedUntil)) continue;
+      // 时钟回拨也不能把保护延长到本次 TTL 之外。
+      const expiresAt = Math.min(savedUntil, now + BILI_PENDING_TTL_MS);
+      if (expiresAt <= now) continue;
+      const intents = clipIntentSet(scope);
+      if (!intents) continue;
+      if ((intents.get(source) || 0) >= expiresAt) continue;
+      intents.set(source, expiresAt);
+      if (intents.size > 100) {
+        const oldest = [...intents].sort((a, b) => a[1] - b[1]).slice(0, intents.size - 100);
+        for (const [expiredSource] of oldest) intents.delete(expiredSource);
+      }
+      restored++;
+    }
+    return restored;
   }
 
   function noteClipIntent(key, urls) {
@@ -72,6 +104,7 @@ export function createVideoOutbox(deps) {
     const sources = [...intents].filter(([, expiresAt]) => expiresAt > Date.now()).map(([source]) => source);
     dropPendingVideoSources(scope, sources);
     dropPendingLinkSources(scope, sources);
+    savePendingVideoV2();
   }
 
   function clearClipIntent(key, sourceId) {
@@ -140,6 +173,8 @@ export function createVideoOutbox(deps) {
       const rows = Array.isArray(ledger?.records) ? ledger.records : [];
       const recoveryReceipts = Array.isArray(ledger?.recoveryReceipts) ? ledger.recoveryReceipts : [];
       const now = Date.now();
+      const savedIntents = Array.isArray(data?.clipIntents) ? data.clipIntents : [];
+      const restoredIntents = restoreClipIntents(savedIntents, now);
       for (const row of [...rows, ...recoveryReceipts]) {
         if (!Array.isArray(row?.ids) || !['sending', 'sent', 'fallback', 'unconfirmed'].includes(row.status)) continue;
         if (now - Number(row.at) >= BILI_PENDING_TTL_MS) continue;
@@ -230,7 +265,9 @@ export function createVideoOutbox(deps) {
       if (kept) log('[video] 已恢复重启前待发视频 ' + kept + ' 条');
       if (restoredLinks) log('[video] 已恢复重启前排队链接 ' + restoredLinks + ' 条');
       if (restoredActive) log('[video] 已恢复重启中断的视频下载任务 ' + restoredActive + ' 条');
-      if (kept !== list.length || restoredLinks !== links.length || data?.active?.length) savePendingVideoV2();
+      if (restoredIntents) log('[video] 已恢复重启前同源裁剪保护 ' + restoredIntents + ' 条');
+      if (kept !== list.length || restoredLinks !== links.length || data?.active?.length
+          || restoredIntents !== savedIntents.length) savePendingVideoV2();
       if (restoredLinks || restoredActive) downloads.resume();
       return kept + restoredLinks + restoredActive;
     } catch (error) { log('[video] 待发队列加载失败：' + (error?.message ?? error)); return 0; }

@@ -1,5 +1,4 @@
 import { isCjkLikeChar as isRoleCjkLikeChar } from './group-send-policy.js';
-import { truncateText } from './md-to-plain.js';
 
 // 人格卡（roles/<名称>.md）的解析与「按仿真模式取用」。
 //
@@ -199,8 +198,8 @@ function splitRoleBlocks(text) {
 /**
  * 按上限精简角色文本：
  *   · 没超上限的短卡原样返回（身份与边界一个字都不动）；
- *   · 超上限时按整节取舍，优先保住身份节与边界节/边界行，其余节按原顺序填充预算；
- *   · 输出保持原文顺序，不把某一行截成半句（单节超预算且是唯一可选时才按字符截断）。
+ *   · 超上限时优先整节保住身份节与边界节/边界行，单个关键节超预算时按剩余预算截断；
+ *   · 其余节只在关键节分配完预算后按原顺序填充，输出保持原文顺序，不截断非关键节。
  */
 export function trimRoleCardText(text, maxChars) {
   const source = String(text ?? '');
@@ -215,23 +214,33 @@ export function trimRoleCardText(text, maxChars) {
     return { b, index, body, priority: identity ? 3 : boundary ? 2 : 1 };
   });
   const order = [...ranked].sort((a, b) => b.priority - a.priority || a.index - b.index);
-  const chosen = new Set();
+  const chosen = new Map();
   let used = 0;
-  for (const item of order) {
-    const len = item.body.length + (chosen.size ? 1 : 0);
-    if (used + len <= max) {
-      chosen.add(item.index);
-      used += len;
-    } else if (item.priority === 3 && chosen.size === 0) {
-      // 身份节本身超预算：至少保留它的开头，避免角色卡完全失去身份。
-      const sliced = truncateText(item.body, max).trimEnd();
-      if (sliced) return sliced;
-    }
+  const take = (item, text) => {
+    const len = text.length + (chosen.size ? 1 : 0);
+    if (used + len > max) return false;
+    chosen.set(item.index, text);
+    used += len;
+    return true;
+  };
+  // 注入上限以 UTF-16 长度计，截断不能拆开代理对。短节先取，剩余预算平分给长节。
+  const clip = (text, room) => text.slice(0, room).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+  const essential = order.filter(item => item.priority > 1)
+    .sort((a, b) => a.body.length - b.body.length);
+  for (const [index, item] of essential.entries()) {
+    const left = essential.length - index;
+    const room = Math.floor((max - used - left + (chosen.size ? 0 : 1)) / left);
+    if (room < 1) break;
+    const text = clip(blockText(item.b), room);
+    if (text) take(item, text);
   }
-  if (!chosen.size) return truncateText(source, max);
+  for (const item of order) {
+    if (item.priority === 1) take(item, blockText(item.b));
+  }
+  if (!chosen.size) return clip(source, max);
   return ranked
     .filter((item) => chosen.has(item.index))
-    .map((item) => blockText(item.b))
+    .map((item) => chosen.get(item.index))
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();

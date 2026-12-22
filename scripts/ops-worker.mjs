@@ -6,6 +6,7 @@ import {promisify} from 'node:util';
 import {setTimeout as delay} from 'node:timers/promises';
 import {operate,acknowledge,readState} from './ops-control.mjs';
 import {desktopPid,bridgeReady,requestDesktop} from './dsh-supervisor.mjs';
+import {requirePwsh7} from './pwsh-runtime.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 const run=promisify(execFile);
@@ -34,9 +35,10 @@ async function stopServices(ctx,onlyDesktop=false){
   else if(flag('with-dsh'))args.push('-WithDsh');
   ctx.update('stopping',onlyDesktop?'正在关闭当前桌面的 DSH':'正在停止守护、桥接与配套服务');
   try{
-    const {stdout}=await run('pwsh',args,{cwd:root,timeout:90000,windowsHide:true});
+    const exe=requirePwsh7();
+    const {stdout}=await run(exe,args,{cwd:root,timeout:90000,windowsHide:true});
     if(!onlyDesktop)console.log(stdout.trim().slice(-1100));
-  }catch(e){throw Error('关闭未通过验收，请查看 state/ops-stop.log（'+(e.code||'执行异常')+'）')}
+  }catch(e){throw Error('关闭未通过验收，请查看 state/ops-stop.log（'+(e?.code?e.code+'：':'')+(e?.message||'执行异常')+'）')}
 }
 async function desktopAction(action,ctx){
   const {requestPause}=await import('./dsh-supervisor.mjs');

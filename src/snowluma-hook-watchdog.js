@@ -28,8 +28,9 @@ function decidePatrol(prev, probe, c) {
 }
 
 export function createHookWatchdog(opts = {}) {
-  const httpUrl = String(opts.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
-  const accessToken = opts.accessToken || '';
+  // httpUrl/accessToken 兼容旧的静态字符串，也支持传取值函数：每轮探测时读取最新配置，端点/token 热切换后立即生效。
+  const readHttpUrl = typeof opts.httpUrl === 'function' ? opts.httpUrl : () => opts.httpUrl;
+  const readAccessToken = typeof opts.accessToken === 'function' ? opts.accessToken : () => opts.accessToken;
   const getGroupIds = typeof opts.getGroupIds === 'function' ? opts.getGroupIds : () => [];
   const getLastChatAt = typeof opts.getLastChatAt === 'function' ? opts.getLastChatAt : () => 0;
   const getSelfId = typeof opts.getSelfId === 'function' ? opts.getSelfId : () => '';
@@ -59,6 +60,8 @@ export function createHookWatchdog(opts = {}) {
   let timer = null;
 
   async function post(ep, params, signal) {
+    const httpUrl = String(readHttpUrl() || 'http://127.0.0.1:3000').replace(/\/+$/, '');
+    const accessToken = String(readAccessToken() || '');
     const timeout = AbortSignal.timeout(8000);
     const reqSignal = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : timeout;
     const res = await fetchImpl(httpUrl + '/' + ep, {

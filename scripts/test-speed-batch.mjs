@@ -1,3 +1,4 @@
+import { offlinePython } from './offline-python.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -36,7 +37,7 @@ with tempfile.TemporaryDirectory() as t:
         assert reconcile()
         assert [(c.args[0],c.args[1]['seed']) for c in stamp.call_args_list]==[(k+'.png',s) for k,s in zip(ids,seeds)]
 `;
-const r = spawnSync(process.env.PYTHON || 'python', ['-c',probe], {
-  cwd:fileURLToPath(new URL('../',import.meta.url)), encoding:'utf8', env:{...process.env,PYTHONUTF8:'1'}
+const r = spawnSync(offlinePython(), ['-c',probe], {
+  windowsHide:true, cwd:fileURLToPath(new URL('../',import.meta.url)), encoding:'utf8', env:{...process.env,PYTHONUTF8:'1'}
 });
 assert.equal(r.status,0,r.stderr);

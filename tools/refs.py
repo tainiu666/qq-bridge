@@ -293,12 +293,13 @@ def tags_for(stem):
         out.append(it["en"])
     elif kind.startswith("pose"):
         try:
-            pj = json.load(open(os.path.join(REF, "pose_tags.json"), encoding="utf-8"))
-            nm = (it.get("nm") or "").strip()
+            with open(os.path.join(REF, "pose_tags.json"), encoding="utf-8") as fp:
+                pj = json.load(fp)
+            nm = str(it.get("nm") or it.get("name") or it.get("n") or "").strip()
             hit = pj.get("poses", {}).get(nm)
             if hit:
                 out.append(hit["tags"])
-                ang = it.get("ang")
+                ang = it.get("ang") or it.get("vc")
                 if ang and ang in pj.get("angles", {}):
                     out.append(pj["angles"][ang])
         except Exception:
@@ -334,7 +335,7 @@ def tags_for(stem):
     if cols and it.get("en"):
         out.append("main colors: " + ", ".join(cols))
 
-    return {"stem": it.get("n"), "kind": kind, "cn": it.get("nm", ""), "tags": ", ".join(x for x in out if x), "note": note}
+    return {"stem": it.get("n"), "kind": kind, "cn": it.get("nm") or it.get("c", ""), "tags": ", ".join(x for x in out if x), "note": note}
 
 
 def cmd_tags(a):

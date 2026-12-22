@@ -9,6 +9,7 @@ import argparse
 import glob
 import importlib.util
 import json
+import math
 import os
 from contextlib import redirect_stdout
 import sys
@@ -124,6 +125,36 @@ def _load_mos():
     return {'np': np, 'librosa': librosa, 'dnsmos': dnsmos}
 
 
+def _mos_scores(m, r):
+    if isinstance(r, dict):
+        def pick(*keys):
+            for k in keys:
+                if k in r and r[k] is not None:
+                    return r[k]
+            raise ValueError('MOS 缺字段：' + keys[0])
+        vals = {
+            'sig': float(pick('sig_mos', 'sig')),
+            'bak': float(pick('bak_mos', 'bak')),
+            'ovr': float(pick('ovrl_mos', 'ovr_mos', 'ovr', 'ovrl')),
+        }
+        if any(k in r for k in ('p808_mos', 'p808')):
+            vals['p808'] = float(pick('p808_mos', 'p808'))
+    else:
+        arr = m['np'].asarray(r).reshape(-1)
+        if arr.size < 3:
+            raise ValueError('MOS 结果不足 3 项')
+        vals = {'sig': float(arr[0]), 'bak': float(arr[1]), 'ovr': float(arr[2])}
+        if arr.size > 3:
+            vals['p808'] = float(arr[3])
+    out = {k: round(v, 3) for k, v in vals.items()}
+    if not all(math.isfinite(v) for v in out.values()):
+        raise ValueError('MOS 含无效数值')
+    for short, long in (('sig', 'sig_mos'), ('bak', 'bak_mos'), ('ovr', 'ovrl_mos'), ('p808', 'p808_mos')):
+        if short in out:
+            out[long] = out[short]
+    return out
+
+
 def _run_mos(m, params):
     path = params['file']
     sr = 16000
@@ -133,12 +164,7 @@ def _run_mos(m, params):
     # Bandlimited resampling may overshoot even for valid PCM. Scale only the analysis copy.
     y = y / max(1.0, float(m['np'].max(m['np'].abs(y))))
     r = m['dnsmos'].run(y, sr, return_df=False, verbose=False)
-    if isinstance(r, dict):
-        vals = r
-    else:
-        arr = m['np'].asarray(r).reshape(-1)
-        vals = {'sig': float(arr[0]), 'bak': float(arr[1]), 'ovr': float(arr[2])}
-    s = {k: round(float(v), 3) for k, v in vals.items()}
+    s = _mos_scores(m, r)
     item = {'file': os.path.basename(path), 'ok': True}
     item.update(s)
     return [item]

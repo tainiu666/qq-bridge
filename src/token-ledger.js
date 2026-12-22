@@ -538,22 +538,25 @@ export function createTokenLedger({
     if (repeated && (prev.key ?? null) === (key ?? null)) return false;
     if (repeated) {
       const patched = { ...prev, key: key ?? prev.key ?? null };
-      baselines.set(sessionId, patched);
-      lastIngestAt = now();
-      appendLine({
+      // 审计修复：基线写盘失败不能报成功，也不能先改内存态 —— 否则重试时会被当成
+      // 「重复基线」直接返回 false，这一行就永远落不了盘。先写盘，成功后再改内存。
+      if (!appendLine({
         k: 'base', t: patched.t, sid: sessionId, key: patched.key, seq,
         model: patched.model, provider: patched.provider, b: buckets
-      });
+      })) return false;
+      baselines.set(sessionId, patched);
+      lastIngestAt = now();
       maybeCompact();
       return true;
     }
+    // 同上：先写盘再更新基线，失败时返回 false 且内存态不变，调用方用同一投影重试即可。
+    if (!appendLine({
+      k: 'base', t, sid: sessionId, key, seq,
+      model, provider, b: buckets
+    })) return false;
     baselines.set(sessionId, { sessionId, key, seq, t, model, provider, buckets });
     if (t > (sessionSeen.get(sessionId) ?? 0)) sessionSeen.set(sessionId, t);
     lastIngestAt = now();
-    appendLine({
-      k: 'base', t, sid: sessionId, key, seq,
-      model, provider, b: buckets
-    });
     // 基线也要参与压缩判断：重连风暴会在每个会话上各追加一行基线，
     // 只靠 ingestEvent 触发压缩的话，这些行可能永远等不到一次压缩。
     maybeCompact();
@@ -572,7 +575,11 @@ export function createTokenLedger({
     for (const entry of evicted.values()) {
       persistedEvictions.set(entry.sessionId, new Set((entry.seqGroups || []).map(group => group.seq)));
     }
-    for (const sample of samples.values()) replayedSeqs.add(sample.seq);
+    // 只收集**本会话**已落账的 seq：seq 只在会话内唯一，别的会话撞号是不同事件，
+    // 不能因为跨会话同 seq 就把它当重放丢掉（否则那条花费会永久缺失）。
+    for (const sample of samples.values()) {
+      if (sample.sessionId === sessionId && Number(sample.seq) >= 0) replayedSeqs.add(Number(sample.seq));
+    }
     const initialAxis = retryAxis.get(sessionId);
     let latestAxis = initialAxis;
     let n = 0;

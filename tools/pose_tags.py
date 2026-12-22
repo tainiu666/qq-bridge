@@ -221,6 +221,16 @@ LEXICON = [
 STOP = ("", "・", "（", "）", "(", ")", "的", "双手", "单手", "双", "单")
 
 
+def pose_name(p):
+    """姿势条目的名字：优先 nm/name，旧索引缺字段时退回 n（stem），不杜撰姿势语义。"""
+    return str(p.get("nm") or p.get("name") or p.get("n") or "").strip()
+
+
+def pose_cls(p):
+    """姿势条目的类别：优先 cls，兼容旧索引的 c。"""
+    return str(p.get("cls") or p.get("c") or "").strip()
+
+
 def compose(nm, cls):
     tags = []
     seen = set()
@@ -252,12 +262,14 @@ def build():
     poses = [it for it in data.get("items", []) if str(it.get("k", "")).startswith("pose")]
     table = {}
     for p in poses:
-        nm = (p.get("nm") or "").strip()
+        nm = pose_name(p)
         if not nm:
             continue
-        cls = p.get("cls") or ""
+        cls = pose_cls(p)
         if nm not in table:
             table[nm] = {"cls": cls, "tags": compose(nm, cls)}
+    if poses and not table:
+        raise SystemExit("pose_tags: 索引里 %d 个姿势条目都缺 nm/n，拒绝写出空标签表" % len(poses))
     out = {
         "generated": "2026-12-01",
         "source": "refs/wardrobe_index.json",

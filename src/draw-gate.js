@@ -499,21 +499,45 @@ export function identityReceiptLine(identity) {
   return 'IDENTITY=' + backend + ' ' + score + ' VERDICT=' + verdict + (summary ? ' ' + summary : '');
 }
 
-/** 身份硬门槛：低于阈值或算不出分判 FAIL；没给门槛不拦。 */
+/**
+ * 身份硬门槛：与 tools/qa.py 的 apply_identity 同一套规则。
+ *   没给门槛 → 不拦（UNKNOWN / DIFFERENT 也只记提示，保持旧行为）
+ *   KEEP/WARN → 认记录里的 passed（布尔）；没给就按 available && 有分 && 分 >= 门槛算
+ *   DIFFERENT → 有门槛一律 FAIL，分数再高也不放行
+ *   其它/UNKNOWN/NO_FACE/不可用 → 有门槛一律 FAIL（无法确认就不算通过）
+ */
 export function identityGate(identity, minIdentity) {
   if (minIdentity == null || minIdentity === '') return { ok: true, value: null, reason: '' };
   const min = Number(minIdentity);
   if (!Number.isFinite(min)) return { ok: true, value: null, reason: '' };
-  const rec = identity && typeof identity === 'object' ? identity : null;
+  const rec = identity && typeof identity === 'object' && !Array.isArray(identity) ? identity : null;
   const raw = rec ? (rec.identity ?? rec.score) : null;
-  const value = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null;
-  if (value == null) {
-    return { ok: false, value: null, reason: '身份相似度算不出（identity=NA），按 min_identity=' + min + ' 判 FAIL' };
+  const value = raw != null && String(raw).trim() !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null;
+  const scoreText = value == null ? 'N/A' : value.toFixed(4);
+  const minText = min.toFixed(2);
+  const backend = String((rec && rec.backend) || 'none');
+  const verdict = (String((rec && rec.verdict) || 'UNKNOWN').trim().toUpperCase()) || 'UNKNOWN';
+  // 旧版只返回相似度数值。显式 UNKNOWN 或 DIFFERENT 仍按总检拒绝。
+  if (rec && rec.verdict == null && rec.available == null && rec.passed == null && value != null && value >= min) {
+    return { ok: true, value, reason: '' };
   }
-  if (value < min) {
-    return { ok: false, value, reason: '身份相似度 ' + value.toFixed(4) + ' < min_identity ' + min };
+  let passed = rec ? rec.passed : undefined;
+  if (typeof passed !== 'boolean') {
+    passed = Boolean(rec && rec.available) && value != null && value >= min;
   }
-  return { ok: true, value, reason: '' };
+  if (verdict === 'KEEP' || verdict === 'WARN') {
+    if (!passed || value == null || value < min) {
+      return { ok: false, value, reason: '身份：相似度 ' + scoreText + ' 低于 min_identity ' + minText
+        + '（backend=' + backend + ', verdict=' + verdict + '），硬门槛不通过' };
+    }
+    return { ok: true, value, reason: '' };
+  }
+  if (verdict === 'DIFFERENT') {
+    return { ok: false, value, reason: '身份：相似度 ' + scoreText + ' 与源图明显不同（backend=' + backend
+      + '），min_identity ' + minText + ' 不通过' };
+  }
+  return { ok: false, value, reason: '身份：无法确认身份（verdict=' + verdict + ', similarity=' + scoreText
+    + '），未达 min_identity ' + minText + '（backend=' + backend + '），算不出分不算通过' };
 }
 
 /** 配方 lint 回执行：最多显示 max 条，过长截断；无 notes 返回 null。 */

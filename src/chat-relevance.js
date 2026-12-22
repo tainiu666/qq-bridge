@@ -69,11 +69,15 @@ export function buildRelevanceHaystack(messages, memoText = '') {
   return normalizeRelevanceText(`${body} ${memoText || ''}`);
 }
 
-/** 同一会话状态只做一次梗百科预查；状态指纹变化时才重新查询。 */
-export function createRelevanceCache({ prefetchMeme = null, max = 32 } = {}) {
+/** 同一会话状态只做一次梗百科预查；状态指纹或可选版本号变化时才重新查询。 */
+export function createRelevanceCache({ prefetchMeme = null, max = 32, getRevision = null } = {}) {
   const cache = new Map();
   const cap = Math.max(1, Math.min(256, Number(max) || 32));
-  const fingerprint = (currentKey, messages) => currentKey + '\u0001' + JSON.stringify(messages.map((m) => [
+  const revision = () => {
+    if (typeof getRevision !== 'function') return '';
+    try { return String(getRevision() ?? ''); } catch { return ''; }
+  };
+  const fingerprint = (currentKey, messages) => currentKey + '\u0001' + revision() + '\u0001' + JSON.stringify(messages.map((m) => [
     m?.seq ?? null,
     m?.messageId ?? null,
     m?.time ?? null,

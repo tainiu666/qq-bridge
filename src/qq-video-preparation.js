@@ -22,6 +22,21 @@ export function createQqVideoPreparation({
     return ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
   }
 
+  // 裸命令（如 'ffmpeg'）按 PATH 查找，不能拿当前目录做 existsSync；显式/绝对路径缺失则视为不可用。
+  function commandAvailable(command) {
+    const value = String(command || '').trim();
+    if (!value) return false;
+    const hasPath = pathImpl.isAbsolute?.(value) || /[\\/]/.test(value);
+    if (hasPath) {
+      try { return fsImpl.existsSync(value); } catch { return false; }
+    }
+    const dirs = String(process.env.PATH || process.env.Path || '').split(pathImpl.delimiter).filter(Boolean);
+    const names = process.platform === 'win32' && !/\.[^\\/]+$/.test(value) ? [value, value + '.exe'] : [value];
+    return dirs.some(dir => names.some(name => {
+      try { return fsImpl.existsSync(pathImpl.join(dir, name)); } catch { return false; }
+    }));
+  }
+
   function probeVideoAudio(videoPath, ffmpeg = ffmpegPath()) {
     return probeAudio(videoPath, { ffmpegDir: resolveFfmpegDir(ffmpeg), run: runProcess });
   }
@@ -30,7 +45,7 @@ export function createQqVideoPreparation({
   async function probeClipMeta(videoPath) {
     try {
       const ffprobe = ffprobePath();
-      if (!fsImpl.existsSync(ffprobe)) return { duration: 0 };
+      if (!commandAvailable(ffprobe)) return { duration: 0 };
       const result = await runProcess(ffprobe, [
         '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', videoPath,
       ], { timeoutMs: 30_000, stage: 'video-clip-duration-probe' });
@@ -43,7 +58,7 @@ export function createQqVideoPreparation({
   // 一份文件只探测一次。保留所有音轨，画面与原来的 v:0 一样取第一条视频流。
   async function inspectUpload(videoPath, ffmpeg) {
     const ffprobe = ffprobePath(ffmpeg);
-    if (ffprobe === ffmpeg || !fsImpl.existsSync(ffprobe)) return null;
+    if (ffprobe === ffmpeg || !commandAvailable(ffprobe)) return null;
     try {
       const result = await runProcess(ffprobe, [
         '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height:format=duration',
@@ -69,7 +84,7 @@ export function createQqVideoPreparation({
     try {
       const ffmpeg = ffmpegPath();
       const ffprobe = ffprobePath(ffmpeg);
-      if (!fsImpl.existsSync(ffprobe) || !fsImpl.existsSync(ffmpeg)) return videoPath;
+      if (!commandAvailable(ffprobe) || !commandAvailable(ffmpeg)) return videoPath;
 
       let codec = inspectedCodec;
       if (codec == null) {
@@ -133,7 +148,7 @@ export function createQqVideoPreparation({
     const metadata = { duration: 0, width: 0, height: 0 };
     try {
       const ffprobe = ffprobePath();
-      if (!fsImpl.existsSync(ffprobe)) return metadata;
+      if (!commandAvailable(ffprobe)) return metadata;
 
       const result = await runProcess(ffprobe, ['-v', 'error', '-select_streams', 'v:0',
         '-show_entries', 'stream=width,height:format=duration', '-of', 'default=nw=1', videoPath],

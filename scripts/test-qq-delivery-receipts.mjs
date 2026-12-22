@@ -12,9 +12,11 @@ import { listAudioFiles } from '../src/send-voice-lib.js';
 const KEY = 'group:456';
 const CONSOLE_TOKEN = 'fixture-console-token';
 const root = path.resolve(import.meta.dirname, '..');
+const tmpRoot = path.join(root, '.tmp');
 
 async function withMcp(config, run) {
-  const fixture = await fs.mkdtemp(path.join(root, '.tmp-delivery-mcp-'));
+  await fs.mkdir(tmpRoot, { recursive: true });
+  const fixture = await fs.mkdtemp(path.join(tmpRoot, 'delivery-mcp-'));
   const src = path.join(fixture, 'src');
   const client = new Client({ name: 'offline-delivery-test', version: '1.0.0' });
   try {
@@ -32,7 +34,7 @@ async function withMcp(config, run) {
     }));
     return await run(client);
   } finally {
-    await client.close();
+    try { await client.close(); } catch { /* 关闭失败也必须继续清理隔离夹具 */ }
     await fs.rm(fixture, { recursive: true, force: true });
   }
 }

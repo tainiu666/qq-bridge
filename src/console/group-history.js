@@ -126,36 +126,34 @@ export function registerGroupHistoryRoutes(on, deps) {
     const id = Number(keyMatch[2]);
     try {
       const st = getSocialV2State(key);
-      const found = [...st.recentMessages, ...unreadMessagesV2(st)]
+      const findLocal = () => [...st.recentMessages, ...unreadMessagesV2(st)]
         .find((m) => m && (String(m.seq) === messageId || (m.messageId && String(m.messageId) === messageId)));
-      const forwardFields = found ? {
-        forwardIds: Array.isArray(found.forwardIds) ? found.forwardIds : [],
-        hasForward: !!found.hasForward
-      } : {};
+      const localInfo = (m) => ({
+        sender: String(m.sender || ''),
+        text: String(m.text || m.plain || '').slice(0, 200),
+        userId: m.userId ? String(m.userId) : null,
+        messageId: m.messageId ? String(m.messageId) : null,
+        seq: m.seq
+      });
+      let found = findLocal();
       let info = null;
       // 如果入参命中本地 seq 且本地存有真实 messageId，优先按 seq 展示，避免与真实 id 冲突。
       if (found?.recalled || (found && found.messageId && String(found.messageId) !== messageId)) {
-        info = {
-          sender: String(found.sender || ''),
-          text: String(found.text || found.plain || '').slice(0, 200),
-          userId: found.userId ? String(found.userId) : null,
-          messageId: found.messageId ? String(found.messageId) : null,
-          seq: found.seq
-        };
+        info = localInfo(found);
       } else {
         info = await resolveReplyInfo(kind, id, messageId);
-        if (!info && found) {
-          info = {
-            sender: String(found.sender || ''),
-            text: String(found.text || found.plain || '').slice(0, 200),
-            userId: found.userId ? String(found.userId) : null,
-            messageId: found.messageId ? String(found.messageId) : null,
-            seq: found.seq
-          };
-        }
+        // await 期间可能发生撤回并已替换为本地占位：重新读取当前状态，避免返回过期正文/转发引用。
+        found = findLocal();
+        if (found?.recalled) info = localInfo(found);
+        else if (!info && found) info = localInfo(found);
       }
       // 无论 info 来自本地还是 OneBot，只要本地有 found 就补充转发字段，避免提示词与实现不一致。
-      if (info && found) Object.assign(info, forwardFields);
+      if (info && found) {
+        Object.assign(info, {
+          forwardIds: Array.isArray(found.forwardIds) ? found.forwardIds : [],
+          hasForward: !!found.hasForward
+        });
+      }
       // 正文本就是 200 字符预览；显式告知截断，避免模型把预览当成全文。
       if (info) info.textTruncated = String(info.text ?? '').length >= 200;
       sendJson({ ok: true, key, messageId, info });

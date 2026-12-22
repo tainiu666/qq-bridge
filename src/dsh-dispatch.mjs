@@ -49,7 +49,12 @@ export class DshDispatchError extends Error {
   }
 }
 
-export function createDispatchApi({ base, discover, probe, createClient } = {}) {
+export function createDispatchApi({ base, discover, probe, createClient,
+  timeoutMs = process.env.QQB_DISPATCH_TIMEOUT_MS } = {}) {
+  // A busy desktop may still be processing previous session creations.
+  // Only extend the wait for this dispatcher, never replay a write here.
+  const wait = Number(timeoutMs);
+  const extended = Number.isSafeInteger(wait) && wait >= 9000 && wait <= 120000;
   let current = normalizeDshBaseUrl(base);
   if (base && (!current || !isLoopbackBase(current))) throw new Error('DSH 地址必须是本机 HTTP 地址');
   let client;
@@ -62,14 +67,15 @@ export function createDispatchApi({ base, discover, probe, createClient } = {}) 
     // transport modules to exist in an isolated dispatch workspace.
     const loadEndpoint = async () => (endpointModule ??= await import('./dsh-endpoint.js'));
     const probeBase = probe ?? (await loadEndpoint()).probeDshBaseUrl;
-    const found = current && await probeBase(current) ? current : await (discover ?? (await loadEndpoint()).discoverDshBaseUrl)({ current });
+    const found = current && await probeBase(current, extended ? { timeoutMs: wait } : undefined)
+      ? current : await (discover ?? (await loadEndpoint()).discoverDshBaseUrl)({ current });
     if (!found || !isLoopbackBase(found)) throw new Error('找不到已登录的本机 DeepSeek Harness');
     current = found;
     if (createClient) {
       client = createClient(current);
     } else {
       const { NodeApiClient } = await import('./dsh-client.js');
-      client = new NodeApiClient(current, 8000, {});
+      client = new NodeApiClient(current, extended ? wait : 8000, {});
     }
     return client;
   }
@@ -80,7 +86,7 @@ export function createDispatchApi({ base, discover, probe, createClient } = {}) 
     const payload = method === 'session/state' ? { request } : request;
     let reply;
     try {
-      reply = await connection.callUnary(method, payload, AbortSignal.timeout(9000));
+      reply = await connection.callUnary(method, payload, AbortSignal.timeout(extended ? wait : 9000));
     } catch (error) {
       client = undefined;
       throw error;

@@ -160,6 +160,7 @@ def main():
                     view = mp.group(3).lower()
                     entries.append({
                         "n": stem, "k": kind, "c": cn, "i": int(mp.group(2)),
+                        "nm": stem, "cls": cn,
                         "v": view, "vc": VIEW_CN[view], "w": w, "h": h,
                     })
                     st = stats.setdefault(kind, {"cn": cn, "n": 0})

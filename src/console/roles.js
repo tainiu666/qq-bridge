@@ -71,9 +71,19 @@ export function registerRolesRoutes(on, deps) {
     const body = await readBody();
     const next = applyRoleInjectLimit(body.maxInjectChars);
     const configFile = path.join(ROOT, 'config.json');
-    const file = readConfigObject(configFile);
-    file.role = { ...(file.role ?? {}), maxInjectChars: next };
-    atomicWriteJson(configFile, file);
+    try {
+      const file = deps.configStore ? { ...(deps.configStore.read() ?? {}) } : readConfigObject(configFile);
+      file.role = { ...(file.role ?? {}), maxInjectChars: next };
+      if (deps.configStore) {
+        deps.configStore.backup();
+        deps.configStore.write(file);
+      } else {
+        atomicWriteJson(configFile, file);
+      }
+    } catch (error) {
+      sendJson({ ok: false, error: `写入失败：${error?.message ?? error}` }, 500);
+      return;
+    }
     cfg.role = { ...(cfg.role ?? {}), maxInjectChars: next };
     deps.roleInjectMaxChars = next;
     log(`控制台：人格注入上限已设为 ${next} 字符（下一条消息生效）`);

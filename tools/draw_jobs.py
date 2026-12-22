@@ -35,12 +35,13 @@ LOCK_SPIN_S = 0.008
 DEFAULT_COMFY_URL = 'http://127.0.0.1:8188'
 RECONCILE_BUDGET_MS = 5000
 RECONCILE_MAX_JOBS = 20
+RECONCILE_LOCK_STALE_MS = 15000
 PENDING_STATUSES = ('submitted', 'timeout')
 
 _JOB_FIELDS = (
     'id', 'prompt_id', 'pid', 'at', 'engine', 'base', 'out_dir', 'save_ids', 'draft',
     'status', 'files', 'finished_at', 'error', 'seed', 'seeds', 'tag',
-    'reconcile_at', 'reconcile_tries',
+    'reconcile_at', 'reconcile_tries', 'reconcile_files',
 )
 _PATCH_FIELDS = tuple(f for f in _JOB_FIELDS if f not in ('id', 'pid', 'at'))
 
@@ -525,6 +526,86 @@ def _call_download(download, comfy_url, img, out_dir, timeout):
             return download(img)
 
 
+def _image_key(img):
+    return json.dumps([img.get('filename'), img.get('subfolder'), img.get('type')],
+                      ensure_ascii=False, separators=(',', ':'))
+
+
+def _load_reconcile_progress(job):
+    raw = job.get('reconcile_files')
+    if not isinstance(raw, dict):
+        return {}
+    progress = {}
+    for key, path in raw.items():
+        if isinstance(key, str) and key and path:
+            progress[key] = path
+    return progress
+
+
+def _acquire_reconcile_lock(jobs_file, job_id):
+    """为单个任务拿跨进程对账锁；拿不到返回 None。"""
+    safe = re.sub(r'[^A-Za-z0-9._-]', '_', str(job_id or ''))[:80]
+    lock = Path(str(jobs_file) + '.reconcile-' + safe + '.lock')
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    for _ in range(2):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            try:
+                stale = now_ms() - int(os.stat(str(lock)).st_mtime * 1000) > RECONCILE_LOCK_STALE_MS
+            except OSError:
+                stale = False
+            try:
+                with open(str(lock), encoding='utf-8') as f:
+                    info = json.load(f)
+                holder = int(info.get('pid') or 0)
+                if holder > 0:
+                    stale = holder != os.getpid() and not pid_alive(holder)
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+            if not stale:
+                return None
+            try:
+                os.unlink(str(lock))
+            except OSError:
+                pass
+            continue
+        except OSError:
+            return None
+        try:
+            os.write(fd, json.dumps({'pid': os.getpid(), 'at': now_ms()}).encode('utf-8'))
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return lock
+    return None
+
+
+def _release_reconcile_lock(lock):
+    if not lock:
+        return
+    try:
+        os.unlink(str(lock))
+    except OSError:
+        pass
+
+
+def _touch_reconcile_lock(lock):
+    if not lock:
+        return
+    try:
+        os.utime(str(lock), None)
+    except OSError:
+        pass
+
+
 def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
                       fetch=None, download=None, max_jobs=RECONCILE_MAX_JOBS,
                       stamp=True, monotonic=time.monotonic, is_pid_alive=None):
@@ -643,46 +724,75 @@ def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
         if not uniq:
             continue
         out_dir = job.get('out_dir') or str(REPO_ROOT / 'refs' / 'out')
-        downloaded = []
-        complete = True
-        for img in uniq:
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                complete = False
-                break
-            try:
-                if download is not None:
-                    path = _call_download(download, base_url, img, out_dir, min(3.0, max(0.2, remaining)))
-                else:
-                    path = download_image(base_url, img, out_dir, min(3.0, max(0.2, remaining)))
-            except Exception:
-                complete = False
-                continue
-            if path:
-                downloaded.append(path)
-            else:
-                complete = False
-        # 下载中断/部分成功时保持 pending，下次对账还能恢复，避免误标 reconciled 丢图
-        if not downloaded or not complete or len(downloaded) < len(uniq):
-            continue
-        if stamp:
-            for index, path in enumerate(downloaded):
-                try:
-                    stamp_reconciled(path, dict(job, seed=seeds[index]) if seeds else job)
-                except Exception:
-                    pass
+        lock_path = _acquire_reconcile_lock(jobs_file, job['id'])
+        if not lock_path:
+            continue  # 另一个对账进程正在处理同一任务
         try:
-            update_job(job['id'], file=jobs_file, status='reconciled', files=downloaded,
-                       finished_at=now_ms(), error=None)
-        except Exception:
-            pass
-        results.append({
-            'job_id': job['id'],
-            'prompt_id': pid,
-            'path': downloaded[-1],
-            'files': downloaded,
-            'status': 'reconciled',
-        })
+            current = get_job(job['id'], file=jobs_file)
+            if current is None or current.get('status') not in PENDING_STATUSES:
+                continue
+            job = current
+            out_dir = job.get('out_dir') or out_dir
+            progress = _load_reconcile_progress(job)
+            downloaded = []
+            complete = True
+            for img in uniq:
+                key = _image_key(img)
+                existing = progress.get(key)
+                if existing:
+                    downloaded.append(existing)
+                    continue
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    complete = False
+                    break
+                try:
+                    if download is not None:
+                        path = _call_download(download, base_url, img, out_dir, min(3.0, max(0.2, remaining)))
+                    else:
+                        path = download_image(base_url, img, out_dir, min(3.0, max(0.2, remaining)))
+                except Exception:
+                    complete = False
+                    continue
+                if path:
+                    downloaded.append(path)
+                    progress[key] = path
+                    _touch_reconcile_lock(lock_path)
+                    try:
+                        saved = update_job(job['id'], file=jobs_file,
+                                           reconcile_files=dict(progress))
+                    except Exception:
+                        saved = None
+                    if saved is None:
+                        complete = False
+                        break
+                else:
+                    complete = False
+            # 下载中断/部分成功时保持 pending，已落盘的图记在 reconcile_files 里，下次不重下
+            if not downloaded or not complete or len(downloaded) < len(uniq):
+                continue
+            if stamp:
+                for index, path in enumerate(downloaded):
+                    try:
+                        stamp_reconciled(path, dict(job, seed=seeds[index]) if seeds else job)
+                    except Exception:
+                        pass
+            try:
+                saved = update_job(job['id'], file=jobs_file, status='reconciled', files=downloaded,
+                           finished_at=now_ms(), error=None)
+            except Exception:
+                continue
+            if saved is None:
+                continue
+            results.append({
+                'job_id': job['id'],
+                'prompt_id': pid,
+                'path': downloaded[-1],
+                'files': downloaded,
+                'status': 'reconciled',
+            })
+        finally:
+            _release_reconcile_lock(lock_path)
     return results
 
 def _print_json(payload):

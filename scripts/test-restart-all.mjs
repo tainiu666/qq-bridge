@@ -99,7 +99,7 @@ function prepareRestartFixture(fixtureRoot) {
   const scripts = path.join(fixtureRoot, 'scripts');
   fs.mkdirSync(scripts, { recursive: true });
   assertInsideTmpRoot(scripts, '夹具 scripts');
-  for (const file of ['restart-all.mjs', 'restart-control.mjs', 'start-lifecycle.mjs', 'dsh-supervisor.mjs', 'ops-control.mjs', 'stop-all.ps1', 'stop-targets.ps1', 'stop-bridge-instance.mjs']) {
+  for (const file of ['restart-all.mjs', 'restart-control.mjs', 'pwsh-runtime.mjs', 'start-lifecycle.mjs', 'dsh-supervisor.mjs', 'ops-control.mjs', 'stop-all.ps1', 'stop-targets.ps1', 'stop-bridge-instance.mjs']) {
     fs.copyFileSync(path.join(ROOT, 'scripts', file), path.join(scripts, file));
   }
   return scripts;

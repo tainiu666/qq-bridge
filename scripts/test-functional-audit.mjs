@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { bridgeHarness } from './audit-bridge-harness.mjs';
+import { bridgeHarness, startFixtureQqTurn } from './audit-bridge-harness.mjs';
 import { medianF0 } from '../src/singing.js';
-import { findMemeWiki } from '../src/meme-wiki.js';
+import { closeRevisionDb, findMemeWiki } from '../src/meme-wiki.js';
 
 async function fixture(context, options = {}) {
   const bridge = await bridgeHarness(options);
@@ -183,15 +183,33 @@ test('07 改名时先校验正文，失败能原地重试，当前启用人格�
 });
 
 test('09 重置写盘失败不清空会话，恢复配置后重试成功', async context => {
-  const { bridge, config, request, disk } = await fixture(context, { config: { socialV2: { paused: true } } });
+  const timer = {};
+  let cancelled = false;
+  const { bridge, config, request, disk } = await fixture(context, {
+    config: { socialV2: { paused: true } },
+    globals: { clearTimeout(handle) {
+      if (handle === timer) cancelled = true;
+      else clearTimeout(handle);
+    } },
+  });
   for (const key of [group, 'private:123', 'group:789']) bridge.getSocialV2State(key);
+  const sid = await startFixtureQqTurn(bridge, group);
+  assert.ok(bridge.replyOrigins.current(sid));
+  bridge.pending.set(group, { timer, kind: 'fixture' });
   const original = fs.readFileSync(config);
   fs.writeFileSync(config, '{');
   assert.equal((await request('socialV2/reset', {})).ok, false);
   assert.equal(bridge.socialV2.conversations.size, 3);
   assert.equal(bridge.socialV2.paused, true);
+  assert.ok(bridge.pending.has(group));
+  assert.equal(cancelled, false);
+  assert.ok(bridge.replyOrigins.current(sid));
   fs.writeFileSync(config, original);
   assert.equal((await request('socialV2/reset', {})).ok, true);
+  assert.equal(bridge.pending.has(group), false);
+  assert.equal(bridge.replyOrigins.current(sid), null);
+  assert.equal(bridge.state.sessions[group], undefined);
+  assert.equal(cancelled, true);
   assert.equal(bridge.socialV2.conversations.size, 0);
   assert.equal(disk().socialV2.paused, false);
 });
@@ -323,6 +341,7 @@ test('20 / 21 临时 SQLite 只改别名保留用法和出处，删除后重新�
     assert.equal(first.total, 50);
     assert.equal(first.items.length, 50);
   } finally {
+    closeRevisionDb();
     if (originalPath === undefined) delete process.env.QQB_MEMEWIKI_DB;
     else process.env.QQB_MEMEWIKI_DB = originalPath;
   }

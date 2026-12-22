@@ -79,6 +79,16 @@ async function searchSo360(query, limit) {
     .filter((it) => /^https?:\/\//i.test(it.imageUrl) || /^https?:\/\//i.test(it.thumbUrl));
 }
 
+// 备用 JSON 里的 URL 可能带 JSON 转义（\/、\u0026 等），解析前先还原。
+const decodeJsonUrl = (value, max = 600) => {
+  const raw = clean(value, max);
+  try {
+    return clean(JSON.parse('"' + raw + '"'), max);
+  } catch {
+    return clean(raw.replace(/\\\//g, '/'), max);
+  }
+};
+
 /** 必应图片（HTML 异步列表）：murl 是原图，turl 是缩略图。360 挂了时兜底。 */
 async function searchBing(query, limit) {
   const url = 'https://cn.bing.com/images/search?q=' + encodeURIComponent(query) + '&form=HDRSC2&first=1';
@@ -87,20 +97,22 @@ async function searchBing(query, limit) {
   const out = [];
   const seen = new Set();
   const push = (murl, turl, title, pageUrl) => {
-    const image = clean(murl, 600);
+    const image = decodeJsonUrl(murl, 600);
+    const thumb = decodeJsonUrl(turl, 600);
+    const page = decodeJsonUrl(pageUrl, 600);
     const key = image.toLowerCase();
     if (!/^https?:\/\//i.test(image) || seen.has(key) || out.length >= limit) return;
     seen.add(key);
     let site = '';
-    try { site = new URL(pageUrl || image).hostname; } catch {}
+    try { site = new URL(page || image).hostname; } catch {}
     out.push({
       title: clean(title, 120),
       imageUrl: image,
-      thumbUrl: /^https?:\/\//i.test(clean(turl, 600)) ? clean(turl, 600) : image,
+      thumbUrl: /^https?:\/\//i.test(thumb) ? thumb : image,
       width: 0,
       height: 0,
       site,
-      pageUrl: /^https?:\/\//i.test(clean(pageUrl, 600)) ? clean(pageUrl, 600) : ''
+      pageUrl: /^https?:\/\//i.test(page) ? page : ''
     });
   };
   // 必应把每条结果塞在 &quot; 转义的 JSON 片段里；m= 的 murl/turl 是稳定的锚点。
@@ -108,7 +120,7 @@ async function searchBing(query, limit) {
   let m;
   while ((m = re.exec(text)) !== null) push(m[1], m[2], '', '');
   if (!out.length) {
-    const re2 = /"murl":"(.*?)"[sS]{0,400}?"turl":"(.*?)"/gi;
+    const re2 = /"murl":"((?:\\.|[^"\\])*)"[\s\S]{0,400}?"turl":"((?:\\.|[^"\\])*)"/gi;
     while ((m = re2.exec(text)) !== null) push(m[1], m[2], '', '');
   }
   return out;

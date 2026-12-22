@@ -71,6 +71,11 @@ function errorMessage(error) {
   } catch { return String(error); }
 }
 
+/** 推荐、调参和效果反馈共用：风格缺省统一 auto，显式风格原样保留。 */
+export function resolveDrawStyle(style) {
+  return typeof style === 'string' && style.trim() ? style : 'auto';
+}
+
 function runScript(script, args, timeout = TIMEOUT) {
   const vision = args.includes('--visual-target') || args.includes('--finish-strength') || args.includes('--draft-variants') || (script === HQ2 && args.some(k => ['--rank-ref', '--pose-ref', '--repair-regions'].includes(k)))
     || (script === FLOW && args.includes('--controlnet2'));
@@ -369,7 +374,7 @@ server.tool(
   async ({ action, id, prompt, style, liked }) => {
     if (action === 'recommend') {
       const available = new Set(listDrawRecipes(DRAW_RECIPE_FILE).map(row => row.id));
-      const rows = recommendRecipes({ prompt, style, limit: 20 }, FEEDBACK_FILE);
+      const rows = recommendRecipes({ prompt, style: resolveDrawStyle(style), limit: 20 }, FEEDBACK_FILE);
       return text(JSON.stringify(rows.filter(row => available.has(row.recipe)).slice(0, 5)));
     }
     if (action === 'list') {
@@ -396,13 +401,13 @@ server.tool(
     if (!recipe) return { ...text('没有找到这个画法配方。先用 action=list 查看当前配方。'), isError: true };
     if (action === 'feedback') {
       if (liked == null) return { ...text('需要明确 liked 评价。'), isError: true };
-      recordFeedback({ recipe: id, liked, style, prompt }, FEEDBACK_FILE);
+      recordFeedback({ recipe: id, liked, style: resolveDrawStyle(style), prompt }, FEEDBACK_FILE);
       const recipe = readDrawRecipe(DRAW_RECIPE_FILE, id);
       const lora = recipe?.loras?.length === 1 && recipe.loras[0];
       if (lora?.name && Number.isFinite(lora.weight) && recipe.base === 'illustrious') {
         try {
           recordTuning(TUNING_FILE, { base: recipe.base, ckpt: recipe.ckpt || 'waiIllustriousSDXL_v170.safetensors',
-            lora: lora.name, style: recipe.check_style || 'auto', weight: lora.weight, liked });
+            lora: lora.name, style: resolveDrawStyle(recipe.check_style), weight: lora.weight, liked });
         } catch { return text('已记录配方评价，角色调参记录未写入。'); }
       }
       return text('已记录配方评价。');
@@ -621,7 +626,7 @@ server.tool(
     if (input.speed_mode || input.draft_steps) promptNotes.push(...speed.notes);
     // Ordinary previews stay catalog-free. Only explicit planning reads the catalog.
     if (input.preview_prompt && input.plan_character) {
-      const style = input.check_style || 'auto';
+      const style = resolveDrawStyle(input.check_style);
       const available = new Set(listDrawRecipes(DRAW_RECIPE_FILE).map(row => row.id));
       const recipes = recommendRecipes({ prompt, style, limit: 20 }, FEEDBACK_FILE)
         .filter(row => available.has(row.recipe));
@@ -756,7 +761,7 @@ server.tool(
     const cards = selected.filter(x => x.row?.identity_tags?.length);
     const card = engine === 'hq2' && cards.length === 1 && !input.preserve_prompt ? cards[0] : null;
     const tuning = card && { base, ckpt: input.ckpt || 'waiIllustriousSDXL_v170.safetensors',
-      lora: card.row.name, style: input.check_style || 'auto' };
+      lora: card.row.name, style: resolveDrawStyle(input.check_style) };
     if (card && input.tune_character && card.weight == null && Number.isFinite(card.row.recommended_weight)) {
       try {
         const advice = recommendTuning({ ...tuning, defaultWeight: card.row.recommended_weight,
@@ -975,7 +980,7 @@ server.tool(
       }
       const rememberOutcome = recipe => {
         try {
-          recordFeedback({ recipe, prompt, style: input.check_style || base, verdict: machine.verdict,
+          recordFeedback({ recipe, prompt, style: resolveDrawStyle(input.check_style), verdict: machine.verdict,
             score: got.check, seed: got.seed, elapsedMs: Math.round(performance.now() - started) }, FEEDBACK_FILE);
         } catch { promptNotes.push('效果反馈未写入，已保留成图。'); }
       };

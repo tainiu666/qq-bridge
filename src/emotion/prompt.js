@@ -77,7 +77,7 @@ export function renderRelationPrompt(relations, opts) {
 import { listenerSnapshot, groupTraits } from './continuity.js';
 import { traitFactors } from './personality.js';
 import { repairPrompt, normalizeRepair } from './repair.js';
-import { recallEpisodes, forgetEpisode, markFollowed } from './episodes.js';
+import { recallEpisodes, episodeReferencesMessage, forgetEpisode, markFollowed } from './episodes.js';
 
 export function finishConcern(store,key,target,at) {
   const u = store.users[emotionKey(key,target)];
@@ -171,9 +171,12 @@ export function forgetEmotionMessage(store, key, messageId) {
   let changed = false;
   for (const u of Object.values(store.users)) {
     if (u.convKey !== key) continue;
-    if (u.episodes?.items.some(m=>m.messageId===messageId)) {
-      u.episodes = forgetEpisode(u.episodes,messageId);
-      changed = true;
+    if (u.episodes && episodeReferencesMessage(u.episodes, messageId)) {
+      const next = forgetEpisode(u.episodes,messageId);
+      if (JSON.stringify(next) !== JSON.stringify(u.episodes)) {
+        u.episodes = next;
+        changed = true;
+      }
     }
     if (u.bond?.memories.some(m => m.messageId === messageId)) {
       const conflict = u.bond.memories.find(m=>m.type==='conflict' && m.messageId===messageId);

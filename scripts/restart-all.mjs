@@ -28,9 +28,10 @@ let operation;
 const phaseText={baseline:'记录基线',stopping:'关闭服务',releasing:'核对端口释放',launching:'启动服务',verifying:'检查服务就绪',done:'验收完成'};
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, spawnSync, execFile, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { shouldPrewarmGsv, START_PORTS } from './start-lifecycle.mjs';
+import { PS_PRELUDE, parseProcessCount, requirePwsh7 } from './pwsh-runtime.mjs';
 import { isBridgeProcess, parseLockPid, windowsProcess } from './stop-bridge-instance.mjs';
 import {
   LOCK_STALE_MS, lockIsBusy, createRestartControl, readReportFile,
@@ -44,25 +45,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const NODE = process.execPath;
 
-// 【2026-11-17】统一走 pwsh 7：5.1 的控制台是 GBK，读没有 BOM 的中文 .ps1 会按 ANSI
-//   解析直接语法报错，输出中文也全是乱码。pwsh 7 默认 UTF-8，不需要 BOM。
-//   ⚠ WindowsApps\pwsh.exe 是 Store 的应用执行别名，fs.existsSync 恒为 false，
-//   只能真跑一次来判断；跑不起来才回退 powershell.exe。
-const PS_EXE = (() => {
-  if (process.env.PWSH_EXE) return process.env.PWSH_EXE;
-  const classic = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
-  try { if (fs.existsSync(classic)) return classic; } catch { /* 忽略无权限 */ }
-  try {
-    const probe = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', 'exit 0'],
-      { windowsHide: true, timeout: 8000, stdio: 'ignore' });
-    if (probe.status === 0) return 'pwsh';
-  } catch { /* 没装 pwsh 就回退 */ }
-  return 'pwsh';
-})();
-
-// 所有 -Command 调用都带上：pwsh 重定向到管道时 [Console]::OutputEncoding 跟系统 OEM
-// 代码页（中文 Windows = 936/GBK），node 按 utf8 解码会把中文读成乱码，含中文的路径/命令行尤其明显。
-const PS_PRELUDE = '[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ';
+// PowerShell 7 的解析、缺失诊断与输出编码前缀统一由 pwsh-runtime.mjs 提供。
+const psExe = () => requirePwsh7();
 const STATE_DIR = path.join(ROOT, 'state');
 const STOP_SCRIPT = path.join(HERE, 'stop-all.ps1');
 const START_SCRIPT = path.join(HERE, 'start-all.mjs');
@@ -261,17 +245,23 @@ async function waitAllClosed(ports, budgetMs, stepMs = RELEASE_STEP_MS) {
   return { ok: allPortsClosed(last), waitedMs: Date.now() - startedAt, ports: last };
 }
 
-/** 用 PowerShell 数进程。命令里带 Get-CimInstance 时要把查询自己的那行排掉，否则永远数到 1。 */
-function psCount(nameOrPattern, isRegex = false) {
+/** 用 PowerShell 数进程。命令里带 Get-CimInstance 时要把查询自己的那行排掉，否则永远数到 1。
+ *  探测异常直接抛出，绝不当作 0。 */
+export function psCount(nameOrPattern, isRegex = false, deps = {}) {
   const script = isRegex
     ? `(Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -match '${nameOrPattern}' -or $_.ExecutablePath -match '${nameOrPattern}') -and $_.CommandLine -notmatch 'Get-CimInstance' } | Measure-Object).Count`
     : `(Get-Process ${nameOrPattern} -ErrorAction SilentlyContinue | Measure-Object).Count`;
+  const exe = deps.exe ?? psExe();
+  const run = deps.execFileSync ?? execFileSync;
+  let out;
   try {
-    const out = execFileSync(PS_EXE, ['-NoProfile', '-NonInteractive', '-Command', PS_PRELUDE + script], {
+    out = run(exe, ['-NoProfile', '-NonInteractive', '-Command', PS_PRELUDE + script], {
       encoding: 'utf8', timeout: 20_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore']
     });
-    return Number(String(out).trim()) || 0;
-  } catch { return 0; }
+  } catch (error) {
+    throw new Error(`进程计数探针失败（${nameOrPattern}）：${error?.message ?? error}`);
+  }
+  return parseProcessCount(out, `进程（${nameOrPattern}）`);
 }
 
 function runFile(file, args, timeout) {
@@ -381,13 +371,13 @@ export function formatServiceLine(svc) {
   return parts.join(' · ');
 }
 
-async function serviceReady(svc) {
+export async function serviceReady(svc, deps = {}) {
   if (svc.key==='dsh') {
     const {desktopPid,bridgeReady}=await import('./dsh-supervisor.mjs');
     try {return await desktopPid()>0 && await bridgeReady(ROOT,bridgePort);}
     catch {return false;}
   }
-  return svc.probe === 'port' ? isOpen(svc.port) : psCount(svc.pattern, true) > 0;
+  return svc.probe === 'port' ? isOpen(svc.port) : psCount(svc.pattern, true, deps) > 0;
 }
 
 export async function verifyServiceStart(svc, {
@@ -461,7 +451,7 @@ async function run() {
     // C) 停：交给 stop-all.ps1 核对项目进程并按依赖顺序停止。
     setPhase('stopping');
     log(DRY_RUN ? '执行 stop-all.ps1 -DryRun（只看目标，不动进程）' : '执行 stop-all.ps1');
-    const stopRun = await runFile(PS_EXE,
+    const stopRun = await runFile(psExe(),
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', STOP_SCRIPT, '-Managed', ...(DRY_RUN ? ['-DryRun'] : []), ...(WITH_DSH ? ['-WithDsh'] : [])],
       STOP_TIMEOUT_MS);
     report.stopScript = {
@@ -494,7 +484,7 @@ async function run() {
     let stopVerified = stopRun.ok;
     if (!release.ok || !stopVerified) {
       const stillOpen = release.ports.filter((p) => p.open).map((p) => p.port);
-      const retry = await runFile(PS_EXE, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', STOP_SCRIPT, '-Managed', ...(WITH_DSH ? ['-WithDsh'] : [])], STOP_TIMEOUT_MS);
+      const retry = await runFile(psExe(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', STOP_SCRIPT, '-Managed', ...(WITH_DSH ? ['-WithDsh'] : [])], STOP_TIMEOUT_MS);
       stopVerified = retry.ok;
       report.stopScript.retry = { ok: retry.ok, error: retry.error || retry.stderr.trim().slice(0, 400) || '' };
       if (stillOpen.length) {
@@ -574,17 +564,26 @@ async function run() {
     }
     report.dshAfter=await desktopPid().catch(()=>null);
     const desktop=report.services.find(s=>s.key==='dsh');
-    if (desktop && desktop.start!=='failed' && !await serviceReady(desktop)) {
-      desktop.start='failed';
-      desktop.detail='收尾复查时 DSH 已离线';
+    if (desktop && desktop.start!=='failed') {
+      try {
+        if (!await serviceReady(desktop)) {
+          desktop.start='failed';
+          desktop.detail='收尾复查时 DSH 已离线';
+        }
+      } catch (error) {
+        desktop.start='failed';
+        desktop.detail='收尾复查探针异常：'+(error?.message ?? error);
+      }
     }
     if (desktop?.start==='failed') report.warnings.push('DSH 未就绪，检查守护日志及桌面程序');
 
     // H) 收尾
     if(desktop)desktop.detail=[desktop.detail,'PID '+(report.dshBefore??'?')+' → '+(report.dshAfter??'?')].filter(Boolean).join(' · ');
     const result = !report.startScript.ok||report.startScript.exitCode!==0?'failed':classifyResult(report.services);
-    const qqUp = (psCount('QQ') > 0);
-    if (!qqUp) report.warnings.push('QQ.exe 没在跑：3000/3001 不会开，SnowLuma 也挂不上账号');
+    let qqUp = null;
+    try { qqUp = psCount('QQ') > 0; }
+    catch (error) { report.warnings.push(`QQ 进程计数探针失败：${error?.message ?? error}`); }
+    if (qqUp === false) report.warnings.push('QQ.exe 没在跑：3000/3001 不会开，SnowLuma 也挂不上账号');
     setPhase('done', {
       result,
       finishedAt: new Date().toISOString(),
@@ -634,7 +633,7 @@ function sanitizeBridgeLock() {
   const lockPath = path.join(STATE_DIR, 'bridge.lock');
   let raw = null;
   try { raw = fs.readFileSync(lockPath, 'utf8'); } catch { return null; }
-  const verdict = bridgeLockState(raw, (pid) => windowsProcess(pid, PS_EXE));
+  const verdict = bridgeLockState(raw, (pid) => windowsProcess(pid, psExe()));
   if (verdict.state !== 'stale') return verdict;
   try {
     if (fs.readFileSync(lockPath, 'utf8') !== raw) return null;

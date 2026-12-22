@@ -22,6 +22,23 @@ function fixture({ loaded = true, fail = '' } = {}) {
   return { proc, lifecycle, calls };
 }
 
+test('重启等异步存储落盘后才释放锁，重复请求不重复退出', async () => {
+  const calls = [];
+  let resolve;
+  const pending = new Promise(done => { resolve = done; });
+  const lifecycle = createBridgeLifecycle({
+    process: { exit: code => calls.push(code) }, log() {}, flushEmotionStore() {}, saveState() {},
+    flushAsyncWrites: () => pending, releaseLock: () => calls.push('unlock'),
+  });
+  const restart = lifecycle.restart();
+  lifecycle.restart();
+  await Promise.resolve();
+  assert.deepEqual(calls, []);
+  resolve();
+  await restart;
+  assert.deepEqual(calls, ['unlock', 0]);
+});
+
 for (const signal of ['SIGINT', 'SIGTERM']) {
   test(signal + ' 状态写入失败仍保存后续状态，重复退出只执行一次', () => {
     const { proc, lifecycle, calls } = fixture({ fail: 'sessions' });

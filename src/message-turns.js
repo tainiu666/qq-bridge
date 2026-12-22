@@ -7,6 +7,12 @@ export function corruptStoredSession(error) {
   return match[1];
 }
 
+/** turn/end 的 reason 可能缺失或畸形：只接受已知 kind，其余归为 unknown，绝不能直接取 kind 抛错。 */
+function turnEndReasonKind(reason) {
+  const kind = reason && typeof reason === 'object' ? reason.kind : undefined;
+  return kind === 'completed' || kind === 'error' || kind === 'aborted' ? kind : 'unknown';
+}
+
 export function createMessageTurns(deps) {
   const {
     isSendToolName, pendingSendToolCalls, toolSendBlocksFallback, sendToolSucceededSessions,
@@ -112,10 +118,11 @@ export function createMessageTurns(deps) {
             if (waiters.length === 0) learnerWaiters.delete(frame.sessionId);
             if (waiter) {
               clearTimeout(waiter.timer);
-              if (learnerEnded.reason.kind === 'completed' && learnerEnded.text.trim()) {
+              const learnerKind = turnEndReasonKind(learnerEnded.reason);
+              if (learnerKind === 'completed' && learnerEnded.text.trim()) {
                 waiter.resolve(learnerEnded.text);
               } else {
-                waiter.reject(new Error(`学习会话 turn 未正常完成：${learnerEnded.reason.kind}`));
+                waiter.reject(new Error(`学习会话 turn 未正常完成：${learnerKind}`));
               }
             }
             // 旧学习会话 turn 结束后从集合移除，避免残留
@@ -199,6 +206,8 @@ export function createMessageTurns(deps) {
         let finishWake = false;
         let delivered = true;
         let unconfirmed = false;
+        let skipRetry = false;
+        const endedKind = turnEndReasonKind(ended.reason);
         try {
           // reserved2 无行动兜底：普通唤醒回合若既没发消息、也没 mark_read / set_wake_config，
           // 则累计 noActionCount；达到阈值后自动重置 WakeConfig，避免 AI 卡死。
@@ -310,7 +319,7 @@ export function createMessageTurns(deps) {
               }
             }
           }
-          if (ended.reason.kind === 'completed' && ended.text.trim()) {
+          if (endedKind === 'completed' && ended.text.trim()) {
             const plain = mdToPlain(ended.text);
             // 纯 Markdown/空白输出按“无文本”处理，避免后续 planSocialTimeline 拿空串崩溃。
             if (!plain.trim()) {
@@ -470,11 +479,11 @@ export function createMessageTurns(deps) {
               if (delivered) appendActivity(`${key} agent 回复：${plainClean.slice(0, 80)}${plainClean.length > 80 ? '…' : ''}`);
               else if (!unconfirmed) log('QQ 发送失败，保留交付游标', key, ended.turn);
             }
-          } else if (ended.reason.kind === 'error') {
+          } else if (endedKind === 'error') {
             if (canReplyToQQ(endedOrigin)) {
-              try { scheduleTransientTurnRetry(key, ended.reason.error, endedOrigin); } catch { /* 重试本身不许影响收尾 */ }
+              try { scheduleTransientTurnRetry(key, ended.reason?.error, endedOrigin); } catch { /* 重试本身不许影响收尾 */ }
             }
-            await reportTurnFailure(key, 'error', ended.reason.error, canReplyToQQ(endedOrigin));
+            await reportTurnFailure(key, 'error', ended.reason?.error, canReplyToQQ(endedOrigin));
             if (isFarewell) {
               const st = socialState(key);
               if (st.phase === 'exiting') {
@@ -484,7 +493,7 @@ export function createMessageTurns(deps) {
                 log(`社交模式：${key} 退场发言出错，回到观望`);
               }
             }
-          } else if (ended.reason.kind === 'aborted') {
+          } else if (endedKind === 'aborted') {
             await reportTurnFailure(key, 'aborted');
             if (isFarewell) {
               const st = socialState(key);
@@ -495,6 +504,11 @@ export function createMessageTurns(deps) {
                 log(`社交模式：${key} 退场发言中止，回到观望`);
               }
             }
+          } else if (endedKind === 'unknown') {
+            // reason 缺失或畸形：按未完成结算并清理，不发送、不重发，也不当作正常成功更新交付游标。
+            delivered = false;
+            skipRetry = true;
+            log(`回合结束但 reason 缺失或畸形，按未完成结算 (${key})`);
           } else if (!ended.text.trim()) {
             // completed 但没文本（纯工具调用回合）
             log(`回合完成但无文本 (${key})`);
@@ -517,7 +531,7 @@ export function createMessageTurns(deps) {
             if (delivered || unconfirmed) {
               markTurnDelivered(frame.sessionId, ended.turn, frame.event.seq);
               if (delivered && finishWake) autoAckDisplayedV2(getSocialV2State(key), key);
-            } else {
+            } else if (!skipRetry) {
               markTurnForRetry(frame.sessionId, ended.turn);
             }
               replayPendingWakeReasonsV2(key);

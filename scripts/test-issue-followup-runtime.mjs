@@ -141,7 +141,7 @@ try {
   await test('#55 unsupported reasoning effort retries the configured provider/model without effort', async () => {
     const source = fs.readFileSync(new URL('../src/bridge.js', import.meta.url), 'utf8');
     const start = source.indexOf('  async function ensureChatModel(');
-    const end = source.indexOf('\n  async function ensureSession(', start);
+    const end = source.indexOf('\n  const { ensureSession } = createSessionRuntime(', start);
     assert.ok(start >= 0 && end > start);
     const requests = [];
     const restores = [];

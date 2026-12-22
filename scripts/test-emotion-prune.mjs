@@ -97,7 +97,9 @@ test('prune 的记仇衰减看 scoreAt；老记录没有 scoreAt 时回落 lastA
 });
 
 test('prune 默认干跑；只有显式 --apply 才在隔离 fixture 里安全写回并留备份', () => {
-  const dir = fs.mkdtempSync(path.join(ROOT, '.tmp-emotion-prune-'));
+  const tmpRoot = path.join(ROOT, '.tmp');
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(tmpRoot, 'emotion-prune-'));
   try {
     const stateDir = path.join(dir, 'state');
     fs.mkdirSync(stateDir, { recursive: true });

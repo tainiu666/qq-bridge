@@ -3,6 +3,7 @@
 // 不在导入时做任何 I/O：进程、端口、文件、日志与时钟都由 start-all.mjs 通过 deps 注入。
 // 顺序、就绪等待、已运行跳过、缺失/超时/失败处理与日志文案全部集中在这里。
 import path from 'node:path';
+import { PS_PRELUDE, parseProcessCount } from './pwsh-runtime.mjs';
 import { desktopActivation } from './dsh-supervisor.mjs';
 
 export const START_PORTS = Object.freeze({
@@ -24,7 +25,7 @@ export const START_WAITS = Object.freeze({
   comfyUi: Object.freeze({ timeoutMs: 120000, stepMs: 2000 }),
 });
 
-export const PS_PRELUDE = '[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ';
+export { PS_PRELUDE };
 
 const QQ_EXE = 'E:\\QQNT\\QQ.exe';
 const QQ_CWD = 'E:\\QQNT';
@@ -74,8 +75,8 @@ function psCount(deps, script) {
     const out = deps.execFileSync(deps.psExe, ['-NoProfile', '-NonInteractive', '-Command', PS_PRELUDE + script], {
       encoding: 'utf8', timeout: 15000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore']
     });
-    return Number(String(out).trim()) || 0;
-  } catch { return 0; }
+    return parseProcessCount(out);
+  } catch (error) { throw new Error('进程计数探针失败：' + errorText(error)); }
 }
 
 function spawnHidden(deps, cmd, args, cwd, label, logPath) {

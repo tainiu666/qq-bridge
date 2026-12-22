@@ -1,3 +1,4 @@
+import { offlinePython } from './offline-python.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -44,7 +45,7 @@ print(int(bool(visible(get()))))"""
     assert status==0,err
     print(out.strip())
 `;
-  const r = spawnSync(process.env.PYTHON || 'python', ['-B','-c',probe], {
+  const r = spawnSync(offlinePython(), ['-B','-c',probe], {
     windowsHide:true, encoding:'utf8', timeout:20000, cwd:fileURLToPath(root)
   });
   assert.equal(r.status,0,r.stderr || r.error?.message);

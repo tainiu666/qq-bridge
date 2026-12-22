@@ -1,5 +1,5 @@
 // 同一进程只有一个退出流程。信号和控制台重启都先保存，再把锁交给守护进程。
-export function createBridgeLifecycle({ process, log, flushEmotionStore, saveState, releaseLock, traceExit }) {
+export function createBridgeLifecycle({ process, log, flushEmotionStore, flushAsyncWrites, saveState, releaseLock, traceExit }) {
   let stopping = false;
   let saveGroupState;
 
@@ -18,8 +18,14 @@ export function createBridgeLifecycle({ process, log, flushEmotionStore, saveSta
     if (reason !== 'fatal') safely(flushEmotionStore, prefix + '保存情绪状态失败:');
     safely(saveState, prefix + '保存会话映射失败:');
     if (reason !== 'fatal' && saveGroupState) safely(saveGroupState, prefix + '保存二代会话状态失败:');
-    safely(releaseLock, '释放桥接锁失败:');
-    process.exit(reason === 'fatal' ? 1 : 0);
+    const finish = () => {
+      safely(releaseLock, '释放桥接锁失败:');
+      process.exit(reason === 'fatal' ? 1 : 0);
+    };
+    if (!flushAsyncWrites || reason === 'fatal') return finish();
+    return Promise.resolve().then(flushAsyncWrites).catch(error => {
+      safely(() => log(prefix + '等待异步写入失败:', error?.message ?? error), '退出日志写入失败');
+    }).finally(finish);
   }
 
   function listen() {
@@ -48,6 +54,6 @@ export function createBridgeLifecycle({ process, log, flushEmotionStore, saveSta
     listen,
     // 群聊存储在 main 内加载完成后才可保存，避免启动中断时写入空状态。
     setGroupSaver(save) { saveGroupState = save; },
-    restart() { shutdown('restart'); },
+    restart() { return shutdown('restart'); },
   };
 }

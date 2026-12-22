@@ -15,9 +15,10 @@ import { claimSingingLease, releaseGpuLease, stopCloneServiceGraceful, writeGpuL
 import { isPythonYtDlp, probeAudio, resolveYtDlp } from './voice-core.js';
 import { ffmpegName, resolveFfmpegDir } from './ytdlp-merge.js';
 import { resolveSongSource, downloadDirectAudio } from './song-source.js';
-import { reviewSinging } from './sing-review.js';
+import { reviewSinging, resolveSingPython } from './sing-review.js';
 
-const GSV_PY = process.env.SING_DEMUCS_PY || 'F:/tts/gsv/Scripts/python.exe';
+// 唱歌链路的 Python 统一走 resolveSingPython：配置 svcPython > SING_SVC_PY > SING_DEMUCS_PY > 默认。
+const songPython = (cfg = {}) => resolveSingPython({ cfgPython: cfg?.svcPython });
 
 // 唱转（seed-vc）的路径：以前四项全是模块级常量，2026-12 磁盘上 seed-vc-main
 // 被整个挪走后唱歌链路直接 spawn 失败，日志只有一行 ENOENT，自检还是绿的。
@@ -35,11 +36,11 @@ const SVC_DEFAULTS = {
  * @param {object} cfg config.json 里的 socialV2.singing。
  * @returns {{dir:string, python:string, script:string, checkpoint:string, config:string}}
  */
-export function svcPaths(cfg = {}) {
-  const pick = (key, envName) => String(cfg[key] || process.env[envName] || SVC_DEFAULTS[key[3].toLowerCase() + key.slice(4)]);
+export function svcPaths(cfg = {}, env = process.env) {
+  const pick = (key, envName) => String(cfg[key] || env[envName] || SVC_DEFAULTS[key[3].toLowerCase() + key.slice(4)]);
   return {
     dir: pick('svcDir', 'SING_SVC_DIR'),
-    python: pick('svcPython', 'SING_SVC_PY'),
+    python: resolveSingPython({ cfgPython: cfg.svcPython, env }),
     script: pick('svcScript', 'SING_SVC_SCRIPT'),
     checkpoint: pick('svcCheckpoint', 'SING_SVC_CKPT'),
     config: pick('svcConfig', 'SING_SVC_CFG')
@@ -196,12 +197,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * @param {string} q 关键词。
  * @returns {Promise<{url: string, error: string}>}
  */
-async function ytdlpSearchOnce(prefix, q, extraArgs = []) {
+async function ytdlpSearchOnce(prefix, q, extraArgs = [], python = songPython()) {
   try {
     // 一次把标题/时长/链接都打出来，好在本地筛掉「整活视频」和「十小时合辑」。
     // 以前只取最后一个 http 链接，B 站搜索无论搜什么都会给你一个结果——
     // 「zzz不存在的歌名」都能搜到 61 分钟的杂谈，然后被当成原曲跑唱转。
-    const { tail } = await run(GSV_PY, ['-m', 'yt_dlp', '--skip-download', '--no-warnings', '--print', '%(title)s\t%(duration)s\t%(webpage_url)s', ...extraArgs, prefix + q], { timeoutMs: 180000 });
+    const { tail } = await run(python, ['-m', 'yt_dlp', '--skip-download', '--no-warnings', '--print', '%(title)s\t%(duration)s\t%(webpage_url)s', ...extraArgs, prefix + q], { timeoutMs: 180000 });
     const tokens = String(q).split(/[\s,，、/|]+/).map((s) => normSongText(s)).filter((s) => s.length >= 2);
     const rows = (tail || []).map((line) => line.split('\t')).filter((p) => p.length >= 3 && /^https?:\/\//i.test(p[2].trim()));
     for (const [title, durRaw, urlRaw] of rows) {
@@ -256,6 +257,7 @@ async function searchAudioSource(rawSource, { onLog = () => {}, root = '' } = {}
   if (!q) return '';
   const cookie = bilibiliCookieArgs(root);
   if (cookie.args.length) onLog('[sing] 带上 B站 cookie 搜索');
+  const python = process.env.SING_DEMUCS_PY || songPython();
 
   // 1) B 站优先（同名歌最全、下载快），但要守冷却
   const wait = BILI_COOLDOWN_MS - (Date.now() - lastBiliSearchAt);
@@ -265,7 +267,7 @@ async function searchAudioSource(rawSource, { onLog = () => {}, root = '' } = {}
   }
   lastBiliSearchAt = Date.now();
   onLog('[sing] 按歌名搜音源 bilisearch1:' + q);
-  let bili = await ytdlpSearchOnce('bilisearch1:', q, cookie.args);
+  let bili = await ytdlpSearchOnce('bilisearch1:', q, cookie.args, python);
   if (bili.url) {
     onLog('[sing] B站搜到音源 ' + bili.url.slice(0, 120));
     cookie.cleanup();
@@ -276,7 +278,7 @@ async function searchAudioSource(rawSource, { onLog = () => {}, root = '' } = {}
     onLog('[sing] B站限流（412），' + Math.round(BILI_RETRY_WAIT_MS / 1000) + 's 后重试一次');
     await sleep(BILI_RETRY_WAIT_MS);
     lastBiliSearchAt = Date.now();
-    bili = await ytdlpSearchOnce('bilisearch1:', q, cookie.args);
+    bili = await ytdlpSearchOnce('bilisearch1:', q, cookie.args, python);
     if (bili.url) {
       onLog('[sing] B站重试成功 ' + bili.url.slice(0, 120));
       cookie.cleanup();
@@ -287,7 +289,7 @@ async function searchAudioSource(rawSource, { onLog = () => {}, root = '' } = {}
 
   // 2) 退到 YouTube（国内不稳，但比直接失败强）
   onLog('[sing] 按歌名搜音源 ytsearch1:' + q);
-  const yt = await ytdlpSearchOnce('ytsearch1:', q);
+  const yt = await ytdlpSearchOnce('ytsearch1:', q, [], python);
   if (yt.url) {
     onLog('[sing] YouTube 搜到音源 ' + yt.url.slice(0, 120));
     cookie.cleanup();
@@ -326,7 +328,7 @@ export async function medianF0(file, root, python, execute = run) {
   }
 }
 
-export async function downloadSongAudio(sourceUrl, work, { onLog = () => {}, execute = run, python = GSV_PY, fallback, ffmpegDir = FFMPEG_DIR } = {}) {
+export async function downloadSongAudio(sourceUrl, work, { onLog = () => {}, execute = run, python = process.env.SING_DEMUCS_PY || songPython(), fallback, ffmpegDir = FFMPEG_DIR } = {}) {
   const temp = path.join(work, 'tmp');
   fs.mkdirSync(temp, { recursive: true });
   const options = { timeoutMs: 900000, env: { ...process.env, TMP: temp, TEMP: temp, TMPDIR: temp } };
@@ -581,6 +583,9 @@ async function singSongCore(root, opts, started, onWorkDir) {
   }
   const srcSeconds = await probeSeconds(input);
   onLog('[sing] 素材 ' + path.basename(input) + '，' + srcSeconds + 's');
+  // 唱转/审核/人声分离共用同一份 singing 配置里的 svcPython，避免各调各的 Python。
+  const singCfg = readSingingConfig(root);
+  const svc = svcPaths(singCfg);
 
   // 2) 掐长度：默认清唱，所以多留一截前奏余量，等下按人声起点重新裁
   const wantSeparate = opts.separate !== false;
@@ -597,7 +602,7 @@ async function singSongCore(root, opts, started, onWorkDir) {
   if (wantSeparate) {
     const stems = await stage('demucs', { models: ['htdemucs_ft', 'htdemucs'] }, [cut, path.join(root, 'src/song-separate.js')],
       { vocal: path.join(work, 'vocals.wav'), inst: path.join(work, 'bed.wav') },
-      () => separateSong({ cut, work, run, GSV_PY, onLog }));
+      () => separateSong({ cut, work, run, GSV_PY: process.env.SING_DEMUCS_PY || svc.python, onLog }));
     ({ vocal, inst } = stems);
   }
 
@@ -622,7 +627,6 @@ async function singSongCore(root, opts, started, onWorkDir) {
 
   const baseRef = resolveVoiceRef(root, voiceName);
   const herVoiceName = path.basename(path.dirname(baseRef));
-  const singCfg = readSingingConfig(root);
   const wantReview = opts.review !== false && singCfg.review !== false;
   const minScore = Math.max(1, Math.min(100, Number(opts.reviewMinScore) || Number(singCfg.minScore) || 78));
 
@@ -633,7 +637,6 @@ async function singSongCore(root, opts, started, onWorkDir) {
   const autoPitch = singCfg.autoPitch !== false;
 
   // 唱转引擎就位情况先验一遍：脚本/权重/配置/python 缺哪个当场报清楚。
-  const svc = svcPaths(singCfg);
   const svcReady = assertSvcReady(svc, root);
   onLog('[sing] 唱转引擎 ' + svc.dir + ' · ' + path.basename(svcReady.ckpt));
 
@@ -674,14 +677,14 @@ async function singSongCore(root, opts, started, onWorkDir) {
   let originalRef;
   async function audit(generated, kind) {
     if (!wantReview) return null;
-    const result = await reviewSinging({ root, reference: vocal, generated, inst, minScore, segments: singCfg.reviewSegments, onLog });
+    const result = await reviewSinging({ root, reference: vocal, generated, inst, minScore, segments: singCfg.reviewSegments, onLog, svcPython: svc.python });
     if (!result.ok) return result;
     const sample = path.join(work, 'check-' + (kind || 'first') + '.wav');
     let similarity = null;
     try {
       await run(FFMPEG, ['-y', '-loglevel', 'error', '-ss', String(Math.max(0, duration / 3 - 4)), '-i', generated,
         '-t', '15', '-af', 'silenceremove=start_periods=1:start_threshold=-48dB', '-ar', '16000', '-ac', '1', sample]);
-      const sim = await speakerSimilarityEres(kind === 'original' ? originalRef : ref, [sample], { root, pythonPath: GSV_PY });
+      const sim = await speakerSimilarityEres(kind === 'original' ? originalRef : ref, [sample], { root, pythonPath: svc.python });
       if (sim.ok) similarity = sim.scores?.[0]?.score ?? null;
       else onLog('[sing] 声纹不可用：' + sim.reason);
     } catch (error) { onLog('[sing] 声纹复核失败：' + error.message); }

@@ -14,6 +14,8 @@
     "test": "node scripts/test-voice-profiles.mjs && node scripts/test-ego-exit.mjs && node scripts/test-console-7799-auth.mjs && node scripts/test-audit-regressions.mjs && node scripts/test-group-context.mjs && node scripts/test-qq-delivery-receipts.mjs && node scripts/test-reply-origin-restart.mjs && node scripts/test-hardening.mjs && node scripts/test-mux-reconnect.mjs && node scripts/test-mcp-servers-stdio.mjs && node scripts/test-token-economy.mjs && node scripts/test-reply-wait.mjs",
     "test:audit": "node scripts/test-audit.mjs",
     "test:all": "node scripts/test-all.mjs",
+    "build:console": "node scripts/build-console.mjs",
+    "build:console:check": "node scripts/build-console.mjs --check",
     "audit:scripts": "node scripts/audit-scripts.mjs",
     "test:video": "node scripts/test-video-link-chain.mjs && node --test scripts/test-video-clip.mjs scripts/test-video-auto.mjs",
     "test:ytdlp-audio": "node --test scripts/test-ytdlp-merge.mjs scripts/test-ytdlp-download-audio.mjs && node scripts/test-qq-media-send.mjs",

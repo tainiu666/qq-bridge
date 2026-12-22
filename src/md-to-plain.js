@@ -74,44 +74,47 @@ export function splitForQQ(text, max = 4000) {
  * ——它不是一个合法字符，写进 JSON、日志、提示词后一律渲染成替换符（�）。
  * 桥接里"截断给人看"的地方很多（记忆、旁观窗口、消息详情、角色卡），全部中招。
  *
- * 语义：上限按**码点**算（对纯 BMP 文本与 slice 完全一致；对含 emoji 的文本只多留不切坏）。
- * 判据与同文件的 splitForQQ、以及 src/forward.js 的预览截断保持一致。
+ * 语义：上限按**码点**算 —— 中文、英文与 emoji 等代理对字符各算 1 个字符，
+ * 头部与尾部（{@link truncateTextTail}）用同一把尺子。对纯 BMP 文本与 `slice` 完全一致。
  * `max` 非有限数时返回空串 —— 与 `slice(0, NaN)` 的既有行为一致，不做静默放宽。
  */
 export function truncateText(value, max) {
   const s = String(value ?? '');
   const limit = Number.isFinite(Number(max)) ? Math.max(0, Math.floor(Number(max))) : 0;
   if (limit === 0) return '';
-  if (s.length <= limit) return s;
-  let cut = limit;
-  const code = s.charCodeAt(cut - 1);
-  if (code >= 0xd800 && code <= 0xdbff) cut -= 1; // 切在高代理上：前移一个码元
-  if (cut <= 0) { // limit=1 且开头就是代理对：至少保留一个完整码点
-    const first = s.charCodeAt(0);
-    const second = s.charCodeAt(1);
-    cut = (first >= 0xd800 && first <= 0xdbff && second >= 0xdc00 && second <= 0xdfff) ? 2 : 1;
+  let end = 0;
+  let count = 0;
+  for (const ch of s) { // for...of 按码点遍历，代理对作为一个整体
+    if (count >= limit) break;
+    end += ch.length;
+    count += 1;
   }
-  return s.slice(0, cut);
+  return s.slice(0, end);
 }
 
 /**
- * {@link truncateText} 的尾部版本：保留**最后** `max` 个字符。
+ * {@link truncateText} 的尾部版本：保留**最后** `max` 个码点。
  *
- * 对应 `text.slice(-max)` —— 它同样按码元切，只是切点落在**低**代理上：
- * 结果开头会多出一个孤立低代理，同样是坏字符。判据镜像处理。
+ * 对应 `text.slice(-max)` 同样按码元切，会切开 emoji 且计数与头部不一致。
+ * 这里镜像头部语义：从尾向前按码点计数，中文、英文、emoji 各算 1 个字符，
+ * 绝不留下孤立代理。
  */
 export function truncateTextTail(value, max) {
   const s = String(value ?? '');
   const limit = Number.isFinite(Number(max)) ? Math.max(0, Math.floor(Number(max))) : 0;
   if (limit === 0) return '';
-  if (s.length <= limit) return s;
-  let start = s.length - limit;
-  const code = s.charCodeAt(start);
-  if (code >= 0xdc00 && code <= 0xdfff) { // 切点在低代理上
-    const before = s.charCodeAt(start - 1);
-    // 前面是高代理 ⇒ 这对是一个完整字符，一起留下（宁可多一个码元，也不留孤立代理）；
-    // 否则是畸形输入里的孤儿低代理，丢掉它。
-    start = (start > 0 && before >= 0xd800 && before <= 0xdbff) ? start - 1 : start + 1;
+  let start = s.length;
+  let count = 0;
+  while (start > 0 && count < limit) {
+    let step = 1;
+    const code = s.charCodeAt(start - 1);
+    // 末尾落在低代理上：若前一个是高代理，两者同属一个码点，一起保留
+    if (code >= 0xdc00 && code <= 0xdfff && start >= 2) {
+      const high = s.charCodeAt(start - 2);
+      if (high >= 0xd800 && high <= 0xdbff) step = 2;
+    }
+    start -= step;
+    count += 1;
   }
   return s.slice(start);
 }

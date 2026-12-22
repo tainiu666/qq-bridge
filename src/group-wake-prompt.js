@@ -227,7 +227,7 @@ export function createGroupWakePrompt(deps) {
     // 实测她连续几轮不调 set_wake_config/mark_read，只能被桥接追着催；把动作压到行动指令前，
     // 成本一行，命中率远高于「多提醒几次」。
     const wakeCloseNudge = waitMessagesEnabled
-      ? '【收尾·两选一】用 qq_set_wake_config 设置下次唤醒，或用 qq_mark_read 确认已读。需要沉睡前观察时，按等待工具的 canSleepNow 或 needWait 指示自己等；桥接不会代等。\n\n'
+      ? '【收尾·两选一】用 qq_set_wake_config 设置下次唤醒，或用 qq_mark_read 确认已读。需要沉睡前观察时，按等待工具返回的建议：needWait=true 就按返回建议先观察（等）后再收尾；已满足（无需再等）就直接收尾。桥接不会代等，也不会替你收尾。\n\n'
       : '【收尾·两选一】查看完当前消息后，用 qq_set_wake_config 设置下次唤醒，或用 qq_mark_read 确认已读。\n\n';
     const toolNameLine = '【工具名·逐字复制】MCP 工具名前缀是 mcp__snowluma__（是 luma，不是 luna）；工具名逐字照抄，拼错会被白名单直接拒绝、白烧一轮。\n\n';
     const lookupHint = '';
@@ -299,7 +299,14 @@ export function createGroupWakePrompt(deps) {
     // 实测她连着 5 次读完照样不收尾（11:09/11:12/11:14 三连）。改成二选一的可照抄动作，
     // 并明说「做完立刻停」——降低决策成本，比再加提醒次数有效。
     const reminderKey = String(key).replace(/\.(guest|owner)$/, '');
-    return `${roleLine}${identityLine}${tokenLine}【提醒·上一轮没收尾】${reminderKey} 的回合已经结束，但你既没设置下一次唤醒，也没有标已读。这一轮只做一件事，二选一，做完立刻停，别再聊天、别再调其它工具：\n· 还要继续陪聊/继续潜水 → qq_set_wake_config(key="${reminderKey}", config={mode:"active", infinite:true, triggers:{atMention:true, nameMention:true, question:true}})\n· 这一轮到此为止 → qq_mark_read(key="${reminderKey}")\nthroughSeq 用你这轮处理到的 lastUnreadSeq，拿不准就省略，桥接按当前水位记。这一轮不要再补等、也不用自己判断该不该睡：桥接会替你收尾。` + (biliIntroListText(key) ? '\n\n【你刚自动转发过内容】' + biliIntroListText(key) + '（自动发的，别否认；想聊就补两句解说）。' : '');
+    const reminderWaitEnabled = v2ToolEnabled('waitMessages');
+    const reminderToolScope = reminderWaitEnabled
+      ? '做完立刻停，别再聊天；除了等待工具按 needWait 建议要求的观察，别再调其它工具：'
+      : '做完立刻停，别再聊天、别再调其它工具：';
+    const reminderCloseHint = reminderWaitEnabled
+      ? '需要观察时，按等待工具返回的建议：needWait=true 就按返回建议先观察（等）后再收尾；已满足（无需再等）就直接收尾。桥接不会代等、也不会替你收尾。'
+      : '';
+    return `${roleLine}${identityLine}${tokenLine}【提醒·上一轮没收尾】${reminderKey} 的回合已经结束，但你既没设置下一次唤醒，也没有标已读。这一轮只做一件事，二选一，${reminderToolScope}\n· 还要继续陪聊/继续潜水 → qq_set_wake_config(key="${reminderKey}", config={mode:"active", infinite:true, triggers:{atMention:true, nameMention:true, question:true}})\n· 这一轮到此为止 → qq_mark_read(key="${reminderKey}")\nthroughSeq 用你这轮处理到的 lastUnreadSeq，拿不准就省略，桥接按当前水位记。${reminderCloseHint}` + (biliIntroListText(key) ? '\n\n【你刚自动转发过内容】' + biliIntroListText(key) + '（自动发的，别否认；想聊就补两句解说）。' : '');
   }
 
   // 【提示词构建兜底】2026-11-01 教训：buildWakePromptV2 是几千行手拼字符串，
@@ -308,6 +315,23 @@ export function createGroupWakePrompt(deps) {
   // 「计划唤醒异常」那行日志里——群里看到的表现就是「她不回话，@ 也没反应」，
   // 因为群聊/私聊/概率/定时四条唤醒路径全走这一个函数。
   // 兜底策略：完整版炸了退精简版，精简版也炸就发最小提示，至少让这一轮投出去、把原因播报出来。
+  // 【构建失败兜底】构建失败时她这一轮仍是正常唤醒，只是提示词精简了；不能拿「上一轮没收尾」的
+  // 提醒冒充正常唤醒（那会误导她以为上一轮没做完）。保留当前角色/令牌和本轮原因，收尾规则一致。
+  function buildWakeFallbackPromptV2(key, reason, forcedScopeOwner = null) {
+    const roleState = readRoleState();
+    const fallbackScopeOwner = typeof forcedScopeOwner === 'boolean' ? forcedScopeOwner : scopeOwnerFor(key, getSocialV2State(key).lastWakeReason || '');
+    const fallbackRoleName = (key.startsWith('private:') || (cfg.socialV2?.role?.scopeInGroup === true && fallbackScopeOwner)) ? (roleState.role || '') : GUEST_ROLE_NAME;
+    const roleLine = fallbackRoleName ? `【当前角色】${fallbackRoleName}（完整角色卡请调用 qq_get_prompt 查看）\n\n` : '';
+    const identityLine = selfIdentityTextV2();
+    const st = getSocialV2State(key);
+    const fallbackSlotToken = slotTokenOf(st.agentToken, 'guest') || st.agentToken;
+    const tokenLine = `【会话令牌】${fallbackSlotToken}（调用二代状态工具时请在参数中带上此令牌）\n\n`;
+    const closeLine = v2ToolEnabled('waitMessages')
+      ? '收尾二选一：用 qq_set_wake_config 设置下次唤醒，或用 qq_mark_read 确认已读。等待工具返回 needWait=true 时按返回建议观察后再收尾；已满足无需再等。'
+      : '收尾二选一：用 qq_set_wake_config 设置下次唤醒，或用 qq_mark_read 确认已读。';
+    return `${roleLine}${identityLine}${tokenLine}【唤醒】${key}\n原因：${reason}\n（完整唤醒提示词构建失败，这里用精简唤醒提示。先照常看未读、该回就回，别把这段复述出去。）\n${closeLine}`;
+  }
+
   function buildWakePromptSafeV2(key, reason, forcedOwner = null) {
     let text;
     try {
@@ -315,9 +339,8 @@ export function createGroupWakePrompt(deps) {
     } catch (error) {
       log(`[reserved2] 唤醒提示词构建失败 ${key}（${reason}）：${(error && error.message) || error}；改用兜底提示`);
       try {
-        // 【2026-11-11 修·P0】名字打错了：实际定义在 16204 叫 buildWakeReminderPromptV2。
-        // 因为内层 catch 没有日志，这个错误一直是静默的 —— 第一级构建崩了就直接掉到最裸的内联文案。
-        text = buildWakeReminderPromptV2(key, forcedOwner);
+        // 兜底必须是正常唤醒提示（保留本轮原因）；不能拿「上一轮没收尾」的提醒冒充。
+        text = buildWakeFallbackPromptV2(key, reason, forcedOwner);
       } catch (error2) {
         text = `【唤醒】${key}\n原因：${reason}\n（完整唤醒提示词构建失败：${(error && error.message) || error}；精简提示也失败：${(error2 && error2.message) || error2}。先照常看未读、该回就回，别把这段复述出去。）`;
       }

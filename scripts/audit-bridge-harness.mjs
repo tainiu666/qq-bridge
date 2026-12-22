@@ -198,6 +198,10 @@ const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本�
   "../src/console/config.js",
   "../src/console/simulation.js",
   "../src/console/status.js",
+  "../src/sticker-runtime.js",
+  "../src/slang-runtime.js",
+  "../src/session-runtime.js",
+  "../src/social-reply-scheduler.js",
   "../src/console/roles.js",
   "../src/console/presets.js",
   "../src/console/slang.js",
@@ -659,6 +663,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     async close() {
       for (const timer of timers) clearTimeout(timer);
       timers.clear();
+      // Windows cannot remove a SQLite file with a live data_version reader.
+      optionalModules.exports.closeRevisionDb?.();
       fs.rmSync(temp, { recursive: true, force: true });
     },
   };

@@ -41,6 +41,8 @@ node scripts/dsh-dispatch.mjs status <任务ID>
 
 ## 补充、暂停和断线恢复
 
+大量并行会话导致已知本机端点响应慢时，可为派工进程设置 `QQB_DISPATCH_TIMEOUT_MS=60000`。有效范围为 9000 到 120000 的整数毫秒，仅延长该进程对指定端点的探测和单次 RPC 等待。未设置或超出范围时沿用默认值。超时后用原任务 ID 执行 `recover`，避免重复创建任务。
+
 ```powershell
 node scripts/dsh-dispatch.mjs followup <任务ID> --task '补一条旧数据回归' --watch
 node scripts/dsh-dispatch.mjs steer <任务ID> --task '优先核对阻塞回归并继续当前任务' --watch
