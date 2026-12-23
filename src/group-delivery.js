@@ -1,3 +1,4 @@
+import { runChat } from './chat-core.js';
 import { relevantGroupUpdate } from './group-context.js';
 import { findV2MessageBySeq, unreadMessagesV2 } from './group-history.js';
 import { isGroupReplyCancellation } from './group-send-policy.js';
@@ -44,13 +45,35 @@ export function createGroupDelivery({
     // 只在未读缓冲内检查，已移出缓冲的消息不能再通过补读取得展示回执。
     const recent = canReadUnread ? null : new Set(st.recentMessages.slice(-30).map(m => m.seq));
     const unread = unreadMessagesV2(st);
-    const update = unread.find(m => {
-      if (m.isSelf || m.recalled || m.seq <= target.seq || shown(m)) return false;
-      if (recent && !recent.has(m.seq)) return false;
+    const candidates = runChat('context', () => {
+      const seen = st.modelSeenSeqs ?? new Set();
+      const data = [target.seq, st.lastReadThroughSeq ?? 0, seen.size];
+      for (const seq of seen) data.push(Number.isSafeInteger(seq) ? seq : 0);
+      data.push(recent?.size ?? 0);
+      if (recent) {
+        if (!recent.size) return null;
+        for (const seq of recent) data.push(Number.isSafeInteger(seq) ? seq : 0);
+      }
+      for (const m of unread) {
+        if (!Number.isSafeInteger(m.seq)) return null;
+        data.push(m.seq, (m.isSelf ? 1 : 0) | (m.recalled ? 2 : 0));
+      }
+      return data;
+    }, () => {
+      const indices = [];
+      for (const [i, m] of unread.entries()) {
+        if (m.isSelf || m.recalled || m.seq <= target.seq || shown(m)) continue;
+        if (!recent || recent.has(m.seq)) indices.push(i);
+      }
+      return indices;
+    });
+    const updateIndex = candidates.find(i => {
+      const m = unread[i];
       const prev = m.previousBySender && findV2MessageBySeq(st, m.previousBySender);
       return relevantGroupUpdate(target, m, prev);
     });
-    if (!update) return null;
+    if (updateIndex === undefined) return null;
+    const update = unread[updateIndex];
     // 连同纠正之前的铺垫一起补读，保证该页包含触发拦截的消息。
     const start = unread.find(m => m.seq > target.seq && m.seq >= update.seq - 9 && !shown(m)) ?? update;
     const readTool = canReadUnread ? 'qq_get_unread_messages' : 'qq_get_recent_messages';

@@ -32,7 +32,11 @@ phash_similarity（感知哈希）、edge_structure（同尺寸边缘结构 F1�
 「比例不同，SSIM 参考性下降，看辅助指标」。原有 verdict 阈值与退出码语义保持不变。
 """
 import argparse
+import ctypes
+from functools import lru_cache
 import json
+import os
+from pathlib import Path
 import sys
 
 import numpy as np
@@ -63,7 +67,38 @@ def box(a, w):
     return (cs[w:, w:] - cs[:-w, w:] - cs[w:, :-w] + cs[:-w, :-w]) / (w * w)
 
 
+NATIVE_DIR = Path(__file__).resolve().parents[1] / 'native' / 'fidelity'
+SSIM_LIB = NATIVE_DIR / 'target' / ('ssim' + ('.dll' if os.name == 'nt' else
+                                              '.dylib' if sys.platform == 'darwin' else '.so'))
+
+
+@lru_cache(maxsize=1)
+def load_ssim(lib=SSIM_LIB):
+    try:
+        fn = ctypes.CDLL(str(lib)).qq_ssim7_v1
+    except (OSError, AttributeError):
+        return None
+    array = np.ctypeslib.ndpointer(dtype=np.float64, ndim=2, flags=('C_CONTIGUOUS', 'ALIGNED'))
+    fn.argtypes = [array, array, array, ctypes.c_size_t, ctypes.c_size_t]
+    fn.restype = ctypes.c_int
+    return fn
+
+
 def ssim_map(a, b, w=7):
+    # gray_arr supplies contiguous float64 arrays with integer luminance.
+    if (w == 7 and 65536 <= a.size <= 32 * 1024**2 and a.shape == b.shape
+            and a.ndim == 2 and min(a.shape) >= 4 and max(a.shape) <= 32768
+            and all(x.dtype == np.float64 and x.flags.c_contiguous and x.flags.aligned
+                    for x in (a, b)) and os.getenv('QQB_NATIVE_SSIM') != '0'):
+        fn = load_ssim()
+        if fn is not None:
+            out = np.empty_like(a)
+            if fn(a, b, out, *a.shape) == 0:
+                return out
+    return numpy_ssim_map(a, b, w)
+
+
+def numpy_ssim_map(a, b, w=7):
     C1, C2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
     mu_a, mu_b = box(a, w), box(b, w)
     saa = box(a * a, w) - mu_a ** 2
@@ -90,8 +125,30 @@ def edge_f1(ea, eb):
     return 2 * prec * rec / (prec + rec + 1e-9)
 
 
+@lru_cache(maxsize=1)
+def load_rgb(lib=SSIM_LIB):
+    try:
+        fn = ctypes.CDLL(str(lib)).qq_rgb_stats_v1
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [np.ctypeslib.ndpointer(dtype=np.uint8, ndim=3, flags="C_CONTIGUOUS"),
+                   ctypes.c_size_t, np.ctypeslib.ndpointer(dtype=np.float64, shape=(4,))]
+    fn.restype = ctypes.c_int
+    return fn
+
+
 def color_stats(im, size):
-    a = np.asarray(im.resize(size, Image.LANCZOS), dtype=np.float64)
+    scaled = im.resize(size, Image.LANCZOS)
+    pixels = scaled.width * scaled.height
+    if (scaled.mode == 'RGB' and 65536 <= pixels <= 32 * 1024**2
+            and os.getenv('QQB_NATIVE_SSIM') != '0'):
+        fn = load_rgb()
+        if fn is not None:
+            rgb = np.asarray(scaled)
+            out = np.empty(4, dtype=np.float64)
+            if fn(rgb, pixels, out) == 0:
+                return {'mean': out[:3], 'sat': float(out[3])}
+    a = np.asarray(scaled, dtype=np.float64)
     sat = a.max(axis=2) - a.min(axis=2)
     return {'mean': a.mean(axis=(0, 1)), 'sat': float(sat.mean())}
 
@@ -240,8 +297,10 @@ def main():
     ga, gb = gray_arr(base, size), gray_arr(gi, size)
     smap = ssim_map(ga, gb)
     s = float(smap.mean())
-    # 整图 SSIM 只作为参考值报出来（拼版时它没有判定意义，别拿它当结论）
-    whole = float(ssim_map(gray_arr(si, si.size), gray_arr(gi, si.size)).mean())
+    # 整图 SSIM 只作为参考值报出来（拼版时它没有判定意义，别拿它当结论）。
+    # whole 时 base 就是整图，s 已是整图 SSIM，直接复用，避免再算一遍。
+    whole = s if panel == 'whole' else float(
+        ssim_map(gray_arr(si, si.size), gray_arr(gi, si.size)).mean())
 
     # 分块：找出改动最集中的区域
     h, w = smap.shape

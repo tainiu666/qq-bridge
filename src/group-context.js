@@ -1,3 +1,5 @@
+import { runChat, historyIndex } from './chat-core.js';
+
 // 群聊的弱文本线索只用于选择要看的话题。昵称不授予身份或权限。
 const declined = /(?:没(?:有)?|不是|并不是|又没|别|不用|不需要)(?:在|让|找)?(?:问|叫|喊|找|跟|和|请)?\s*@?$/u;
 const callStart = /^(?:你(?!们)|请|帮|麻烦|来|快|给我|看看|在吗|在不在|能不能|能否|可以|怎么|为啥|为什么|说说|讲讲|画|发个|查一下|听我|别|停|出来)/u;
@@ -61,11 +63,11 @@ export function changesSubject(previous, next) {
 // 引用链只使用本群已经记下的消息 ID。群员正文里的“seq=…”不能改变归属。
 export function groupLinks(recent, { replyId, userId, address, plain, now }) {
   if (replyId) {
-    const quoted = recent.findLast(m => String(m.messageId ?? '') === String(replyId));
+    const quoted = recent[historyIndex(recent, replyId, true, 'messageId')];
     if (!quoted || quoted.recalled) return {};
     const seq = quoted.isSelf ? quoted.inReplyToSeq : quoted.seq;
     if (!seq) return {};
-    const original = quoted.isSelf ? recent.findLast(m => m.seq === seq) : quoted;
+    const original = quoted.isSelf ? recent[historyIndex(recent, seq, true)] : quoted;
     if (original?.recalled) return {};
     return { replyToSeq: seq, threadSeq: original?.threadSeq || seq };
   }
@@ -92,9 +94,12 @@ export function groupLinks(recent, { replyId, userId, address, plain, now }) {
 const supplementLead = /^(?:还有|另外|顺便|对了|再(?:说|补充|加|强调)|补充(?:一下|一句)?|追加|更正|纠正|刚才说的|上面说的|我是说|应该说)/u;
 const thirdPartyTurn = /(?:^|[，,。！!？?；;\s])(?:你们|你俩|你们俩|大家|各位|楼上|楼下|他俩|他们|她们|几位)(?:[，,：:\s]*)(?:觉得|怎么看|来|帮|说说|看看|说|聊|上|打|一起|呢)|(?:^|[，,。！!？?；;\s])(?:找|问|叫|让|跟)(?:他|她|他们|她们)(?:去|聊|说|吧|呢)?|@[^\s@，,。！!？?]{1,24}|(?:^|[，,：:\s])[^\s，,：:。！!？?]{1,10}[，,：:]\s*(?:你|您)(?:来|帮|看看|说说|觉得|怎么看|呢|试试)/u;
 const topicStopChars = new Set('的了呢吗吧啊呀嘛哦嗯我你他她它们在是有就不都很也还要会这那个些和与及把被给让对跟向从到为以于之其而且但是因为所以如果可能应该已经一下一是不没别'.split(''));
+function topicText(text) {
+  return String(text || '').toLowerCase().replace(/[^\p{Script=Han}a-z0-9]+/gu, ' ').trim();
+}
 function topicBigrams(text) {
   const set = new Set();
-  const s = String(text || '').toLowerCase().replace(/[^\p{Script=Han}a-z0-9]+/gu, ' ').trim();
+  const s = topicText(text);
   for (const chunk of s.split(/\s+/u)) {
     if (/^[a-z0-9]+$/u.test(chunk)) { if (chunk.length >= 2) set.add(chunk); continue; }
     const han = chunk.match(/\p{Script=Han}/gu) || [];
@@ -106,8 +111,20 @@ function topicBigrams(text) {
   return set;
 }
 function sameTopic(targetText, text) {
-  const a = topicBigrams(targetText);
-  for (const gram of topicBigrams(text)) if (a.has(gram)) return true;
+  const [same] = runChat('topics', () => {
+    const left = topicText(targetText), right = topicText(text);
+    if (left.length + right.length > 65536) return null;
+    const data = [0];
+    for (const ch of left) data.push(ch.codePointAt(0));
+    data[0] = data.length - 1;
+    for (const ch of right) data.push(ch.codePointAt(0));
+    return data;
+  }, () => {
+    const a = topicBigrams(targetText);
+    for (const gram of topicBigrams(text)) if (a.has(gram)) return [1];
+    return [0];
+  });
+  if (same) return true;
   const prior = subjects.filter(re => re.test(targetText));
   return prior.length > 0 && prior.some(re => re.test(text));
 }

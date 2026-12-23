@@ -253,16 +253,49 @@ def worker_call(endpoint, payload, timeout=120.0, probe=True):
     return _worker_http(state, endpoint, payload, timeout=timeout)
 
 
+# 等待/重试参数：持锁者最多等约 2.5s 拉起 worker；排队者等到 6s（与 worker 自身等锁一致）。
+_WORKER_START_WAIT = 2.5
+_WORKER_LOCK_WAIT = 6.0
+_WORKER_START_LOCK_STALE = 15.0
+_WORKER_POLL = 0.12
+
+
+def _worker_pid_alive(pid):
+    from qa_worker import pid_alive
+    return pid_alive(pid)
+
+
+def _start_lock_stale(lock_path):
+    """start.lock 超过 15 秒，或持锁 pid 已不存在 → 陈旧锁，排队者可清理后接手重试。"""
+    try:
+        if time.time() - os.path.getmtime(lock_path) > _WORKER_START_LOCK_STALE:
+            return True
+        with open(lock_path, encoding="ascii", errors="replace") as f:
+            raw = f.read().strip()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    try:
+        return not _worker_pid_alive(int(raw))
+    except ValueError:
+        return False
+
+
 def ensure_worker():
-    """拉起 detached worker：每进程只试一次，最多等约 2.5 秒，拿不到就不阻塞 qa。"""
+    """拉起 detached worker：复用已有健康 worker；启动失败不锁死，下次调用可重试。"""
     if not worker_enabled():
         return False
     if worker_health(timeout=0.6):
-        return True
-    with _WORKER_STATE["start_lock"]:
-        if _WORKER_STATE["start_tried"]:
-            return False
         _WORKER_STATE["start_tried"] = True
+        return True
+    # 同进程多线程只让一个去拉；拿不到锁说明别人在拉，等它的结果即可。
+    if not _WORKER_STATE["start_lock"].acquire(timeout=_WORKER_LOCK_WAIT):
+        return worker_health(timeout=0.4)
+    try:
+        if worker_health(timeout=0.6):
+            _WORKER_STATE["start_tried"] = True
+            return True
         py = comfy_python()
         if not py:
             return False
@@ -273,10 +306,10 @@ def ensure_worker():
                 os.makedirs(parent, exist_ok=True)
         except OSError:
             return False
-        # 起始锁：多个 qa 进程同时拉起时只让一个去起，其余的等健康检查
+        # 起始锁：多个 qa 进程同时拉起时只让一个去起，其余的排队等健康。
         start_lock = state_path + ".start.lock"
         acquired = False
-        deadline = time.time() + 2.5
+        deadline = time.time() + _WORKER_LOCK_WAIT
         while time.time() < deadline:
             try:
                 fd = os.open(start_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -287,21 +320,25 @@ def ensure_worker():
                 acquired = True
                 break
             except FileExistsError:
+                # 持锁者可能刚把 worker 起好：健康就复用。
                 if worker_health(timeout=0.4):
+                    _WORKER_STATE["start_tried"] = True
                     return True
-                try:
-                    if time.time() - os.path.getmtime(start_lock) > 15:
+                # 持锁者失败退出或锁陈旧：清掉锁，由排队者接手重试。
+                if _start_lock_stale(start_lock):
+                    try:
                         os.unlink(start_lock)
-                        continue
-                except OSError:
+                    except OSError:
+                        time.sleep(_WORKER_POLL)
                     continue
-                time.sleep(0.12)
+                time.sleep(_WORKER_POLL)
             except OSError:
                 return False
         if not acquired:
             return False
         try:
             if worker_health(timeout=0.4):
+                _WORKER_STATE["start_tried"] = True
                 return True
             cmd = [py, os.path.join(ROOT, "tools", "qa_worker.py")]
             kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -313,19 +350,25 @@ def ensure_worker():
             else:
                 kwargs["start_new_session"] = True
             subprocess.Popen(cmd, **kwargs)
-            wait_until = time.time() + 2.5
+            wait_until = time.time() + _WORKER_START_WAIT
             while time.time() < wait_until:
                 if worker_health(timeout=0.4):
+                    _WORKER_STATE["start_tried"] = True
                     return True
-                time.sleep(0.12)
+                time.sleep(_WORKER_POLL)
+            # 没等到健康：保持 start_tried=False，下次调用还能重试。
+            _WORKER_STATE["start_tried"] = False
             return False
         except Exception:
+            _WORKER_STATE["start_tried"] = False
             return False
         finally:
             try:
                 os.unlink(start_lock)
             except OSError:
                 pass
+    finally:
+        _WORKER_STATE["start_lock"].release()
 
 
 def fish(path, style=None, ignore_size=False, profile=None):
@@ -389,14 +432,14 @@ def prescreen(path, conf=0.35, want_faces=None, want_hands=0):
 
     data = None
     if worker_enabled():
-        ensure_worker()
+        ready = ensure_worker()
         res = worker_call("/prescreen", {
             "image": os.path.abspath(path),
             "out": out_jpg,
             "conf": float(conf),
             "faces": faces_arg,
             "hands": hands_arg,
-        }, timeout=300.0)
+        }, timeout=300.0, probe=not ready)
         if isinstance(res, dict) and "faces" in res:
             data = res
             data["image"] = path
@@ -439,14 +482,14 @@ def sheet(path, hands=None, faces=None, handoff=False):
     os.makedirs(PICK, exist_ok=True)
     out_jpg = os.path.join(PICK, "audit_%s.jpg" % os.path.splitext(os.path.basename(path))[0])
     if worker_enabled():
-        ensure_worker()
+        ready = ensure_worker()
         res = worker_call("/sheet", {
             "image": os.path.abspath(path),
             "out": out_jpg,
             "hands": list(hands or []),
             "faces": list(faces or []),
             "handoff": bool(handoff),
-        }, timeout=180.0)
+        }, timeout=180.0, probe=not ready)
         if isinstance(res, dict) and res.get("busy"):
             print("QA sheet worker busy, skipping sheet", file=sys.stderr)
             return None

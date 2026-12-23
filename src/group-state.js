@@ -101,6 +101,66 @@ export function snapshotTail(value, limit) {
   return value.length > limit ? value.slice(-limit) : value;
 }
 
+// 保存时只对内容相等的大字段复用上次序列化文本：逐值比较能发现原地深层修改、删除与顺序变化；
+// 缓存随 savedRows 在落盘成功后才提交，失败重试仍按当前值重新生成。
+const CACHED_STATE_FIELDS = new Set([
+  'recentMessages', 'unread', 'pendingCatchup', 'modelSeenSeqs', 'memory', 'seenForwardIds'
+]);
+
+// Keep primitive values and key order detached from the mutable state. Custom
+// JSON hooks must always run again, even after replacing a Date with {}.
+const uncached = Symbol('uncached');
+function snapshotValue(a) {
+  if (typeof a?.toJSON === 'function') return uncached;
+  if (!a || typeof a !== 'object') return a;
+  if (Array.isArray(a)) return a.map(snapshotValue);
+  const keys = Object.keys(a);
+  return { keys, values: keys.map(k => snapshotValue(a[k])) };
+}
+
+function sameJsonValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || typeof a.toJSON === 'function') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameJsonValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  let i = 0;
+  for (const key in a) {
+    if (key !== b.keys[i] || !Object.hasOwn(a, key)) return false;
+    const y = b.values[i++];
+    if (a[key] !== y && !sameJsonValue(a[key], y)) return false;
+  }
+  return i === b.keys.length;
+}
+
+// 返回整行 JSON 文本与变化字段的缓存；字段顺序与直接 JSON.stringify(row) 一致。
+function serializeStateRow(row, cachedFields) {
+  const parts = [];
+  const updates = {};
+  for (const name of Object.keys(row)) {
+    const value = row[name];
+    if (value === undefined) continue;
+    if (CACHED_STATE_FIELDS.has(name)) {
+      const cached = cachedFields?.[name];
+      if (cached && sameJsonValue(value, cached.value)) {
+        parts.push(JSON.stringify(name) + ':' + cached.text);
+        continue;
+      }
+      const text = JSON.stringify(value);
+      if (text === undefined) continue;
+      parts.push(JSON.stringify(name) + ':' + text);
+      updates[name] = { text, value: snapshotValue(value) };
+      continue;
+    }
+    const text = JSON.stringify(value);
+    if (text !== undefined) parts.push(JSON.stringify(name) + ':' + text);
+  }
+  return { text: '{' + parts.join(',') + '}', updates };
+}
+
 export function createGroupState({
   cfg, fs, SOCIAL_V2_FILE, atomicWriteTextSynced, rememberAgentToken, log,
   shadow = process.env.QQ_BRIDGE_TEST_LIVE !== '0' && (process.env.QQB_GROUP_SQLITE === undefined
@@ -458,11 +518,12 @@ export function createGroupState({
           seenForwardIds: Array.from(seenForwardIds.get(key) || []).slice(-1000)
         };
         // Callers may mutate nested fields in place. Compare values, never references.
-        const text = JSON.stringify(row);
         const previous = savedRows.get(key);
+        const { text, updates } = serializeStateRow(row, previous?.fields);
         if (previous?.text !== text) {
           dirty = true;
-          changes.set(key, { text, member: JSON.stringify(String(key)) + ':' + text });
+          const fields = previous?.fields ? { ...previous.fields, ...updates } : updates;
+          changes.set(key, { text, member: JSON.stringify(String(key)) + ':' + text, fields });
         }
       }
       if (!dirty) return true;

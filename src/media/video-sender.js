@@ -183,17 +183,29 @@ export function createVideoSender(deps) {
         const dir = path.join(STATE_DIR, 'bili');
         fs.mkdirSync(dir, { recursive: true });
         const prefix = 'vf-' + crypto.randomUUID();
-        for (const [i, stop] of stops.entries()) {
-          const frame = path.join(dir, `${prefix}-${i}.jpg`);
-          framePaths.push(frame);
+        const frames = stops.map((stop, i) => ({ stop, file: path.join(dir, `${prefix}-${i}.jpg`) }));
+        framePaths.push(...frames.map((frame) => frame.file));
+        const extract = async (list, merged) => {
+          // 合并模式：每个输入独立 -ss，再按输入顺序 -map 到各自的输出文件。
+          const args = merged
+            ? ['-y', '-loglevel', 'error', ...list.flatMap(({ stop }) => ['-ss', stop, '-i', filePath]),
+              ...list.flatMap(({ file }, i) => ['-map', `${i}:v:0`, '-frames:v', '1', '-q:v', '3', file])]
+            : ['-y', '-loglevel', 'error', '-ss', list[0].stop, '-i', filePath, '-frames:v', '1', '-q:v', '3', list[0].file];
+          let ok = false;
           try {
-            const extracted = await runMediaProcess(ffmpeg, ['-y', '-loglevel', 'error', '-ss', stop, '-i', filePath, '-frames:v', '1', '-q:v', '3', frame],
-              { timeoutMs: 30_000, stage: 'video-fallback-frame' });
-            if (extracted.status !== 0) {
-              try { fs.unlinkSync(frame); } catch {}
-              log('[video] 抽帧失败：' + (extracted.error?.message ?? extracted.status));
-            }
+            const extracted = await runMediaProcess(ffmpeg, args, { timeoutMs: 30_000, stage: 'video-fallback-frame' });
+            ok = extracted.status === 0;
+            if (!ok) log('[video] 抽帧失败：' + (extracted.error?.message ?? extracted.status));
           } catch (error) { log('[video] 抽帧失败：' + (error?.message ?? error)); }
+          if (!ok) for (const { file } of list) { try { fs.unlinkSync(file); } catch {} }
+          return ok;
+        };
+        // 一次 FFmpeg 内完成全部抽帧；失败（含异常/超时）才退回逐帧独立抽取，半成品先清掉。
+        // 发送阶段仍按 framePaths 顺序逐帧发送，每帧只读一次、只发一次。
+        if (frames.length === 1) {
+          await extract(frames, false);
+        } else if (!await extract(frames, true)) {
+          for (const frame of frames) await extract([frame], false);
         }
         let delivered;
         for (const frame of framePaths) {

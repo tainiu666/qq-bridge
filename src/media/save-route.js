@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import { resolveMediaFfmpegPath } from '../ffmpeg-path.js';
+import { createHashIndex, hashMediaBuffer } from './hash-index.js';
 export function registerMediaSaveRoutes(on, deps) {
   const {
     normalizeConvKeyInput, isAgentCall, agentTokenOk, validateFetchUrl, MEDIA_FETCH_ALLOW_PORTS, path,
@@ -9,6 +11,13 @@ export function registerMediaSaveRoutes(on, deps) {
     downloadWithYtDlp, biliPartNumber, fetchVideoViaEgo, probeVideoAudio, videoPlatformName,
     safeFetchBuffer, looksLikeImageBuffer, setTimeout, fetch, clearTimeout,
   } = deps;
+
+  // 跨请求复用同一份索引缓存；索引文件签名变化时才重读磁盘。
+  const xgHashIndex = createHashIndex({
+    file: path.join(STATE_DIR, 'agents', 'xg', '.hashes.json'),
+    fs,
+    path,
+  });
 
   on('POST', '/api/media/save', async ({ req, readBody, sendJson }) => {
     const body = await readBody();
@@ -33,7 +42,6 @@ export function registerMediaSaveRoutes(on, deps) {
     const u = parsedMediaUrl.url;
     const xgDir = path.join(STATE_DIR, 'agents', 'xg');
     const vidDir = path.join(xgDir, 'videos');
-    const xgHashPath = path.join(xgDir, '.hashes.json');
     if (!kind) kind = (/\.(mp4|m3u8|webm|mov)(\?|$)/i.test(rawUrl) || /twitter\.com|x\.com/.test(rawUrl)
       || (isDouyinUrl(rawUrl) && (douyinPostKind(rawUrl) === 'video' || new URL(rawUrl).hostname === 'v.douyin.com'))
       || (ytdlpPlatform(rawUrl) === 'bilibili' && extractBiliUrls(rawUrl).length > 0)) ? 'video' : 'image';
@@ -177,12 +185,11 @@ export function registerMediaSaveRoutes(on, deps) {
       const ct = buf[0] === 0xff ? 'image/jpeg'
         : (buf[0] === 0x89 ? 'image/png'
           : (buf.toString('ascii', 0, 3) === 'GIF' ? 'image/gif' : 'image/webp'));
-      const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
-      let hashIdx = {};
-      try { hashIdx = JSON.parse(fs.readFileSync(xgHashPath, 'utf8')); } catch {}
-      if (hashIdx[hash] && fs.existsSync(hashIdx[hash])) {
+      const hash = hashMediaBuffer(buf);
+      const duplicatePath = xgHashIndex.lookup(hash);
+      if (duplicatePath) {
         log('[攒图] 重复图已跳过：' + hash);
-        sendJson({ ok: true, kind: 'image', duplicate: true, sent: false, path: hashIdx[hash], bytes: buf.length });
+        sendJson({ ok: true, kind: 'image', duplicate: true, sent: false, path: duplicatePath, bytes: buf.length });
         return;
       }
       const ext = buf[0] === 0xff ? 'jpg'
@@ -246,7 +253,7 @@ export function registerMediaSaveRoutes(on, deps) {
         }
         if (!judge) log('[攒图] 视觉审核无结论（放行 ' + vstatus + '）：' + vt.slice(0, 150));
       } catch (e) { log('[攒图] 视觉审核异常（放行）：' + String(e?.message ?? e).slice(0, 120)); }
-      try { hashIdx[hash] = file; fs.writeFileSync(xgHashPath, JSON.stringify(hashIdx)); } catch {}
+      try { xgHashIndex.record(hash, file); xgHashIndex.save({ snapshot: false }); } catch {}
       // 保存与投递分开，只有显式发图请求才进入发送队列。
       log('[攒图] ' + key + ' → ' + file + '（' + Math.round(buf.length / 1024) + 'KB）');
       sendJson({ ok: true, kind: 'image', path: file, bytes: buf.length, sent: false });

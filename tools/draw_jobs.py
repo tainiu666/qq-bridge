@@ -203,7 +203,8 @@ def _locked_index(fn):
 @_locked_index
 def load_jobs(file=None):
     merged, order, tail = _index_state(resolve_jobs_file(file))
-    out = [dict(merged[j]) for j in order]
+    # 每条记录只做一次深拷贝；不再额外 deepcopy 整个列表。
+    out = [copy.deepcopy(merged[j]) for j in order]
     if tail:
         jid = str(tail['id'])
         patch = {k: v for k, v in tail.items() if k in _JOB_FIELDS}
@@ -212,7 +213,27 @@ def load_jobs(file=None):
             out.append(patch)
         else:
             hit.update(patch)
-    return copy.deepcopy(out)
+    return out
+
+
+@_locked_index
+def _pending_jobs(file=None):
+    """对账快照：只浅拷贝仍 pending 且带 prompt_id 的记录，不深拷贝终态任务。"""
+    merged, order, tail = _index_state(resolve_jobs_file(file))
+    tail_id = str(tail['id']) if tail else None
+    tail_patch = {k: v for k, v in tail.items() if k in _JOB_FIELDS} if tail else None
+    ids = order if tail_id is None or tail_id in merged else [*order, tail_id]
+    out = []
+    for jid in ids:
+        rec = merged.get(jid)
+        if rec is None:
+            rec = {}
+        if jid == tail_id:
+            rec = dict(rec)
+            rec.update(tail_patch)
+        if rec.get('status') in PENDING_STATUSES and rec.get('prompt_id'):
+            out.append(dict(rec))
+    return out
 
 
 @_locked_index
@@ -771,8 +792,7 @@ def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
     started = monotonic()
     deadline = started + budget_s
     results = []
-    pending = [j for j in load_jobs(jobs_file)
-               if j.get('status') in PENDING_STATUSES and j.get('prompt_id')]
+    pending = _pending_jobs(jobs_file)
     pid_check = is_pid_alive or pid_alive
     candidates = []
     for idx, job in enumerate(pending):
@@ -924,6 +944,7 @@ def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
                     if saved is None:
                         complete = False
                         break
+                    job = saved
                 else:
                     complete = False
             # 下载中断/部分成功时保持 pending，已落盘的图记在 reconcile_files 里，下次不重下
@@ -936,8 +957,8 @@ def reconcile_pending(file=None, comfy_url=None, budget_ms=RECONCILE_BUDGET_MS,
                     except Exception:
                         pass
             try:
-                saved = update_job(job['id'], file=jobs_file, status='reconciled', files=downloaded,
-                           finished_at=now_ms(), error=None)
+                saved = update_job(job['id'], file=jobs_file, status='reconciled',
+                           files=downloaded, finished_at=now_ms(), error=None)
             except Exception:
                 continue
             if saved is None:

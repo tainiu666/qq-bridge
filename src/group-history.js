@@ -1,3 +1,4 @@
+import { runChat, historyIndex, historyBatch } from './chat-core.js';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { groupLinks, inferLikelyAddressee } from './group-context.js';
 import { refreshTopicMentions } from './group-memory.js';
@@ -21,16 +22,25 @@ export function unreadCountV2(st) {
 }
 // Skip entries no longer retained, but never jump across an unseen buffered message.
 export function readThroughSeqV2(st, additional = []) {
-  const seen = new Set(st.modelSeenSeqs || []);
+  const seen = Array.isArray(additional) && !additional.length && st.modelSeenSeqs instanceof Set
+    ? st.modelSeenSeqs : new Set(st.modelSeenSeqs || []);
   for (const msg of additional) if (Number.isSafeInteger(msg?.seq) && msg.seq > 0) seen.add(msg.seq);
   const lastUnread = Number.isSafeInteger(st.lastUnreadSeq) ? st.lastUnreadSeq : 0;
   const confirmed = Number.isSafeInteger(st.lastReadThroughSeq) ? st.lastReadThroughSeq : 0;
-  let through = lastUnread;
-  for (const m of unreadMessagesV2(st)) {
-    const seq = m?.seq;
-    if (Number.isSafeInteger(seq) && seq > confirmed && !seen.has(seq)) through = Math.min(through, seq - 1);
-  }
-  return Math.max(confirmed, through);
+  const unread = st.pendingCatchup?.length ? unreadMessagesV2(st) : st.unread;
+  return runChat('receipts', () => {
+    const data = [lastUnread, confirmed, seen.size];
+    for (const seq of seen) data.push(Number.isSafeInteger(seq) && seq > 0 ? seq : 0);
+    for (const m of unread) data.push(Number.isSafeInteger(m?.seq) && m.seq > 0 ? m.seq : 0);
+    return data;
+  }, () => {
+    let through = lastUnread;
+    for (const m of unread) {
+      const seq = m?.seq;
+      if (Number.isSafeInteger(seq) && seq > confirmed && !seen.has(seq)) through = Math.min(through, seq - 1);
+    }
+    return [Math.max(confirmed, through)];
+  })[0];
 }
 
 export function noteModelMessagesV2(st, messages) {
@@ -66,8 +76,9 @@ export function acknowledgeMessagesV2(st, throughSeq) {
 export function findV2MessageBySeq(st, seq) {
   if (!st || !Number.isSafeInteger(seq)) return null;
   for (const list of [st.unread, st.pendingCatchup, st.recentMessages]) {
-    const hit = (Array.isArray(list) ? list : []).find((m) => m && m.seq === seq);
-    if (hit) return hit;
+    if (!Array.isArray(list) || !list.length) continue;
+    const index = historyIndex(list, seq);
+    if (index >= 0) return list[index];
   }
   return null;
 }
@@ -527,9 +538,11 @@ export function createGroupHistory({
     const ordered = Array.isArray(st.recentMessages) ? st.recentMessages : [];
     if (ordered.length) {
       for (const field of ['messages', 'recent']) {
-        for (const view of packet[field]) {
-          if (!view || view.isSelf) continue;
-          const raw = ordered.find(m => m && m.seq === view.seq) || view;
+        const views = packet[field].filter(view => view && !view.isSelf);
+        if (!views.length) continue;
+        const positions = historyBatch(ordered, views.map(view => view.seq));
+        for (const [i, view] of views.entries()) {
+          const raw = ordered[positions[i] - 1] || view;
           const hint = inferLikelyAddressee(ordered, raw, { now });
           if (!hint) continue;
           view.likelyAddressee = hint.name;

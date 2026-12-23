@@ -1,3 +1,5 @@
+import { historyDetail, historyPage } from '../chat-core.js';
+
 export function registerGroupHistoryRoutes(on, deps) {
   const {
     authorizeGroup, getSocialV2State, unreadMessagesV2, noteModelMessagesV2, readThroughSeqV2,
@@ -22,8 +24,7 @@ export function registerGroupHistoryRoutes(on, deps) {
     // Preserve the old tail read by default; cursor paging lets a backlog
     // larger than one response be read completely, even outside recent.
     const unread = unreadMessagesV2(st);
-    const messages = afterSeq === null ? unread.slice(-limit)
-      : unread.filter((m) => Number.isSafeInteger(m.seq) && m.seq > afterSeq).slice(0, limit);
+    const messages = historyPage(unread, limit, afterSeq);
     const readThroughSeq = req.headers['x-agent-token'] ? noteModelMessagesV2(st, messages) : readThroughSeqV2(st);
     sendJson({ ok: true, key, unreadCount: unread.length, messages, readThroughSeq });
   });
@@ -106,7 +107,7 @@ export function registerGroupHistoryRoutes(on, deps) {
     if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return; }
     if (!authorizeGroup(req, key, 'getMyRecent', sendJson)) return;
     const st = getSocialV2State(key);
-    const mine = st.recentMessages.filter((m) => m.isSelf).slice(-limit);
+    const mine = historyPage(st.recentMessages, limit, null, true);
     sendJson({ ok: true, key, messages: mine, readThroughSeq: readThroughSeqV2(st) });
   });
 
@@ -126,8 +127,7 @@ export function registerGroupHistoryRoutes(on, deps) {
     const id = Number(keyMatch[2]);
     try {
       const st = getSocialV2State(key);
-      const findLocal = () => [...st.recentMessages, ...unreadMessagesV2(st)]
-        .find((m) => m && (String(m.seq) === messageId || (m.messageId && String(m.messageId) === messageId)));
+      const findLocal = () => historyDetail([...st.recentMessages, ...unreadMessagesV2(st)], messageId);
       const localInfo = (m) => ({
         sender: String(m.sender || ''),
         text: String(m.text || m.plain || '').slice(0, 200),

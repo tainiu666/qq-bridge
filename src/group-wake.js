@@ -1,3 +1,5 @@
+import { runChat } from './chat-core.js';
+
 // 唤醒配置纯策略：默认配置、配置语义比较、沉睡/观察闸门、唤醒原因与批量窗口。
 // 全部是纯函数（给定输入 → 给定输出）：不读文件、不写状态、不起定时器、不连 QQ。
 //
@@ -354,16 +356,36 @@ export function evaluateWakeTrigger({
   if (tr.anyMessage) return 'anyMessage';
   if (Array.isArray(tr.keywords) && tr.keywords.length) {
     const lower = asText(plainText).toLowerCase();
-    for (const kw of tr.keywords) {
-      const kwStr = asText(kw).toLowerCase();
-      if (!kwStr) continue;
-      // 短英文/数字关键词（如 DS/R1）用词边界匹配，避免 ADS/BDSM/DSL 误触发。
-      if (/^[a-z0-9]+$/.test(kwStr) && kwStr.length <= 4) {
-        if (new RegExp(`\\b${kwStr}\\b`, 'i').test(lower)) return `keyword:${kw}`;
-      } else if (lower.includes(kwStr)) {
-        return `keyword:${kw}`;
+    const [position] = runChat('keywords', () => {
+      if (lower.length > 65536 || tr.keywords.length > 1024) return null;
+      const data = [];
+      const append = text => {
+        data.push(text.length);
+        for (let i = 0; i < text.length; i++) data.push(text.charCodeAt(i));
+      };
+      append(lower);
+      let work = 0;
+      for (const kw of tr.keywords) {
+        const word = asText(kw).toLowerCase();
+        work += word.length * lower.length;
+        if (work > 4000000 || data.length + word.length + 1 > 262144) return null;
+        append(word);
       }
-    }
+      return data;
+    }, () => {
+      for (const [i, kw] of tr.keywords.entries()) {
+        const kwStr = asText(kw).toLowerCase();
+        if (!kwStr) continue;
+        // 短英文/数字关键词（如 DS/R1）用词边界匹配，避免 ADS/BDSM/DSL 误触发。
+        if (/^[a-z0-9]+$/.test(kwStr) && kwStr.length <= 4) {
+          if (new RegExp(`\\b${kwStr}\\b`, 'i').test(lower)) return [i + 1];
+        } else if (lower.includes(kwStr)) {
+          return [i + 1];
+        }
+      }
+      return [0];
+    });
+    if (position) return 'keyword:' + tr.keywords[position - 1];
   }
   if (!addressedToOther && tr.question && isDirectedAtAi(plainText)) return 'question';
   if (Array.isArray(tr.speakerIds) && tr.speakerIds.length) {

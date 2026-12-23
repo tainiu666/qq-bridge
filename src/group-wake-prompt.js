@@ -1,3 +1,4 @@
+import { chatThread } from './chat-threads.js';
 import { pickRelevantStickers, formatRelevantStickerHint } from './chat-relevance.js';
 
 export function createGroupWakePrompt(deps) {
@@ -195,6 +196,11 @@ export function createGroupWakePrompt(deps) {
     }
     if (lastMsg && looksLikeUnfinished(String(lastMsg.tail || lastMsg.plain || lastMsg.text || ''))) statusBits.push('对方可能没说完');
     if (lastAiMin != null) statusBits.push(`你上次发言 ${lastAiMin} 分钟前`);
+    if (groupChat && triggeredSeq) {
+      const thread = chatThread(st.recentMessages, triggeredSeq);
+      if (thread.relatedSeqs.length > 1) statusBits.push('同一话题优先看序号 ' + thread.relatedSeqs.slice(-10).join('、') + '，不要混入别人的提问');
+      if (thread.switched) statusBits.push('前后可能有话题切换，先核实问题归属，不串话');
+    }
     const statusLine = `【此刻状态】${statusBits.join('；')}\n\n`;
     const wc = st.wakeConfig || {};
     const wcTr = wc.triggers || {};

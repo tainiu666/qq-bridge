@@ -34,3 +34,11 @@
 ## 离线性能样本
 
 tools/bench_palette_index.py 的 100 张合成图批量索引三轮输出一致。Python 耗时 2082.87、2016.56、2104.51 ms，原生路径耗时 511.93、471.65、503.13 ms。每批共 101 次管道往返，包含一次握手。计时覆盖批量建索引，不能据此推算 QQ 消息端到端延时。
+
+## 图像保真检查的可选加速
+
+`tools/fidelity_check.py` 在整图模式复用 SSIM，分栏模式独立计算栏内与整图结果。仅 SSIM 和 RGB 统计使用本地动态库，边缘检测继续使用 NumPy。
+
+在项目根目录执行 `python -B tools/bench_fidelity_native.py` 可用本机 rustc 编译临时库并做离线对照。加 `--install` 时，只有逐项结果一致且 1024×1024 两项中位耗时分别至少减少 30%，才原子替换 `native/fidelity/target/` 下的动态库。需要 Python、NumPy、Pillow 和本机 Rust 编译器。动态库不入库，换机器或修改 Rust 源码后需重新构建。
+
+未安装、接口不可用、尺寸不适合或设置 `QQB_NATIVE_SSIM=0` 时使用 NumPy。新启动的 Python 进程读取本机动态库。验证可运行 `node scripts/test-perf-fidelity.mjs`，涵盖整图、分栏、禁用及无库回退。
