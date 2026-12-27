@@ -71,9 +71,10 @@ test('reply waits only for the remaining quiet time after model reading', () => 
   append('complete message');
   await h.sendWakePromptV2(key, 'question');
   st.lastIncomingAt = Date.now() - 600;
-  const result = await request('wait', { purpose: 'reply', timeoutMs: 1500, quietMs: 800 });
+  const result = await request('wait', { purpose: 'reply', timeoutMs: 2500, quietMs: 1500 });
   assert.equal(result.data.quiet, true);
-  assert.ok(result.data.waitedMs >= 100 && result.data.waitedMs < 600, `remaining wait was ${result.data.waitedMs}ms`);
+  // 目标剩余等待约 900ms；给 CI 调度与本地 HTTP 往返留足够余量，同时证明没有等满 quietMs。
+  assert.ok(result.data.waitedMs >= 300 && result.data.waitedMs < 1200, `remaining wait was ${result.data.waitedMs}ms`);
 }));
 
 test('a group reply check is short even while another caller is waiting for messages', () => fixture(async ({ st, request, append }) => {
