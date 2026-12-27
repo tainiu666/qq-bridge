@@ -68,6 +68,11 @@ import * as voicePersistence from '../src/voice-persistence.js';
 import * as boundedJson from '../src/bounded-json.js';
 import * as workspaceReset from '../src/workspace-reset.js';
 import * as restartState from '../src/restart-state.js';
+import * as bridgeKeys from '../src/bridge-keys.js';
+import * as agentTokens from '../src/agent-tokens.js';
+import * as bridgeText from '../src/bridge-text.js';
+import * as mediaSegments from '../src/media/segments.js';
+import * as bridgeLog from '../src/bridge-log.js';
 import * as videoDelivery from '../src/video-delivery.js';
 import { isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
 // 分槽记忆与唤醒配置的策略模块：bridge.js 用**命名空间**导入（groupMemoryPolicy.xxx），
@@ -617,6 +622,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     ...boundedJson,
     ...workspaceReset,
     ...restartState,
+    ...bridgeKeys, ...agentTokens, ...bridgeText, ...mediaSegments, ...bridgeLog,
     // 现代视频回执：bridge.js 用 imageReceiptStatus / albumUrlHash 判回执状态，
     // 只注入 tracker 的三个符号不够，缺那两个就是 ReferenceError。
     ...videoDelivery, ...videoClip, isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS,

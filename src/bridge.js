@@ -115,6 +115,15 @@ import {
   validateRoleName, validateRoleContent, ROLE_NAME_MAX, ROLE_CONTENT_MAX_BYTES,
   ROLE_INJECT_MAX_CHARS_DEFAULT, PRESET_NAMES, PRESET_POLICY_REV,
 } from './role-store.js';
+import {
+  GUEST_SLOT_SUFFIX, slotLabelOf, normalizeConvKeyInput, baseKeyOfConv,
+  unifiedAgentToken, sendAddressOfKey, slotKeyForScope, slotTokenOf,
+  allowed, canonicalV2Key, BOUND_SESSION_ID_RE, encodeSelfKey, APPROVE_WORDS, REJECT_WORDS,
+} from './bridge-keys.js';
+import { rememberAgentToken, forgetAgentToken, clearKnownAgentTokens, hasKnownTokenFragment, redactKnownTokensOnly, redactSensitiveText } from './agent-tokens.js';
+import { isSilentMarker, isInternalNarration, isSendToolName, escapeCqText, unquoteJsonString } from './bridge-text.js';
+import { sanitizeMediaSummary, extractMediaFromSegments } from './media/segments.js';
+import { LOG_LINE_MAX, createCappedLogger, localClock, withTimeout } from './bridge-log.js';
 
 /** 梗词库条数（唤醒提示里用）：库不存在或为空时不说具体数字，免得教她说一个不存在的数。 */
 function memeWikiCountLabel() {
@@ -260,70 +269,6 @@ const douyinPlayCache = makePlayCache(path.join(STATE_DIR, 'douyin-play.json'));
 const STATE_FILE = path.join(STATE_DIR, 'sessions.json');
 const ROLE_STATE_FILE = path.join(STATE_DIR, 'current-role.json');
 
-// 【按对象分会话】群聊里「管理员触发」和「群友触发」各用一个 DSH 会话，两边的对话历史互不可见。
-// 为什么必须分会话：同一个会话里管理员那一轮的人格台词会一直留在历史里，群友那轮哪怕换了角色卡，
-// 模型也会照着上一轮的示范继续演（实测 2026/10/29 09:55 群友发话，她仍回「主人要怎么罚人家都行」）。
-// 提示词压不住历史示范，只能从会话层面隔离。私聊不分槽（只有管理员一个人）。
-const GUEST_SLOT_SUFFIX = '.guest';
-// 日志/界面里给槽贴个人话标签：同一个群两个会话，日志只打群号根本分不清谁在说话。
-function slotLabelOf(key) {
-  const s = String(key ?? '');
-  if (s.endsWith(GUEST_SLOT_SUFFIX)) return '群友槽';
-  return s.startsWith('private:') ? '私聊' : '管理员槽';
-}
-
-// 【输入宽容】群里两个槽的 key 长这样：group:123.guest。模型和操作者常直接把槽 key 当 target 填进来，
-// 于是被「target 格式应为 group:群号 或 private:QQ号」挡回去。校验前先剥槽后缀 ——
-// 槽只决定用哪个 DSH 会话/人格，发送与查询的目标永远是那个会话本身。
-function normalizeConvKeyInput(value) {
-  return String(value ?? '').trim().replace(/[.#:~]guest$/i, '');
-}
-
-// 兼容旧命名（#guest）：老 sessions.json / role-injected.json 里还留着这类 key，
-// 迁移完成前必须照样能剥，否则那些槽会被当成独立会话、群友槽白重建一次。
-const LEGACY_SLOT_SUFFIXES = ['#guest'];
-function baseKeyOfConv(key) {
-  const s = String(key || '');
-  for (const suf of LEGACY_SLOT_SUFFIXES) {
-    if (s.endsWith(suf)) return s.slice(0, -suf.length);
-  }
-  return s.endsWith(GUEST_SLOT_SUFFIX) ? s.slice(0, -GUEST_SLOT_SUFFIX.length) : s;
-}
-/**
- * 统一取智能体令牌。
- * 【2026-11-18 修·P1】原来同族端点取的令牌来源不一致：有的只认 x-agent-token 头、
- * 有的还认 body.token，于是可以「header 放 A、body 放 B」构造出判定与鉴权看到不同令牌的缝隙。
- * 这里统一成：两边都给且不一致 → 直接拒绝；只给一边 → 用那一边。
- */
-function unifiedAgentToken(req, body) {
-  const h = String(req?.headers?.['x-agent-token'] || '');
-  const b = String(body?.token || '');
-  if (h && b && h !== b) return { error: '令牌来源不一致（header 与 body 的 agent token 不同）' };
-  return { token: h || b };
-}
-
-
-function sendAddressOfKey(key) {
-  return normalizeConvKeyInput(key).split(':');
-}
-function slotKeyForScope(key, scope) {
-  const s = String(key || '');
-  // 【单槽 2026-10-29】群里只留一个上下文、一个人格（小鲸鱼）：不再派生 .guest 槽。
-  // scope（这一枪是谁触发）照算，用来决定称呼/回谁，但不再影响会话归属。
-  if (s.endsWith(GUEST_SLOT_SUFFIX)) return s.slice(0, -GUEST_SLOT_SUFFIX.length);
-  return s;
-}
-// 【记忆分槽的锚点】轻量记忆按「谁在说话」分成管理员槽/群友槽（见 memoryBucketOf）。
-// 不能靠模型在参数里自报 scope（它会忘、会写错、会在两轮之间串），所以用一枚由基础 token
-// 确定性派生的「槽 token」来标识：每个 DSH 会话槽下发的那枚 token 天然指向自己的那份记忆。
-// 派生而不是随机生成，是为了不必额外持久化 —— 基础 token 一换（retireSession 轮换），
-// 旧槽 token 自动失效，重放的旧上下文里那枚也再进不来。
-function slotTokenOf(baseToken, scope) {
-  const base = String(baseToken ?? '');
-  if (!base) return '';
-  const name = scope === 'owner' ? 'owner' : 'guest';
-  return crypto.createHash('sha256').update(`qq-bridge-slot|${base}|${name}`).digest('hex').slice(0, 40);
-}
 const SLANG_FILE = path.join(STATE_DIR, 'slang.json');
 const SLANG_SESSION_FILE = path.join(STATE_DIR, 'slang-session.json');
 const SOCIAL_V2_FILE = path.join(STATE_DIR, 'social-v2.json');
@@ -842,98 +787,14 @@ function browseBackendForV2(target, conf) {
   return 'native';
 }
 
-function isSilentMarker(text) {
-  return /^\s*\[SILENT\]\s*$/i.test(String(text ?? '').trim());
-}
-
-// 【兜底发言·内容闸】2026-11-08 事故（群 780075412，20:09:01）：
-// 模型判断「没人点我、继续潜水」时把内部汇报写成了正文——
-// 「后面群里只剩表情和斗图，没人接我那句『解散吧』，也没人点我，就标了已读继续潜水。」
-// 46 个字正好落在兜底发言的 2~120 字窗口里，于是被原样补发到群里。
-// 兜底发言只该补发「对群说的话」，不该补发「它对自己这一轮的叙述」。
-// 判据只取对群发言里几乎不会出现的内部动作词，宁可漏拦也不误伤正常聊天。
-// 【2026-11-12 扩展】除了「已读/潜水」这类自述，还要拦住实现细节：
-// 她把「桥接、接口、日志、工作流、进程、token、seq、工具返回、自动转发、兜底」说出来，
-// 在群里就是穿帮。这些一条都不许走兜底发言倒进 QQ。
-const INTERNAL_NARRATION_RE = /已读|潜水|没人接我|没人点我|没人理我|群里只剩|我那句|本轮|这一轮|这轮|唤醒配置|先不接|继续观察|标了|已标|桥接|接口|日志|工作流|进程|token|会话 id|seq\d|messageId|自动转发|兜底|工具返回|我调了|调了.{0,4}工具|参数不对/;
-function isInternalNarration(text) {
-  const s = String(text ?? '').trim();
-  if (!s) return false;
-  return INTERNAL_NARRATION_RE.test(s);
-}
-
-// DSH MCP 发送类工具：一旦 AI 在回合里调用过这些工具，说明消息已经由工具发出，
-// 桥接应跳过该回合的自动转发，避免“工具发一条 + 自动转发一条”的重复。
-const SEND_TOOL_RE = /^mcp__snowluma__qq_(send_group_message|send_private_message|reply|send_burst|send_message)$/;
-function isSendToolName(name) {
-  return SEND_TOOL_RE.test(String(name ?? ''));
-}
-
 // 分句规则提示：真人聊天不会主动用空格，因此空格被桥接当作“分条信号”。
 // 中英文/数字之间的空格同样会分条，所以不想分条就不要加空格。
 const SPACE_SPLIT_HINT = '想分多条消息时用空格分隔；不想分条就不要加空格，用标点连接。注意：中英文/数字之间的空格也会被当作分条信号。';
 // 群聊指向性提示：引用/回复段表示“这句话是在对被引用的人说”，避免 AI 把群友之间的对话误当成指向自己。
 const DIRECTION_HINT = '注意：消息里的 [引用 某人：...] 表示这句话是在回应被引用的人；引用的是你的消息才是在找你，引用别人时别默认是在找你。';
 
-// 已知的二代 agent token 集合：日志/活动/出站文本统一脱敏，防止令牌被模型泄露到 QQ。
-const KNOWN_AGENT_TOKENS = new Set();
-
-// 会话 → 该会话「当前代 + 上一代」agentToken 的索引（见 rememberAgentToken）。
-//
-// 为什么必须有这份索引：retireSession() 每次轮换 token 都会把**新** token 塞进
-// KNOWN_AGENT_TOKENS，而 reconcileSessionPolicies() 在**任何**策略变化（切模式、改白名单、
-// preset 清单变动）时都会退役全部会话 —— 于是每切一次模式，每个会话就在集合里永久多留一个
-// token，且只有 /reset、/api/session/reset、/api/socialV2/reset 会删。集合只增不减，而
-// redactSensitiveText()（每写一行日志）和 redactKnownTokensOnly()/onebotSend()（每条出站消息）
-// 都要先复制整个集合再线性扫，长期运行后这两条热路径会被拖垮。
-//
-// 选择「按会话替换」而不是硬性 LRU 上限：硬上限在会话多的时候会淘汰掉**仍然有效**的 token，
-// 那等于把活令牌漏到 QQ，属于削弱安全边界。按会话记账时集合大小 ≈ 会话数 × 2，且每个会话
-// 一定保留当前代（活令牌必然可脱敏）与上一代（模型上下文里最可能残留的那一个）；会话被删除
-// 时用 forgetAgentToken() 整体摘除。第三代已经在两次轮换之前，不可能还在上下文里，直接丢弃。
-const CONVERSATION_TOKENS = new Map();
 const voiceListenLimits = new Map();
 let voiceListenActive = 0;
-const MAX_KNOWN_AGENT_TOKENS = 512;
-
-/**
- * 记录某会话的当前 agentToken：丢掉它两代之前的旧 token，避免集合无界增长。
- * 另加一层上限兜底（防止异常路径下会话 key 无界增多），淘汰顺序是「先扔非活代」。
- */
-function rememberAgentToken(key, token) {
-  const tk = String(token ?? '');
-  if (!tk) return;
-  // 每一代实际有 2 枚活令牌：基础 token + 一枚记忆槽 token（见 slotTokenOf）。
-  // 槽 token 也必须进脱敏集合，否则模型把提示词里那枚复述出来就直接漏到 QQ。
-  const genOf = (base) => [base, slotTokenOf(base, 'owner'), slotTokenOf(base, 'guest')].filter(Boolean);
-  const cur = genOf(tk);
-  const record = CONVERSATION_TOKENS.get(key);
-  if (record && record.cur && record.cur[0] === tk) return;
-  const prev = record ? record.cur : [];
-  for (const old of (record ? record.prev : [])) KNOWN_AGENT_TOKENS.delete(old);
-  CONVERSATION_TOKENS.set(key, { cur, prev });
-  for (const t of cur) KNOWN_AGENT_TOKENS.add(t);
-  if (KNOWN_AGENT_TOKENS.size > MAX_KNOWN_AGENT_TOKENS) {
-    // 只淘汰已经不属于任何会话**当前代**的 token（即更早的旧代）。
-    // 当前代一个都不能丢：脱敏漏掉活令牌就是把令牌发到 QQ，比内存占用严重得多。
-    const live = new Set();
-    for (const rec of CONVERSATION_TOKENS.values()) {
-      for (const t of rec.cur) live.add(t);
-    }
-    for (const old of [...KNOWN_AGENT_TOKENS]) {
-      if (KNOWN_AGENT_TOKENS.size <= MAX_KNOWN_AGENT_TOKENS) break;
-      if (!live.has(old)) KNOWN_AGENT_TOKENS.delete(old);
-    }
-  }
-}
-
-/** 会话被彻底移除（重置/清空工作区/退订）时，连同它的 token 一起从脱敏集合摘掉。 */
-function forgetAgentToken(key) {
-  const record = CONVERSATION_TOKENS.get(key);
-  if (!record) return;
-  for (const tk of [...record.cur, ...record.prev]) KNOWN_AGENT_TOKENS.delete(tk);
-  CONVERSATION_TOKENS.delete(key);
-}
 
 // DSH 思考强度（reasoningEffort）热切换代号。
 // 控制台改强度后递增它，让已在运行的会话在下一条消息重新 selectModel；
@@ -949,82 +810,6 @@ function normalizeReasoningEffort(value) {
     throw new Error(`思考强度只能是 ${REASONING_EFFORT_OPTIONS.join(' / ')}`);
   }
   return v;
-}
-
-// 敏感文本脱敏：把 SENSITIVE_RE 命中的片段替换为 ***，供日志/反馈/活动记录写入前使用。
-// SENSITIVE_RE 未带 g 标志，这里动态补 g 以替换所有命中片段。
-//
-// ── 为什么还要片段匹配（不只是整串）────────────────────────────────────────
-//
-// 整串匹配（`raw.includes(token)`）只拦得住"一次性把整个 token 发出去"。模型只要把
-// 同一个 token 拆成两条消息、或者中间插一个字符，整串匹配就全部落空 —— 而拆条恰好是
-// 这个桥接**鼓励**的行为（SPACE_SPLIT_HINT：想分多条消息时用空格分隔）。于是：
-//
-//     qq_send_message({ messages: ['前半段 3f2a1b9c', '后半段 8d4e5f60'] })
-//
-// 两条各自都不含完整 token，闸门放行，QQ 上拼起来就是完整令牌。
-//
-// 做法：拿每个已知 token 的**所有 12 字符窗口**去比对。12 是权衡值 —— 足够长到不会
-// 在日常聊天里误伤（随机 12 字符 hex 段碰撞概率可忽略），又足够短到拆条后每一段仍能命中。
-// 窗口数 = token.length - 11，token 本身是 32 位 hex，即每个 token 最多 21 个窗口。
-// 【2026-11-18 修·P0】窗口从 12 降到 8。48 位令牌只要拆成 5 段（每段 10 字符）就
-// 每段都短于 12，逐条检测整体落空 —— 而"拆条"正是本桥接鼓励的行为（SPACE_SPLIT_HINT），
-// QQ 上拼回来就是完整令牌。8 是权衡：10 字符的一段必含 3 个 8 窗口 ⇒ 拆 5 段也命中；
-// 而随机 8 位 hex 撞上已知窗口的概率约 1e-7，日常聊天不会误伤。
-// 同时加一条"去掉空白与标点后再比"，堵住"同一个 token 中间插符号"的单条变形。
-const TOKEN_FRAGMENT_WIDTH = 8;
-
-function knownTokenHit(value) {
-  for (const token of KNOWN_AGENT_TOKENS) {
-    if (!token) continue;
-    if (value.includes(token)) return true;
-    if (token.length < TOKEN_FRAGMENT_WIDTH) continue;
-    for (let i = 0; i + TOKEN_FRAGMENT_WIDTH <= token.length; i += 1) {
-      if (value.includes(token.slice(i, i + TOKEN_FRAGMENT_WIDTH))) return true;
-    }
-  }
-  return false;
-}
-
-/** 文本里是否出现任一已知 token 的任意 8 字符窗口。 */
-function hasKnownTokenFragment(text) {
-  const value = String(text ?? '');
-  if (!value) return false;
-  if (knownTokenHit(value)) return true;
-  // 变形写法：把空白/标点/零宽全部去掉再比一次（CQ 转义、人名里的分隔符都在这类里）
-  const squeezed = value.replace(/[^\w]/g, '');
-  if (squeezed && squeezed !== value && knownTokenHit(squeezed)) return true;
-  return false;
-}
-
-function redactSensitiveText(text) {
-  let raw = String(text ?? '');
-  try {
-    const flags = SENSITIVE_RE.flags.includes('g') ? SENSITIVE_RE.flags : SENSITIVE_RE.flags + 'g';
-    raw = raw.replace(new RegExp(SENSITIVE_RE.source, flags), '***');
-  } catch {}
-  for (const token of KNOWN_AGENT_TOKENS) {
-    if (token && raw.includes(token)) raw = raw.split(token).join('***');
-  }
-  return raw;
-}
-
-// 防止底层网关把文本中的 [CQ: 当作 CQ 码解析：替换为全角冒号。
-function escapeCqText(text) {
-  return String(text ?? '').replace(/\[CQ:/gi, '[CQ：');
-}
-
-// 兼容模型把单条消息序列化成 JSON 字符串的情况，例如 "\"你好\"" → "你好"。
-function unquoteJsonString(value) {
-  if (typeof value !== 'string') return value;
-  const t = value.trim();
-  if (t.startsWith('"')) {
-    try {
-      const parsed = JSON.parse(t);
-      if (typeof parsed === 'string') return parsed;
-    } catch {}
-  }
-  return value;
 }
 
 // QQ 活动日志：每次收发都追加一行，供 WebUI 侧 agent 汇报 QQ 动态。
@@ -1639,63 +1424,6 @@ function armRestartTask(trigger, attempt) {
 // ── 工具 ────────────────────────────────────────────────────────────────────
 // 日志同时输出到 stdout 与 state/bridge.log（守护窗口不可见时也能排查）
 
-/** 单条日志的最大长度：一条异常巨大的错误对象不能把整个日志文件变成 5MB。 */
-const LOG_LINE_MAX = 1000;
-
-/**
- * 带行数上限的追加写日志。
- *
- * 为什么不能「append 之后再读回整个文件数行数」：那样每写一行都要同步读一遍整个文件，
- * 到上限后还要整文件重写一次。实测 bridge.log 到了 2000 行（约 200KB）时，
- * 单次 log() 要 17ms 左右，而每条 QQ 消息会打 2~4 条日志 —— 每条消息白扔几十毫秒的
- * 事件循环。这里改成**内存计数器**：只在启动时数一次，之后 O(1) 追加，
- * 到上限才轮转，轮转用 rename 到 `.1`（不是整文件重写，也不会写坏）。
- */
-function createCappedLogger(file, maxLines) {
-  let lines = -1; // -1 = 还没数过
-  return function append(text) {
-    try {
-      fs.mkdirSync(STATE_DIR, { recursive: true });
-      if (lines < 0) {
-        try {
-          lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length;
-        } catch {
-          lines = 0;
-        }
-      }
-      fs.appendFileSync(file, text, 'utf8');
-      lines += 1;
-      if (lines > maxLines) {
-        // 【2026-11-11 修·P2】计数过期保护。lines 是闭包里缓存的，文件被**外部清空**过
-        // （例如控制台执行 writeFileSync(file,'')）时它是旧值 —— 下一次 append 立刻触发轮转，
-        // 把这份只有一行的新文件改名成 .1，直接覆盖掉上一份 2000 行的备份。
-        // 这里先看文件实际大小，小得离谱就重新数一遍再决定要不要转。
-        let realSize = 0;
-        try { realSize = fs.statSync(file).size; } catch {}
-        if (realSize < 4096) {
-          try { lines = fs.readFileSync(file, 'utf8').split(String.fromCharCode(10)).filter(Boolean).length; } catch { lines = 0; }
-          if (lines <= maxLines) return;
-        }
-        // 轮转：当前文件改名为 .1（覆盖上一个备份），新文件从零开始。
-        try {
-          fs.renameSync(file, `${file}.1`);
-        } catch {
-          // 改名失败（被占用等）就退化成截断，保证文件不会无限增长。
-          fs.writeFileSync(file, '', 'utf8');
-        }
-        lines = 0;
-      }
-    } catch {}
-  };
-}
-
-/** 本地时间 HH:MM:SS。此前用的是 toISOString()，写进日志的是 UTC，和本地时间差 8 小时。 */
-function localClock(atMs = Date.now()) {
-  const d = new Date(atMs);
-  const p = (n) => String(n).padStart(2, '0');
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
 const appendBridgeLog = createCappedLogger(BRIDGE_LOG, 2000);
 
 let fishIdentityCache = { at: 0, mtimeMs: 0, data: null };
@@ -1742,13 +1470,6 @@ const SEND_TIMEOUT_MS = 15000;
 // 不返回响应时，HTTP handler 永不返回，控制台与群消息一起失去响应（issue #32）。
 // 超时后走各自的 catch 记日志，最坏情况只是「这一次重置没做成」，而不是整体挂死。
 const DSH_CONTROL_TIMEOUT_MS = 15000;
-function withTimeout(promise, ms, label) {
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`操作超时(${ms}ms)：${label}`)), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
 
 // 听懂语音条：QQ 的 record 段默认只会被拍平成「[语音]」，
 // 模型对里头说什么完全无知 —— 群里有人发日语语音、发娇喘、发唱歌全等于聋了。
@@ -1881,137 +1602,6 @@ async function segmentsToText(segments, options = {}) {
   }
   return out.join('').trim();
 }
-
-/**
- * 媒体摘要（QQ 表情的 `summary`）会进入模型上下文、也会被拼进「[表情:…]」这类单行标注。
- * 压掉换行/控制字符并限长：否则一条群消息可以用摘要里的换行伪造出新的提示词段落。
- */
-function sanitizeMediaSummary(value, max = 60) {
-  const s = String(value ?? '').replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim();
-  return s ? truncateText(s, max) : '';
-}
-
-// 从 OneBot 消息段中提取图片/表情元数据（不下载字节，仅记录定位信息）。
-// 供一代自动内联、二代按需工具、控制台/日志使用。
-//
-// 字段必须尽量保留：SnowLuma 收到的 QQ 表情包（收藏/市场表情）是 **image 段 +
-// emoji_id/emoji_package_id/key/url**（实测：sub_type 可能是 0，靠 emoji_id 区分），
-// 部分网关实现则用 mface 段。以前只留 file/url/subType/summary，emoji 字段被丢掉，
-// 一旦 get_image 取不到（市场表情不在网关缓存里），就再也没有其它可用的兜底地址。
-function extractMediaFromSegments(segments) {
-  const media = [];
-  for (const seg of segments ?? []) {
-    if (!seg || typeof seg !== 'object') continue;
-    const d = seg.data ?? {};
-    const emojiFields = {
-      emojiId: String(d.emoji_id ?? d.emojiId ?? ''),
-      emojiPackageId: String(d.emoji_package_id ?? d.emojiPackageId ?? ''),
-      emojiKey: String(d.key ?? '')
-    };
-    if (seg.type === 'image') {
-      // QQ 短视频/表情小视频实测会伪装成 image 段（file=xxx.mp4，url 带 orgfmt=t264）。
-      // 提前识别成 video，否则它会走 acceptImageBuffer（只认 PNG/JPEG/GIF/WebP），
-      // 结果永远是「获取失败」，模型根本拿不到画面。
-      if (looksLikeVideo(d.file, d.url)) {
-        media.push({
-          kind: 'video',
-          file: String(d.file ?? ''),
-          url: String(d.url ?? ''),
-          name: sanitizeMediaSummary(d.name ?? d.file ?? '')
-        });
-        continue;
-      }
-      media.push({
-        kind: 'image',
-        file: String(d.file ?? ''),
-        url: String(d.url ?? ''),
-        // 线上段落字段是 snake_case 的 `sub_type`（SnowLuma 运行时源码里就这么发）；
-        // 而 SDK 的类型描述的是**内部元素**、拼作 `subType`。两个都读，别只认一个
-        // —— 只读 camelCase 的话这里会永远是空串，而且不会有任何报错。
-        subType: (d.sub_type ?? d.subType) != null ? String(d.sub_type ?? d.subType) : '',
-        summary: sanitizeMediaSummary(d.summary),
-        ...emojiFields
-      });
-    } else if (seg.type === 'mface') {
-      // 市场表情（mface）：没有 image 段可用，emoji_id/url 是唯一来源。
-      media.push({
-        kind: 'sticker',
-        file: String(d.file ?? ''),
-        url: String(d.url ?? ''),
-        subType: '1',
-        summary: sanitizeMediaSummary(d.summary),
-        ...emojiFields
-      });
-    } else if (seg.type === 'video') {
-      // 视频段：既可能带 http(s) url，也可能只有 file（后面用 OneBot HTTP 的 get_file 取）。
-      media.push({
-        kind: 'video',
-        file: String(d.file ?? ''),
-        url: String(d.url ?? ''),
-        name: sanitizeMediaSummary(d.name ?? d.file ?? '')
-      });
-    } else if (seg.type === 'face') {
-      media.push({
-        kind: 'face',
-        faceId: String(d.id ?? ''),
-        url: String(d.url ?? ''),
-        summary: sanitizeMediaSummary(d.summary)
-      });
-    }
-  }
-  return media;
-}
-
-function allowed(kind, id, cfg) {
-  // OneBot 事件里的 id 可能是数字也可能是字符串（int64 序列化差异），统一转字符串比较。
-  // 配置字段兼容单数（group/private）与复数（groups/privates）两种写法。
-  const s = String(id);
-  const denyList = cfg.deny[kind] ?? cfg.deny[kind + 's'] ?? [];
-  if (denyList.map(String).includes(s)) return false;
-  const allowList = cfg.allow[kind] ?? cfg.allow[kind + 's'] ?? [];
-  if (allowList.length > 0) return allowList.map(String).includes(s);
-  return cfg.allowAllWhenEmpty;
-}
-
-// 二代会话 key 规范化：只接受 group:正整数 / private:正整数，并去掉前导零，避免同一会话出现多个别名。
-function canonicalV2Key(key) {
-  const m = /^(group|private):(\d+)$/.exec(normalizeConvKeyInput(key));
-  if (!m) return null;
-  const id = Number(m[2]);
-  if (!Number.isSafeInteger(id) || id <= 0) return null;
-  return `${m[1]}:${id}`;
-}
-
-// ── 执行期会话绑定（SELF_KEY）──────────────────────────────────────────────
-//
-// 问题：DSH 的 MCP 桥只传 name + arguments，协议里没有「这次调用来自哪个会话」的字段。
-// 于是「带 key 的 QQ 工具」只能按**模型给的 key** 去解析会话令牌 —— 模型（或被注入的
-// 群友文本）把 key 换成别的群号，就能读到那个群的会话状态。而 qq-tool-restrict 的
-// 执行期守卫只看工具名、不看参数，拦不住。
-//
-// 修法：桥接在建 DSH 会话时**预分配**一个把 QQ 会话 key 编码进去的 sessionId
-// （`qqb-<g|p>-<id>`）。DSH 的 Agent.id 就是 SessionId（dsh-agent-loop：
-// `create(id, …)` 的注释写明 "shared agent/session identity"），因此 preset 里的
-// `qq-tool-restrict` 守卫可以从 `exec.agent.id` 解回可信的「我是谁」，再与模型给的
-// key 比对。这个值模型看不到也改不了（host-apiproxy：`payload.sessionId ?? session-<uuid>`）。
-//
-// 为什么带随机后缀：host-apiproxy 的 `session/create` 在**显式**传 sessionId 时会优先
-// resume 已持久化的同 id 会话。固定 id 会带来两个真实故障：
-//   · `/reset` 之后重建 → resume 旧会话，等于没重置；
-//   · 换模式/换 preset 之后重建 → `assertPresetUnchanged` 抛 agent-preset-conflict。
-// 每次重建都换一个后缀，语义就与原来的随机 id 完全一致，只是多了可解码的会话身份。
-const BOUND_SESSION_ID_RE = /^qqb-[gp]-\d+(?:-[a-f0-9]{32})?$/;
-
-/** 把 QQ 会话 key 编码成桥接预分配的 DSH sessionId；key 不合法时返回 ''。 */
-function encodeSelfKey(key) {
-  const canonical = canonicalV2Key(key);
-  if (!canonical) return '';
-  const [kind, id] = canonical.split(':');
-  return `qqb-${kind === 'group' ? 'g' : 'p'}-${id}-${crypto.randomBytes(16).toString('hex')}`;
-}
-
-const APPROVE_WORDS = new Set(['通过', '同意', '允许', '批准', 'yes', 'y', 'approve', 'ok']);
-const REJECT_WORDS = new Set(['拒绝', '不同意', '不允许', '驳回', 'no', 'n', 'reject', 'deny']);
 
 // state/ 的 ACL 是否已收紧（hardenStateDirAcl 的结果；控制台「访问与安全」页会显示，
 // 未收紧时给出可复制的提权命令）。null = 还没跑/平台不适用。
@@ -4697,8 +4287,7 @@ async function main() {
       clearAllSocialV2Timers();
       // 清空工作区 = 所有会话连同 token 一起作废，两张表整体清掉（比逐会话摘除更不容易漏）。
       socialV2.conversations.clear();
-      CONVERSATION_TOKENS.clear();
-      KNOWN_AGENT_TOKENS.clear();
+      clearKnownAgentTokens();
       sessionStore.reset();
       state.sessions = {};
       state.sessionPolicies = {};
@@ -5707,16 +5296,6 @@ async function main() {
       return { ok: false, messageId: id, error: error?.message ?? String(error) };
     }
   }
-  function redactKnownTokensOnly(text) {
-    let s = String(text ?? '');
-    for (const token of KNOWN_AGENT_TOKENS) {
-      if (token && s.includes(token)) s = s.split(token).join('***');
-    }
-    // 整串没命中时再看片段：拆成两条发出去的令牌，单条只有片段，
-    // 这里必须把片段也抹掉，否则两条拼起来仍是完整令牌。
-    return hasKnownTokenFragment(s) ? '***' : s;
-  }
-
   async function sendSdkText(key, part) {
     const [kind, id] = sendAddressOfKey(key);
     const outText = varyIfRepeated(key, part, { commit: false });
