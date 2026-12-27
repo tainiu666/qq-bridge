@@ -7,8 +7,10 @@ const UNKNOWN_SEND_CODES = new Set([
 ]);
 const NOT_SUBMITTED_CODES = new Set(['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 
-function result(status, { messageId = null, data = null, raw = null, httpStatus = null, error = '' } = {}) {
-  return { status, messageId, data, raw, httpStatus, error };
+function result(status, { messageId = null, data = null, raw = null, httpStatus = null, error = '', riskSignal = false } = {}) {
+  return riskSignal
+    ? { status, messageId, data, raw, httpStatus, error, riskSignal: true }
+    : { status, messageId, data, raw, httpStatus, error };
 }
 
 /** Normalize a SnowLuma/OneBot API envelope without interpreting caller-specific retries. */
@@ -28,7 +30,7 @@ export function normalizeOneBotReceipt(response, body, action = 'send message') 
   }
   if (!response?.ok || body?.status !== 'ok' || body?.retcode !== 0) {
     const wording = String(body?.wording || body?.message || body?.retcode || response?.status || 'unknown error');
-    if (UNCERTAIN_RECEIPT.test(wording)) return result('unconfirmed', { raw: body, error: wording });
+    if (UNCERTAIN_RECEIPT.test(wording)) return result('unconfirmed', { raw: body, error: wording, riskSignal: /returned no message receipt/i.test(wording) });
     if ((!Number.isInteger(body.retcode) || body.retcode === 0) && (response?.ok || Number(response?.status) >= 500)) {
       return result('unconfirmed', { raw: body, error: `OneBot ${action} 回执未确认: ${wording}` });
     }
@@ -53,7 +55,8 @@ export function normalizeSdkReceipt(receipt, error = null) {
     const receipt = error.receipt ?? (error.response?.retcode != null ? error.response : error.response?.data) ?? error.data;
     if (receipt && typeof receipt === 'object'
         && (receipt.status === 'async' || receipt.retcode === 1 || UNCERTAIN_RECEIPT.test(String(receipt.wording || receipt.message || '')))) {
-      return result('unconfirmed', { raw: error, error: message || 'QQ 回执未确认' });
+      return result('unconfirmed', { raw: error, error: message || 'QQ 回执未确认',
+        riskSignal: /returned no message receipt/i.test(String(receipt.wording || receipt.message || message)) });
     }
     if (definitelyNotSubmitted(error)) return result('failed', { raw: error, error: message });
     if (UNKNOWN_SEND_CODES.has(code) || /^(?:SnowLuma)?(?:Abort|Timeout|Connection|Parse|Transport)Error$/.test(error.name)

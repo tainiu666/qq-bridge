@@ -176,7 +176,7 @@ export const DESKTOP_TOOL_SOURCES = {
 const legacyNames = new Set([
   // 0.1.7 的 cordis、plugin-guard 及旧 Windows 实测，见 lean7 中的来源记录。
   'win_bash', 'cordis_inspect_list', 'cordis_inspect_query', 'dsh_snapshot', 'dsh_rollback', 'incident_resolved',
-  // docs/guides/DSH_020_ADAPTATION.md、DSH_021_ADAPTATION.md。
+  // docs/archive/DSH_020_ADAPTATION.md、DSH_021_ADAPTATION.md。
   'spawn_teammate', 'schedule_update', 'schedule_delete', 'working_directory', 'create_worktree',
 ]);
 

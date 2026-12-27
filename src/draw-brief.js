@@ -64,11 +64,27 @@ export function buildBrief(input = {}) {
     const weight = weightOf(row.recommended_weight);
     const t = recommendTuning({ base: opts.base, ckpt: opts.ckpt, style: opts.style, lora: row.name, history: opts.history, defaultWeight: weight });
     const tuningReasons = (Array.isArray(t && t.reasons) ? t.reasons : []).slice(0, 3).map(s => clean(s, 120)).filter(Boolean);
+    const variants = (Array.isArray(row.variants) ? row.variants : [])
+      .slice(0, 6)
+      .map(v => ({
+        name: clean(v && v.name, 40),
+        trigger: clean(v && v.trigger, 120),
+        aliases: list(v && v.aliases, 6),
+        appearance: list(v && v.identity_add, 8),
+        notes: clean(v && v.notes, 120),
+      }))
+      .filter(v => v.name || v.trigger);
     return {
       name: clean(row.name, 512),
       label: clean(row.label, 80) || clean(row.name, 80),
+      cn: clean(row.cn, 80),
       triggers: list(row.triggers, 8),
       appearance: list(row.identity_tags, 8),
+      outfit: list(row.outfit_tags, 12),
+      outfit_trigger: clean(row.outfit_trigger, 120),
+      avoid: list(row.avoid, 8),
+      notes: clean(row.notes, 200),
+      variants,
       recommended_weight: weight,
       tuning: {
         weight: weightOf(t && t.weight),

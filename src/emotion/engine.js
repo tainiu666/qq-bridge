@@ -11,6 +11,7 @@ import { BOND_CAPS, EMOTION_PRIMITIVES, DEFAULT_EMOTION, normalizeEmotionConfig,
   emptyFatigueWindow, fatigueKeyOf, ensureFatigueWindow, pruneFatigueWindow,
   countFatigueInWindow, pushFatigueTs } from './state.js';
 import { appraise } from './appraisal.js';
+import { isAttackEvent } from './priority.js';
 import { evolveBond } from './bonds.js';
 import { positiveMoodFactor, nextReaction } from './expression.js';
 import { normalizeRepair } from './repair.js';
@@ -26,7 +27,7 @@ const AFFINITY_WEIGHTS = Object.freeze({
 });
 function guestAffinity(parts, prior, before, now) {
   const notes=[];
-  const attack=parts.find(p=>p.id==='insult');
+  const attack=parts.find(p=>isAttackEvent(p.id));
   if (attack) {
     // 一条攻击只按冒犯计，不叠加催促，也不允许感谢、拥抱抵扣。
     const count=(prior?.strikes||[]).filter(s=>s.at<=now && now-s.at<10*60000).length;
@@ -117,7 +118,7 @@ export function observe(store, input) {
     return { changed: false, mutated: false, events: [], reason: c.enabled ? 'missing-conv' : 'emotion-disabled' };
   }
   // 私聊不记情绪：主人 2026-11-25 要求，私聊里心情不起伏，只留好感账。
-  if (isPrivateConv(convKey)) {
+  if (isPrivateConv(convKey, c)) {
     return { changed: false, mutated: false, events: [], reason: 'private-skip' };
   }
   const conv = tenderConv(store, convKey, now, c);
@@ -197,7 +198,7 @@ export function observe(store, input) {
   const pendingTexts = [];
   const normalizedText = String(input?.text || '').trim().toLowerCase();
   // 同一人的重复善意按内容衰减，第四次起不再累计长期收益。
-  const attack=calibrated && appraisal.events.some(e=>e.id==='insult');
+  const attack=calibrated && appraisal.events.some(e=>isAttackEvent(e.id));
   const signals=attack ? appraisal.events.filter(e=>e.rel<=0) : appraisal.events;
   const normalizedKey=normalizedText.normalize('NFKC').replace(/[\s\p{P}]/gu,'');
   // 短句末尾的序号和装饰符不制造新的复读额度，作品反馈保留作品编号。

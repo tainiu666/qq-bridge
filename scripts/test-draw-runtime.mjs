@@ -60,6 +60,7 @@ test('drawing guide selects only the requested subject and action', () => {
   assert.doesNotMatch(guide('画无人花店，桌上放着一束雏菊'), /【手与道具】|【背景层次】/);
   assert.doesNotMatch(guide('只改花店招牌颜色，保留店员双手捧花的姿势'), /【手与道具】|【背景层次】/);
   assert.match(guide('画花店店员全身，双手捧花'), /【全身】.*\n【手与道具】/);
+  assert.match(guide('画花店店员全身，双手捧花'), /【主体】.*身份特征.*LoRA.*identity_tags.*character_identity/);
   assert.match(guide('只改灯罩的颜色'), /【参考编辑】/);
   assert.doesNotMatch(guide('画只猫'), /光辉示例/);
   assert.doesNotMatch(guide('千问画花店店员'), /白瓷杯/);
@@ -296,7 +297,8 @@ test('local failures distinguish uncertain receipt, memory, connection and QA', 
   assert.equal(localDrawFailure('', { killed: true }).status, 'timeout');
   assert.equal(localDrawFailure('', {}, { fidelity: { gate: 'unscored' } }).status, 'fidelity');
   assert.match(DRAW_ROUTE_RULE, /temporarily unavailable.*停止云端重试.*本地未试.*一次 comfy_draw/);
-  assert.match(DRAW_ROUTE_RULE, /参数错误、内容拒绝、质检失败或限定通道不切换/);
+  assert.match(DRAW_ROUTE_RULE, /参数错误或限定通道不切换/);
+  assert.match(DRAW_ROUTE_RULE, /云端内容拒绝就回本地重画，默认严格质量闸/);
 });
 
 test('temporary cloud advice expires per operation, clears on success and ignores ordinary 400', () => {
@@ -554,6 +556,19 @@ test('stdio MCP translates auto style for both engines against a rejecting mock,
     assert.equal(Object.values(payload.prompt).find(n => n.class_type === 'KSampler').inputs.seed, 0);
   }
   assert.equal(calls.length, 2);
+  const promptPlan = await client.callTool({name:'comfy_prompt', arguments:{
+    brief:'画一个女孩在雨夜撑伞',
+    prompt:'lora:foo.safetensors:0.8, masterpiece, 1girl, holding umbrella, steps=20',
+    target:'cloud', character:'八重神子',
+  }});
+  const planned = JSON.parse(promptPlan.content[0].text);
+  assert.equal(planned.target, 'cloud');
+  assert.doesNotMatch(planned.prompt, /lora:|steps=|masterpiece|\.safetensors/);
+  assert.ok(planned.character && planned.character.identity.includes('pink hair'));
+  const promptPreview = await client.callTool({name:'comfy_prompt', arguments:{
+    prompt:'1girl, 1girl, standing, soft light from left', target:'illustrious', enhance:false,
+  }});
+  assert.equal(JSON.parse(promptPreview.content[0].text).prompt, '1girl, standing, soft light from left');
   const catalog = await client.callTool({name:'comfy_catalog', arguments:{kind:'lora', query:'八重神子'}});
   const yae = JSON.parse(catalog.content[0].text).loras[0];
   assert.equal(yae.triggers, 'yae miko');

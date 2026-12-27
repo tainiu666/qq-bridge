@@ -3,6 +3,7 @@ import { detectDisrespect, detectTargeting } from '../attitude.js';
 import { DEFAULT_EMOTION, num, clamp, r2 } from './state.js';
 import { analyzeMeaning } from './semantics.js';
 import { EVENT_TABLE } from './events.js';
+import { resolveAppraisalConflicts } from './priority.js';
 
 const RE_PRAISE = /(好可爱|可爱死|太可爱|可爱|好萌|太萌|萌死|好乖|真乖|好看|好漂亮|真漂亮|漂亮|好美|真美|厉害|太强|好强|牛逼|牛啊|太牛|绝了|靠谱|贴心|温柔|聪明|真棒|好棒|棒棒|神了|爱了|喜欢你|爱你|羡慕|厨力|高质量|有点东西|可以啊|不错)/;
 const RE_WORK = /(画得|画的|出图|画图|这张图|这个图|立绘|画风|插画|线稿|构图|上色|技术进步|越来越会|表情包做|声音好像|配音|唱得|唱的真|调教)/;
@@ -193,11 +194,9 @@ export function appraise(input, cfg, ctx) {
   }
 
   if (!meaning) return { events: out, targeted, disrespect: disrespect.weight };
-  // 同一句攻击不能靠夹带道歉抵消。歧义不影响作息类事件。
-  const attack = out.some(e => ['insult','dirty_talk','rough_flirt'].includes(e.id));
+  // 同一句攻击不能靠夹带道歉抵消；歧义时只留结构化互动。统一裁决表见 priority.js。
   const uncertain = meaning.uncertain || meaning.confidence < 0.65;
-  const events = out.filter(e => !(attack && e.id === 'apology')
-    && !(uncertain && !['poke','sticker','media'].includes(e.id) && (e.rel || e.id === 'apology' || e.id === 'insult')));
+  const events = resolveAppraisalConflicts(out, { uncertain });
   return { events, targeted, disrespect: disrespect.weight, meaning: {
     confidence: meaning.confidence, reason: meaning.reason, uncertain,
     empathy: input.addressedToOther && !input.addressedToSelf ? '' : meaning.empathy

@@ -37,6 +37,7 @@ import {
   jobReceiptLines,
   recipeLintLine,
   routeDraw,
+  isLocalizedColorEdit,
   translateFlowArgs,
   translateHq2Args,
 } from '../src/draw-gate.js';
@@ -315,24 +316,60 @@ check('显式 base 永远优先', () => {
   eq(routeDraw({ base: 'illustrious', image: 'x.png', editMode: 'outfit' }).base, 'illustrious', 'base');
 });
 
+check('局部改色不走千问 restyle', () => {
+  ok(isLocalizedColorEdit({ image: 'x.png', prompt: '保持原图构图和人物不变，只把裙子的颜色改成粉色，其他部分不动' }), '局部改色识别');
+  const r = routeDraw({ image: 'x.png', prompt: '保持原图构图和人物不变，只把裙子的颜色改成粉色，其他部分不动' });
+  eq(r.base, 'illustrious', '局部改色底模');
+  eq(r.editMode, undefined, '局部改色不带 restyle');
+  eq(r.denoise, 0.5, '局部改色默认 denoise');
+});
+
+check('旧会话误填千问换风格时，按原始局部改色要求纠正并传递参数', () => {
+  const legacy = {image:'x.png', base:'qwen21', editMode:'restyle'};
+  const r = routeDraw({...legacy, brief:'把这张图的围裙改成粉色', prompt:'pink apron'});
+  eq(r.base, 'illustrious', '旧会话');
+  for (const prompt of ['只改围裙颜色','change the apron to pink','只将鞋子染成紫色']) eq(routeDraw({...legacy,prompt}).base,'illustrious',prompt);
+  eq(r.editMode, undefined, '清除 restyle');
+  const {args} = translateFlowArgs({...r, image:legacy.image});
+  eq(args[args.indexOf('--denoise')+1], '0.5', '实际降噪');
+  eq(args[args.indexOf('--image')+1], legacy.image, '原图');
+  eq(routeDraw({...legacy, colorRegion:[[0,0],[1,0],[1,1]], denoise:.32}).denoise,.32,'显式强度');
+  for (const prompt of ['保持原图，只换成水彩画风','只保留红色头饰','只把裙子换成蓝色礼服','不要把头发改成粉色','only one red bird']) {
+    eq(routeDraw({...legacy,prompt}).base,'qwen21',prompt);
+  }
+  for (const editMode of ['pose','outfit']) eq(routeDraw({...legacy,editMode,prompt:'只把裙子改成红色'}).editMode,editMode,'其他编辑');
+});
+
+check('普通参考图仍走千问 restyle', () => {
+  const r = routeDraw({ image: 'x.png', prompt: '重绘成水彩画风' });
+  eq(r.base, 'qwen21', '普通参考编辑底模');
+  eq(r.editMode, 'restyle', '普通参考编辑模式');
+});
+
 // ---------------------------------------------------------------------------
 console.log('== C. 机器资格与发送判定');
 // ---------------------------------------------------------------------------
-check('判定状态白名单：分数再高，状态未知也不通过', () => {
+check('判定状态白名单：默认严格闸，显式 soft:true 才临时软闸', () => {
+  const strict = { soft: false };
   eq(drawVerdict({ verdict: '', score: 95 }).verdict, 'UNKNOWN', '空状态');
-  eq(drawVerdict({ verdict: 'ok', score: 95 }).sendable, false, '未知状态 sendable');
+  eq(drawVerdict({ verdict: 'ok', score: 95 }).sendable, false, '默认未知状态不可发');
+  eq(drawVerdict({ verdict: 'ok', score: 95 }, strict).sendable, false, '严格模式未知状态不可发');
   eq(drawVerdict({ verdict: 'PASS', score: 95 }).sendable, true, 'PASS');
   eq(drawVerdict({ verdict: 'PASS', score: 70 }).verdict, 'FAIL', '分数不够');
+  eq(drawVerdict({ verdict: 'PASS', score: 70 }).sendable, false, '默认低分不可发');
   eq(drawVerdict({ verdict: 'WARN', score: 88 }).sendable, true, 'WARN 可发');
-  eq(drawVerdict({ verdict: 'FAIL', score: 99 }).sendable, false, 'FAIL 分数高也不发');
-  eq(drawVerdict(null).sendable, false, '没有记录');
+  eq(drawVerdict({ verdict: 'FAIL', score: 99 }).sendable, false, '默认 FAIL 不可发');
+  eq(drawVerdict({ verdict: 'FAIL', score: 99 }, strict).sendable, false, '严格模式 FAIL 不发');
+  eq(drawVerdict(null).sendable, false, '默认无记录不可发');
+  eq(drawVerdict(null, strict).sendable, false, '严格模式无记录不发');
 });
 
-check('NEED_EYES：未复核不发，复核后才发', () => {
+check('NEED_EYES：默认严格模式未复核不发，复核后才发', () => {
   const before = drawVerdict({ verdict: 'NEED_EYES', score: 95 });
-  eq(before.sendable, false, '未复核应不发');
+  eq(before.sendable, false, '默认未复核不可发');
   eq(before.needsAudit, true, 'needsAudit');
-  const after = drawVerdict({ verdict: 'NEED_EYES', score: 95, auditedAt: 1700000000 });
+  eq(drawVerdict({ verdict: 'NEED_EYES', score: 95 }, { soft: false }).sendable, false, '严格模式未复核应不发');
+  const after = drawVerdict({ verdict: 'NEED_EYES', score: 95, auditedAt: 1700000000 }, { soft: false });
   eq(after.sendable, true, '复核后应可发');
 });
 
@@ -341,18 +378,26 @@ check('发送夹具：非生成图不受影响（网图/上传图/视频）', ()
   eq(imageSendDecision(null, { isVideo: true }).allow, true, '视频');
 });
 
-check('发送夹具：生成图必须有记录，状态未知/失败一律拦', () => {
-  eq(imageSendDecision(null, { generated: true }).code, 'qa_missing', '缺记录');
-  eq(imageSendDecision({ verdict: 'FAIL', score: 96 }, { generated: true }).allow, false, 'FAIL');
-  eq(imageSendDecision({ verdict: '', score: 96 }, { generated: true }).allow, false, '未知状态');
+check('发送夹具：默认严格模式必须有记录，状态未知/失败一律拦', () => {
+  eq(imageSendDecision(null, { generated: true }).code, 'qa_missing', '缺记录严格拦截');
+  eq(imageSendDecision(null, { generated: true }).allow, false, '缺记录严格拦截');
+  eq(imageSendDecision(null, { generated: true, soft: false }).code, 'qa_missing', '严格缺记录');
+  eq(imageSendDecision({ verdict: 'FAIL', score: 96 }, { generated: true }).allow, false, '默认 FAIL 不发');
+  eq(imageSendDecision({ verdict: 'FAIL', score: 96 }, { generated: true, soft: false }).allow, false, '严格 FAIL');
+  eq(imageSendDecision({ verdict: '', score: 96 }, { generated: true }).allow, false, '默认未知不发');
+  eq(imageSendDecision({ verdict: '', score: 96 }, { generated: true, soft: false }).allow, false, '严格未知状态');
 });
 
-check('发送夹具：复核记录必须绑定当前文件（sha256 不一致即失效）', () => {
+check('发送夹具：复核记录必须绑定当前文件（sha256 不一致严格模式失效；软闸只提示）', () => {
   const stale = imageSendDecision(
     { verdict: 'NEED_EYES', score: 95, auditedAt: 1, sha256: 'a'.repeat(64) },
-    { generated: true, fileSha: 'b'.repeat(64) });
+    { generated: true, fileSha: 'b'.repeat(64), soft: false });
   eq(stale.allow, false, '换图后旧记录不该放行');
   eq(stale.code, 'qa_stale', 'code');
+  const staleSoft = imageSendDecision(
+    { verdict: 'NEED_EYES', score: 95, auditedAt: 1, sha256: 'a'.repeat(64) },
+    { generated: true, fileSha: 'b'.repeat(64), soft: true });
+  eq([staleSoft.allow, staleSoft.code], [true, 'qa_stale_soft'], '显式软闸 sha 只提示');
   const bound = imageSendDecision(
     { verdict: 'NEED_EYES', score: 95, auditedAt: 1, sha256: 'a'.repeat(64) },
     { generated: true, fileSha: 'A'.repeat(64) });

@@ -57,7 +57,7 @@ test('群聊补充从桥接穿过 MCP，整批未发，补读后可改答', asyn
       await invoke('qq_get_unread_messages');
       h.appendSocialV2Message(KEY, '群友', '三个点', '三个点', false, false, '502', [], '999');
       const result = await invoke('qq_send_message', { targetSeq: 1, messages: ['只花一个点', '很省'] });
-      assert.equal(result.isError, true);
+      assert.notEqual(result.isError, true, '流程控制回执不应标 isError（否则 DSH 标红）');
       const payload = JSON.parse(result.content[0].text);
       assert.equal(payload.code, 'qq_context_changed');
       assert.equal(payload.sent, 0);

@@ -720,6 +720,28 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
       }
       if (method === 'POST') {
         switch (path) {
+          case '/api/loras/card': {
+            const row = state.loras.find((x) => x.file === body.file);
+            if (!row) return json({ ok: false, error: 'LoRA 文件不存在' }, 400);
+            const split = (v) => [...new Set(String(v ?? '').split(/[,，;；\n]+/).map((x) => x.trim()).filter(Boolean))];
+            if (body.reset === true) {
+              row.identityTags = row.baseIdentityTags ? [...row.baseIdentityTags] : [];
+              row.outfitTags = row.baseOutfitTags ? [...row.baseOutfitTags] : [];
+              row.notes = row.baseNotes || '';
+              row.cardIssues = row.baseCardIssues ? [...row.baseCardIssues] : [];
+              row.trigger = row.baseTrigger !== undefined ? row.baseTrigger : '';
+            } else {
+              row.identityTags = split(body.identity);
+              row.outfitTags = split(body.outfit);
+              row.notes = String(body.notes ?? '');
+              row.cardIssues = [];
+              if (row.identityTags.length && !row.identityTags.some((x) => /\b(?:eyes?|pupils?|iris)\b/i.test(x))) row.cardIssues.push('缺瞳色');
+              if (row.identityTags.length && !row.identityTags.some((x) => /\b(?:hair|bangs|twintails?|ponytail)\b/i.test(x))) row.cardIssues.push('缺发色');
+              if (body.trigger !== undefined) row.trigger = String(body.trigger || '');
+            }
+            row.hasCard = row.identityTags.length > 0 || row.outfitTags.length > 0;
+            return json({ ok: true, file: row.file, trigger: row.trigger || '', card: { identity: row.identityTags, outfit: row.outfitTags, notes: row.notes, issues: row.cardIssues } });
+          }
           case '/api/operations/media-deliveries/clear': {
             const before = Array.isArray(state.mediaDeliveryEvents) ? state.mediaDeliveryEvents.length : 0;
             const kept = (state.mediaDeliveryEvents || []).filter((row) => ['queued', 'processing', 'sending'].includes(row.status));

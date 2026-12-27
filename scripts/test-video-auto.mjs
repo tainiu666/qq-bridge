@@ -130,7 +130,7 @@ for (const [suffix, downloads, gifCount] of [
     await until(() => requests.length > 0 && idle());
     assert.deepEqual(requests, downloads);
     assert.equal(gifs.length, gifCount);
-    if (gifCount) assert.equal(path.basename(gifs[0]), 'fixture-2.mp4');
+    if (gifCount) assert.match(path.basename(gifs[0]), /^bili_\d{8}-\d{6}_\d{2,}_[0-9A-Za-z_-]+\.mp4$/);
     assert.equal(videos.length, 1);
   });
 }
@@ -149,8 +149,8 @@ for (const [command, expectedGif, expectedDownloads] of [
 }
 const movie = Buffer.alloc(9000, 7);
 movie.write('ftypisom', 4);
-async function until(predicate) {
-  for (let i = 0; i < 200; i++) {
+async function until(predicate, attempts = 200) {
+  for (let i = 0; i < attempts; i++) {
     if (predicate()) return;
     await sleep(10);
   }
@@ -441,7 +441,7 @@ test('一个人限频不阻塞其他群员的已排队任务', async t => {
   assert.deepEqual(disk().links.map(v => v.url), [bili + 'a']);
 });
 
-test('同群两条 B 站并行，逆序下载仍按顺序提交，交接不清掉另一条，重启只恢复未提交项', async t => {
+test('同群四条 B 站并行，逆序下载仍按顺序提交，交接不清掉另一条，重启只恢复未提交项', async t => {
   const slow = Promise.withResolvers(), receipt = Promise.withResolvers();
   const started = [], posted = [];
   const { h, disk, idle } = await fixture(t, { globals: {
@@ -459,24 +459,25 @@ test('同群两条 B 站并行，逆序下载仍按顺序提交，交接不清�
       return { ok: true, json: async () => ({ status: 'ok', retcode: 0, data: { message_id: posted.length } }) };
     },
   } });
-  const urls = [firstPart, secondPart, bili];
+  const urls = [firstPart, secondPart, bili, bili + 1, bili + 2];
   for (const url of urls) h.startBiliVideoJob(key, url, 123);
   await sleep(40);
-  assert.deepEqual(started, urls.slice(0, 2));
+  assert.deepEqual(started, urls.slice(0, 4));
   assert.deepEqual(posted, []);
   assert.deepEqual(disk().active.map(j => j.url), started);
   slow.resolve();
   await until(() => posted.length === 1);
   const saved = disk();
-  assert.deepEqual(saved.active.map(j => j.url), [secondPart]);
+  assert.deepEqual(saved.active.map(j => j.url), urls.slice(1, 4));
   assert.equal(saved.items[0].status, 'sending');
   receipt.resolve();
   await until(idle);
-  assert.deepEqual(posted, ['1.mp4', '2.mp4', '3.mp4']);
+  assert.deepEqual(posted.map(name => String(name).replace(/\.mp4$/, '').split('_').pop()), ['BV1GJ411x7h7', 'BV1wGsw6gE6Q', 'Test123', 'Test1231', 'Test1232']);
+  assert.ok(posted.every(name => /^bili_\d{8}-\d{6}_\d{2,}_/.test(name)));
   const restarted = await fixture(t, { pending: saved });
   restarted.h.resumeVideoWorkV2();
-  await until(() => restarted.requests.length === 2 && restarted.idle());
-  assert.deepEqual(restarted.requests, [secondPart, bili]);
+  await until(() => restarted.requests.length === 4 && restarted.idle());
+  assert.deepEqual(restarted.requests, urls.slice(1));
 });
 
 test('同群 X 后一条 GIF 先下载完成，前一条失败后继续投递', async t => {
@@ -500,6 +501,23 @@ test('同群 X 后一条 GIF 先下载完成，前一条失败后继续投递', 
   slow.resolve();
   await until(idle);
   assert.equal(gifs.length, 1);
+});
+
+for (const recoverAt of [2, 3]) test('X 临时 404 第 ' + recoverAt + ' 次恢复后按图集处理一次', async t => {
+  let probes = 0, fallback = 0;
+  const { h, idle, videos } = await fixture(t, { globals: {
+    getXMediaViaFx: async () => ++probes < recoverAt
+      ? { ok: false, kind: 'unavailable', error: 'fx HTTP 404；getxbot empty' }
+      : { ok: true, kind: 'photos', photos: [{ url: 'https://pbs.twimg.com/media/test.jpg' }] },
+    fetchVideoViaDyx: async () => { fallback++; return { ok: false }; },
+  } });
+  h.startDyxVideoJob(key, x.split('/video/')[0], 123, { asGif: true });
+  await until(() => idle() && h.calls.sent.length > 0);
+  assert.equal(probes, recoverAt);
+  assert.equal(fallback, recoverAt - 2);
+  assert.equal(h.calls.sent.length, 1);
+  assert.match(h.calls.sent[0].message, /没有可转 GIF 的视频/);
+  assert.equal(videos.length, 0);
 });
 
 test('并行探测后暂停，后续 X 图集保留在队首，恢复时不重复扣额度', async t => {
@@ -537,10 +555,10 @@ test('并行探测后暂停，后续 X 图集保留在队首，恢复时不重�
 test('队列满时保留先排好的 16 条，拒绝新链接', async t => {
   const { h, disk, videos, idle } = await fixture(t);
   h.cfg.socialV2.biliVideo.senderMaxPer10min = 20;
-  const urls = Array.from({ length: 19 }, (_, i) => bili + i);
+  const urls = Array.from({ length: 21 }, (_, i) => bili + i);
   for (const url of urls) h.startBiliVideoJob(key, url, 123);
-  assert.deepEqual(disk().links.map(v => v.url), urls.slice(2, 18));
-  await until(() => videos.length === 18 && idle());
+  assert.deepEqual(disk().links.map(v => v.url), urls.slice(4, 20));
+  await until(() => videos.length === 20 && idle());
 });
 
 test('同一小程序在群聊和私聊各回传一次，卡片标题不触发转 GIF', async t => {
@@ -653,6 +671,18 @@ test('X 选源：HEAD 未知体积时并行探测并按最高分辨率先试，�
   assert.equal(videos.length, 1);
 });
 
+test('X 自动回传允许恰好 20 分钟的视频', async t => {
+  const { h, videos, idle } = await fixture(t, { globals: {
+    createQqVideoPreparation: () => ({
+      probeVideoMeta: async () => ({ duration: 1200 }),
+      prepareVideoForQq: async file => ({ ok: true, filePath: file, metadata: { duration: 1200 } }),
+    }),
+  } });
+  h.startDyxVideoJob(key, x, 123);
+  await until(() => idle() && videos.length === 1);
+  assert.equal(videos[0].message[0].data.duration, 1200);
+});
+
 test('X 选源：最高档确认超限时改选可容纳的最高档', async t => {
   const high = 'https://video.twimg.com/ext_tw_video/13/pu/vid/high.mp4';
   const mid = 'https://video.twimg.com/ext_tw_video/13/pu/vid/mid.mp4';
@@ -665,7 +695,7 @@ test('X 选源：最高档确认超限时改选可容纳的最高档', async t =
     fetch: async (url, init) => {
       if (init?.method === 'HEAD') {
         head.push(String(url));
-        const len = String(url) === high ? String(150 * 1024 * 1024) : '9000';
+        const len = String(url) === high ? String(200 * 1024 * 1024 + 1) : String(url) === mid ? String(200 * 1024 * 1024) : '9000';
         return { ok: true, headers: { get: () => len } };
       }
       const data = JSON.parse(init?.body || '{}');
@@ -802,8 +832,8 @@ test('B站自动回传直连失败时带 cookie 回落 yt-dlp', async t => {
   assert.ok(calls[0][1].cookieFile.endsWith('default.txt'), '官方直连带 cookie');
   assert.ok(calls[1][1].cookieFile.endsWith('default.txt'), 'yt-dlp 回落带 cookie');
   assert.equal(calls[1][1].requireAudio, true);
-  assert.equal(calls[1][1].maxBytes, 100 * 1024 * 1024);
-  assert.equal(calls[1][1].maxDurationSec, 600);
+  assert.equal(calls[1][1].maxBytes, 200 * 1024 * 1024);
+  assert.equal(calls[1][1].maxDurationSec, 1200);
   assert.equal(videos.length, 1);
 });
 
@@ -824,7 +854,7 @@ test('B站自动回传 yt-dlp 也失败时回落 ego，GIF 不强制音轨', asy
   h.startBiliVideoJob(key, bili, 123, { asGif: true });
   await until(() => gifs.length && idle());
   assert.equal(gifs.length, 1);
-  assert.equal(gifs[0], egoFile);
+  assert.match(path.basename(gifs[0]), /^bili_\d{8}-\d{6}_\d{2,}_Test123\.mp4$/);
   assert.equal(videos.length, 0, '明确要求 GIF 时只走 GIF 通道');
   assert.equal(audioChecks, 0, 'GIF 不要求音轨');
 });
@@ -851,12 +881,12 @@ test('B站 ego 兜底缺少可确认音轨时丢弃文件并拦截视频发送',
 test('B站直连确认超限时不换源重试', async t => {
   let directCalls = 0;
   const { h, videos, idle } = await fixture(t, { globals: {
-    downloadBiliVideo: async () => { directCalls++; return { ok: false, stage: 'limit', error: '超过 10 分钟上限' }; },
+    downloadBiliVideo: async () => { directCalls++; return { ok: false, stage: 'limit', error: '超过 20 分钟上限' }; },
     downloadWithYtDlp: async () => { throw new Error('不应回落 yt-dlp'); },
     fetchVideoViaEgo: async () => { throw new Error('不应回落 ego'); },
   } });
   h.startBiliVideoJob(key, firstPart, 123);
-  await until(() => h.calls.sent.some(row => /超过 10 分钟上限/.test(row.message || '')) && idle());
+  await until(() => h.calls.sent.some(row => /超过 20 分钟上限/.test(row.message || '')) && idle());
   assert.equal(directCalls, 1);
   assert.equal(videos.length, 0);
 });
@@ -880,11 +910,11 @@ test('B站 ego 兜底超过时长上限时丢弃文件并报超限', async t => 
       fs.writeFileSync(egoFile, movie);
       return { ok: true, file: egoFile, bytes: movie.length, title: 'ego-too-long' };
     },
-    createQqVideoPreparation: () => ({ probeVideoMeta: async () => ({ duration: 601 }), prepareVideoForQq: async (file) => ({ ok: true, filePath: file }) }),
+    createQqVideoPreparation: () => ({ probeVideoMeta: async () => ({ duration: 1201 }), prepareVideoForQq: async (file) => ({ ok: true, filePath: file }) }),
     hasAudioStream: () => true,
   } });
   h.startBiliVideoJob(key, firstPart, 123);
-  await until(() => h.calls.sent.some(row => /超过 10 分钟上限/.test(row.message || '')) && idle());
+  await until(() => h.calls.sent.some(row => /超过 20 分钟上限/.test(row.message || '')) && idle());
   assert.equal(videos.length, 0);
   assert.equal(fs.existsSync(egoFile), false, '超限兜底文件已删除');
 });
@@ -1004,7 +1034,7 @@ test('X 单档四项跳过 HEAD，断线只重试下载一次，403 不重试', 
       attempts[i]++;
       if (i === 2) throw Error('抓取失败：HTTP 403');
       if (i === 3 || (i === 0 && attempts[i] === 1)) throw Error('Client network socket disconnected before secure TLS connection was established');
-      if (i === 0) assert.ok(opts.timeoutMs > 0 && opts.timeoutMs <= 10000);
+      if (i === 0) assert.equal(opts.timeoutMs, 30000);
       return { buffer: Buffer.concat([movie, Buffer.from([i])]) };
     },
     fetch: async (_, init) => {
@@ -1071,9 +1101,123 @@ test('单条消息中的 12 个 X 链接按顺序处理，不在第 8 条截断'
     },
     safeFetchRawBuffer: async url => ({ buffer: Buffer.concat([movie, Buffer.from(url)]) }),
   } });
-  h.cfg.socialV2.biliVideo.senderMaxPer10min = 20;
   await incomingText(h, urls.join(' '));
   await until(idle);
   assert.deepEqual(seen, urls);
   assert.equal(videos.length, urls.length);
+});
+
+test('突发 24 个不同链接各提交两次：八路下载、同群逐条提交、逐通道有序且仅一次', async t => {
+  const gate = Promise.withResolvers(), started = [], posted = [];
+  const b = Array.from({ length: 12 }, (_, i) => bili + 'burst' + i);
+  const xPosts = b.map((_, i) => 'https://x.com/fixture/status/' + (2234567890 + i));
+  let sending = 0, peak = 0;
+  async function payload(id) {
+    started.push(id);
+    await gate.promise;
+    await sleep((4 - id % 4) * 3);
+    return Buffer.concat([movie, Buffer.from([id])]);
+  }
+  const { h, disk, idle } = await fixture(t, { globals: {
+    downloadBiliVideo: async (url, { dir }) => {
+      const id = b.indexOf(url), file = path.join(dir, 'burst-' + id + '.mp4');
+      const bytes = await payload(id);
+      fs.writeFileSync(file, bytes);
+      return { ok: true, file, bytes: bytes.length, sourceUrl: url };
+    },
+    getXMediaViaFx: async url => ({ kind: 'video', videos: [
+      { url: 'https://video.twimg.com/ext_tw_video/' + (2234567890 + xPosts.indexOf(url)) + '/a.mp4' },
+    ] }),
+    safeFetchRawBuffer: async url => ({ buffer: await payload(Number(url.split('/')[4]) - 2234567890 + 12) }),
+    fetch: async (_, init) => {
+      if (init.method === 'HEAD') return { ok: true, headers: { get: () => '9001' } };
+      const segment = JSON.parse(init.body).message[0];
+      if (segment.type === 'video') {
+        posted.push(fs.readFileSync(segment.data.file).at(-1));
+        peak = Math.max(peak, ++sending);
+        await sleep(4);
+        sending--;
+      }
+      return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: { message_id: 100 + posted.length } }) };
+    },
+  } });
+  for (let round = 0; round < 2; round++) for (let i = 0; i < 12; i++) {
+    h.startBiliVideoJob(key, b[i], 123);
+    h.startDyxVideoJob(key, xPosts[i], 123);
+  }
+  try {
+    await until(() => started.length >= 8);
+    assert.equal(started.length, 8);
+    assert.equal(disk().active.length, 8);
+    assert.equal(disk().links.length, 16);
+  } finally { gate.resolve(); }
+  await until(idle, 1000);
+  const expected = Array.from({ length: 24 }, (_, i) => i);
+  assert.deepEqual([...started].sort((a,b) => a-b), expected);
+  assert.deepEqual(posted.filter(n => n < 12), expected.slice(0, 12));
+  assert.deepEqual(posted.filter(n => n >= 12), expected.slice(12));
+  assert.equal(peak, 1);
+  for (const url of [...b, ...xPosts]) assert.equal(h.videoDelivery.lookup(key, [videoSourceId(url)])?.status, 'sent');
+});
+
+test('四路下载暂停后按原顺序恢复，不把后三条倒插到队首', async t => {
+  const gate = Promise.withResolvers();
+  const urls = Array.from({ length: 6 }, (_, i) => 'https://x.com/fixture/status/' + (3234567890 + i));
+  const { h, idle, disk } = await fixture(t, { globals: {
+    getXMediaViaFx: async () => {
+      await gate.promise;
+      return { ok: true, kind: 'photos', photos: [{ url: 'https://pbs.twimg.com/media/test.jpg' }] };
+    },
+  } });
+  for (const url of urls) h.startDyxVideoJob(key, url, 123, { asGif: true });
+  h.socialV2.paused = true;
+  gate.resolve();
+  await until(() => !disk().active.length);
+  assert.deepEqual(disk().links.map(j => j.url), urls);
+  h.socialV2.paused = false;
+  h.resumeVideoWorkV2();
+  await until(idle, 1000);
+  assert.equal(h.calls.sent.filter(v => /没有可转 GIF/.test(v.message)).length, urls.length);
+});
+
+test('同群单消息混发 12 个 X 链接并重贴：4 组双图、4 个 GIF、4 个视频逐项对账', async t => {
+  const urls = Array.from({ length: 12 }, (_, i) => 'https://x.com/fixture/status/' + (4234567890 + i));
+  const seen = [], expected = [];
+  const { h, idle } = await fixture(t, { globals: {
+    getXMediaViaFx: async url => {
+      const i = urls.indexOf(url);
+      if (i % 3 === 0) return { ok: true, kind: 'photos', photos: [0, 1].map(j => ({
+        url: 'https://pbs.twimg.com/media/test' + (2*i+j) + '.png',
+      })) };
+      return { ok: true, kind: 'video', videos: [{ type: i % 3 === 1 ? 'gif' : 'video',
+        url: 'https://video.twimg.com/ext_tw_video/' + (4234567890+i) + '/a.mp4' }] };
+    },
+    safeFetchRawBuffer: async url => {
+      const photo = /media\/test(\d+)/.exec(url);
+      if (photo) return { buffer: Buffer.concat([Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000','hex'), Buffer.alloc(1500, Number(photo[1]))]) };
+      return { buffer: Buffer.concat([movie, Buffer.from([Number(url.split('/')[4])-4234567890])]) };
+    },
+    videoToGif: async file => {
+      fs.writeFileSync(file + '.gif', Buffer.concat([Buffer.from('GIF89a'), fs.readFileSync(file).subarray(-1)]));
+      return { ok: true, file: file + '.gif' };
+    },
+    createImageSender: () => ({ sendImageToQQ: async (_, buffer, opts) => {
+      seen.push((opts.gallery ? 'photo' : 'gif') + buffer.at(-1));
+      return { message_id: 100 + seen.length };
+    } }),
+    fetch: async (_, init) => {
+      if (init.method === 'HEAD') return { ok: true, headers: { get: () => '9001' } };
+      const segment = JSON.parse(init.body).message[0];
+      if (segment.type === 'video') seen.push('video' + fs.readFileSync(segment.data.file).at(-1));
+      return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: { message_id: 100 + seen.length } }) };
+    },
+  } });
+  for (let i = 0; i < 12; i++) {
+    if (i % 3 === 0) expected.push('photo' + 2*i, 'photo' + (2*i+1));
+    else expected.push((i % 3 === 1 ? 'gif' : 'video') + i);
+  }
+  await incomingText(h, urls.join(' '));
+  for (const url of urls) h.startDyxVideoJob(key, url, 123);
+  await until(idle, 1000);
+  assert.deepEqual(seen, expected);
 });

@@ -15,7 +15,7 @@ const COPY_FIELDS = [
 ];
 
 const META_FIELDS = ['id', 'name', 'version', 'createdAt', 'updatedAt', 'uses', 'prompt'];
-const KNOWN_FIELDS = new Set([...META_FIELDS, ...COPY_FIELDS]);
+const KNOWN_FIELDS = new Set([...META_FIELDS, ...COPY_FIELDS, 'prompt_plan']);
 
 const STRING_FIELDS = {
   engine: 20, base: 40, ckpt: 240, negative: 2400, size: 20, sampler: 40, scheduler: 40,
@@ -114,6 +114,21 @@ export function sanitizeDrawRecipeInput(input = {}) {
     if (loras.length) out.loras = loras;
   }
   if (isPlainObject(source.spatial)) out.spatial = clone(source.spatial);
+  if (isPlainObject(source.prompt_plan)) {
+    const p = source.prompt_plan;
+    const plan = {};
+    if (finite(p.score)) plan.score = Math.max(0, Math.min(100, p.score));
+    if (finite(p.tokenEstimate)) plan.tokenEstimate = Math.max(0, Math.min(10000, p.tokenEstimate));
+    if (typeof p.ready === 'boolean') plan.ready = p.ready;
+    if (Array.isArray(p.missing)) plan.missing = p.missing.filter(x => typeof x === 'string').map(x => x.slice(0, 80)).slice(0, 8);
+    if (isPlainObject(p.dimensions)) {
+      plan.dimensions = {};
+      for (const [k, v] of Object.entries(p.dimensions).slice(0, 16)) {
+        if (typeof v === 'boolean') plan.dimensions[k.slice(0, 40)] = v;
+      }
+    }
+    if (Object.keys(plan).length) out.prompt_plan = plan;
+  }
   return out;
 }
 
@@ -143,13 +158,47 @@ export function readDrawRecipes(file) {
   }
 }
 
+function sleepSync(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+
+function withRecipesLock(file, fn) {
+  const target = path.resolve(file);
+  const lock = target + '.lock';
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const started = Date.now();
+  let fd = null;
+  for (;;) {
+    try {
+      fd = fs.openSync(lock, 'wx');
+      try { fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() })); } finally { fs.closeSync(fd); }
+      break;
+    } catch (error) {
+      if (!error || error.code !== 'EEXIST') throw error;
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > 20000) { fs.unlinkSync(lock); continue; }
+      } catch (e) { if (e && e.code === 'ENOENT') continue; }
+      if (Date.now() - started > 8000) throw new Error('配方文件正被其他进程写入，等待锁超时：' + lock);
+      sleepSync(5 + Math.floor(Math.random() * 10));
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.unlinkSync(lock); } catch { /* 已回收 */ }
+  }
+}
+
 export function writeDrawRecipes(file, rows) {
   const target = path.resolve(file);
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  const temp = target + '.tmp';
+  const temp = target + '.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(36).slice(2, 8) + '.tmp';
   const clean = (Array.isArray(rows) ? rows : []).filter(row => isPlainObject(row)).map(migrateDrawRecipe);
-  fs.writeFileSync(temp, JSON.stringify({ version: DRAW_RECIPE_VERSION, recipes: clean }, null, 2) + '\n', 'utf8');
-  fs.renameSync(temp, target);
+  try {
+    fs.writeFileSync(temp, JSON.stringify({ version: DRAW_RECIPE_VERSION, recipes: clean }, null, 2) + '\n', 'utf8');
+    fs.renameSync(temp, target);
+  } catch (error) {
+    try { fs.unlinkSync(temp); } catch { /* 清理失败不掩盖原因 */ }
+    throw error;
+  }
 }
 
 export function recipeFromInput(input, name, now = Date.now()) {
@@ -333,21 +382,29 @@ export function lintDrawRecipe(recipe, opts = {}) {
   // loras / spatial
   if (rec.loras !== undefined) lintLoras(rec.loras, notes);
   if (rec.spatial !== undefined) lintSpatial(rec.spatial, notes);
+  if (isPlainObject(rec.prompt_plan)) {
+    const p = rec.prompt_plan;
+    const missing = Array.isArray(p.missing) ? p.missing : [];
+    if (missing.length) notes.push('配方保存时提示词体检 ' + (finite(p.score) ? p.score : '?') + ' 分，缺项：' + missing.slice(0, 4).join('、') + '（复用前可用 comfy_prompt 补全）');
+    else if (finite(p.score) && p.score < 50) notes.push('配方保存时提示词完整度偏低（' + p.score + ' 分），可先用 comfy_prompt 体检补全');
+  }
   return { ok: notes.length === 0, notes };
 }
 
 export function rememberDrawRecipe(file, input, name, now = Date.now()) {
-  const rows = readDrawRecipes(file);
-  const fresh = recipeFromInput(input, name, now);
-  const index = rows.findIndex(row => row.id === fresh.id || row.name === fresh.name);
-  if (index >= 0) {
-    fresh.createdAt = rows[index].createdAt || now;
-    fresh.uses = Number(rows[index].uses) || 0;
-    rows.splice(index, 1);
-  }
-  rows.unshift(fresh);
-  writeDrawRecipes(file, rows.slice(0, DRAW_RECIPE_LIMIT));
-  return fresh;
+  return withRecipesLock(file, () => {
+    const rows = readDrawRecipes(file);
+    const fresh = recipeFromInput(input, name, now);
+    const index = rows.findIndex(row => row.id === fresh.id || row.name === fresh.name);
+    if (index >= 0) {
+      fresh.createdAt = rows[index].createdAt || now;
+      fresh.uses = Number(rows[index].uses) || 0;
+      rows.splice(index, 1);
+    }
+    rows.unshift(fresh);
+    writeDrawRecipes(file, rows.slice(0, DRAW_RECIPE_LIMIT));
+    return fresh;
+  });
 }
 
 export function readDrawRecipe(file, id) {
@@ -358,16 +415,18 @@ export function readDrawRecipe(file, id) {
 }
 
 export function recordDrawRecipeUse(file, id, now = Date.now()) {
-  const rows = readDrawRecipes(file);
-  const index = rows.findIndex(row => row.id === id);
-  if (index < 0) return null;
-  const recipe = clone(rows[index]);
-  recipe.uses = (Number(recipe.uses) || 0) + 1;
-  recipe.updatedAt = now;
-  rows.splice(index, 1);
-  rows.unshift(recipe);
-  writeDrawRecipes(file, rows.slice(0, DRAW_RECIPE_LIMIT));
-  return recipe;
+  return withRecipesLock(file, () => {
+    const rows = readDrawRecipes(file);
+    const index = rows.findIndex(row => row.id === id);
+    if (index < 0) return null;
+    const recipe = clone(rows[index]);
+    recipe.uses = (Number(recipe.uses) || 0) + 1;
+    recipe.updatedAt = now;
+    rows.splice(index, 1);
+    rows.unshift(recipe);
+    writeDrawRecipes(file, rows.slice(0, DRAW_RECIPE_LIMIT));
+    return recipe;
+  });
 }
 
 // 兼容旧的本地调用方。新流程应先 readDrawRecipe，确认出图通过后再 recordDrawRecipeUse。
@@ -407,6 +466,11 @@ export function listDrawRecipes(file, opts = {}) {
       id: text(row.id, 40), name: text(row.name, 80), base: text(row.base, 40),
       engine: text(row.engine, 20), style: text(row.check_style, 20),
       uses: Number(row.uses) || 0, updatedAt: Number(row.updatedAt) || 0,
+      ...(isPlainObject(row.prompt_plan) && finite(row.prompt_plan.score)
+        ? { promptScore: row.prompt_plan.score,
+            promptReady: row.prompt_plan.ready === true,
+            promptMissing: Array.isArray(row.prompt_plan.missing) ? row.prompt_plan.missing.slice(0, 4) : [] }
+        : {}),
     };
     if (opts.lint) {
       const result = lintDrawRecipe(row);

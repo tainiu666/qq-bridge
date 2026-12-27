@@ -81,7 +81,7 @@ export function gifFailureText(stage) {
  *   发GIF / 转GIF / 转成GIF / 发个动图 / 做成 GIF / GIF 发一下
  * 否定说法（别发GIF / 不要转GIF / 不用GIF）一律不算。
  */
-const GIF_NEGATED_RE = /(?:别|不要|不用|甭|勿|不许|不必|没必要)\s*(?:(?:发|转|做|弄|来)\s*)?(?:gif|动图)/gi;
+const GIF_NEGATED_RE = /(?:别|不要|不用|甭|勿|不许|不必|没必要|不能|不可以|不想)\s*(?:(?:帮我|给我|替我|这|这条|这个|再)\s*)*(?:把[^，。；;,.!！?？\n]{0,8}\s*)?(?:视频|原视频|该视频)?\s*(?:(?:发|转|弄|做|整|压|传)\s*(?:给我|我)?\s*)?(?:成|为|个|一个|一下|下|出来)?\s*(?:gif|动图)/gi;
 const GIF_INTENT_RES = [
   /(?:发|转|弄|做|要|来|整|压)\s*(?:给我|我)?\s*(?:个|一个|一张|一份|一段|一条|张|份|段|条|成|为|一下|下|出来)?\s*(?:gif|动图)/i,
   /(?:请|帮我|给我|我要|我想要)\s*(?:发|转|弄|做|来|整|压)\s*(?:给我|我)?\s*(?:个|一个|一张|一份|一段|一条|张|份|段|条|成|为|一下|下|出来)?\s*(?:gif|动图)/i,
@@ -91,14 +91,20 @@ const GIF_INTENT_RES = [
 // 询问能力、时长或做法时不要把问题当成执行指令。明确动作仍由上面的
 // 规则识别，例如「发我个 GIF」和「这条转 GIF 发」。
 const GIF_QUESTION_RE = /(?:转\s*)?(?:gif|动图)\s*(?:是什么|怎么|如何|多久)|转\s*gif\s*要多久/i;
-const GIF_MODAL_QUESTION_RE = /^(?:能不能|能否|可以|可不可以|能|是否)\s*(?:转|发|弄|做)\s*(?:成|为)?\s*(?:gif|动图)\s*(?:吗|么|呢|？|\?)?$/i;
+// 能力/许可询问：能不能转个GIF / 可以发个GIF吗？ / 能把这条转成GIF吗。
+// 否定词与 GIF 之间允许「给我/帮我/把这条」等填充词，但不会跨过另一个媒体名。
+const GIF_MODAL_PREFIX_RE = /^(?:能不能|能否|可不可以|可以不可以|可以|能|是否|行不行)/i;
+const GIF_MODAL_QUESTION_RE = /^(?:能不能|能否|可以|可不可以|能|是否|行不行|可以不可以)\s*(?:(?:帮我|给我|替我|把这条|把这个|把它|这|这条|这个)\s*)*(?:把[^，。；,.!?？\n]{0,12}\s*)?(?:转|发|弄|做|整|压|传)(?:成|为|个|一个|一下|下|出来)?\s*(?:gif|动图)\s*(?:吗|么|呢|？|\?)?$/i;
 
 export function detectGifIntent(text) {
   const raw = String(text ?? '');
   if (!raw || !/gif|动图/i.test(raw)) return false;
   const cleaned = videoCommandText(raw).replace(GIF_NEGATED_RE, ' ');
-  if (GIF_QUESTION_RE.test(cleaned.trim())) return false;
-  if (GIF_MODAL_QUESTION_RE.test(cleaned.trim())) return false;
+  const trimmed = cleaned.trim();
+  if (GIF_QUESTION_RE.test(trimmed)) return false;
+  if (GIF_MODAL_QUESTION_RE.test(trimmed)) return false;
+  if (GIF_MODAL_PREFIX_RE.test(trimmed) && /[?？]|吗|么|呢/.test(trimmed)) return false;
+  if (/(?:能不能|能否|可不可以|能|可以|是否能|是否|行不行)/.test(trimmed) && /(?:吗|么|呢|[?？])\s*$/.test(trimmed)) return false;
   return GIF_INTENT_RES.some((re) => re.test(cleaned));
 }
 
@@ -310,7 +316,9 @@ export async function videoToGif(inputFile, opts = {}) {
     const filter = 'fps=' + step.fps + ',scale=' + step.width + ':-2:flags=lanczos,split[a][b];'
       + '[a]palettegen=max_colors=128:stats_mode=diff[p];'
       + '[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle';
-    const args = ['-hide_banner', '-y', '-ss', String(plan.startSec), '-i', inFile, '-t', String(step.seconds),
+    // palettegen 要等输入结束才生成调色板，仅限制输出会让每一档都解码整段视频。
+    const args = ['-hide_banner', '-y', '-ss', String(plan.startSec), '-t', String(step.seconds),
+      '-i', inFile, '-t', String(step.seconds),
       '-filter_complex', filter, '-loop', '0', outFile];
     const remainingMs = Math.max(1, deadline - Date.now());
     const attemptTimeoutMs = Math.min(plan.timeoutMs, remainingMs);

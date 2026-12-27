@@ -59,6 +59,23 @@ def hit(it, query):
     return False
 
 
+def _rank(it, query):
+    q = (query or "").strip().lower()
+    name = str(it.get("名称") or "").lower()
+    tags = str(it.get("标签") or "").lower()
+    if not q:
+        return (0, it.get("id") or "")
+    if name == q:
+        return (0, name)
+    if name.startswith(q) or name.endswith(q):
+        return (1, name)
+    if q in name:
+        return (2, name)
+    if q in tags:
+        return (3, tags)
+    return (4, name)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["search", "list", "json"])
@@ -69,15 +86,15 @@ def main():
     a = ap.parse_args()
 
     items = load()
-    out = []
+    matches = []
     for it in items:
         if a.mode and it.get("模式") != a.mode:
             continue
-        if not hit(it, a.q):
-            continue
-        out.append(it)
-        if len(out) >= max(1, a.limit):
-            break
+        if hit(it, a.q):
+            matches.append(it)
+    if a.q:
+        matches.sort(key=lambda it: _rank(it, a.q))
+    out = matches[:max(1, a.limit)]
 
     if a.json or a.cmd == "json":
         rows = [

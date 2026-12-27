@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import { getSharedNativePipe, reportNativePipeFailure } from './native-pipe.js';
 
 export const VIDEO_DEDUPE_MS = 10 * 60 * 1000;
 const ACTIVE_MS = 30 * 60 * 1000;
@@ -130,6 +131,14 @@ export function albumUrlHash(url) {
 }
 
 export async function videoFileId(file) {
+  const pipe = getSharedNativePipe();
+  if (pipe) {
+    try {
+      return 'file:' + await pipe.sha256File(file);
+    } catch (error) {
+      reportNativePipeFailure(pipe, error);
+    }
+  }
   const hash = crypto.createHash('sha256');
   for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
   return 'file:' + hash.digest('hex');

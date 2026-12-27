@@ -62,7 +62,7 @@ console.log('## 各消费模块统一复用 ffmpeg-path.js（防回归）');
     'src/media/video-gif-route.js',
     'src/media/save-route.js',
     'src/media/video-clip-handler.js',
-    'src/media/video-sender.js',
+    'src/video-send/sender.js',
     'src/media/video-workers.js',
   ];
   const importRe = /import\s*\{[^}]*\b(?:resolveFfmpeg|resolveMediaFfmpegPath|FFMPEG_PROJECT_EXE)\b[^}]*\}\s*from\s*['"](?:\.\.?\/)+ffmpeg-path\.js['"]/;

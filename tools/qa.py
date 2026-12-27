@@ -95,7 +95,21 @@ def _identity_unavailable(detail):
 
 
 def run_identity(src, gen, min_identity=None, hand_probe=False):
-    """调 identity_check.py 对比源图/成图；任何子进程失败或没输出都返回不可用结构，不崩。"""
+    """对比源图/成图；优先常驻 worker（复用模型/结果缓存），失败退回子进程。"""
+    if worker_enabled():
+        ready = ensure_worker()
+        res = worker_call("/identity", {
+            "src": os.path.abspath(str(src)),
+            "gen": os.path.abspath(str(gen)),
+            "handProbe": bool(hand_probe),
+            "fallback": os.environ.get("QQB_FACE_FALLBACK", "center"),
+        }, timeout=300.0, probe=not ready)
+        if isinstance(res, dict) and ("verdict" in res or "available" in res):
+            data = res
+            if min_identity is not None and data.get("available") is True and data.get("identity") is not None:
+                data["passed"] = ((data.get("verdict") in ("KEEP", "WARN"))
+                                  and float(data["identity"]) >= float(min_identity))
+            return data
     py = comfy_python() or PY
     cmd = [py, os.path.join(ROOT, "tools", "identity_check.py"),
            "--json", "--src", str(src), "--gen", str(gen)]
@@ -420,7 +434,7 @@ def prescreen(path, conf=0.35, want_faces=None, want_hands=0):
     if not py and os.environ.get("COMFY_PY"):
         return {"skipped": "找不到 ComfyUI 的 python（需要 torch+ultralytics）"}
     os.makedirs(PICK, exist_ok=True)
-    out_jpg = os.path.join(PICK, "prescreen_%s.jpg" % os.path.splitext(os.path.basename(path))[0])
+    out_jpg = _artifact_path("prescreen", path)
     key = _prescreen_cache_key(path, conf, want_faces, want_hands, out_jpg)
     if key and key in _PRESCREEN_CACHE:
         return copy.deepcopy(_PRESCREEN_CACHE[key])
@@ -478,9 +492,17 @@ def hand_box_conflict(prompt, size, boxes):
                                for box in boxes or []))
 
 
+def _artifact_path(prefix, path):
+    """Generated QA/sheet temp name keyed by full path hash, never basename-only."""
+    import hashlib
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.splitext(os.path.basename(path))[0])[:80] or "image"
+    digest = hashlib.sha1(os.path.abspath(path).encode("utf-8", "replace")).hexdigest()[:8]
+    return os.path.join(PICK, "%s_%s_%s.jpg" % (prefix, stem, digest))
+
+
 def sheet(path, hands=None, faces=None, handoff=False):
     os.makedirs(PICK, exist_ok=True)
-    out_jpg = os.path.join(PICK, "audit_%s.jpg" % os.path.splitext(os.path.basename(path))[0])
+    out_jpg = _artifact_path("audit", path)
     if worker_enabled():
         ready = ensure_worker()
         res = worker_call("/sheet", {
@@ -705,7 +727,7 @@ def write_record(rec, sha):
         for key in ("sheetAt", "auditedAt", "auditNote"):
             if prev.get(key):
                 entry[key] = prev[key]
-        tmp = record_path(sha) + ".tmp"
+        tmp = record_path(sha) + ".%d.%s.tmp" % (os.getpid(), os.urandom(3).hex())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(entry, f, ensure_ascii=False)
         os.replace(tmp, record_path(sha))
@@ -725,7 +747,7 @@ def mark_sheet_seen(sha):
             return "no_record"
         os.makedirs(QA_LEDGER, exist_ok=True)
         entry["sheetAt"] = int(time.time())
-        tmp = record_path(sha) + ".tmp"
+        tmp = record_path(sha) + ".%d.%s.tmp" % (os.getpid(), os.urandom(3).hex())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(entry, f, ensure_ascii=False)
         os.replace(tmp, record_path(sha))
@@ -756,7 +778,7 @@ def ack_audit(sha, note=""):
         os.makedirs(QA_LEDGER, exist_ok=True)
         entry["auditedAt"] = int(time.time())
         entry["auditNote"] = str(note or "")[:200]
-        tmp = record_path(sha) + ".tmp"
+        tmp = record_path(sha) + ".%d.%s.tmp" % (os.getpid(), os.urandom(3).hex())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(entry, f, ensure_ascii=False)
         os.replace(tmp, record_path(sha))
@@ -1088,10 +1110,10 @@ def main():
         return 0 if out and all(r.get("marked", r.get("acked")) for r in out) else 1
 
     results = []
-    for path in args.paths:
+
+    def process_one(path):
         if not os.path.exists(path):
-            results.append({"file": path, "verdict": "FAIL", "reasons": ["文件不存在"]})
-            continue
+            return {"file": path, "verdict": "FAIL", "reasons": ["文件不存在"]}
         # 脸数期望：显式 --faces 优先；没给就按正向提示词推断（中英文都认）。
         # 推断不出来是 None＝不设硬上限（未知人数不能默认按 1 卡）。
         prompt_text = png_positive_text(path)
@@ -1189,7 +1211,13 @@ def main():
         rec["sendable"] = verdict in ("PASS", "WARN") or (verdict == "NEED_EYES" and rec["audited"])
         if args.record:
             write_record(rec, sha)
-        results.append(rec)
+        return rec
+
+    if len(args.paths) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(args.paths))) as pool:
+            results = list(pool.map(process_one, args.paths))
+    else:
+        results = [process_one(p) for p in args.paths]
 
     if args.json:
         print(json.dumps(results, ensure_ascii=False, indent=1))

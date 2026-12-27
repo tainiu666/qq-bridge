@@ -2,7 +2,7 @@
 // 本模块只做恢复调度，绝不直接向 QQ 发送任何内容；投递全部交给 deps 注入的唤醒入口。
 
 export const WAKE_RECOVERY_REASONS = Object.freeze([
-  'anyMessage', 'atMention', 'nameMention', 'private', 'poke', 'videoClip',
+  'anyMessage', 'atMention', 'nameMention', 'followup', 'private', 'poke', 'videoClip',
   'question', 'probability', 'keyword', 'speaker', 'bootstrap',
 ]);
 

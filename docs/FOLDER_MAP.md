@@ -21,12 +21,12 @@ DSH/                         ← 工作区根（不是仓库根）
 
 | 目录 | 作用 | 能不能删/动 |
 | --- | --- | --- |
-| `src/` | **桥接内核**：主程序、DSH 客户端、三个 MCP server、黑话/表情/语音共享库 | 不能动。`bridge.js` 是主程序（约 602KB / 10,935 行）；`voice-core.js` 与 `snowluma-conn.js` 是**独立工具也在用的单一实现**。目录以 `.js` 为主，另有 `dsh-auto-route.mjs` / `dsh-dispatch.mjs` / `dsh-dispatch-files.mjs` / `state-acl.mjs`；`bridge.js` 超过 512KiB 不进代码索引，历史 `.bak-*` 不入库 |
+| `src/` | **桥接内核**：主程序、DSH 客户端、三个 MCP server、黑话/表情/语音共享库 | 不能动。`bridge.js` 是主程序（约 590KB / 10,369 行）；`voice-core.js` 与 `snowluma-conn.js` 是**独立工具也在用的单一实现**。目录以 `.js` 为主，另有 `dsh-auto-route.mjs` / `dsh-dispatch.mjs` / `dsh-dispatch-files.mjs` / `state-acl.mjs`；`bridge.js` 超过 512KiB 不进代码索引，历史 `.bak-*` 不入库 |
 | `scripts/` | 调试 / 测试 / 一次性运维脚本（见第二节命名约定） | 测试脚本不能删；`cleanup-*` / `fix-*` / `patch-*` / `diag-*` 多为历史遗留 |
 | `dsh/` | 要装进 DSH 的东西：`agent-presets/qq-chat-v2`、`agent-presets/qq-chat-v2-owner`（preset 的**权威源**，含工具白名单 `qq-tool-restrict.mjs` 的 re-export 壳）。DSH 0.1.7 起 preset 以 bundle patch 形式安装，patch 由 `scripts/build-agent-preset-patches.mjs` 从这里的源生成到 `plugins/qq-agent-presets/presets/` | 改 preset 会影响所有人设行为；改完必须重新生成 patch |
-| `plugins/` | DSH 插件：`qq-mode-console`（暴露 `qq-mode` 设置命名空间；**只有 host 半**，浏览器 UI 卡片未实现）、`qq-agent-presets`（生成两个 preset 行 + 携带唯一的 `qq-tool-restrict` 权威实现） | 改了要重装/重启 DSH |
+| `plugins/` | DSH 插件：`qq-mode-console`（暴露 `qq-mode` 设置命名空间；**只有 host 半**，浏览器 UI 卡片未实现）、`qq-agent-presets`（生成两个 preset 行；守卫实现为 `qq-tool-restrict-lean7.mjs` 群聊版与 `qq-tool-restrict-fullpower.mjs` 主人版，`qq-tool-restrict.mjs` 仅为兼容转发壳） | 改了要重装/重启 DSH |
 | `roles/` | 人格卡（共 5 个 .md：小鲸鱼 / 傲娇助手 / 游戏懂哥 / 肉便器 / README）：控制台「人格与角色」页可编辑，保存即生效 | 用户内容，别乱动 |
-| `public/` | 浏览器静态资源：`console.html`（桥接自带控制台，127.0.0.1:3100） | 目录里只应有这一个文件；历史备份 `console.html.bak` 已移出仓库 |
+| `public/` | 浏览器静态资源：`console.html`（桥接自带控制台，127.0.0.1:3100）与 `console-login.html`（离线铸造登录页） | 只保留这两个入口；历史备份 `console.html.bak` 已移出仓库 |
 | `assets/` | 仓库用图片等资源（`deepseek娘.png`；`project-intro.mp4` 已改为 Release 附件、不入库） | 别加体积大的二进制 |
 | `audio/` | **语音库**（用户的真实音频）。桥接的 AI 语音工具只能发这里的文件；独立 `voice-tool` 默认也指向这里 | **用户文件，绝不删除/移动** |
 | `state/` | **运行时数据**（会话映射、模式、角色、黑话库、日志、锁、令牌）。`.gitignore` 排除 | **用户数据，绝不删除/移动** |
@@ -73,15 +73,8 @@ docs/                     # 本机实际结构（2026-12-19 核实）
 ├── MODELS-INVENTORY.md   # 本地模型清单
 ├── DRAW-SDXL.md          # 光辉/SDXL 主力线
 ├── DRAW-QWEN21.md        # 千问写实线
-├── DRAW-EXPLICIT.md      # 特写/真实素材重绘（历史记录）
 ├── DRAW-REFS.md          # 参考图库 refs.py
-├── AGENTS-archive-2026-12-19.md  # 精简前的 AGENTS 归档
-├── audit-fixes-2026-12-19.md     # 2026-12-19 缺陷修复与验收
-├── functional-audit-2026-12-12.md            # 21 项原始核查
-├── functional-audit-regression-2026-12-12.md # 修复与验收
-├── functional-audit-live-2026-12-12.md       # 重载与实机补测
-├── refactor-defects.md          # 重构缺陷与性能基线
-├── refactor-regression-index.md # 回归用例索引
+├── archive/                     # 历史审计、旧适配、早期试验和旧约定
 └── guides/               # 安装、适配、运维与测试
 ```
 

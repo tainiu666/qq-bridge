@@ -1,4 +1,143 @@
 // ── LoRA 清单端点（MCP qq_list_loras 走这里）──────────────────────────
+import { fileURLToPath } from 'node:url';
+
+const DEFAULT_CARDS_FILE = fileURLToPath(new URL('../../tools/lora_cards.json', import.meta.url));
+const CARD_COLORS_RE = /\b(?:black|brown|blonde?|white|purple|violet|lavender|pink|red|blue|green|grey|gray|silver|yellow|orange|gold(?:en)?|amber|teal|multicolored|two-tone|auburn|turquoise|crimson|navy)\b/i;
+const CARD_HAIR_NOISE_RE = /\b(?:hair\s*(?:ornament|clip|pins?|accessor(?:y|ies)|flower)|choker|earrings?|ribbons?|bows?|headband|hairband|hairtie|straps?)\b/i;
+
+function splitCardTags(value) {
+  if (Array.isArray(value)) return value.flatMap(splitCardTags);
+  if (typeof value !== 'string') return [];
+  return value.split(/[,，;；\n]+/).map((x) => x.trim()).filter(Boolean);
+}
+function dedupeCardTags(tags) {
+  const seen = new Set();
+  const out = [];
+  for (const tag of tags) {
+    const key = String(tag).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(String(tag));
+  }
+  return out;
+}
+function normalizeVariants(raw) {
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw); } catch { return []; }
+  }
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const name = String(item.name ?? '').trim().slice(0, 80);
+    const trigger = String(item.trigger ?? '').trim().slice(0, 240);
+    const key = (name || trigger).toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      name: name || trigger,
+      trigger,
+      aliases: dedupeCardTags(splitCardTags(item.aliases)).map((x) => x.slice(0, 120)).slice(0, 20),
+      identity_add: dedupeCardTags(splitCardTags(item.identity_add)).map((x) => x.slice(0, 120)).slice(0, 100),
+      outfit: dedupeCardTags(splitCardTags(item.outfit)).map((x) => x.slice(0, 120)).slice(0, 100),
+      notes: String(item.notes ?? '').trim().slice(0, 400),
+    });
+  }
+  return out.slice(0, 24);
+}
+
+function normalizeCard(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  const card = {};
+  if ('identity' in raw) card.identity = dedupeCardTags(splitCardTags(raw.identity));
+  if ('outfit' in raw) card.outfit = dedupeCardTags(splitCardTags(raw.outfit));
+  if ('notes' in raw) card.notes = String(raw.notes ?? '').trim().slice(0, 1000);
+  if ('exempt' in raw) card.exempt = dedupeCardTags(splitCardTags(raw.exempt));
+  if ('aliases' in raw) card.aliases = dedupeCardTags(splitCardTags(raw.aliases)).map((x) => x.slice(0, 120)).slice(0, 40);
+  if ('triggers' in raw) card.triggers = dedupeCardTags(splitCardTags(raw.triggers)).map((x) => x.slice(0, 240)).slice(0, 12);
+  if ('avoid' in raw) card.avoid = dedupeCardTags(splitCardTags(raw.avoid)).map((x) => x.slice(0, 120)).slice(0, 60);
+  if ('outfit_trigger' in raw) card.outfit_trigger = String(raw.outfit_trigger ?? '').trim().slice(0, 120);
+  if ('usage' in raw) card.usage = String(raw.usage ?? '').trim().slice(0, 500);
+  if ('recommended_weight' in raw) {
+    const w = Number(raw.recommended_weight);
+    if (Number.isFinite(w) && w >= 0 && w <= 2) card.recommended_weight = Math.round(w * 1000) / 1000;
+  }
+  if ('weight_range' in raw && Array.isArray(raw.weight_range) && raw.weight_range.length === 2) {
+    const lo = Number(raw.weight_range[0]); const hi = Number(raw.weight_range[1]);
+    if (Number.isFinite(lo) && Number.isFinite(hi) && lo >= 0 && lo <= hi && hi <= 2) {
+      card.weight_range = [Math.round(lo * 1000) / 1000, Math.round(hi * 1000) / 1000];
+    }
+  }
+  if ('variants' in raw) card.variants = normalizeVariants(raw.variants);
+  return card;
+}
+function cardMapOf(doc) {
+  if (doc && typeof doc === 'object' && doc.cards && typeof doc.cards === 'object' && !Array.isArray(doc.cards)) return doc.cards;
+  return doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : {};
+}
+function normCardTag(tag) {
+  return String(tag).replace(/_/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+function loraCardIssues(card) {
+  const identity = dedupeCardTags(splitCardTags(card && card.identity));
+  const outfit = dedupeCardTags(splitCardTags(card && card.outfit));
+  const exempt = dedupeCardTags(splitCardTags(card && card.exempt)).map((x) => x.toLowerCase());
+  const issues = [];
+  if (!identity.length) issues.push('缺身份词');
+  const hairColor = identity.some((t) => /hair/i.test(t) && CARD_COLORS_RE.test(t) && !CARD_HAIR_NOISE_RE.test(t));
+  if (identity.length && !hairColor) issues.push('缺发色');
+  const eyeColor = identity.some((t) => /eye/i.test(t) && (CARD_COLORS_RE.test(t) || /heterochromia/i.test(t)));
+  if (identity.length && !exempt.includes('eyes') && !eyeColor) issues.push('缺瞳色');
+  const seen = new Set();
+  const dups = [];
+  for (const tag of [...identity, ...outfit]) {
+    const key = normCardTag(tag);
+    if (seen.has(key) && !dups.includes(key)) dups.push(key);
+    seen.add(key);
+  }
+  if (dups.length) issues.push('重复词：' + dups.slice(0, 5).join('、'));
+  if (outfit.length && !identity.length) issues.push('有服装无身份');
+  if (card && card.recommended_weight !== undefined) {
+    const w = Number(card.recommended_weight);
+    if (!Number.isFinite(w) || w < 0 || w > 2) issues.push('推荐权重不合法');
+  }
+  if (card && Array.isArray(card.weight_range) && card.weight_range.length === 2) {
+    const [lo, hi] = card.weight_range.map(Number);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo < 0 || lo > hi || hi > 2) issues.push('权重范围不合法');
+  }
+  for (const variant of normalizeVariants(card && card.variants)) {
+    if (!variant.trigger) issues.push('形态缺触发词：' + variant.name);
+  }
+  return issues;
+}
+function cardView(card) {
+  const identityTags = dedupeCardTags(splitCardTags(card && card.identity));
+  const outfitTags = dedupeCardTags(splitCardTags(card && card.outfit));
+  const hasCard = identityTags.length > 0 || outfitTags.length > 0;
+  return {
+    identityTags,
+    outfitTags,
+    notes: String((card && card.notes) || ''),
+    cardAliases: dedupeCardTags(splitCardTags(card && card.aliases)),
+    cardTriggers: dedupeCardTags(splitCardTags(card && card.triggers)),
+    hasExplicitTriggers: Boolean(card && Object.prototype.hasOwnProperty.call(card, 'triggers')),
+    recommendedWeight: card && card.recommended_weight !== undefined ? card.recommended_weight : null,
+    weightRange: Array.isArray(card && card.weight_range) ? card.weight_range : [],
+    outfitTrigger: String((card && card.outfit_trigger) || ''),
+    cardUsage: String((card && card.usage) || ''),
+    avoid: dedupeCardTags(splitCardTags(card && card.avoid)),
+    variants: normalizeVariants(card && card.variants),
+    hasCard,
+    cardIssues: hasCard || (card && Object.keys(card).length) ? loraCardIssues({
+      identity: identityTags, outfit: outfitTags, exempt: (card && card.exempt) || [],
+      recommended_weight: card && card.recommended_weight,
+      weight_range: card && card.weight_range,
+      variants: card && card.variants,
+    }) : [],
+  };
+}
+
 // 让模型自己知道"现在装了哪些角色 LoRA、触发词是什么"，不用每次等人接线。
 // 直接读 safetensors 头里的训练元数据（ss_output_name / ss_tag_frequency）。
 // 同一角色可能有多条：用训练标签里的角色 tag 分组，附启发式评分 + 人工排名（state/lora-rank.json）。
@@ -6,6 +145,28 @@ export function registerLorasRoutes(on, deps) {
   const {
     cfg, fs, path, STATE_DIR, log
   } = deps;
+  const cardsFile = deps.loraCardsFile || process.env.QQB_LORA_CARDS_FILE || DEFAULT_CARDS_FILE;
+  const cardOverridesFile = path.join(STATE_DIR, 'lora-card-overrides.json');
+  const readJsonSync = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } };
+  const mergedCardMap = () => {
+    const out = {};
+    for (const doc of [readJsonSync(cardsFile, {}), readJsonSync(cardOverridesFile, {})]) {
+      for (const [k, raw] of Object.entries(cardMapOf(doc))) {
+        const key = path.basename(String(k)).toLowerCase();
+        out[key] = { ...(out[key] || {}), ...normalizeCard(raw) };
+      }
+    }
+    return out;
+  };
+  const writeTriggerOverride = (key, raw) => {
+    const store = path.join(STATE_DIR, 'lora-trigger-overrides.json');
+    let map = {};
+    try { map = JSON.parse(fs.readFileSync(store, 'utf8')); } catch { /* 首次为空 */ }
+    const trigger = String(raw ?? '').trim().slice(0, 120);
+    if (trigger) map[key] = trigger; else delete map[key];
+    fs.writeFileSync(store, JSON.stringify(map, null, 1), 'utf8');
+    return trigger;
+  };
   let listCache = null;
   // 目录优先级与 tools/lora_watch.py 一致：cfg.loraDir > cfg.imageGen.loraDir > 默认
   const resolveLoraDir = () => cfg.loraDir || cfg.imageGen?.loraDir || 'F:/Comfy-Desktop/ComfyUI-Shared/models/loras';
@@ -50,6 +211,7 @@ export function registerLorasRoutes(on, deps) {
       };
       const files = await walkLoras(loraDir);
       const statByRel = new Map();
+      const cards = mergedCardMap();
       // 控制台 25s 自动刷新：目录指纹没变就直接回缓存，别每次都重读 73 个文件的头。
       // 指纹 = 每个文件的 路径+大小+mtime，外加三张表的 mtime（改中文名/触发词要能立刻生效）。
       const dirSig = await (async () => {
@@ -61,9 +223,10 @@ export function registerLorasRoutes(on, deps) {
             parts.push(f.rel + ':' + st.size + ':' + st.mtimeMs);
           } catch { parts.push(f.rel); }
         }
-        for (const extra of ['lora-rank.json', 'lora-cn.json', 'lora-triggers.json', 'lora-meta.json', 'lora-trigger-overrides.json']) {
+        for (const extra of ['lora-rank.json', 'lora-cn.json', 'lora-triggers.json', 'lora-meta.json', 'lora-trigger-overrides.json', 'lora-card-overrides.json']) {
           try { parts.push(extra + ':' + (await fs.promises.stat(path.join(STATE_DIR, extra))).mtimeMs); } catch {}
         }
+        try { parts.push('lora-cards:' + (await fs.promises.stat(cardsFile)).mtimeMs); } catch {}
         const str = parts.join('|');
         let acc = 0;
         for (let i = 0; i < str.length; i++) acc = (acc * 31 + str.charCodeAt(i)) | 0;
@@ -234,11 +397,13 @@ export function registerLorasRoutes(on, deps) {
             })})`;
           }
         }
+        const card = cardView(cards[baseName.toLowerCase()] || cards[String(file).toLowerCase()] || {});
         out.push({
           file,
           cn,
           trigger,
           outputName,
+          ...card,
           base,
           baseKind,
           dim,
@@ -293,5 +458,88 @@ export function registerLorasRoutes(on, deps) {
     scans.clear();
     listCache = null;
     sendJson({ ok: true, file: key, trigger });
+  });
+
+  // ── 角色卡编辑（控制台「编辑」按钮）────────────────────────────────
+  // 只写 state/lora-card-overrides.json（字段级覆盖 tools/lora_cards.json），
+  // body.trigger 有值时同步写 lora-trigger-overrides.json；不碰模型文件。
+  on('POST', '/api/loras/card', async ({ readBody, sendJson }) => {
+    const body = await readBody();
+    const rel = String(body.file ?? '').trim();
+    const root = resolveLoraDir();
+    const absRoot = path.resolve(root);
+    const target = path.resolve(root, rel);
+    if (!rel || !target.startsWith(absRoot + path.sep) || !fs.existsSync(target)) {
+      sendJson({ ok: false, error: '文件不在 LoRA 目录内' }, 400);
+      return;
+    }
+    const key = path.basename(rel).toLowerCase();
+    const existing = readJsonSync(cardOverridesFile, {});
+    const overrides = { version: 1, cards: {} };
+    for (const [k, raw] of Object.entries(cardMapOf(existing))) {
+      overrides.cards[path.basename(String(k)).toLowerCase()] = normalizeCard(raw);
+    }
+    const next = { ...(overrides.cards[key] || {}) };
+    if (body.reset === true) {
+      delete overrides.cards[key];
+      writeTriggerOverride(key, '');
+    } else {
+      if (body.identity !== undefined) {
+        next.identity = dedupeCardTags(splitCardTags(body.identity)).map((t) => t.slice(0, 120)).slice(0, 200);
+      }
+      if (body.outfit !== undefined) {
+        next.outfit = dedupeCardTags(splitCardTags(body.outfit)).map((t) => t.slice(0, 120)).slice(0, 200);
+      }
+      if (body.notes !== undefined) {
+        next.notes = String(body.notes ?? '').trim().slice(0, 1000);
+      }
+      if (body.aliases !== undefined) {
+        next.aliases = dedupeCardTags(splitCardTags(body.aliases)).map((t) => t.slice(0, 120)).slice(0, 40);
+      }
+      if (body.triggers !== undefined) {
+        next.triggers = dedupeCardTags(splitCardTags(body.triggers)).map((t) => t.slice(0, 240)).slice(0, 12);
+      }
+      if (body.avoid !== undefined) {
+        next.avoid = dedupeCardTags(splitCardTags(body.avoid)).map((t) => t.slice(0, 120)).slice(0, 60);
+      }
+      if (body.outfit_trigger !== undefined) {
+        next.outfit_trigger = String(body.outfit_trigger ?? '').trim().slice(0, 120);
+      }
+      if (body.usage !== undefined) {
+        next.usage = String(body.usage ?? '').trim().slice(0, 500);
+      }
+      if (body.recommended_weight !== undefined) {
+        if (body.recommended_weight === '' || body.recommended_weight === null) delete next.recommended_weight;
+        else {
+          const w = Number(body.recommended_weight);
+          if (Number.isFinite(w) && w >= 0 && w <= 2) next.recommended_weight = Math.round(w * 1000) / 1000;
+        }
+      }
+      if (body.weight_range !== undefined) {
+        if (body.weight_range === '' || body.weight_range === null) delete next.weight_range;
+        else if (Array.isArray(body.weight_range) && body.weight_range.length === 2) {
+          const lo = Number(body.weight_range[0]); const hi = Number(body.weight_range[1]);
+          if (Number.isFinite(lo) && Number.isFinite(hi) && lo >= 0 && lo <= hi && hi <= 2) {
+            next.weight_range = [Math.round(lo * 1000) / 1000, Math.round(hi * 1000) / 1000];
+          }
+        }
+      }
+      if (body.variants !== undefined) {
+        next.variants = normalizeVariants(body.variants);
+      }
+      if (Object.keys(next).length) overrides.cards[key] = next;
+      else delete overrides.cards[key];
+    }
+    fs.writeFileSync(cardOverridesFile, JSON.stringify(overrides, null, 1), 'utf8');
+    if (body.trigger !== undefined && body.reset !== true) writeTriggerOverride(key, body.trigger);
+    generation++;
+    scans.clear();
+    listCache = null;
+    const view = cardView(mergedCardMap()[key] || {});
+    sendJson({
+      ok: true, file: key,
+      trigger: body.trigger === undefined ? undefined : String(body.trigger ?? '').trim().slice(0, 120),
+      card: { ...view, identity: view.identityTags, outfit: view.outfitTags },
+    });
   });
 }

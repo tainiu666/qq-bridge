@@ -1,3 +1,5 @@
+import { memoryPolicy, supersededBy } from './chat-facts.js';
+
 // 轻量记忆（分槽）纯策略：只做「取桶 / 归一化 / 上限 / 渲染」，不碰文件、定时器、网络与日志。
 //
 // 为什么单独一个模块：
@@ -166,45 +168,143 @@ function normalizeMemoryText(value) {
     .trim();
 }
 
-/** 把当前可回复话题拆成检索词：英文/数字词 + 中文二元组，够用且不依赖分词库。 */
-export function memoryTopicTerms(topic) {
-  const text = normalizeMemoryText(topic);
-  if (!text) return [];
-  const terms = new Set();
-  for (const token of text.split(/[\s,，、/|;；:：()（）【】\[\]{}<>《》"'“”‘’!?！？。.~～-]+/)) {
-    const t = token.trim();
-    if (t.length >= 2 && terms.size < 96) terms.add(t);
+const TOPIC_TOKEN_SPLIT = /[\s,，、/|;；:：()（）【】\[\]{}<>《》"'“”‘’!?！？。.~～-]+/;
+const TOPIC_NOISE_WORDS = [
+  '为什么', '怎么样', '是不是', '有没有', '能不能', '可不可以', '有没有人', '什么时候', '什么时间',
+  '今天', '明天', '昨天', '后天', '前天', '现在', '刚才', '刚刚', '最近', '之前', '以后', '等下', '待会',
+  '早上', '上午', '中午', '下午', '晚上', '今晚', '昨晚', '明天晚上', '今天晚上', '这个月', '上个月', '下个月',
+  '什么', '怎么', '如何', '这个', '那个', '这些', '那些', '这样', '那样', '这里', '那里', '哪个', '哪些',
+  '我们', '你们', '他们', '她们', '大家', '自己', '一个', '一些', '一下', '一点', '一会儿', '时候', '时间',
+  '感觉', '觉得', '知道', '不知道', '就是', '还是', '但是', '然后', '所以', '因为', '如果', '可能', '应该',
+  '需要', '问题', '事情', '东西', '真的', '其实', '比较', '非常', '有点', '一直', '已经', '正在', '可以',
+  '能不能', '是不是', '在吗', '在不在', '好吗', '行吗', '的话', '了吗', '了没', '没有', '好像', '似乎', '一起',
+  '今天', '明天', '昨天', '最近', '现在', '刚刚', '一会儿', '马上', '立刻', '后来', '以前', '过去', '未来',
+  'the', 'and', 'what', 'how', 'why', 'when', 'where', 'who', 'which', 'is', 'are', 'was', 'were', 'this',
+  'that', 'these', 'those', 'today', 'tomorrow', 'yesterday', 'now', 'recent', 'recently', 'later', 'soon',
+  'about', 'with', 'for', 'you', 'your', 'our', 'they', 'them', 'please', 'hello', 'okay', 'just', 'really',
+  'some', 'any', 'thing', 'things', 'stuff', 'chat', 'talk', 'say', 'tell', 'does', 'did', 'can', 'could',
+  'should', 'would', 'have', 'has', 'had', 'not', 'but', 'because', 'so', 'then'
+].sort((a, b) => b.length - a.length);
+const TOPIC_NOISE = new Set(TOPIC_NOISE_WORDS);
+const NOISE_PATTERN = new RegExp([...TOPIC_NOISE].filter(w => /^[一-龥]+$/u.test(w)).join('|'), 'gu');
+const SYNONYM_GROUPS = [
+  ['露营', '帐篷', '野营'],
+  ['游戏', '开黑', '打游戏', '电玩', '网游', '手游'],
+  ['电影', '影片', '片子', '看电影'],
+  ['音乐', '歌曲', '听歌', '歌单'],
+  ['吃饭', '美食', '干饭', '餐厅', '饭店'],
+  ['咖啡', '喝咖啡'],
+  ['旅游', '旅行', '出去玩', '出游'],
+  ['工作', '上班', '加班', '打工'],
+  ['学习', '读书', '复习', '备考'],
+  ['编程', '代码', '写代码', '开发'],
+  ['猫咪', '小猫', '猫猫'],
+  ['狗狗', '小狗', '狗子'],
+  ['天气', '下雨', '降温', '气温'],
+  ['运动', '健身', '锻炼', '跑步'],
+  ['动漫', '动画', '番剧'],
+  ['体育', '足球', '篮球'],
+  ['ai', '人工智能'],
+  ['电脑', '计算机', 'pc'],
+  ['手机', '电话']
+];
+
+function stripTopicNoise(value) {
+  const text = normalizeMemoryText(value);
+  if (!text) return '';
+  const parts = [];
+  for (const token of text.split(TOPIC_TOKEN_SPLIT)) {
+    if (!token || TOPIC_NOISE.has(token)) continue;
+    const t = token.replace(NOISE_PATTERN, ' ');
+    for (const part of t.split(/\s+/)) {
+      if (part && !TOPIC_NOISE.has(part)) parts.push(part);
+    }
   }
-  for (const run of text.match(/[\u4e00-\u9fa5]{2,}/g) || []) {
-    for (let i = 0; i + 1 < run.length; i += 1) {
-      if (terms.size < 96) terms.add(run.slice(i, i + 2));
+  return parts.join(' ');
+}
+
+const stripParticles = (part) => part.replace(/^的+|[的了吗呢吧啊呀哦嗯哈嘻]+$/g, '');
+function cleanTopicTerm(value) {
+  return stripTopicNoise(value).split(' ').map(stripParticles).filter(Boolean).join(' ');
+}
+
+/** 把话题拆成有信息量的检索词；泛词、时间词和纯语气词不参与召回，也不参与刷新。 */
+export function memoryTopicTerms(topic) {
+  const terms = new Set();
+  const add = (term) => {
+    if (terms.size >= 96 || term.length < 2 || TOPIC_NOISE.has(term) || /^(.)\1+$/.test(term)) return;
+    terms.add(term);
+  };
+  for (const token of stripTopicNoise(topic).split(' ')) {
+    const p = stripParticles(token);
+    if (!p) continue;
+    if (/^[a-z0-9][a-z0-9._+#-]*$/.test(p)) { add(p); continue; }
+    add(p);
+    for (const latin of p.match(/[a-z0-9]{2,}/g) || []) add(latin);
+    for (const run of p.match(/[\u4e00-\u9fa5]{2,}/g) || []) {
+      for (let i = 0; i + 1 < run.length; i += 1) add(run.slice(i, i + 2));
     }
   }
   return [...terms];
 }
 
-/** 单条记忆与话题的匹配分：命中词越长权重越高；0 = 无关。 */
-export function scoreMemoryRelevance(text, terms) {
+function informativeTerms(terms) {
+  const out = [];
+  for (const raw of Array.isArray(terms) ? terms : []) {
+    for (const part of cleanTopicTerm(raw).split(/\s+/)) {
+      const t = part.trim();
+      if (t.length >= 2 && !TOPIC_NOISE.has(t) && !/^(.)\1+$/.test(t) && !out.includes(t)) out.push(t);
+    }
+  }
+  return out;
+}
+
+/** 单条记忆与话题的匹配分：实体/长词 > 直接命中 > 同义命中；参与者与时效只在传入 opts 时加权。 */
+export function scoreMemoryRelevance(text, terms, opts = {}) {
   const hay = normalizeMemoryText(text);
-  if (!hay || !Array.isArray(terms) || !terms.length) return 0;
+  const useful = opts.prepared ? terms : informativeTerms(terms);
+  if (!hay || !useful.length) return 0;
+  const participants = (Array.isArray(opts.participants) ? opts.participants : [])
+    .map((p) => normalizeMemoryText(p)).filter(Boolean);
+  const contextual = Object.keys(opts).length > 0;
   let score = 0;
-  for (const term of terms) {
-    if (!term || term.length < 2) continue;
-    if (hay.includes(term)) score += term.length >= 4 ? 2 : 1;
+  for (const term of useful) {
+    if (hay.includes(term)) {
+      score += term.length >= 4 ? 2 : 1;
+      if (contextual && (/[a-z0-9]/.test(term) || term.length >= 3)) score += 1;
+      if (participants.some((p) => p.includes(term) || term.includes(p))) score += 2;
+      continue;
+    }
+    for (const group of SYNONYM_GROUPS) {
+      if (!group.some((v) => term === v || term.includes(v) || v.includes(term))) continue;
+      if (group.some((v) => v !== term && hay.includes(v))) { score += 0.75; break; }
+    }
+  }
+  if (score > 0 && Number.isFinite(opts.now) && Number.isFinite(Number(opts.lastMentionAt))) {
+    const age = Math.max(0, opts.now - Number(opts.lastMentionAt));
+    score += 0.5 * Math.max(0, 1 - age / MEMORY_LIMITS.topicIdleMs);
   }
   return score;
 }
 
-function pickRelevantMemory(items, textOf, terms, limit, fallback) {
-  if (!terms.length) return fallback();
+function pickRelevantMemory(items, textOf, terms, limit, fallback, opts = {}) {
+  // 明确传了 topic 就只按相关性召回；泛词/时间词被过滤后宁可不召回，也不拿最近条目凑数。
+  if (!terms.length) return opts.topicProvided ? [] : fallback();
   const scored = [];
+  const preparedTerms = informativeTerms(terms);
   for (let i = 0; i < items.length; i += 1) {
-    const score = scoreMemoryRelevance(textOf(items[i]), terms);
-    if (score > 0) scored.push({ item: items[i], index: i, score });
+    const item = items[i];
+    const score = scoreMemoryRelevance(textOf(item), preparedTerms, {
+      prepared: true,
+      participants: typeof opts.participantsOf === 'function' ? opts.participantsOf(item) : undefined,
+      now: opts.now,
+      lastMentionAt: typeof opts.timestampOf === 'function' ? opts.timestampOf(item) : undefined
+    });
+    if (score > 0) scored.push({ item, index: i, score, at: Number(opts.timestampOf?.(item)) || 0 });
   }
-  if (!scored.length) return fallback();
-  // 高分优先；同分取更近的（index 更大），最后按原顺序输出，保持时间线可读。
-  scored.sort((a, b) => b.score - a.score || b.index - a.index);
+  if (!scored.length) return opts.relevantOnly ? [] : fallback();
+  // 相关度优先，同分取更新条目，最后按原顺序输出以保持时间线可读。
+  scored.sort((a, b) => b.score - a.score || b.at - a.at || b.index - a.index);
   return scored.slice(0, limit).sort((a, b) => a.index - b.index).map((x) => x.item);
 }
 
@@ -215,22 +315,41 @@ function pickRelevantMemory(items, textOf, terms, limit, fallback) {
  * 群友发言，属于不可信文本，渲染出口必须统一清洗，不能各写一套。
  *
  * topic 传入「当前可回复话题」文本时，按相关性优先召回长期话题、待说想法与成员印象；
- * 某一类没有相关条目（或没传 topic）时，该类完全回退到原来的最近 N 条行为。
+ * 唤醒时 relevantOnly 禁止无关回退。旧查看接口保留最近 N 条，无信息的泛词不参与召回。
  * 过期想法、超过 24h 未再提起的话题、未清洗文本、槽隔离与每类上限都不因召回而放宽。
  */
-export function formatMemoryBucketText(bucket, { now = Date.now(), sanitize = identityRedact, topic = '' } = {}) {
+export function formatMemoryBucketText(bucket, { now = Date.now(), sanitize = identityRedact, topic = '', relevantOnly = false } = {}) {
   const lines = [];
   const terms = memoryTopicTerms(topic);
-  const topics = Array.isArray(bucket?.activeTopics)
+  const topicProvided = normalizeMemoryText(topic).length > 0;
+  const stored = Array.isArray(bucket?.activeTopics)
     ? bucket.activeTopics.filter((t) => t && t.text && (!t.lastMentionAt || now - Number(t.lastMentionAt) < MEMORY_LIMITS.topicIdleMs))
     : [];
+  // 只过滤本次展示，不删除持久化原文。按原始发言时间判断临时事实，提及不续期。
+  const candidates = stored.filter(t => {
+    const policy = memoryPolicy({ text: t.text, now: t.createdAt || t.lastMentionAt || now, expiresAt: t.expiresAt });
+    return policy.kind !== 'joke' && (!policy.expiresAt || policy.expiresAt > now);
+  });
+  const topics = candidates.filter((t, i) => !candidates.slice(i + 1).some(next => {
+    if ((next.createdAt ?? next.lastMentionAt) < (t.createdAt ?? t.lastMentionAt)) return false;
+    const a = t.participants ?? [], b = next.participants ?? [];
+    if (a.length > 1 || b.length > 1 || a[0] !== b[0]) return false;
+    if (!a.length && /^我/.test(t.text)) return false;
+    return supersededBy(t.text, next.text);
+  }));
   const pickedTopics = pickRelevantMemory(
     topics,
     (t) => `${asText(t.text)} ${asText(t.pendingQuestion)} ${Array.isArray(t.participants) ? t.participants.join(' ') : ''}`,
     terms,
     MEMORY_LIMITS.renderedTopics,
-    () => topics.slice(-MEMORY_LIMITS.renderedTopics)
+    () => topics.slice(-MEMORY_LIMITS.renderedTopics),
+    { topicProvided, relevantOnly, now, timestampOf: (t) => t.lastMentionAt, participantsOf: (t) => t.participants }
   );
+  // 保留一个有明确待追问事项的背景线索，不把它当成本轮命中。
+  if (relevantOnly && terms.length && !pickedTopics.length) {
+    const pending = topics.findLast(t => t.pendingQuestion && t.lastMentionAt && now - t.lastMentionAt < MEMORY_LIMITS.topicStaleMs);
+    if (pending) lines.push('【未完约定，仅供背景，勿主动插话】' + sanitize(pending.text));
+  }
   if (pickedTopics.length) {
     lines.push('【进行中的话题】');
     for (const t of pickedTopics) {
@@ -247,8 +366,12 @@ export function formatMemoryBucketText(bucket, { now = Date.now(), sanitize = id
     (t) => `${asText(t.text)} ${asText(t.motivation)}`,
     terms,
     MEMORY_LIMITS.renderedThoughts,
-    () => thoughts.slice(-MEMORY_LIMITS.renderedThoughts)
+    () => thoughts.slice(-MEMORY_LIMITS.renderedThoughts),
+    { topicProvided, relevantOnly, now, timestampOf: (t) => t.createdAt }
   );
+  if (relevantOnly && terms.length && !pickedThoughts.length && thoughts.length) {
+    lines.push('【待办背景，不必现在提起】' + sanitize(thoughts.at(-1).text));
+  }
   if (pickedThoughts.length) {
     lines.push('【你想说但还没说的】');
     for (const t of pickedThoughts) {
@@ -257,22 +380,33 @@ export function formatMemoryBucketText(bucket, { now = Date.now(), sanitize = id
   }
   const impressions = bucket?.memberImpressions && typeof bucket.memberImpressions === 'object' ? bucket.memberImpressions : {};
   const names = Object.keys(impressions);
+  const visibleTraits = new Map(names.map(name => {
+    const im = impressions[name] ?? {};
+    const traits = (Array.isArray(im.traits) ? im.traits : []).filter(t => {
+      const policy = memoryPolicy({ text: t, now: im.lastSeenAt || now, expiresAt: im.traitExpiry?.[t] });
+      return policy.kind !== 'joke' && (!policy.expiresAt || policy.expiresAt > now);
+    });
+    return [name, traits.filter((t, i) => !traits.slice(i + 1).some(next => supersededBy('我' + t, '我' + next)))];
+  }));
   const pickedNames = pickRelevantMemory(
     names,
     (name) => {
-      const im = impressions[name] || {};
-      const traits = Array.isArray(im.traits) ? im.traits : [];
+      const traits = visibleTraits.get(name);
       return `${asText(name)} ${traits.join(' ')}`;
     },
     terms,
     MEMORY_LIMITS.renderedImpressions,
-    () => names.slice(-MEMORY_LIMITS.renderedImpressions)
+    () => names.slice(-MEMORY_LIMITS.renderedImpressions),
+    { topicProvided, relevantOnly, now, timestampOf: (name) => impressions[name]?.lastSeenAt, participantsOf: (name) => [name] }
   );
+  if (relevantOnly && terms.length && !pickedNames.length && names.length === 1 && visibleTraits.get(names[0]).length) {
+    lines.push('【成员背景，先核对发言人】' + sanitize(names[0]) + '：' + sanitize(visibleTraits.get(names[0]).join('、')));
+  }
   if (pickedNames.length) {
     lines.push('【对群友的印象】');
     for (const name of pickedNames) {
       const im = impressions[name] || {};
-      const traits = Array.isArray(im.traits) ? im.traits : [];
+      const traits = visibleTraits.get(name);
       lines.push(`- ${sanitize(name)}：${traits.length ? sanitize(traits.join('、')) : '暂无记录'}（互动 ${Number(im.interactionCount) || 0} 次）`);
     }
   }
@@ -335,6 +469,7 @@ export function appendMemory(state, category, content, extra = {}, scope = 'gues
     } else {
       bucket.activeTopics.push({
         text: topicText,
+        createdAt: now,
         lastMentionAt: now,
         participants: Array.isArray(extra.participants)
           ? extra.participants.map((p) => redact(asText(p))).slice(0, MEMORY_LIMITS.participants)
@@ -380,8 +515,14 @@ export function appendMemory(state, category, content, extra = {}, scope = 'gues
       traits.push(trait);
       if (traits.length > MEMORY_LIMITS.traits) traits.splice(0, traits.length - MEMORY_LIMITS.traits);
     }
+    const expiry = traits.flatMap(t => {
+      const at = t === trait ? now : Number(own.lastSeenAt) || now;
+      const until = memoryPolicy({ text: t, now: at, expiresAt: t === trait ? null : own.traitExpiry?.[t] }).expiresAt;
+      return until ? [[t, until]] : [];
+    });
     bucket.memberImpressions[target] = {
       traits,
+      ...(expiry.length ? { traitExpiry: Object.fromEntries(expiry) } : {}),
       interactionCount: (Number(own.interactionCount) || 0) + 1,
       lastSeenAt: now
     };
@@ -409,15 +550,22 @@ export function memoryScopeForToken(token, explicit) {
   return 'guest';
 }
 
-export function refreshTopicMentions(st, text) {
-  // 话题命中刷新：记忆已分槽，两槽各自记的话题都要按这条新消息刷新 lastMentionAt，
-  // 否则缺席的那一槽会拿着一堆「两小时前」的旧时间戳（提示词里会误标成已搁置）。
+export function refreshTopicMentions(st, recent) {
+  // 话题命中刷新：recent 可以是单条文本或 recentMessages 数组。
+  // 记忆已分槽，两槽都按同一份有效文本刷新；只提人名、泛词或时间词不算重提话题。
+  if (!st || typeof st !== 'object' || !recent) return;
+  const raw = Array.isArray(recent)
+    ? recent.map((m) => (typeof m === 'string' ? m : asText(m?.text ?? m?.content ?? m?.message ?? ''))).join(' ')
+    : asText(recent);
+  const messageTerms = memoryTopicTerms(raw);
+  if (!messageTerms.length) return;
+  const now = Date.now();
   for (const scopeName of ['owner', 'guest']) {
     for (const t of ensureMemoryBucket(st, scopeName).activeTopics || []) {
       if (!t || typeof t !== 'object') continue;
-      const topicHit = String(t.text || '').length > 0 && text.includes(String(t.text || '').slice(0, 10));
-      const participantHit = Array.isArray(t.participants) && t.participants.some((p) => p && text.includes(String(p)));
-      if (topicHit || participantHit) t.lastMentionAt = Date.now();
+      const names = new Set((Array.isArray(t.participants) ? t.participants : []).flatMap((p) => memoryTopicTerms(p)));
+      const terms = messageTerms.filter((term) => !names.has(term));
+      if (terms.length && scoreMemoryRelevance(t.text, terms, { prepared: true }) > 0) t.lastMentionAt = now;
     }
   }
 }
@@ -513,7 +661,7 @@ export function createMemoryPrompt(sanitize) {
   if (typeof sanitize !== 'function') throw new TypeError('memory sanitizer required');
   function formatMemoryBucketV2(bucket, options) {
     const topic = typeof options?.topic === 'string' ? options.topic : '';
-    return formatMemoryBucketText(bucket, { sanitize, topic });
+    return formatMemoryBucketText(bucket, { sanitize, topic, relevantOnly: true });
   }
   function formatMemoryV2(state, scope = 'guest', options) {
     return state ? formatMemoryBucketV2(ensureMemoryBucket(state, scope), options) : '';

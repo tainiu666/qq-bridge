@@ -4,9 +4,12 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createDispatchApi, deliverDispatch, DISPATCH_PRESET, DshDispatchError, readDispatch } from '../src/dsh-dispatch.mjs';
+import {
+  createDispatchApi, deliverDispatch, DISPATCH_PRESET,
+  isDispatchConnectionError, projectLocalDispatch, readDispatch
+} from '../src/dsh-dispatch.mjs';
 import { DispatchFiles, dispatchPrompt, supplementParts, supplementText } from '../src/dsh-dispatch-files.mjs';
-import { assertApplyAcceptance } from '../src/dsh-auto-route.mjs';
+import { assertApplyAcceptance, dispatchModelOptions } from '../src/dsh-auto-route.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const HELP = `在 DeepSeek Harness 创建可见的 OPS (PTC) 隔离派工会话。
@@ -27,7 +30,7 @@ start、followup、steer、resume、recover 可加 --watch。followup 不带 --t
 steer 直接插入正在运行的原会话，不能和 --defer 同用。
 --defer 只存本地草稿，不能和 --watch 同用。
 --support 冻结只读验收依赖，不计入交付 diff 和合入；--subagents 在提示词里加并行约定。
---provider 和 --model 指定 start 的模型，默认沿用此项目确认过的 DeepSeek 线路。
+--provider 和 --model 只用于 start，须成对提供。省略时首次读取 DSH 默认线路后固定。线路不符时停止投递，不修改宿主默认值。
 watch 输出状态变化、草稿数、队列总数和己方排队数，可用 --timeout-ms 和 --after-seq 接续监看。`;
 
 function emit(type, data) {
@@ -65,30 +68,62 @@ function dispatchText(job, text) {
   return dispatchPrompt(text, job.files.map((entry) => entry.name), job.workSubdir, promptOptions(job));
 }
 
+function routeInfo(job) {
+  return { modelPolicy: job.modelPolicy ?? 'pinned', provider: job.provider, model: job.model };
+}
+
+function statusInfo(job, summary) {
+  return {
+    jobId: job.id, sessionId: job.sessionId, workspaceTitle: job.workspaceTitle, title: job.title,
+    support: (job.support ?? []).map(entry => entry.name), drafts: (job.drafts ?? []).length,
+    lastDispatchAttemptAt: job.lastDispatchAttemptAt ?? null, lastDispatchError: job.lastDispatchError ?? null,
+    ...routeInfo(job), ...summary,
+  };
+}
+
 async function watch(files, job, api, options) {
   const timeout = integer(options['timeout-ms'], 1800000, 1);
   const deadline = Date.now() + timeout;
   let seen = integer(options['after-seq'], -1, -1);
   let events = [];
   let last;
-  let offline = false;
+  let offline;
   const shownInputs = new Set();
   do {
     job = files.read(job.id);
+    // Only monitor reads run here. All job writes and locks have already finished.
+    // A pending discovery or RPC can outlive the caller's entire watch budget.
+    let timer;
     let next;
     try {
-      next = await readDispatch(api, job, events);
-    } catch (error) {
-      if (error instanceof DshDispatchError && error.code !== 'session/not-found') throw error;
-      if (!offline) emit('connection', { status: 'reconnecting', jobId: job.id, message: error.message });
-      offline = true;
+      next = await Promise.race([
+        readDispatchResilient(api, job, events),
+        new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - Date.now())); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!next) {
+      // Flush before exiting this read-only CLI, even if transport handles remain open.
+      const timeoutEvent = { type: 'watch-timeout', jobId: job.id, sessionId: job.sessionId,
+        afterSeq: seen, connection: offline ? 'unavailable' : 'timeout' };
+      process.stdout.write(JSON.stringify(timeoutEvent) + '\n', () => process.exit(0));
+      return;
+    }
+    const { summary } = next;
+    if (summary.connection === 'unavailable') {
+      if (!offline) {
+        emit('connection', { status: 'reconnecting', jobId: job.id, message: summary.connectionError });
+        emit('status', statusInfo(job, summary));
+      }
+      offline = summary.connectionError;
+      last = undefined;
       await delay(Math.max(0, Math.min(2000, deadline - Date.now())));
       continue;
     }
     if (offline) emit('connection', { status: 'connected', jobId: job.id, sessionId: job.sessionId, base: api.base });
-    offline = false;
+    offline = undefined;
     events = next.events;
-    const { summary } = next;
     for (const update of summary.updates.filter((item) => item.seq > seen)) {
       if (update.messageId && shownInputs.has(update.messageId)) continue;
       if (update.messageId) shownInputs.add(update.messageId);
@@ -100,24 +135,59 @@ async function watch(files, job, api, options) {
       emit('progress', { kind: 'user-input-queued', ...input });
     }
     seen = Math.max(seen, summary.cursor);
-    const drafts = (job.drafts ?? []).length;
-    const queued = summary.queued ?? 0;
-    const key = `${summary.status}/${summary.tool ?? ''}/${summary.turn?.seq ?? ''}/${drafts}/${queued}`;
+    const key = [summary.status, summary.tool, summary.turn?.seq, job.drafts?.length, summary.queued,
+      summary.ownQueued, summary.connection, summary.sessionMissing].join('/');
     if (last !== key) {
-      emit('status', { ...summary, updates: undefined, jobId: job.id, sessionId: job.sessionId, base: api.base,
-        support: (job.support ?? []).map((entry) => entry.name), drafts });
+      emit('status', { ...statusInfo(job, summary), updates: undefined, base: api.base });
       last = key;
     }
-    if (['completed', 'failed', 'paused'].includes(summary.status)) return;
+    if (summary.sessionMissing || ['completed', 'failed', 'paused'].includes(summary.status)) return;
     await delay(Math.max(0, Math.min(2500, deadline - Date.now())));
   } while (Date.now() < deadline);
-  emit('watch-timeout', { jobId: job.id, sessionId: job.sessionId, afterSeq: seen });
+  emit('watch-timeout', { jobId: job.id, sessionId: job.sessionId, afterSeq: seen,
+    ...(offline ? { connection: 'unavailable', message: offline } : {}) });
 }
 
 async function completed(api, job) {
   const { summary } = await readDispatch(api, job);
   if (summary.status !== 'completed' || !summary.turn) throw new Error(`DSH 任务状态：${summary.label}；验收需要已完成的回合`);
   return summary.turn.seq;
+}
+
+async function readDispatchResilient(api, job, events = []) {
+  if (!job.sessionReady) return { events, summary: projectLocalDispatch(job) };
+  try {
+    const result = await readDispatch(api, job, events);
+    return { ...result, summary: { ...result.summary, connection: 'connected' } };
+  } catch (error) {
+    if (error.code !== 'session/not-found' && !isDispatchConnectionError(error)) throw error;
+    return { events, summary: projectLocalDispatch(job, error) };
+  }
+}
+
+async function deliverAndRemember(files, job, api, save) {
+  if (job.paused || job.messages.every(message => message.accepted)) return;
+  try {
+    return await deliverDispatch(api, job, current => {
+      current.lastDispatchAttemptAt = Date.now();
+      delete current.lastDispatchError;
+      save(current);
+    });
+  } catch (error) {
+    try {
+      const current = files.read(job.id);
+      current.lastDispatchAttemptAt = Date.now();
+      current.lastDispatchError = {
+        code: error?.code ?? null,
+        message: String(error?.message ?? error),
+        recoverable: isDispatchConnectionError(error) || error.code === 'DISPATCH_ADMISSION_TIMEOUT',
+      };
+      files.save(current);
+    } catch {
+      // Preserve the original dispatch error if the diagnostic write itself fails.
+    }
+    throw error;
+  }
 }
 
 function acceptDigest(options, snapshot) {
@@ -164,21 +234,37 @@ async function main() {
       || extra.length || (command === 'start' ? id !== undefined : !id)) throw new Error('参数不正确，见 --help');
 
   if (command !== 'start' && options.support.length) throw new Error('--support 只用于 start');
+  if (command !== 'start' && (options.provider !== undefined || options.model !== undefined)) {
+    throw new Error('--provider 和 --model 只用于 start，已有任务沿用原线路');
+  }
+  if (command === 'watch' || options.watch) {
+    if (integer(options['timeout-ms'], 1800000, 1) > 2147483647) throw new Error('--timeout-ms 超出计时器范围');
+    integer(options['after-seq'], -1, -1);
+  }
   if (options.defer && command !== 'followup') throw new Error('--defer 只用于 followup');
   if (options.defer && options.watch) throw new Error('--defer 只写本地草稿并完全离线，不能和 --watch 一起用');
   const files = new DispatchFiles(ROOT);
   let job;
   if (command === 'start') {
+    const { provider, model } = dispatchModelOptions(options);
     const base = baseHint(options.base);
     const api = createDispatchApi({ base });
     job = files.create({ title: options.title?.trim() || 'Codex 派工', base,
       prompt: requireTasks(options).join('\n\n'), files: options.file, support: options.support,
       requiredTests: options['require-test'], subagents: options.subagents,
-      provider: options.provider ?? 'magpie', model: options.model ?? 'opencode-go/deepseek-v4.1-flash' });
+      provider: provider ?? null, model: model ?? null,
+      modelPolicy: provider ? 'pinned' : 'follow-default' });
     emit('created', { jobId: job.id, sessionId: job.sessionId, workspaceTitle: job.workspaceTitle, title: job.title,
-      preset: DISPATCH_PRESET, support: (job.support ?? []).map((entry) => entry.name), subagents: job.subagents });
-    const timingsMs = await files.lock(job.id, () => deliverDispatch(api, job, (data) => files.save(data)));
-    emit('dispatched', { timingsMs, jobId: job.id, sessionId: job.sessionId, workspaceTitle: job.workspaceTitle, base: api.base, preset: DISPATCH_PRESET });
+      preset: DISPATCH_PRESET, ...routeInfo(job), support: (job.support ?? []).map((entry) => entry.name), subagents: job.subagents });
+    let timingsMs;
+    try {
+      timingsMs = await files.lock(job.id, () => deliverAndRemember(files, job, api, (data) => files.save(data)));
+    } catch (error) {
+      emit('dispatch-failed', { jobId: job.id, sessionId: job.sessionId, recoverable: isDispatchConnectionError(error), message: error.message });
+      throw error;
+    }
+    emit('dispatched', { timingsMs, jobId: job.id, sessionId: job.sessionId, workspaceTitle: job.workspaceTitle, base: api.base,
+      preset: DISPATCH_PRESET, ...routeInfo(job) });
     if (options.watch) return watch(files, job, api, options);
     return;
   }
@@ -187,9 +273,8 @@ async function main() {
   const api = createDispatchApi({ base: baseHint(options.base, job.base) });
   if (command === 'watch') return watch(files, job, api, options);
   if (command === 'status') {
-    const { summary } = await readDispatch(api, job);
-    emit('status', { jobId: id, sessionId: job.sessionId, workspaceTitle: job.workspaceTitle, title: job.title,
-      support: (job.support ?? []).map((entry) => entry.name), drafts: (job.drafts ?? []).length, ...summary });
+    const { summary } = await readDispatchResilient(api, job);
+    emit('status', statusInfo(job, summary));
     return;
   }
 
@@ -197,15 +282,15 @@ async function main() {
   await files.lock(id, async () => {
     job = files.read(id);
     if (['review', 'verify', 'apply'].includes(command)) files.assertNoDrafts(job, id);
-    if (canWatch && !options.defer && options['after-seq'] === undefined && job.sessionReady) {
+    if (canWatch && command !== 'recover' && !options.defer && options['after-seq'] === undefined && job.sessionReady) {
       const state = await api.read('session/state', { sessionId: job.sessionId });
       const cursor = state.cursor;
       if (Number.isSafeInteger(cursor) && cursor >= -1) options['after-seq'] = String(cursor);
     }
     const save = (data) => files.save(data);
     if (command === 'recover') {
-      await deliverDispatch(api, job, save);
-      emit('status', { jobId: id, sessionId: job.sessionId, ...(await readDispatch(api, job)).summary });
+      await deliverAndRemember(files, job, api, save);
+      if (!canWatch) emit('status', statusInfo(job, (await readDispatchResilient(api, job)).summary));
       return;
     }
     if (command === 'pause') {
@@ -239,7 +324,7 @@ async function main() {
       if (files.draftTexts(job).length) throw new Error('本地仍有待合并草稿，请先用 followup 发出');
       job.messages.push({ id: randomUUID(), mode: 'steer', text: dispatchText(job, supplementText(tasks)), accepted: false });
       save(job);
-      await deliverDispatch(api, job, save);
+      await deliverAndRemember(files, job, api, save);
       emit('steered', { jobId: id, sessionId: job.sessionId, base: api.base });
       return;
     }
@@ -269,7 +354,7 @@ async function main() {
       const parts = supplementParts({ held: held.map((message) => message.text), drafts: files.takeDrafts(job), tasks });
       if (!parts.length && !job.sessionReady) {
         save(job);
-        await deliverDispatch(api, job, save);
+        await deliverAndRemember(files, job, api, save);
         emit('dispatched', { jobId: id, sessionId: job.sessionId, base: api.base, drafts: 0, tasks: 0 });
         return;
       }
@@ -277,7 +362,7 @@ async function main() {
       for (const message of held) delete message.held;
       job.messages.push({ id: randomUUID(), mode: 'queue', text: dispatchText(job, supplementText(parts)), accepted: false });
       save(job);
-      await deliverDispatch(api, job, save);
+      await deliverAndRemember(files, job, api, save);
       emit('dispatched', { jobId: id, sessionId: job.sessionId, base: api.base });
       return;
     }

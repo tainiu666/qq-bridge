@@ -35,6 +35,26 @@
 
 tools/bench_palette_index.py 的 100 张合成图批量索引三轮输出一致。Python 耗时 2082.87、2016.56、2104.51 ms，原生路径耗时 511.93、471.65、503.13 ms。每批共 101 次管道往返，包含一次握手。计时覆盖批量建索引，不能据此推算 QQ 消息端到端延时。
 
+## 后续迁移：网页正文提取
+
+浏览器渲染和纯 HTTP 路径共用 `src/native-html.js`。URL 校验、请求、浏览器调度、标题处理和结果截断仍由 JS 负责。Ego 已返回的正文和 HTTP 纯文本直接沿用原路径。
+
+桥接启动时读取 `QQB_HTML_MODE`。未设置或值无效时使用 `js`。设置 `shadow` 时逐页比较两种实现并返回 JS 正文。设置 `native` 时直接使用 Rust 正文。建议先用 `shadow` 观察目标页面，特别是嵌套不规范的 HTML 和特殊字符实体。切回 `js` 并重载桥接即可停用。
+
+仅 256 KiB 至 2 MiB 的有效 Unicode HTML 进入本地管道。每个桥接进程最多一个在途提取请求，忙时走 JS。新进程先握手，单次管道请求超时 1 秒，空闲 30 秒回收。握手、超时、退出或解码错误触发 JS 回退，60 秒后允许再试。管理端 `GET /api/status` 的 `htmlExtraction` 返回当前模式、原生次数、对照次数、差异次数、失败及旁路次数，计数器不保存网页内容。
+
+在项目根目录运行以下命令。正式路径为 `native/qq-perf/target/release/qq-perf`（Windows 带 .exe）。隔离验证时可将 `CARGO_TARGET_DIR` 指向独立的绝对目录，检查与基准脚本会跟随该目录，桥接仍使用正式路径。正式构建时取消该变量，注意同一可执行文件也用于图库色板。
+
+```sh
+cargo test --release --locked --manifest-path native/qq-perf/Cargo.toml
+cargo build --release --locked --manifest-path native/qq-perf/Cargo.toml
+node scripts/check-native.mjs
+node --test scripts/test-native-html.mjs scripts/test-four-3a.mjs
+node scripts/bench-native.mjs
+```
+
+本机 1,000,000 字节重复段落样本每轮预热 5 次、计时 100 次。三轮吞吐量为 JS 101、106、103 次/秒，Rust 144、148、146 次/秒。计时包含进程间传输和 UTF-8 编解码，未计冷启动、抓取或浏览器渲染。具体收益随页面结构变化。
+
 ## 图像保真检查的可选加速
 
 `tools/fidelity_check.py` 在整图模式复用 SSIM，分栏模式独立计算栏内与整图结果。仅 SSIM 和 RGB 统计使用本地动态库，边缘检测继续使用 NumPy。

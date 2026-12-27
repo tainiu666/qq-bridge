@@ -1,4 +1,6 @@
+import { reconcileReplies } from './context-replies.js';
 import { drawResultFields } from './draw-stats.js';
+import { reasonKindOf } from './dsh-turn-collector.js';
 
 export function corruptStoredSession(error) {
   const message = String(error?.message ?? error ?? '');
@@ -7,10 +9,9 @@ export function corruptStoredSession(error) {
   return match[1];
 }
 
-/** turn/end 的 reason 可能缺失或畸形：只接受已知 kind，其余归为 unknown，绝不能直接取 kind 抛错。 */
+/** turn/end 的 reason 可能缺失或畸形：与快照重放共用 reasonKindOf，兼容字符串 completed，其余归 unknown。 */
 function turnEndReasonKind(reason) {
-  const kind = reason && typeof reason === 'object' ? reason.kind : undefined;
-  return kind === 'completed' || kind === 'error' || kind === 'aborted' ? kind : 'unknown';
+  return reasonKindOf(reason);
 }
 
 export function createMessageTurns(deps) {
@@ -137,6 +138,7 @@ export function createMessageTurns(deps) {
         return;
       }
       if (!isCurrentSession(key, frame.sessionId)) return;
+      if (frame.event?.type === 'compaction/end') deps.invalidateRoleAfterCompaction?.(key);
       if (trackSendToolEvent(frame.sessionId, frame.event)) saveTurnSendState(frame.sessionId);
       const endedTurn = replyOrigins.observe(frame.sessionId, frame.event);
       const endedOrigin = endedTurn?.origin;
@@ -539,6 +541,11 @@ export function createMessageTurns(deps) {
             } else if (!skipRetry) {
               markTurnForRetry(frame.sessionId, ended.turn);
             }
+              if (deps.currentMode === 'reserved2' && key.startsWith('group:') && canReplyToQQ(endedOrigin)) {
+                reconcileReplies(getSocialV2State(key), saveSocialV2State, {
+                  finished: endedOrigin?.wakeReason === 'contextReview'
+                });
+              }
               replayPendingWakeReasonsV2(key);
               scheduleCatchupWakeV2(key);
           }
@@ -628,16 +635,20 @@ export function createMessageTurns(deps) {
       // 忙标记和 30 分钟租约就白等着——整段时间里这个会话的 @ 全被当成「繁忙」暂存。
       // 既然宿主明说 not-found，就直接退役该槽，下次唤醒会自己重建会话。
       try {
-        const errText = JSON.stringify(frame.error ?? {});
-        if (/session\/not-found/i.test(errText)) {
-          const gone = String(frame.error?.details?.sessionId || (errText.match(/session \"([^\"]+)\"/) || [])[1] || '');
+        const error = frame.error;
+        const message = String(error?.message ?? error ?? '');
+        const named = message.match(/\bsession "([^"]+)"/i)?.[1];
+        if (error?.code === 'session/not-found' || (!error?.code && /session\/not-found|\bsession "[^"]+" not found/i.test(message))) {
+          const ids = [frame.sessionId, error?.details?.sessionId, named].filter(Boolean);
+          if (new Set(ids).size !== 1 || typeof ids[0] !== 'string') return;
+          const gone = ids[0];
           let hitKey = '';
           if (gone) {
             for (const [k, sid] of Object.entries(deps.state.sessions || {})) { if (String(sid) === gone) { hitKey = k; break; } }
           }
           if (hitKey) {
             log(`[自愈] 宿主侧会话已消失（${gone}）：退役 ${hitKey}，下次唤醒自动重建`);
-            try { retireSessionOne(hitKey); } catch (error) { log('[自愈] 退役失败:', error?.message ?? error); }
+            try { retireSessionOne(hitKey, gone, { preserveConversation: true }); } catch (error) { log('[自愈] 退役失败:', error?.message ?? error); }
           } else if (gone) {
             restoredTurnSessions.delete(gone);
             v2TurnStartAt.delete(gone);

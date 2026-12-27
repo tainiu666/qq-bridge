@@ -1,3 +1,4 @@
+import { VIDEO_LIMITS } from '../video-limits.js';
 import { videoSourceId } from '../video-delivery.js';
 
 // POST /api/media/gallery：图集批量抓取、X 指定视频位次/原生 GIF 判别与图集续发账本。
@@ -27,7 +28,7 @@ export function registerGalleryRoutes(on, deps = {}) {
     try { await validateFetchUrl(gTarget); } catch (error) { sendJson({ ok: false, error: '地址被拒绝：' + String(error?.message ?? error).slice(0, 120) }, 400); return; }
     const gLimit = Number(body?.count) || 6;
     const gMaxImage = Number(body?.maxImageMB) ? Number(body.maxImageMB) * 1024 * 1024 : undefined;
-    const gMaxVideo = Number(body?.maxVideoMB) ? Number(body.maxVideoMB) * 1024 * 1024 : undefined;
+    const gMaxVideo = Number(body?.maxVideoMB) > 0 ? Math.min(VIDEO_LIMITS.maxBytes, Number(body.maxVideoMB) * 1024 * 1024) : undefined;
     const selectedX = isXStatusLinkV2(gTarget) && xVideoNumber(gTarget) > 0;
     // 仅对同会话、同位次的单视频提前返回。混合帖仍须处理其余图片。
     function unconfirmedVideo() {
@@ -45,7 +46,7 @@ export function registerGalleryRoutes(on, deps = {}) {
     let multiVideoPost = false;
     if (!selectedX && deps.getXMediaViaFx && isXStatusLinkV2(gTarget)) {
       try {
-        const probe = await deps.getXMediaViaFx(gTarget, { timeoutMs: 12000 });
+        const probe = await deps.getXMediaViaFx(gTarget, { timeoutMs: 12000, waitTransient: true, refresh404: true });
         const videos = probe?.videos || [];
         if (probe?.kind === 'video' && videos.length === 1 && !probe.photos?.length && unconfirmedVideo()) {
           return reportUnconfirmed();
@@ -56,7 +57,7 @@ export function registerGalleryRoutes(on, deps = {}) {
         const nativeGifs = new Set();
         for (const video of videos) {
           if (urls.length >= limit) break;
-          const url = await pickVideoUrlByHead(video, gMaxVideo || 100 * 1024 * 1024);
+          const url = await pickVideoUrlByHead(video, gMaxVideo || VIDEO_LIMITS.maxBytes);
           if (!url) continue;
           if (xVideoType(video.type, url) === 'gif') nativeGifs.add(url);
           urls.push(url);
@@ -74,7 +75,7 @@ export function registerGalleryRoutes(on, deps = {}) {
     }
     if (selectedX) {
       const selected = await getXVideoViaFx(gTarget, { timeoutMs: 12000, getxbotTimeoutMs: 12000 });
-      const chosen = selected.ok && await pickVideoUrlByHead(selected.video || { url: selected.url }, gMaxVideo || 100 * 1024 * 1024);
+      const chosen = selected.ok && await pickVideoUrlByHead(selected.video || { url: selected.url }, gMaxVideo || VIDEO_LIMITS.maxBytes);
       const selectedGif = selected.ok && xVideoType(selected.video?.type, selected.video?.url || selected.url) === 'gif';
       got = chosen ? await downloadGalleryUrls([chosen], { limit: 1, maxVideoBytes: gMaxVideo }) : null;
       if (got?.ok && selectedGif) {
@@ -85,7 +86,7 @@ export function registerGalleryRoutes(on, deps = {}) {
           dir: path.join(stateDir, 'gallery-cache'),
           python: biliPythonPath(),
           cookieFile: (await resolveCookiesFileFor(gTarget)).file || undefined,
-          maxBytes: gMaxVideo || 100 * 1024 * 1024,
+          maxBytes: gMaxVideo || VIDEO_LIMITS.maxBytes,
           ffmpegPath: env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null,
         });
         if (yt.ok) got = { ok: true, items: [{ file: yt.file, bytes: yt.bytes, kind: 'video', src: gTarget,

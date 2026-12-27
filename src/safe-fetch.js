@@ -179,7 +179,7 @@ function orderAddresses(addresses) {
 }
 
 /** 解析主机名并校验**全部**解析结果，返回可尝试的地址列表（IPv4 优先）。 */
-export async function resolveSafeAddresses(hostname, timeoutMs = 5000, lookup = dnsLookup) {
+export async function resolveSafeAddresses(hostname, timeoutMs = 5000, lookup = dnsLookup, opts = {}) {
   const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!h) throw new Error('主机名为空');
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) {
@@ -189,7 +189,7 @@ export async function resolveSafeAddresses(hostname, timeoutMs = 5000, lookup = 
     if (isPrivateIp(h)) throw new Error('禁止访问内网/本机地址');
     return [h];
   }
-  let addresses;
+  let addresses; let fakeAddresses = [];
   const deadline = Date.now() + Math.max(1, Math.min(600000, Number(timeoutMs) || 5000));
   try {
     addresses = await withTimeout(lookup(h, { all: true, verbatim: true }), deadline - Date.now(), `DNS 解析 ${h}`);
@@ -198,7 +198,7 @@ export async function resolveSafeAddresses(hostname, timeoutMs = 5000, lookup = 
   }
   if (!addresses.length) throw new Error('域名没有解析结果');
   // fake-ip（TUN 代理）：系统 DNS 给的是 198.18/15 假地址，改用 DoH 拿真实 IP。
-  if (addresses.every(({ address }) => isFakeIpAddress(address))) {
+  if (addresses.every(({ address }) => isFakeIpAddress(address))) { fakeAddresses = addresses.slice();
     const real = await resolveViaDoh(h, deadline);
     if (real.length) addresses = real.map((address) => ({ address, family: 4 }));
   }
@@ -212,7 +212,7 @@ export async function resolveSafeAddresses(hostname, timeoutMs = 5000, lookup = 
       throw new Error('域名解析到内网/本机地址，已阻止');
     }
   }
-  const ordered = orderAddresses(addresses);
+  const ordered = orderAddresses(fakeAddresses.length && opts.allowFakeIp ? fakeAddresses : addresses);
   return ordered.length ? ordered : [addresses[0].address];
 }
 
@@ -245,7 +245,7 @@ async function validateFetchUrlAtDeadline(raw, opts, deadline) {
       throw new Error(`端口 ${port} 不在允许列表（${opts.allowPorts.join('/')}）内，已阻止`);
     }
   }
-  const addresses = await resolveSafeAddresses(url.hostname, Math.max(1, deadline - Date.now()), opts.lookup || dnsLookup);
+  const addresses = await resolveSafeAddresses(url.hostname, Math.max(1, deadline - Date.now()), opts.lookup || dnsLookup, { allowFakeIp: opts.allowFakeIp === true });
   return { url, ip: addresses[0], addresses };
 }
 
@@ -599,7 +599,7 @@ function headersFromOpts(opts) {
   const headers = {};
   if (referer && referer.length <= 512 && /^https?:\/\//i.test(referer) && !/[\r\n]/.test(referer)) headers.referer = referer;
   if (userAgent && userAgent.length <= 512 && !/[\r\n]/.test(userAgent)) headers['user-agent'] = userAgent;
-  if (/^bytes=0-(?:\d{1,12})?$/.test(range)) headers.range = range;
+  if (/^bytes=(?:0-\d{1,12}|\d{1,12}-\d{1,12}|\d{1,12}-)$/.test(range)) headers.range = range;
   if (cookie && cookie.length <= 4096 && !/[\r\n]/.test(cookie)) headers.cookie = cookie;
   if (authorization && authorization.length <= 2048 && !/[\r\n]/.test(authorization)) headers.authorization = authorization;
   for (const name of ['accept', 'accept-language', 'content-type', 'x-csrf-token', 'x-twitter-active-user', 'x-twitter-auth-type', 'x-twitter-client-language']) {

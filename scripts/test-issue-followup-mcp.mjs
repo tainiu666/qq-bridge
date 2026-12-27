@@ -72,8 +72,11 @@ test('the actual MCP tools relay a pre-sleep conflict with its next step', async
   }, { status: 409 }) });
   for (const [tool, extra] of [['qq_mark_read', { throughSeq: 2 }], ['qq_set_wake_config', { config: { mode: 'diving' } }]]) {
     const out = await h.call(tool, { ...auth, ...extra });
-    assert.equal(out.isError, true);
-    assert.match(out.content[0].text, /先完成观察.*qq_wait_for_messages\(purpose="messages", timeoutMs=120000\)/);
+    assert.notEqual(out.isError, true, '流程控制回执不应标 isError（否则 DSH 标红）');
+    const payload = JSON.parse(out.content[0].text.slice(out.content[0].text.indexOf('{')));
+    assert.match(payload.message, /先完成观察/);
+    assert.equal(payload.nextAction.tool, 'qq_wait_for_messages');
+    assert.equal(payload.nextAction.args.timeoutMs, 120000);
     assert.doesNotMatch(out.content[0].text, /HTTP 409/);
   }
 });
@@ -229,6 +232,11 @@ test('legacy send tools bind their actual groupId/userId instead of optional key
 });
 
 test('only the three existing read-only QQ tools are exempt; other MCP namespaces remain usable', () => {
+  // 以下三个工具 schema 里没有 key 字段（梗百科本地词库；read_page/watch_video 只有 token），
+  // 模型传不了 key，统一闸不能按「缺 key」拒绝，否则一调就吃「该会话不可用」（2026-12-24 修）。
+  for (const name of ['qq_meme_search', 'qq_read_page', 'qq_watch_video']) {
+    assert.equal(sessionBindingDenial({ name: `mcp__snowluma__${name}`, agent: { id: 'qqb-g-123' } }, {}), '', `${name}: 无 key 字段的工具不应被会话闸拒绝`);
+  }
   for (const name of ['qq_status', 'qq_list_groups', 'qq_get_group_history']) {
     assert.equal(sessionBindingDenial({ name: `mcp__snowluma__${name}` }, {}), '');
   }

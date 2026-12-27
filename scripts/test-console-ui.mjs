@@ -476,6 +476,82 @@ try {
     }
   });
 
+  if (!original) await test('LoRA 角色卡编辑、筛选、复制与恢复内置', async () => {
+    const previous = fixture.state.loras;
+    try {
+      fixture.state.loras = [
+        { file: 'sunna.safetensors', cn: '角色·千夏', baseKind: 'illustrious', trigger: 'sunna', usage: 'comfy_draw({"loras":"sunna"})', identityTags: ['green hair', 'green eyes', 'long wavy hair'], outfitTags: ['white shirt'], notes: '用户参考图', hasCard: true, cardIssues: [], baseIdentityTags: ['green hair', 'green eyes', 'long wavy hair'], baseOutfitTags: ['white shirt'], baseNotes: '用户参考图', baseCardIssues: [], baseTrigger: 'sunna' },
+        { file: 'legacy.safetensors', cn: '角色·旧卡', baseKind: 'illustrious', trigger: 'legacy', usage: 'comfy_draw({"loras":"legacy"})', identityTags: ['red hair'], outfitTags: [], notes: '', hasCard: true, cardIssues: ['缺瞳色'] },
+        { file: 'nocards.safetensors', cn: '角色·无卡', baseKind: 'illustrious', trigger: '', usage: '', identityTags: [], outfitTags: [], notes: '', hasCard: false, cardIssues: [] },
+        { file: 'style.safetensors', cn: '画风·水彩', baseKind: 'illustrious', trigger: '', usage: '', identityTags: [], outfitTags: [], notes: '', hasCard: false, cardIssues: [] },
+      ];
+      await navigate('lora-roles');
+      await Promise.all([
+        page.waitForResponse(r => new URL(r.url()).pathname === '/api/loras/list'),
+        page.locator('#loraRolesRefresh').click(),
+      ]);
+      await page.locator('#loraRolesSeg [data-cat="all"]').click();
+      if (!(await page.locator('#loraRolesCards').isVisible())) await page.locator('#loraRolesView').click();
+      await page.locator('#loraRolesCards').waitFor({ state: 'visible' });
+      const cards = page.locator('#loraRolesCards .lr-card');
+      await cards.first().waitFor();
+      await page.waitForFunction(() => document.querySelectorAll('#loraRolesCards .lr-card').length === 4);
+      assert.equal(await cards.count(), 4);
+      await page.locator('#loraRolesSearch').fill('green eyes');
+      await page.waitForFunction(() => document.querySelectorAll('#loraRolesCards .lr-card').length === 1);
+      assert.match(await page.locator('#loraRolesCards').innerText(), /千夏/);
+      await page.locator('#loraRolesSearch').fill('');
+      await page.locator('#loraCardFilter').selectOption('missing');
+      await page.waitForFunction(() => document.querySelectorAll('#loraRolesCards .lr-card').length === 1);
+      assert.match(await page.locator('#loraRolesCards').innerText(), /无卡/);
+      await page.locator('#loraCardFilter').selectOption('issue');
+      await page.waitForFunction(() => document.querySelectorAll('#loraRolesCards .lr-card').length === 1);
+      assert.match(await page.locator('#loraRolesCards').innerText(), /旧卡/);
+      await page.locator('#loraRolesCards').innerText().then((t) => assert.match(t, /缺瞳色/));
+      await page.locator('#loraCardFilter').selectOption('all');
+      await page.waitForFunction(() => document.querySelectorAll('#loraRolesCards .lr-card').length === 4);
+      await page.locator('#loraRolesCards .lr-card', { hasText: '千夏' }).locator('[data-card-edit]').click();
+      await page.locator('#loraCardModal:not([hidden])').waitFor();
+      assert.equal(await page.locator('#loraCardTrigger').inputValue(), 'sunna');
+      assert.match(await page.locator('#loraCardIdentity').inputValue(), /green eyes/);
+      await page.locator('#loraCardTrigger').fill('sunnaX');
+      await page.locator('#loraCardIdentity').fill('blue hair, blue eyes');
+      await page.locator('#loraCardOutfit').fill('black dress');
+      await page.locator('#loraCardNotes').fill('改后备注');
+      const [saveRes] = await Promise.all([
+        page.waitForResponse(r => new URL(r.url()).pathname === '/api/loras/card' && r.request().method() === 'POST'),
+        page.locator('#loraCardSave').click(),
+      ]);
+      assert.equal(saveRes.status(), 200);
+      assert.deepEqual(fixture.requests.at(-1)?.body, { file: 'sunna.safetensors', identity: 'blue hair, blue eyes', outfit: 'black dress', notes: '改后备注', trigger: 'sunnaX' });
+      await page.waitForFunction(() => {
+        const t = document.querySelector('#loraRolesCards')?.innerText || '';
+        return t.includes('blue hair') && t.includes('sunnaX');
+      });
+      assert.equal(await page.locator('#loraCardModal').isHidden(), true);
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.qaCopied = text; } } });
+      });
+      await page.locator('#loraRolesCards .lr-card', { hasText: '千夏' }).locator('[title="复制角色卡外观词"]').click();
+      assert.equal(await page.evaluate(() => window.qaCopied), 'blue hair, blue eyes');
+      await page.locator('#loraRolesCards .lr-card', { hasText: '千夏' }).locator('[data-card-edit]').click();
+      await page.locator('#loraCardModal:not([hidden])').waitFor();
+      const [resetRes] = await Promise.all([
+        page.waitForResponse(r => new URL(r.url()).pathname === '/api/loras/card' && r.request().method() === 'POST'),
+        page.locator('#loraCardReset').click(),
+      ]);
+      assert.equal(resetRes.status(), 200);
+      assert.deepEqual(fixture.requests.at(-1)?.body, { file: 'sunna.safetensors', reset: true });
+      await page.waitForFunction(() => {
+        const t = document.querySelector('#loraRolesCards')?.innerText || '';
+        return t.includes('green hair') && t.includes('sunna') && !t.includes('blue hair');
+      });
+      assert.equal(await page.locator('#loraCardModal').isHidden(), true);
+    } finally {
+      fixture.state.loras = previous;
+      await page.evaluate(() => { try { delete navigator.clipboard; } catch {} try { delete window.qaCopied; } catch {} });
+    }
+  });
   if (!original) await test('Raw configuration: masked by default but editable, keeps unfinished drafts, and shows the restart notice', async () => {
     const realToken = fixture.state.rawConfig.consoleToken;
     await navigate('raw-config');

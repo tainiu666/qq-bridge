@@ -97,6 +97,7 @@ test('hevc 成功转码后使用产物音轨、尺寸时长并可由 cleanup 清
   const outputAsset = asset([{ codec_type: 'audio', codec_name: 'aac' },
     { codec_type: 'video', codec_name: 'h264', width: 1280, height: 720 }], '7.4');
   const h = harness({ source, sourceAsset, outputAsset });
+  h.disk.set(source, 200 * 1024 * 1024);
   const result = await h.preparation.prepareVideoForQq(source, { requireAudio: true });
   assert.equal(result.ok, true);
   assert.equal(result.error, undefined);

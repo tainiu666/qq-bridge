@@ -17,6 +17,7 @@
 //         站点自己处理平台防盗链/签名，比碰直链稳。
 //
 // 兜底顺序：站点端点 → 解析出的直链（带 Referer）→ 页面内 fetch（浏览器带 cookie，最后手段）。
+import { VIDEO_LIMITS } from './video-limits.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -33,7 +34,7 @@ export const DYX_EGO_LIMITS = Object.freeze({
   parseMs: 60000,      // 点解析后等 /api/parse 响应
   tries: 2,            // 挑战页/超时重试次数
   retryDelayMs: 8000,
-  maxBytes: 100 * 1024 * 1024,
+  maxBytes: VIDEO_LIMITS.maxBytes,
   downloadMs: 300000
 });
 

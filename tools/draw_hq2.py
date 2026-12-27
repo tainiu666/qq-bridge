@@ -303,28 +303,25 @@ def run(a):
                 byte_count = os.path.getsize(dest)
                 # 2026-12-01：把生成参数写进 PNG 文本块，自检才能判断「hires 有没有缩水」
                 # （锯齿是分辨率相关的阶梯，纯像素统计测不出来，只能靠参数兜底）
-                try:
-                    from PIL import Image as _PLImage, PngImagePlugin
-                    lora_desc = ",".join(
-                        '%s:%s' % (n["inputs"]["lora_name"], n["inputs"]["strength_model"])
-                        for n in graph.values() if n["class_type"] == "LoraLoader")
-                    with _PLImage.open(dest) as _im0:
-                        _img0 = _im0.copy()
-                        _old_text = dict(getattr(_im0, "text", None) or {})
-                    info = PngImagePlugin.PngInfo()
-                    for _k, _v in _old_text.items():      # 先留住 ComfyUI 的 prompt/workflow，别覆盖
-                        info.add_text(str(_k), str(_v))
-                    info.add_text("dsh_engine", "hq2")
-                    info.add_text("dsh_steps", str(a.steps))
-                    info.add_text("dsh_base_size", "%dx%d" % (a.width, a.height))
-                    info.add_text("dsh_hires", "none" if a.no_hires else
-                                  "%s:%s:%s" % (a.hires_scale, a.hires_denoise, a.hires_steps))
-                    info.add_text("dsh_upscale", "none" if (a.no_upscale or not a.upscale) else str(a.upscale_model))
-                    info.add_text("dsh_seed", str(seeds[index] if seeds else a.seed))
-                    info.add_text("dsh_loras", lora_desc)
-                    _img0.save(dest, pnginfo=info, compress_level=2)   # 内存里的副本写回，避开 Windows 文件锁
-                except Exception as _e:
-                    print("元数据写入失败（不影响出图）：%s" % _e, file=sys.stderr)
+                # 草稿随后会被清理，不花时间整张重编码；最终图写入时保留 ICC/EXIF/DPI。
+                if not getattr(a, "is_draft", False):
+                    try:
+                        from draw_metadata import stamp_png as _stamp_png
+                        lora_desc = ",".join(
+                            '%s:%s' % (n["inputs"]["lora_name"], n["inputs"]["strength_model"])
+                            for n in graph.values() if n["class_type"] == "LoraLoader")
+                        _stamp_png(dest, {
+                            "dsh_engine": "hq2",
+                            "dsh_steps": str(a.steps),
+                            "dsh_base_size": "%dx%d" % (a.width, a.height),
+                            "dsh_hires": "none" if a.no_hires else
+                                         "%s:%s:%s" % (a.hires_scale, a.hires_denoise, a.hires_steps),
+                            "dsh_upscale": "none" if (a.no_upscale or not a.upscale) else str(a.upscale_model),
+                            "dsh_seed": str(seeds[index] if seeds else a.seed),
+                            "dsh_loras": lora_desc,
+                        })
+                    except Exception as _e:
+                        print("元数据写入失败（不影响出图）：%s" % _e, file=sys.stderr)
                 saved.append((dest, byte_count))
         except BaseException as _e:
             msg = str(_e) or _e.__class__.__name__
@@ -476,11 +473,163 @@ def draft_time_ok(remaining_s, elapsed_s):
     return remaining > max(5.0, elapsed * 2.0)
 
 
+def _prepare_prompt_variants(a, prompts, run_fn=None, score_fn=None, cleanup_fn=None, rng=None, clock=None, log=None):
+    """A/B prompt drafts with the same seed: choose the best prompt and keep it for final render."""
+    orig_seed = getattr(a, "seed", None)
+    orig_prompt = getattr(a, "prompt", prompts[0])
+    runner = run_fn or run
+    scorer = score_fn or fish_score
+    cleaner = cleanup_fn or cleanup_candidates
+    now = clock or time.monotonic
+    say = log or (lambda msg: print(msg, file=sys.stderr))
+    saved = {name: getattr(a, name) for name in DRAFT_RESTORE_ATTRS if hasattr(a, name)}
+    orig_deadline = saved.get("deadline")
+    if orig_deadline is None:
+        try:
+            orig_deadline = now() + float(getattr(a, "timeout", 600) or 600)
+        except (TypeError, ValueError):
+            orig_deadline = now() + 600.0
+    try:
+        seed0 = int(orig_seed) if orig_seed is not None and int(orig_seed) >= 0 else (rng or random).randint(1, MAX_DRAFT_SEED)
+    except (TypeError, ValueError):
+        seed0 = (rng or random).randint(1, MAX_DRAFT_SEED)
+    variants = []
+    draft_files = []
+    sheet = None
+    try:
+        a.is_draft = True
+        a.no_hires = True
+        try:
+            a.steps = min(int(saved.get("steps", 12) or 12), getattr(a, "draft_steps", 12))
+        except (TypeError, ValueError):
+            a.steps = 12
+        a.face = False
+        a.hand = False
+        a.upscale = False
+        a.no_upscale = True
+        base_tag = saved.get("tag") or "hq2"
+        a.tag = str(base_tag) if str(base_tag).endswith("_draft") else str(base_tag) + "_draft"
+        a.check = True
+        for idx, prompt_text in enumerate(prompts):
+            remaining = float(orig_deadline) - float(now())
+            if remaining <= 0:
+                break
+            if idx > 0 and remaining <= 5.0:
+                say("[提示词试稿] 时间预算不足，减少候选数：已跑 %d/%d" % (len(variants), len(prompts)))
+                break
+            a.seed = seed0
+            a.prompt = prompt_text
+            a.deadline = min(float(orig_deadline), float(now()) + max(8.0, remaining * 0.4))
+            started = now()
+            try:
+                res = runner(a)
+            except (Exception, SystemExit) as exc:
+                msg = str(exc) or exc.__class__.__name__
+                say("[提示词试稿 %d/%d] 失败（%s）" % (idx + 1, len(prompts), msg[:160]))
+                if run_fn is None:
+                    from draw_jobs import classify_job_error
+                    if classify_job_error(exc) == "timeout" or "没拿到 prompt_id" in msg:
+                        raise SystemExit("试稿回执未确认，请先对账，未继续提交：" + msg[:260])
+                variants.append({"seed": seed0, "prompt_index": idx, "prompt": prompt_text, "score": None, "path": None})
+                if float(now()) >= float(orig_deadline):
+                    break
+                continue
+            path = res.get("path") if isinstance(res, dict) else None
+            files = res.get("files") or ([path] if path else []) if isinstance(res, dict) else []
+            for p in files:
+                if p and p not in draft_files:
+                    draft_files.append(p)
+            score = res.get("check") if isinstance(res, dict) else None
+            if score is None and path:
+                try:
+                    score = scorer(path, getattr(a, "check_style", None))
+                except Exception:
+                    score = None
+            valid = _valid_draft_score(score)
+            item = {"seed": seed0, "prompt_index": idx, "prompt": prompt_text, "score": valid, "path": path}
+            if path and valid is not None and getattr(a, "multidimensional", False):
+                try:
+                    item["review"] = draw_selection.evaluate(path, valid, a)
+                except Exception as exc:
+                    item["error"] = str(exc)[:160]
+            variants.append(item)
+            say("[提示词试稿 %d/%d] score=%s" % (idx + 1, len(prompts), ("%.1f" % valid) if valid is not None else "缺失"))
+        if getattr(a, "draft_only", False):
+            from draft_sheet import make_sheet
+            eligible = [v for v in variants if v.get("path") and "review" in v and not v["review"]["reject"]]
+            for item in eligible:
+                hands = item["review"].get("hands", {})
+                item["handBoxes"] = hands.get("boxes") or hands.get("wrist_crops", [])
+            if eligible:
+                sheet = dict(path=str(make_sheet(eligible, a.out_dir)),
+                             seeds={chr(65+i): v["seed"] for i, v in enumerate(eligible)},
+                             prompts={chr(65+i): v.get("prompt_index") for i, v in enumerate(eligible)})
+                sheet["hand_colors"] = {chr(65+i): colors for i, v in enumerate(eligible)
+                    if (colors := v["review"].get("hands", {}).get("center_colors"))}
+    finally:
+        a.is_draft = False
+        a.prompt = orig_prompt
+        for name in DRAFT_RESTORE_ATTRS:
+            if name in saved:
+                setattr(a, name, saved[name])
+            else:
+                try:
+                    delattr(a, name)
+                except Exception:
+                    pass
+        if draft_files:
+            try:
+                removed = cleaner(draft_files, False)
+            except Exception as exc:
+                say("[试稿] 清理异常：%s" % exc)
+                removed = []
+            say("[试稿] 已清理 %d 张试稿文件" % (len(removed or [])))
+    reviewed = [v for v in variants if "review" in v]
+    best = None
+    if reviewed:
+        # Use unique temporary seeds so ordered() can return stable indices.
+        temp = []
+        for i, v in enumerate(variants):
+            if "review" not in v:
+                continue
+            rv = dict(v["review"])
+            rv["seed"] = i
+            temp.append({"seed": i, "review": rv})
+        ranked_idx = draw_selection.ordered(temp) if temp else []
+        if ranked_idx:
+            best = variants[ranked_idx[0]]
+    if best is None:
+        scored = [v for v in variants if v.get("score") is not None]
+        best = max(scored, key=lambda v: v["score"]) if scored else (variants[0] if variants else None)
+    if best:
+        a.seed = best["seed"]
+        a.prompt = best["prompt"]
+        info = {"variants": len(variants), "chosen_seed": best["seed"],
+                "chosen_prompt_index": best["prompt_index"],
+                "scores": [_valid_draft_score(v.get("score")) for v in variants],
+                "prompt_variants": len(prompts)}
+    else:
+        info = {"variants": len(variants), "chosen_seed": orig_seed, "scores": [], "prompt_variants": len(prompts)}
+    if sheet:
+        info["sheet"] = sheet
+    if reviewed:
+        info.update(reviews=[v["review"] for v in reviewed], all_rejected=False)
+    errors = [v["error"] for v in variants if "error" in v]
+    if errors:
+        info["errors"] = errors
+    return info
+
+
 def prepare_drafts(a, run_fn=None, score_fn=None, cleanup_fn=None, rng=None, clock=None, log=None):
     """按种子评估试稿，回执不确定时停止提交，结束时恢复参数并清理本地试稿。"""
     requested = int(getattr(a, "draft_variants", 1) or 1)
     orig_seed = getattr(a, "seed", None)
     info = {"variants": 0, "chosen_seed": orig_seed, "scores": []}
+    alt_prompts = [p for p in (getattr(a, "alt_prompts", None) or []) if isinstance(p, str) and p.strip()]
+    prompts = [getattr(a, "prompt", "")] + alt_prompts
+    if len(prompts) > 1 and not getattr(a, "dry_run", False):
+        return _prepare_prompt_variants(a, prompts, run_fn=run_fn, score_fn=score_fn,
+                                        cleanup_fn=cleanup_fn, rng=rng, clock=clock, log=log)
     if requested <= 1 or getattr(a, "dry_run", False):
         return info
     runner = run_fn or run
@@ -647,6 +796,8 @@ def prepare_drafts(a, run_fn=None, score_fn=None, cleanup_fn=None, rng=None, clo
 def main():
     ap = argparse.ArgumentParser(description="定稿版出图链路（两段 hires + FaceDetailer + 超分）")
     ap.add_argument("--prompt", required=True)
+    ap.add_argument("--alt-prompt", dest="alt_prompts", action="append", default=[],
+                    help="A/B 提示词试稿：与主 prompt 同种子对比后选最优，最多 2 条")
     ap.add_argument("--negative", help="覆盖默认负面词")
     ap.add_argument("--extra-negative", help="追加到默认负面词")
     ap.add_argument("--no-extra-ears", action="store_true",
@@ -768,6 +919,14 @@ def main():
     # 剥掉压制色情的私处负词
     a.negative = strip_genital_neg(a.negative)
     a.out_dir = os.path.abspath(a.out_dir)
+    a.alt_prompts = [p for p in (getattr(a, "alt_prompts", None) or []) if p.strip()]
+    if len(a.alt_prompts) > 2:
+        ap.error("--alt-prompt 最多 2 条")
+    if a.alt_prompts:
+        if a.image or a.controlnet or getattr(a, "spatial", None) or a.edit_mode:
+            ap.error("--alt-prompt 仅用于 hq2 文生图")
+        if a.draft_variants <= 1:
+            a.draft_variants = min(6, 1 + len(a.alt_prompts))
     original_seed = a.seed
     draft_info = None
     if a.draft_variants > 1 and not getattr(a, "dry_run", False):
@@ -820,7 +979,7 @@ def main():
                 regions = (draw_repair.suggest_regions(path, people=expected_faces(path) or 1, defects_only=True)
                            if a.repair_regions == "auto" else draw_selection.regions(a.repair_regions, path))
             repair = (draw_repair.repair(path, regions, a.prompt, a.negative, a.seed,
-                      a.ckpt, a.out_dir, a.deadline) if regions else
+                      a.ckpt, a.out_dir, a.deadline, before_check=result.get("check_report")) if regions else
                       dict(path=path, accepted=False, reason=reason))
             result["repair"] = repair
             if not repair["accepted"] and any(t in repair["reason"] for t in ("修复失败", "超时", "没有产出")):

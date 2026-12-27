@@ -1,3 +1,5 @@
+import { chatLatency } from './chat-observer.js';
+
 export function createGroupWakeDelivery(deps) {
   const {
     cfg, socialV2, isSessionAllowedInCurrentMode, log, getSocialV2State, scopeOwnerFor,
@@ -21,11 +23,15 @@ export function createGroupWakeDelivery(deps) {
     // 或已有排队/在途 prompt，则不再投递新的候选唤醒，避免“思维链进行中又塞入一个 question 唤醒”。
     if (opts.requireDelivery && !deps.dshReady) return 'skipped';
     if (isConversationBusyV2(key, st, earlyScope)) {
-      if (opts.recovery) return 'skipped';
+      if (opts.recovery || opts.review) return 'skipped';
       const seq = wakeReasonSeq(reason) || opts.seq || st.lastUnreadSeq || 0;
       if (isDirectedWakeReason(reason) && cfg.socialV2?.steerWhileBusy !== false) {
         const token = st.agentToken;
-        if (await steerBusySessionV2(key, wakeReasonWithSeq(reason, seq), earlyScope)) return 'delivered';
+        chatLatency.mark(key, seq, 'wake');
+        if (await steerBusySessionV2(key, wakeReasonWithSeq(reason, seq), earlyScope)) {
+          chatLatency.mark(key, seq, 'dispatched', st);
+          return 'delivered';
+        }
         if (deps.currentMode !== 'reserved2' || socialV2.paused || cfg.socialV2?.enabled === false ||
             !isSessionAllowedInCurrentMode(key) ||
             socialV2.conversations.get(canonicalV2Key(key) ?? key) !== st || st.agentToken !== token) return 'skipped';
@@ -51,6 +57,7 @@ export function createGroupWakeDelivery(deps) {
       if (track) st.dispatchingWakes.delete(seq);
       return wake.status;
     }
+    if (track) chatLatency.mark(key, seq, 'wake');
     const wakeScopeOwner = earlyScopeOwner;
     const promptText = '';
     log(`[reserved2] 唤醒 ${slotKeyForScope(baseKeyOfConv(key), earlyScope)}（${reason}）`);
@@ -63,7 +70,8 @@ export function createGroupWakeDelivery(deps) {
       // 【2026-11-13】支持静默唤醒：只把她叫醒补看/补上下文，本回合的输出不往 QQ 转发。
       // 用于「积压几十条未读、但不想让群里看到她刷一串回复」。
       const result = await deliverPrompt(key, promptText, { wakeReason: reason, scope: wakeScope, requireDelivery: opts.requireDelivery, silent: opts?.silent === true,
-        ...(opts.recovery ? { recovery: opts.recovery } : {}) });
+        ...(opts.recovery ? { recovery: opts.recovery } : {}),
+        ...(opts.review ? { review: opts.review } : {}) });
       // 唤醒这一刻最清楚「这个槽现在是谁、哪个人格」，顺手把 GUI 里的会话标题同步过去。
       syncSessionTitle(key, wakeScopeOwner, earlyScope);
       if (result?.ok === false || result?.skipped) {

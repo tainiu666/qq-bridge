@@ -26,8 +26,17 @@ export function videoDeliveryResult(result, duplicate = false) {
   // 明确失败时把真实原因带出去（转 GIF 失败、输入坏、ffmpeg 起不来都不一样），
   // 别让调用方只看到一句「视频和替代预览均未发出」就去猜。
   const detail = typeof result.error === 'string' ? result.error.trim() : '';
+  // 风控信号（QQ 空回执）要透传给队列层；提示文案按 willRetry/historyRetried 区分是否真的会补发，不能空口承诺。
+  const riskHold = result.riskHold === true;
+  const note = status === 'failed' && detail ? detail
+    : riskHold ? (result.historyRetried
+      ? 'QQ 回执为空（疑似媒体风控），已补发一次仍无回执；请先核对会话消息，不会再自动重发。'
+      : Number(result.retryAt) > 0 ? 'QQ 回执为空（疑似媒体风控），媒体发送已暂停；请先核对会话消息。'
+        : 'QQ 回执为空（疑似媒体风控），已停止本次重试；请先核对会话消息。')
+      : notes[status];
   return { sendStatus: status, sent: !duplicate && (status === 'sent' || status === 'fallback'),
-    duplicate, format, messageId, note: status === 'failed' && detail ? detail : notes[status], error: detail || undefined };
+    duplicate, format, messageId, note, error: detail || undefined,
+    ...(riskHold ? { riskHold: true, ...(Number(result.retryAt) > 0 ? { retryAt: Number(result.retryAt) } : {}) } : {}) };
 }
 
 // 各发送入口共用同一个账本。队列持有待发项，投递模块负责认领和结算。

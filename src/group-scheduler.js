@@ -1,8 +1,16 @@
+import { initiativeFactor } from './chat-initiative.js';
+import { chatBatchMs } from './chat-timing.js';
 import * as groupWakePolicy from './group-wake.js';
 import { ensureMemoryBucket as memoryBucketOf } from './group-memory.js';
 import { unreadMessagesV2, readThroughSeqV2 } from './group-history.js';
 
 const { wakeReasonWithSeq, wakeReasonBase, isDirectedWakeReason, isTimerWakeReason, wakeReasonSeq, wakePriority: wakePriorityV2 } = groupWakePolicy;
+
+// 保留互聊正文和已读水位，只有这些消息时不单独占用一次唤醒。
+function contextOnly(m) {
+  return m.recalled || m.address === 'declined' ||
+    (!m.quoteTargetIsSelf && (m.address === 'other' || m.address === 'discussion'));
+}
 
 /** 主动检查的调度间隔：保留默认 30~90 分钟、最小 60 秒，并读取调用时的热更配置。 */
 export function computeProactiveCheckDelayV2({ proactive = {}, random = Math.random, boundedTimerDelay } = {}) {
@@ -33,6 +41,7 @@ export function computeProactiveCheckChanceV2({
   const recent = Array.isArray(st.recentMessages) ? st.recentMessages : [];
   const aiCount = recent.filter((m) => m && m.isSelf && now - Number(m.time || 0) < 60 * 60 * 1000).length;
   if (aiCount >= 5) prob *= 0.3;
+  prob *= initiativeFactor(recent, { now, kind: key.startsWith('group:') ? 'group' : 'private' });
   return { prob, idle, idleThreshold };
 }
 
@@ -65,7 +74,7 @@ export function createGroupScheduler({
     // 结果是没人理也一直被唤醒（"一直请求回复"）。没有新的对方发言就不再排。
     const recentAll = Array.isArray(st.recentMessages) ? st.recentMessages : [];
     const lastSelfAt = recentAll.reduce((mx, m) => (m && m.isSelf ? Math.max(mx, Number(m.time) || 0) : mx), 0);
-    const lastInboundAt = recentAll.reduce((mx, m) => (m && !m.isSelf ? Math.max(mx, Number(m.time) || 0) : mx), 0);
+    const lastInboundAt = recentAll.reduce((mx, m) => (m && !m.isSelf && !contextOnly(m) ? Math.max(mx, Number(m.time) || 0) : mx), 0);
     if (!(lastInboundAt > lastSelfAt)) return;
     let delay = boundedTimerDelay(Number(cfg.socialV2?.autoReplyCheckMs) || 30000, 30000, 1000);
     const recent = Array.isArray(st.recentMessages) ? st.recentMessages : [];
@@ -85,12 +94,45 @@ export function createGroupScheduler({
   function deferBusyWakeV2(key, st, reason, seq, owner, scope) {
     const base = String(reason).replace(/@seq\d+$/, '');
     if (!Array.isArray(st.pendingWakeReasons)) st.pendingWakeReasons = [];
-    if (!st.pendingWakeReasons.some(r => r && r.reason === base && r.seq === seq)) {
-      st.pendingWakeReasons.push({ reason: base, seq, owner });
-      if (st.pendingWakeReasons.length > 20) st.pendingWakeReasons.splice(0, st.pendingWakeReasons.length - 20);
-      saveSocialV2State();
+    const lane = owner === true ? 'owner' : 'guest';
+    const incomingSeq = Number.isSafeInteger(seq) && seq > 0 ? seq : 0;
+    const pending = st.pendingWakeReasons
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => (item?.owner === true ? 'owner' : 'guest') === lane)
+      .at(-1);
+    let changed = false;
+    if (!pending) {
+      st.pendingWakeReasons.push({ reason: base, seq: incomingSeq, owner });
+      changed = true;
+      log(`[reserved2] 会话繁忙，合并槽位 ${key}（${wakeReasonWithSeq(base, incomingSeq)}，槽=${scope}）`);
+    } else {
+      const current = pending.item;
+      const currentSeq = Number(current.seq) || 0;
+      const currentPriority = wakePriorityV2(String(current.reason ?? ''));
+      const incomingPriority = wakePriorityV2(base);
+      if (incomingSeq <= currentSeq && incomingPriority <= currentPriority) {
+        log(`[reserved2] 丢弃重复唤醒 ${key}（槽=${lane}，保留 seq=${currentSeq}）`);
+      } else if (incomingPriority < currentPriority) {
+        if (incomingSeq > currentSeq) {
+          current.seq = incomingSeq;
+          current.coalesced = true;
+          changed = true;
+        }
+        log(`[reserved2] 合并最新消息但保留高优先级唤醒 ${key}（槽=${lane}，seq=${incomingSeq}）`);
+      } else {
+        current.reason = base;
+        current.seq = Math.max(currentSeq, incomingSeq);
+        current.owner = owner;
+        current.coalesced = true;
+        changed = true;
+        log(`[reserved2] 合并到最新唤醒 ${key}（槽=${lane}，${wakeReasonWithSeq(base, current.seq)}）`);
+      }
     }
-    log(`[reserved2] 会话繁忙，暂存唤醒原因 ${key}（${wakeReasonWithSeq(base, seq)}，槽=${scope}，原因=${busyReasonV2(key, st, scope)}）`);
+    if (st.pendingWakeReasons.length > 4) {
+      st.pendingWakeReasons.splice(0, st.pendingWakeReasons.length - 4);
+      changed = true;
+    }
+    if (changed) saveSocialV2State();
     return 'queued';
   }
 
@@ -107,7 +149,12 @@ export function createGroupScheduler({
     const triggerSeq = Number.isSafeInteger(trigger?.seq) && trigger.seq > 0 ? trigger.seq : (Number(st.lastUnreadSeq) || 0);
     const triggerOwner = typeof trigger?.owner === 'boolean' ? trigger.owner : undefined;
     const directedGroup = key.startsWith('group:') && isDirectedWakeReason(reason);
-    const directedBatchMs = groupWakePolicy.DIRECTED_BATCH_MS;
+    const message = triggerSeq ? st.recentMessages?.findLast(m => m.seq === triggerSeq && !m.recalled && !m.isSelf) : null;
+    const queueBatchMs = groupWakePolicy.batchWindowMsOf(st.wakeConfig);
+    // 裁剪意图需要给媒体队列留出合并时间，沿用原定向窗口。
+    const adaptiveMs = wakeReasonBase(reason) === 'videoClip' ? queueBatchMs
+      : chatBatchMs({ key, reason, message, baseMs: queueBatchMs, recent: st.recentMessages ?? [], now: Date.now() });
+    const directedBatchMs = Math.min(adaptiveMs, groupWakePolicy.DIRECTED_BATCH_MS);
     if (st.pendingWakeTimer) {
       let pendingChanged = false;
       // 合并窗口内已有待发送唤醒：按优先级升级最终原因，避免先概率后 @ 却仍按概率唤醒。
@@ -143,6 +190,14 @@ export function createGroupScheduler({
             if (pendingChanged) saveSocialV2State();
             return;
           }
+          // 私聊补充按最后一句的完整度收束，避免每句都多等两秒。
+          if (reason === 'private' && st.pendingWakeReason === 'private' && message) {
+            const remaining = st.pendingWakeStartedAt + Math.min(2 * queueBatchMs, 6500) - Date.now();
+            st.pendingWakeTrigger = { seq: triggerSeq, owner: triggerOwner };
+            arm(Math.max(1, Math.min(remaining, adaptiveMs)));
+            saveSocialV2State();
+            return;
+          }
           // 滑动窗口的封顶公式在 group-wake.js：每来一条 +2 秒，总长封顶 min(3×基础, 基础+12s)。
           const slide = groupWakePolicy.slideBatchDelayMs({
             baseMs: groupWakePolicy.batchWindowMsOf(st.wakeConfig),
@@ -162,7 +217,7 @@ export function createGroupScheduler({
     // 这一枪该进哪个槽：先用入站带下来的 owner，没有再用 reason 里的 @seq 反查。
     const schedScope = (typeof triggerOwner === 'boolean' ? triggerOwner : scopeOwnerFor(key, reason)) ? 'owner' : 'guest';
     if (isConversationBusyV2(key, st, schedScope)) {
-      if (directedGroup && cfg.socialV2?.steerWhileBusy !== false) {
+      if ((directedGroup || (reason === 'private' && message && adaptiveMs <= 1400)) && cfg.socialV2?.steerWhileBusy !== false) {
         void sendWakePromptV2(key, wakeReasonWithSeq(reason, triggerSeq), { forcedOwner: triggerOwner, seq: triggerSeq }).catch(error => {
           log(`[插话] ${key} 唤醒失败: ${error?.message ?? error}`);
         });
@@ -179,11 +234,10 @@ export function createGroupScheduler({
     st.pendingWakeReason = reason;
     st.pendingWakeTrigger = { seq: triggerSeq, owner: triggerOwner };
     // trigger.delayMs 允许调用方覆盖批量窗口（补看退避用），仍受 1s~1h 边界约束。
-    const queueBatchMs = groupWakePolicy.batchWindowMsOf(st.wakeConfig);
     const requestedDelay = Number(trigger?.delayMs);
     const configuredBatchMs = Number.isFinite(requestedDelay) && requestedDelay > 0
       ? groupWakePolicy.boundedDelayMs(requestedDelay, queueBatchMs, groupWakePolicy.BATCH_MIN_MS)
-      : queueBatchMs;
+      : adaptiveMs;
     // 群里的点名不能被批量窗口拖住：点名类唤醒最多等 2 秒。
     const batchMs = groupWakePolicy.directedBatchMs(configuredBatchMs, directedGroup);
     st.pendingWakeStartedAt = Date.now();
@@ -333,7 +387,7 @@ export function createGroupScheduler({
       if (seen.has(m.seq)) continue;
       seqs.add(m.seq);
     }
-    if (!seqs.size) {
+    if (!seqs.size || (key.startsWith('group:') && !buffered.some(m => m && seqs.has(m.seq) && !contextOnly(m)))) {
       if (st.catchupNeeded) { st.catchupNeeded = false; saveSocialV2State(); }
       return null;
     }
@@ -468,7 +522,7 @@ export function createGroupScheduler({
     // 群聊一小时聊满 20 次后，atMention 被连续 8 次挡回，被 @ 了两分钟一声不吭。
     // 现在两个桶分开计：定向走 maxDirected*，普通仍按 maxWake*。
     const directedWake = isDirectedWakeReason(reason);
-    const maxPerMinute = directedWake
+    let maxPerMinute = directedWake
       ? (Number(cfg.socialV2?.wake?.maxDirectedPerMinute) || 10)
       : (Number(cfg.socialV2?.wake?.maxWakePerMinute) || 0);
     const maxPerHour = directedWake
@@ -476,6 +530,13 @@ export function createGroupScheduler({
       : (Number(cfg.socialV2?.wake?.maxWakePerHour) || 0);
     if (!Array.isArray(st.directedWakeTimes)) st.directedWakeTimes = [];
     const wakeTimesForLimit = directedWake ? st.directedWakeTimes : (st.wakeTimes || []);
+    // 高频追问不能用完整分钟的点名额度。只对同人连续追问预留最后一个名额。
+    if (maxPerMinute >= 3 && wakeReasonBase(reason) === 'followup') {
+      const seq = wakeReasonSeq(reason);
+      const target = st.recentMessages?.find(m => m.seq === seq);
+      if (target?.userId && st.recentMessages.some(m => m.seq < seq && !m.recalled && !m.isSelf &&
+          m.userId === target.userId && now - m.time < 60000)) maxPerMinute--;
+    }
     const recentMinute = wakeTimesForLimit.filter((t) => now - t < 60000).length;
     const recentHour = wakeTimesForLimit.filter((t) => now - t < 3600000).length;
     // 【2026-11-13】控制台/管理员手动唤醒（reason=admin）是人工干预，不该被自动唤醒的

@@ -28,7 +28,7 @@ export function normalizeSendMessages(raw, { stripAnchor }) {
 
 // 只用于整批尚未发送的回复。媒体处理需将这两种结果直接交给发送入口退额。
 export function isGroupReplyCancellation(error) {
-  return error?.code === 'qq_context_changed' || error?.code === 'qq_target_recalled';
+  return error?.code === 'qq_context_changed' || error?.code === 'qq_target_recalled' || error?.code === 'qq_reply_closed';
 }
 
 // 默认保留最近 500 条。限额更高时，内存和重启快照都要能覆盖完整额度。

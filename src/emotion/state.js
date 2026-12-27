@@ -29,6 +29,8 @@ export const HALF_LIFE_MIN = Object.freeze({
 export const DEFAULT_EMOTION = Object.freeze({
   mode: 'v3', v31: true, v32:true, traits: Object.freeze(normalizeTraits()),
   enabled: true,
+  // 私聊范围：'fixed'=保持现行（心情固定满值、不记事件）；'full'=私聊也走事件记账与正常衰减。
+  privateScope: 'fixed',
   // 整体灵敏度（调小就变淡，调大就变炸）
   gain: 1,
   // 谁说的话更算数
@@ -64,8 +66,8 @@ export const DEFAULT_EMOTION = Object.freeze({
   baseline: BASELINE_MOOD
 });
 
-// 【私聊不跑情绪 2026-11-25 主人要求】private: 会话只保留好感账，心情恒为基线：
-// observe 不记事件、snapshotOf 直接返回 baseline，提示词里就是默认那档平静。
+// 【私聊 2026-11-25 主人要求】默认 private: 会话不记事件、心情固定返回 PRIVATE_FULL_MOOD；
+// privateScope='full' 时改为正常事件记账与衰减（默认行为不变）。
 const SKIP_PRIVATE_EMOTION = true;
 
 // 但主人随后要求「私聊的情绪顶满」：私聊不记事件、也不衰减，固定返回这套满值。
@@ -74,8 +76,10 @@ const PRIVATE_FULL_MOOD = Object.freeze({
   joy: 1, anger: 0.02, hurt: 0.01, shy: 0.62, lust: 0.88, tired: 0.05, bored: 0.02, smug: 0.45
 });
 
-function isPrivateConv(convKey) {
-  return SKIP_PRIVATE_EMOTION && String(convKey || '').startsWith('private:');
+function isPrivateConv(convKey, cfg) {
+  if (!SKIP_PRIVATE_EMOTION) return false;
+  if (!String(convKey || '').startsWith('private:')) return false;
+  return cfg?.privateScope !== 'full';
 }
 
 function num(v, fallback) {
@@ -121,6 +125,7 @@ export function normalizeEmotionConfig(raw, attitudeRaw) {
     v31: r.v31 !== false, v32:r.v32 !== false, traits: normalizeTraits(r.traits),
     mode: ['legacy', 'shadow'].includes(r.mode) ? r.mode : 'v3',
     enabled: r.enabled !== false,
+    privateScope: r.privateScope === 'full' ? 'full' : 'fixed',
     gain: clamp(num(r.gain, DEFAULT_EMOTION.gain), 0.2, 3),
     ownerWeight: clamp(num(r.ownerWeight, DEFAULT_EMOTION.ownerWeight), 0.2, 3),
     familiarWeight: clamp(num(r.familiarWeight, DEFAULT_EMOTION.familiarWeight), 0.2, 3),
@@ -363,7 +368,7 @@ export function snapshotOf(store, convKey, cfg, nowMs) {
   const now = num(nowMs, Date.now());
   // 私聊不跑情绪：不因事件起伏（observe 已短路），也不随时间衰减——固定返回顶满那套。
   const conv = store?.convs?.[convKey] || null;
-  const mood = isPrivateConv(convKey) ? { ...PRIVATE_FULL_MOOD } : decayMood(conv?.mood, c, conv?.moodAt, now);
+  const mood = isPrivateConv(convKey, c) ? { ...PRIVATE_FULL_MOOD } : decayMood(conv?.mood, c, conv?.moodAt, now);
   const dom = dominantOf(mood, c);
   return {
     convKey: String(convKey || ''),

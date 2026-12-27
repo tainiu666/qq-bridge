@@ -12,6 +12,7 @@
 // 结果页结构（2026-11-12 实测）：
 //   button.dl-btn.primary → 前端就是拼上面那个 /api/download 地址；所以我们跳过点击，
 //   只借浏览器拿元数据（标题在 JSON 里，作者只在 DOM 的 .author 里）。
+import { VIDEO_LIMITS } from './video-limits.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,7 +27,7 @@ export const DYX_SITE = 'https://dyxhsdownloader.com/';
 export const DYX_LIMITS = Object.freeze({
   warmupMs: 9000,      // 页面就绪后静置（给 Cloudflare 静默验证留时间）
   parseMs: 45000,      // 点解析后等 /api/parse（配合退避重试，总时长仍可控）
-  maxBytes: 100 * 1024 * 1024,
+  maxBytes: VIDEO_LIMITS.maxBytes,
   downloadMs: 300000
 });
 

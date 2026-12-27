@@ -43,11 +43,9 @@ function makeDelivery(state, options = {}) {
 }
 
 function assertGuidance(message) {
-  assert.match(message, /整批未发/);
+  assert.match(message, /整批未发|旧回复批次已过期/);
   assert.match(message, /补读/);
   assert.match(message, /改写后再发送一次/);
-  assert.match(message, /拒绝、撤回、已答、回执未知/);
-  assert.match(message, /禁止补发/);
   assert.match(message, /不要原样重试/);
 }
 

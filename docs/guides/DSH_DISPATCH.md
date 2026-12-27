@@ -15,7 +15,7 @@ node scripts/dsh-dispatch.mjs watch <任务ID>
 node scripts/dsh-dispatch.mjs status <任务ID>
 ```
 
-`--file` 可重复，每项是仓库内的相对路径。需要创建的新文件也列在这里。只读验收依赖用 `--support` 冻结，需要并行约定时加 `--subagents`，细则见下文。共享工作区内每单有自己的子目录，里面复制该单列出的文件。本地状态和配置保存在原处。默认走已确认的 `magpie / opencode-go/deepseek-v4.1-flash`。另选线路时，通过 `--provider` 和 `--model` 指定 Harness 会话当前使用的线路。
+`--file` 可重复，每项是仓库内的相对路径。需要创建的新文件也列在这里。只读验收依赖用 `--support` 冻结，需要并行约定时加 `--subagents`，细则见下文。共享工作区内每单有自己的子目录，里面复制该单列出的文件。本地状态和配置保存在原处。省略 `--provider` 和 `--model` 时，建单阶段读取当前 DSH 模型目录中的默认线路并记录到任务。需要固定线路时，两个参数必须成对提供，后续恢复仍严格校验这一线路。
 
 `watch` 只读取派工会话，显示执行进度、待审批项、排队补充和结果。派发或补充时加 `--watch` 可接着监看。退出监看后 DSH 继续执行。用同一个 ID 可以重新查看，也可用 `--after-seq` 从上次游标接续。
 

@@ -330,6 +330,7 @@ export const CONFIG_DOCS = {
   'socialV2.qqPacing.sendGapMinMs': '两条消息之间最小间隔',
   'socialV2.qqPacing.sendGapMaxMs': '两条消息之间最大间隔',
   'socialV2.qqPacing.riskCooldownMs': '触发风控后的冷却时长，300000=5 分钟',
+  'socialV2.qqPacing.mediaGapMs': '媒体消息（视频/预览）两次提交之间的最小间隔，毫秒；默认 0（未设置时回退 biliVideo.mediaGapMs），建议 15000~60000 防风控',
 
   // wakeConfigs：每个会话各自的唤醒设置（由控制台/她自己写入）
   'socialV2.wakeConfigs.*.mode': '该会话的唤醒模式，diving=潜水等消息',

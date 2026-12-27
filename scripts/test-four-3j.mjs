@@ -30,10 +30,10 @@ function writeSafetensors(file, outputName) {
   fs.writeFileSync(file, Buffer.concat([len, header]));
 }
 
-function registerRoutes(cfg, stateDir, fsImpl = fs) {
+function registerRoutes(cfg, stateDir, fsImpl = fs, extra = {}) {
   const routes = new Map();
   const on = (method, route, handler) => routes.set(`${method} ${route}`, handler);
-  registerLorasRoutes(on, { cfg, fs: fsImpl, path, STATE_DIR: stateDir, log: () => {} });
+  registerLorasRoutes(on, { cfg, fs: fsImpl, path, STATE_DIR: stateDir, log: () => {}, ...extra });
   return routes;
 }
 
@@ -264,10 +264,88 @@ function testPythonLoraDirPriority() {
   }
 }
 
+async function testCardOverrides() {
+  const work = makeWorkDir('card');
+  try {
+    const dirLora = path.join(work, 'loras');
+    const stateDir = path.join(work, 'state');
+    const cardsFile = path.join(work, 'lora_cards.json');
+    fs.mkdirSync(dirLora, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    writeSafetensors(path.join(dirLora, 'hero.safetensors'), 'Hero');
+    fs.writeFileSync(path.join(stateDir, 'lora-meta.json'), JSON.stringify({ 'hero.safetensors': { triggers: 'oldtrig' } }));
+    fs.writeFileSync(cardsFile, JSON.stringify({
+      version: 1,
+      cards: { 'hero.safetensors': { identity: ['green hair', 'green eyes'], outfit: ['white shirt'], notes: 'base note' } },
+    }));
+    const routes = registerRoutes({ loraDir: dirLora }, stateDir, fs, { loraCardsFile: cardsFile });
+    const list = routes.get('GET /api/loras/list');
+    const save = routes.get('POST /api/loras/card');
+
+    let res = await invoke(list);
+    assert.equal(res.status, 200);
+    let row = res.payload.loras[0];
+    assert.deepEqual(row.identityTags, ['green hair', 'green eyes']);
+    assert.deepEqual(row.outfitTags, ['white shirt']);
+    assert.equal(row.notes, 'base note');
+    assert.equal(row.hasCard, true);
+    assert.deepEqual(row.cardIssues, []);
+    assert.equal(row.trigger, 'oldtrig');
+
+    // 字段级覆盖：只改服装，身份与备注保留内置值
+    res = await invoke(save, { file: 'hero.safetensors', outfit: 'red dress' });
+    assert.equal(res.status, 200);
+    assert.equal(res.payload.ok, true);
+    res = await invoke(list);
+    row = res.payload.loras[0];
+    assert.deepEqual(row.identityTags, ['green hair', 'green eyes']);
+    assert.deepEqual(row.outfitTags, ['red dress']);
+    assert.equal(row.notes, 'base note');
+    assert.equal(row.trigger, 'oldtrig');
+
+    // 缺瞳色告警；同时改触发词
+    res = await invoke(save, { file: 'hero.safetensors', identity: 'green hair', trigger: 'heroX' });
+    assert.equal(res.payload.ok, true);
+    res = await invoke(list);
+    row = res.payload.loras[0];
+    assert.deepEqual(row.identityTags, ['green hair']);
+    assert.deepEqual(row.outfitTags, ['red dress']);
+    assert.ok(row.cardIssues.includes('缺瞳色'));
+    assert.equal(row.trigger, 'heroX');
+
+    // 显式清空服装/备注能覆盖内置值
+    res = await invoke(save, { file: 'hero.safetensors', identity: 'green hair, green eyes', outfit: '', notes: '' });
+    assert.equal(res.payload.ok, true);
+    res = await invoke(list);
+    row = res.payload.loras[0];
+    assert.deepEqual(row.outfitTags, []);
+    assert.equal(row.notes, '');
+    assert.deepEqual(row.cardIssues, []);
+
+    // 恢复内置卡：删覆盖并清触发词覆盖
+    res = await invoke(save, { file: 'hero.safetensors', reset: true });
+    assert.equal(res.payload.ok, true);
+    res = await invoke(list);
+    row = res.payload.loras[0];
+    assert.deepEqual(row.identityTags, ['green hair', 'green eyes']);
+    assert.deepEqual(row.outfitTags, ['white shirt']);
+    assert.equal(row.notes, 'base note');
+    assert.equal(row.trigger, 'oldtrig');
+
+    // 越界路径拒绝
+    res = await invoke(save, { file: '../evil.safetensors', identity: 'x' });
+    assert.equal(res.status, 400);
+    assert.equal(res.payload.ok, false);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
 const cases = [
   ['loras.js GET /api/loras/list 目录优先级', testListDirPriority],
   ['loras.js POST /api/loras/trigger 目录优先级 + 覆盖表回读', testTriggerDirPriority],
   ['tools/lora_watch.py lora_dir() 目录优先级', testPythonLoraDirPriority],
+  ['loras.js POST /api/loras/card 角色卡编辑/覆盖/恢复/越界', testCardOverrides],
 ];
 let failed = 0;
 for (const [name, fn] of cases) {

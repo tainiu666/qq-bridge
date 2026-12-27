@@ -244,9 +244,8 @@ const SAFE_PREFIXES = [
 // 无害模型侧工具：ask_user_question 用于把问题转给管理员/用户，
 // todo_write 仅维护任务列表。若后续 preset 不再挂载这些工具，保留无害。
 //
-// 【2026-12-07 起不再放行出图插件】generate_image / generate_images / edit_image / find_inspiration
-// 已挪进 LOCAL_EXECUTION_TOOLS（restrict 隐藏），白名单不留：provider 没密钥、工作流为空，
-// 调了必挂；出图统一走 mcp__comfy__（本机 ComfyUI）。
+// 主人 preset 允许使用 image-gen 作为本地 ComfyUI 失败时的云端兜底。
+// 云端工具仍受 DSH 自身 provider、调用参数和发图质量闸约束。
 //
 // 上下文管理工具（billion-context 注册）：compress / decompress / search_context /
 // acp_status / acp_cache 只读写**本会话自己的**对话上下文与统计，不碰磁盘、不起进程、
@@ -265,6 +264,8 @@ const SAFE_EXACT = new Set([
   // 2026-10-26 19:20 实测 QQ 会话调它被拒（"acp_read_original_image" 不在白名单），
   // 于是模型看小图时无法放大确认细节，只能瞎猜。
   'acp_read_original_image',
+  // 云端生图兜底。默认路线仍是 mcp__comfy__，只有本地失败或明确切换时使用。
+  'generate_image', 'generate_images', 'edit_image', 'find_inspiration',
   // 【2026-12-07 清空】平台搜索这一族（platform_search / advanced_search / multi_search /
   // video_search / domain_search / research）是 DSH 内置搜索插件注册的，而 QQ 预设
   // 2026-11-26 就把 tool-web 整段删了、联网统一走 mcp__web-search-safe__*。

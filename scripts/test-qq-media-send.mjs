@@ -64,10 +64,10 @@ for (const suffix of ['发GIF', '转成GIF', '发视频', '图集', '都发', '�
 }
 ok('非指令中文不被当成脏尾巴切掉', sanitizeVideoUrl(X_LINK + '好看').includes('%E5%A5%BD%E7%9C%8B'), sanitizeVideoUrl(X_LINK + '好看'));
 // ── ② 「发GIF/转GIF」意图 ───────────────────────────────────────────────
-for (const yes of ['发GIF', '发gif', '转GIF', '转成GIF', '发个动图', '发我一张动图', '发我个GIF', '做成 GIF', 'GIF发一下', '&s=20发GIF', '这条转 GIF 发']) {
+for (const yes of ['发GIF', '发gif', '转GIF', '转成GIF', '发个动图', '发我一张动图', '发我个GIF', '做成 GIF', 'GIF发一下', '&s=20发GIF', '这条转 GIF 发', '别发视频只发GIF', '不要视频只要GIF']) {
   ok('识别显式 GIF 意图：' + yes, detectGifIntent(yes));
 }
-for (const no of ['别发GIF', '不要转GIF', '不用GIF', '这视频有GIF吗', 'GIF是什么', '转GIF要多久', '能发GIF吗', '可以转成动图吗', '普通分享', '', '这个视频不错']) {
+for (const no of ['别发GIF', '不要转GIF', '不用GIF', '这视频有GIF吗', 'GIF是什么', '转GIF要多久', '能发GIF吗', '可以转成动图吗', '普通分享', '', '这个视频不错', '别给我发GIF', '不要给我转GIF', '不用帮我转GIF', '别把这条转成GIF', '别把视频转成GIF', '能不能转个GIF', '可以发个GIF吗？', '可以发GIF吗？谢谢', '能把这条转成GIF吗', '这条能转成GIF吗', '能不能帮我转个GIF', '别发个GIF']) {
   ok('不误判：' + (no || '（空串）'), !detectGifIntent(no));
 }
 ok('默认 GIF 参数没被改坏', GIF_DEFAULTS.width === 480 && GIF_DEFAULTS.fps === 12 && GIF_DEFAULTS.maxBytes === 6 * 1024 * 1024);
@@ -172,6 +172,8 @@ try {
     run: async (ff, args) => {
       const joined = args.join(' ');
       seenSteps.push({
+        bounded: args.indexOf('-t') < args.indexOf('-i') && args.lastIndexOf('-t') > args.indexOf('-i')
+          && args[args.indexOf('-t') + 1] === args[args.lastIndexOf('-t') + 1],
         fps: Number(/fps=(\d+)/.exec(joined)?.[1] || 0),
         width: Number(/scale=(\d+):/.exec(joined)?.[1] || 0),
         seconds: Number(args[args.indexOf('-t') + 1] || 0)
@@ -181,6 +183,7 @@ try {
     }
   });
   eq('真超限 → stage=too-large', overSize.stage, 'too-large');
+  ok('每档只解码目标片段并限制输出时长', seenSteps.every(step => step.bounded));
   ok('超限报错写明最小档与体积', /最小档/.test(String(overSize.error)) && /超过 1MB/.test(String(overSize.error)), overSize.error);
   eq('超限跑完整个计划（10 档）', overSize.attempts, planDefault.length);
   ok('第一档就是请求上限', stepIs(seenSteps[0], 480, 12, 8), JSON.stringify(seenSteps[0]));
@@ -367,7 +370,7 @@ try {
   const bridge = fs.readFileSync(path.join(ROOT, 'src/bridge.js'), 'utf8');
   const gallery = fs.readFileSync(path.join(ROOT, 'src/console/gallery.js'), 'utf8');
   const fileSend = fs.readFileSync(path.join(ROOT, 'src/media/file-send-route.js'), 'utf8');
-  const videoSender = fs.readFileSync(path.join(ROOT, 'src/media/video-sender.js'), 'utf8');
+  const videoSender = fs.readFileSync(path.join(ROOT, 'src/video-send/sender.js'), 'utf8');
   const outbox = fs.readFileSync(path.join(ROOT, 'src/media/video-outbox.js'), 'utf8');
   const workers = fs.readFileSync(path.join(ROOT, 'src/media/video-workers.js'), 'utf8');
   const incoming = fs.readFileSync(path.join(ROOT, 'src/group-incoming.js'), 'utf8');
@@ -535,13 +538,16 @@ try {
       const c = 'https://bili2233.cn/third?p=3';
       h.startBiliVideoJob(KEY, a, 123);
       h.startBiliVideoJob(KEY, b, 123, { asGif: true });
+      const d = 'https://bili2233.cn/fourth', e = 'https://bili2233.cn/fifth';
+      h.startBiliVideoJob(KEY, d, 123);
+      h.startBiliVideoJob(KEY, e, 123);
       h.startBiliVideoJob(KEY, c, 123, { asGif: true });
       const pending = JSON.parse(fs.readFileSync(path.join(h.temp, 'state', 'pending-video.json'), 'utf8'));
-      ok('意图随并发队列传递', started.length === 2 && pending.active.some(row => row.url === b && row.asGif === true)
+      ok('意图随并发队列传递', started.length === 4 && pending.active.some(row => row.url === b && row.asGif === true)
         && pending.links.some(row => row.url === c && row.asGif === true));
       release();
-      for (let i = 0; i < 80 && started.length < 3; i++) await sleep(25);
-      ok('意图随排队续跑传递', JSON.stringify(started) === JSON.stringify([[a, true], [b, false], [c, false]]), JSON.stringify(started));
+      for (let i = 0; i < 80 && started.length < 5; i++) await sleep(25);
+      ok('意图随排队续跑传递', JSON.stringify(started) === JSON.stringify([[a, true], [b, false], [d, true], [e, true], [c, false]]), JSON.stringify(started));
       await sleep(30);
     } finally { release(); await h.close(); }
   }

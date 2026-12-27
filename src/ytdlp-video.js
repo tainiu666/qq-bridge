@@ -8,6 +8,7 @@
 //
 // 复用 bili-video.js 同一套思路：先只探元数据（--dump-single-json）判断时长/体积上限，
 // 合格再真下载，1080p 封顶合并成 mp4。
+import { VIDEO_LIMITS } from './video-limits.js';
 import fs from 'node:fs';
 import { resolveBiliPartUrl } from './bili-links.js';
 import path from 'node:path';
@@ -19,8 +20,7 @@ import { biliPartNumber, videoSourceId } from './video-delivery.js';
 import { xVideoNumber } from './x-video-fx.js';
 
 export const YTDLP_LIMITS = Object.freeze({
-  maxDurationSec: 600,          // 10 分钟
-  maxBytes: 100 * 1024 * 1024,  // 100MB
+  ...VIDEO_LIMITS,
   timeoutMs: 300000             // 下载硬超时 5 分钟
 });
 

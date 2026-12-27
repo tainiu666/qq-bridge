@@ -14,6 +14,7 @@
 //   4. HTML → 纯文本（去脚本、去标签、decode 实体、压空行），限长返回
 
 import { spawn } from 'node:child_process';
+import { createHtmlExtractor } from './native-html.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -146,6 +147,9 @@ export function htmlToText(html) {
   return s.trim();
 }
 
+const htmlExtractor = createHtmlExtractor(htmlToText);
+export const htmlExtractionStats = htmlExtractor.stats;
+
 /**
  * 抓一页正文。
  * @param {string} url http/https
@@ -161,6 +165,7 @@ export async function readPage(url, opts = {}) {
   const dep = opts.deps && typeof opts.deps === 'object' ? opts.deps : {};
   const validateUrl = dep.validateFetchUrl || validateFetchUrl;
   const fetchText = dep.safeFetch || safeFetch;
+  const extract = dep.extractHtml || htmlExtractor.extract;
   const renderPage = dep.renderWithCookies || renderWithCookies;
   const egoBrowse = dep.browseViaEgo || browseViaEgo;
   const locateBrowser = dep.findBrowser || findBrowser;
@@ -229,7 +234,7 @@ export async function readPage(url, opts = {}) {
         notes.push(`第${attempt}次命中验证页`);
         continue; // 挑战页通常已写入 cookie，第二次多半就过
       }
-      const text = htmlToText(res.html);
+      const text = await extract(res.html);
       const title = (/<title[^>]*>([\s\S]*?)<\/title>/i.exec(res.html)?.[1] || '').trim();
       if (!text) { notes.push(`第${attempt}次渲染无正文`); continue; }
       return {
@@ -251,7 +256,7 @@ export async function readPage(url, opts = {}) {
   try {
     const fetched = await fetchText(target, maxChars);
     const body = typeof fetched === 'string' ? fetched : String(fetched?.body ?? fetched?.text ?? '');
-    const text = /^\s*</.test(body) ? htmlToText(body) : body;
+    const text = /^\s*</.test(body) ? await extract(body) : body;
     if (!text) {
       return { ok: false, url: target, via: 'http', error: 'HTTP 抓取无正文', note: notes.join('；') || undefined };
     }

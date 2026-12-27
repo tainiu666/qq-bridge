@@ -62,6 +62,10 @@ export function registerGroupStateRoutes(on, deps) {
         wakeConfig: st.wakeConfig,
         unreadCount: unreadCountV2(st),
         recentCount: st.recentMessages.length,
+        contextReplies: (st.replyTasks ?? []).reduce((counts, task) => {
+          counts[task.status] = (counts[task.status] || 0) + 1;
+          return counts;
+        }, {}),
         lastWakeReason: st.lastWakeReason,
         lastAiReplyAt: st.lastAiReplyAt,
         noActionCount: st.wakeConfig.noActionCount || 0

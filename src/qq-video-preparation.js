@@ -1,3 +1,4 @@
+import { VIDEO_LIMITS } from './video-limits.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -97,7 +98,7 @@ export function createQqVideoPreparation({
       if (!codec || codec === 'h264' || codec === 'mpeg4') return videoPath;
 
       const size = fsImpl.statSync(videoPath).size;
-      if (size > 120 * 1024 * 1024) {
+      if (size > VIDEO_LIMITS.maxBytes) {
         log('[视频] ' + (size / 1048576).toFixed(0) + 'MB 太大，跳过 ' + codec + '→h264（PC 端可能只出封面）');
         return videoPath;
       }
@@ -105,7 +106,7 @@ export function createQqVideoPreparation({
       const output = pathImpl.join(pathImpl.dirname(videoPath), 'qq-' + randomUUID() + '.mp4');
       log('[视频] 源编码 ' + codec + '，PC QQ 不认，先转 H.264');
       const startedAt = now();
-      const maxOutputBytes = 200 * 1024 * 1024;
+      const maxOutputBytes = VIDEO_LIMITS.maxBytes;
       // 转码可能比源文件大很多：超过 QQ 上限就提高 CRF 重试，仍超限则保留原片，绝不提交超限产物。
       const crfs = [23, 28, 32];
       for (const crf of crfs) {

@@ -1,8 +1,8 @@
 # E:\qq-bridge 工作区约定（现行版，2026-12-19 整理）
 
 > 本文件只保留**现在仍生效**的规则。2026-12-19 之前的全部复盘、历史踩坑与旧行号已归档到
-> [docs/AGENTS-archive-2026-12-19.md](docs/AGENTS-archive-2026-12-19.md)，遇到疑难先在那里搜关键词。
-> 现行口径：Node `>=22.15.0`（`package.json` / `package-lock.json` 已对齐）；`src/bridge.js` 约 602KB。
+> [docs/archive/AGENTS-archive-2026-12-19.md](docs/archive/AGENTS-archive-2026-12-19.md)，遇到疑难先在那里搜关键词。
+> 现行口径：Node `>=22.15.0`（`package.json` / `package-lock.json` 已对齐）；`src/bridge.js` 约 590KB（1.04 万行）。
 > 旧文里的 1.45MB / 1088KB / 114 个函数 / 107 个测试等数字均已过期，以当前文件为准。
 
 ## 1. 代码地图与检索
@@ -61,7 +61,8 @@
 - 参考图铁律：`refs/wardrobe/` 是软链（工作区外），必须先 `$PY tools/refs.py stage <ID>` 复制到 `refs/pick/` 再喂 `--image`；`refs/depth/` 与 `refs/anime/line/`（检索 kind 名 `anime_line`）可直接用。`tools/refs.py -q` 的中文检索依赖 `srch`；2026-12-19 起 `tools/refs_index_util.py` 提供回退，索引重建脚本 `wardrobe_index.py` 也会生成 `srch`，不要再绕过它手写裸索引。回归：`tools/test_refs_index_util.py`。骨架图约定 `refs/openpose/<stem>.png`（可选 `.json`），`tools/pose_fill.py` 支持 `--list/--dry-run` 与经 ComfyUI 预处理器补齐（当前缺 `controlnet_aux` 预处理器节点，实跑退出码 2）；`refs.py missing` 列出缺深度/骨架的姿势；`tools/refs_watch.py` 监听 refs 变化并重建 `wardrobe_index.json`/`pose_tags.json`，已接入 `start-lifecycle.mjs`（pythonw 常驻）与 `stop-targets.ps1`。
 - LoRA 底座不匹配一律提交前拦截（`guard_lora_base` / `guard_graph_loras`，MCP 侧统一回传 stderr）；千问 LoRA 不挂光辉，H3 视频 LoRA 留「非角色/视频」。名字模糊匹配会告警，相似度低直接报错；三张表键用 basename，目录递归、子目录路径用系统分隔符。
 - LoRA 目录变了跑 `$PY tools/lora_sync.py --civitai` 再 `tools/lora_organize.py --apply`（顺序反了落进其他）；常驻 `tools/lora_watch.py` 由启停脚本拉起。角色触发词以 `LORA_TUNING`/控制台回执为准，文件词表无角色词时显式置空，不拿通用外观词充数。
-- 画图自检：技术分 ≠ 能发，露骨图强制 `NEED_EYES` 人工分区看；img2img/参考编辑必须过保真关；身份关的 warns 必须打印。具体见 `docs/DRAW-SDXL.md` 与 `tools/qa.py`。
+- 角色外观/服装卡在 `tools/lora_cards.json`（控制台编辑写 `state/lora-card-overrides.json` 字段级覆盖）；`$PY tools/character_cards.py validate` 查结构问题、`audit --strict` 查缺卡。卡以核对过的用户参考/官方设定为准（LoRA 自带 trainedWords 会错标，如千夏）；`comfy_catalog` 的 `identity_tags`/`outfit_tags` 由卡实时生成。
+- 画图自检（默认严格闸）：`src/draw-gate.js` 的 `drawGateSoft()` 默认 false，`FAIL`/`NEED_EYES`/缺记录/未知默认拦截（NEED_EYES 需 `comfy_audit(path)` 看拼版再 `confirm=true` 绑定复核）；只有显式设 `QQB_DRAW_SOFT=1` 才临时软闸放行并保留提醒。露骨图按用户指定尺度直出，不做内容审查、不强制复核；img2img/参考编辑必须过保真关；身份关的 warns 必须打印。具体见 `docs/DRAW-SDXL.md` 与 `tools/qa.py`。
 - GPU 仲裁与排队（2026-12-20）：`comfy_flow.py` / `draw_hq2.py` 提交前领取 draw 租约，活跃 TTS/唱歌租约存在时等待（默认 `QQB_DRAW_LEASE_WAIT_MS=120000`），超时明确报占用方；结束/超时 finally 释放并按 1/3 TTL 续租；`state/draw-jobs.jsonl` 记任务台账（`QQB_DRAW_JOBS_FILE` 可覆盖），超时后用 `$PY tools/draw_jobs.py pending` / `reconcile` 对账找回，禁止直接重复提交；回执带 `JOB=`、`PROMPT_ID=`、`LEASE_WAIT_MS=`、`RECONCILED=`。`QQB_GPU_LEASE_FILE` 可覆盖租约路径。
 - 质检提速与身份关（2026-12-20）：`tools/qa_worker.py` 常驻本机 HTTP（状态 `state/qa-worker.json`，空闲 15 分钟退出），`qa.py` 的 `fish()/prescreen()/sheet()` 优先走 worker 并自动拉起，失败或 `QQB_QA_WORKER=0`/`--no-worker` 时回退旧子进程；`detail_prescreen.py` 的 YOLO 权重进程内只加载一次。身份关：`qa.py --identity-src <原图> [--min-identity 0..1] [--hand-probe]`，MCP 对应 `identity_src`/`min_identity`/`fidelity_src`；默认 `classic_cv` 只是弱指标，无门槛时其 DIFFERENT 只告警、标准后端 DIFFERENT 升 NEED_EYES；有 `--min-identity` 时低于阈值或算不出分 FAIL。`fidelity_check.py` 新增 `histogram_similarity/phash_similarity/edge_structure`，比例差异 >2% 打 `aspect_warning`，原 SSIM 阈值与字段不变。
 - 试稿选优（2026-12-20）：`draw_hq2.py --draft-variants N`（1–6，MCP `draft_variants`）先用低成本参数出 N 张试稿，按技术分选最佳 seed 再跑正式定稿，试稿文件清理；结果 JSON/回执带 `DRAFT=variants=N chosen=<seed> scores=...`。`comfy_flow.py` 忽略 `draft_variants`。
@@ -90,5 +91,5 @@ $PY tools/refs_watch.py --once            # 立即重建参考索引
 
 ## 9. 变更记录入口
 
-- 2026-12-19：语音档位接线、X-ego 退出码、参考索引检索回退、test-all 分层、Node 引擎线下限、7799 动作令牌、旧用户硬编码路径清理；详见 [docs/audit-fixes-2026-12-19.md](docs/audit-fixes-2026-12-19.md)。
-- 2026-12-20：画图链路升级（GPU 租约与排队/任务对账、QA 常驻 worker、身份与保真辅助指标、试稿选优、云端兜底质检、配方 v2+lint、openpose 约定与 pose_fill、refs_watch 启停接入）；详见 [docs/audit-fixes-2026-12-20.md](docs/audit-fixes-2026-12-20.md)。
+- 2026-12-19：语音档位接线、X-ego 退出码、参考索引检索回退、test-all 分层、Node 引擎线下限、7799 动作令牌、旧用户硬编码路径清理；详见 [docs/archive/audit-fixes-2026-12-19.md](docs/archive/audit-fixes-2026-12-19.md)。
+- 2026-12-20：画图链路升级（GPU 租约与排队/任务对账、QA 常驻 worker、身份与保真辅助指标、试稿选优、云端兜底质检、配方 v2+lint、openpose 约定与 pose_fill、refs_watch 启停接入）；详见 [docs/archive/audit-fixes-2026-12-20.md](docs/archive/audit-fixes-2026-12-20.md)。

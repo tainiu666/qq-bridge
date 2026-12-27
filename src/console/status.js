@@ -1,3 +1,5 @@
+import { chatLatency } from '../chat-observer.js';
+import { htmlExtractionStats } from '../web-read.js';
 import { chatCoreStatus } from '../chat-core.js';
 import { readDrawStats } from '../draw-stats.js';
 import { getWorkerStats } from '../voice-worker.js';
@@ -54,6 +56,8 @@ export function registerStatusRoutes(on, deps) {
     }
     sendJson({
       mode: deps.currentMode,
+      chatLatency: chatLatency.summary(),
+      htmlExtraction: htmlExtractionStats(),
       chatCore: chatCoreStatus(),
       closedAgentPreset: deps.closedAgentPreset,
       role: rs.role ?? null,

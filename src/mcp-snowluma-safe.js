@@ -6,6 +6,7 @@
 // - 发送类工具强制校验白名单：目标群/私聊必须命中 config.json 的
 //   allow.groups / allow.private，否则拒绝 —— agent 只能往被允许的地方发消息。
 // - 所有调用走 OneBot HTTP API（httpUrl + accessToken）。
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -59,6 +60,211 @@ function selfKeyGuard(key) {
   const canonical = canonicalKey(key);
   if (!canonical || canonical !== SELF_KEY) return SELF_KEY_DENIAL;
   return '';
+}
+
+// ── 会话令牌请求级绑定与结构化恢复 ──────────────────────────────────────────
+//
+// 一个 MCP 进程只服务一个 QQ 会话（SELF_KEY 由桥接 spawn 时注入，模型既看不到也改不了）。
+// 桥接轮换令牌后，模型上下文里可能仍带着旧 token —— 继续按模型给的 token 调就 403。
+// 规则：
+//   1. 进程内第一次被桥接接受的 token 绑定为「本会话可信令牌」；
+//   2. 工具调用期间（AsyncLocalStorage）所有内部请求统一使用这份令牌；
+//   3. 若可信令牌已失效而模型带来的新 token 被接受，则改绑该 token（回退只试一次）；
+//   4. 绝不跨会话绑定：SELF_KEY 存在时绑定键恒为 SELF_KEY。
+// 运行期使用 Node 的 AsyncLocalStorage 隔离并发工具调用。部分离线静态夹具会剥离
+// ESM import，此时退回到无状态实现，保持纯 schema 和错误路径可测试。
+const AsyncLocalStorageImpl = process?.getBuiltinModule?.('node:async_hooks')?.AsyncLocalStorage
+  ?? class {
+    run(_store, callback) { return callback(); }
+    getStore() { return undefined; }
+  };
+const TOOL_REQUEST_SCOPE = new AsyncLocalStorageImpl();
+const trustedSessionTokens = new Map();
+function newRequestId() {
+  if (typeof randomUUID === 'function') return randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function sessionBindingKey(key) {
+  return SELF_KEY && canonicalKey(key) === SELF_KEY ? SELF_KEY : '';
+}
+function trustedTokenFor(key) {
+  const k = sessionBindingKey(key);
+  return k ? (trustedSessionTokens.get(k) || '') : '';
+}
+function bindTrustedToken(key, token) {
+  const k = sessionBindingKey(key);
+  const value = typeof token === 'string' ? token.trim() : '';
+  if (!k || !value) return;
+  trustedSessionTokens.set(k, value);
+}
+
+class StructuredToolError extends Error {
+  constructor(payload, fallback = '桥接调用失败') {
+    super(String(payload?.error ?? payload?.message ?? fallback));
+    this.name = 'StructuredToolError';
+    this.structuredPayload = payload && typeof payload === 'object'
+      ? payload
+      : { ok: false, error: String(payload ?? fallback), retryable: false };
+  }
+}
+const STRUCTURED_CODES = new Set(['qq_context_changed', 'qq_target_recalled', 'qq_reply_closed', 'session/not-found', 'needWait']);
+// 这些码是「下一步做什么」的流程控制回执（等一轮再收尾 / 整批未发先补读 / 目标已撤回停止），
+// 不是工具故障。DSH 把 isError:true 的工具结果渲染成红框，群聊会看着一直报红，
+// 所以保留 ok:false JSON 与 nextAction，但不再标 isError（2026-12-24）。
+const FLOW_CONTROL_CODES = new Set(['needWait', 'qq_context_changed', 'qq_target_recalled', 'qq_reply_closed']);
+
+function isAuthFailure(status, body) {
+  if (status !== 401 && status !== 403) return false;
+  const text = [body?.error, body?.message, body?.code].filter(Boolean).join(' ');
+  return /agent_token_invalid|(?:agent token|会话令牌).{0,12}(?:无效|失效|过期|invalid|expired)/i.test(text);
+}
+function forgetRejectedToken(ctx, token) {
+  if (ctx?.key && token && trustedSessionTokens.get(ctx.key) === token) trustedSessionTokens.delete(ctx.key);
+}
+function isStructuredBridgeBody(body) {
+  const code = typeof body?.code === 'string' ? body.code : '';
+  if (STRUCTURED_CODES.has(code)) return true;
+  if (body?.needWait === true) return true;
+  return /session\/not-found/.test(String(body?.error ?? body?.message ?? body?.code ?? ''));
+}
+function waitSuggestion(body) {
+  const ms = Number(body?.suggested?.timeoutMs ?? body?.suggestedTimeoutMs ?? body?.waitMs ?? body?.hint?.timeoutMs);
+  return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : null;
+}
+function structuredBridgeError(body, status) {
+  const src = body && typeof body === 'object' ? body : {};
+  const rawCode = typeof src.code === 'string' ? src.code.trim() : '';
+  const code = rawCode
+    || (/session\/not-found/.test(String(src.error ?? src.message ?? '')) ? 'session/not-found'
+      : (src.needWait === true ? 'needWait' : 'bridge_error'));
+  const payload = { ok: false, ...src, code, retryable: false, retryPolicy: 'no-blind-retry' };
+  if (status && status >= 400) payload.httpStatus = status;
+  const baseError = typeof src.error === 'string' && src.error.trim() ? src.error.trim() : '';
+  if (code === 'qq_context_changed') {
+    const recent = src.reread?.tool === 'qq_get_recent_messages';
+    const tool = recent ? 'qq_get_recent_messages' : 'qq_get_unread_messages';
+    const allowed = recent || src.reread?.tool === 'qq_get_unread_messages';
+    const { afterSeq = src.readThroughSeq, limit } = allowed ? (src.reread.args ?? {}) : {};
+    const args = {};
+    if (!recent && Number.isSafeInteger(afterSeq) && afterSeq >= 0) args.afterSeq = afterSeq;
+    if (Number.isSafeInteger(limit) && limit > 0 && limit <= 100) args.limit = limit;
+    payload.nextAction = { type: 'reread_then_decide', tool, args, autoReplay: false, doNotResendBlindly: true };
+    payload.error = src.obsolete || src.coalesced
+      ? '旧回复批次已过期，最新消息已合并。先用 ' + tool + ' 补读上下文，再决定是否重写和发送，不要原样重试。'
+      : (baseError.includes(tool) ? baseError
+        : '整批未发送。先用 ' + tool + ' 补读上下文，再决定是否重写和发送，不要原样重试。');
+    payload.hint = src.obsolete || src.coalesced
+      ? '过期批次已静默合并，补读后只处理最新上下文。'
+      : '整批未发送，重发前必须先补读。';
+  } else if (code === 'qq_target_recalled') {
+    payload.nextAction = { type: 'stop', reason: 'target_recalled', verifyWith: 'qq_get_recent_messages' };
+    payload.error = /不要重发/.test(baseError) ? baseError
+      : `${baseError || '目标消息已撤回。'} 不要重发针对该消息的回复；先核对最新上下文。`;
+    payload.hint = '原消息已撤回，放弃这条回复，不要重试发送。';
+  } else if (code === 'qq_reply_closed') {
+    payload.nextAction = { type: 'stop', reason: 'reply_window_closed' };
+    payload.error = /不要重发/.test(baseError) ? baseError
+      : `${baseError || '回复窗口已关闭。'} 不要重发；等待下一次唤醒或新消息。`;
+    payload.hint = '回复窗口已关闭，停止本轮回复。';
+  } else if (code === 'needWait' || src.needWait === true) {
+    const waitMs = waitSuggestion(src);
+    payload.code = 'needWait';
+    payload.needWait = true;
+    payload.retryable = false;
+    payload.nextAction = {
+      type: 'wait',
+      tool: 'qq_wait_for_messages',
+      args: { purpose: 'messages', ...(waitMs ? { timeoutMs: waitMs } : {}) },
+      ...(waitMs ? { waitMs } : {})
+    };
+    const waitText = waitMs ? `先调用 qq_wait_for_messages(purpose="messages", timeoutMs=${waitMs})` : '先调用 qq_wait_for_messages 等一轮新消息';
+    payload.error = /qq_wait_for_messages/.test(baseError) ? baseError
+      : `${baseError || '当前还不能收尾。'} ${waitText}，等到新消息或等满一轮后再决定；不要原样重复本次调用。`;
+    payload.hint = '需要先等待观察，不要立即重试原调用。';
+  } else if (code === 'session/not-found' || /session\/not-found/.test(String(src.error ?? src.message ?? ''))) {
+    payload.code = 'session/not-found';
+    payload.nextAction = { type: 'stop', reason: 'session_not_found' };
+    payload.error = /不要重试/.test(baseError) ? baseError
+      : `${baseError || '会话不存在或已结束（session/not-found）。'} 不要重试同一会话调用；等待桥接重新唤醒或新会话。`;
+    payload.hint = '会话已失效，停止调用该会话工具。';
+  } else if (code === 'qq_delivery_incomplete') {
+    payload.retryable = false;
+    payload.nextAction = { type: 'verify_then_resend_failed_only', verifyInQq: true };
+    if (!payload.hint) payload.hint = '先核对 QQ 实际送达情况，只补明确失败的条目，不要整批重发。';
+  } else {
+    payload.nextAction = { type: 'stop', reason: code };
+  }
+  return payload;
+}
+function authFailurePayload(status, body) {
+  return {
+    ok: false,
+    code: 'agent_token_invalid',
+    httpStatus: status,
+    retryable: false,
+    retryPolicy: 'no-blind-retry',
+    error: withAuthHint(errorText(body?.error ?? body?.message, `桥接 API HTTP ${status}`)),
+    nextAction: { type: 'refresh_token_from_wake_hint', source: '本次唤醒提示的【会话令牌】' },
+    hint: '不要用旧令牌盲目重试；令牌变化时按唤醒提示里的新令牌调用，或等待桥接重新唤醒。'
+  };
+}
+// 工具 handler 大多在 catch 里给 errorText 加了「xx失败：」前缀。结构化错误必须
+// 原样作为 JSON 交给模型，否则模型只看到前缀+字符串，无法可靠读取 nextAction。
+function unwrapStructuredErrorResult(result) {
+  if (!result || result.isError !== true || !Array.isArray(result.content)) return result;
+  const first = result.content[0];
+  if (!first || first.type !== 'text' || typeof first.text !== 'string') return result;
+  // idx === 0 也要认：qq_send_message 等直接回 serializeModelData(ok:false) 的 JSON。
+  const idx = first.text.indexOf('{');
+  if (idx < 0) return result;
+  try {
+    const parsed = JSON.parse(first.text.slice(idx));
+    if (parsed && parsed.retryable === false && parsed.retryPolicy === 'no-blind-retry') {
+      const content = [{ ...first, text: JSON.stringify(parsed) }, ...result.content.slice(1)];
+      if (typeof parsed.code === 'string' && FLOW_CONTROL_CODES.has(parsed.code)) {
+        const normal = { ...result, content };
+        delete normal.isError;
+        return normal;
+      }
+      return { ...result, content };
+    }
+  } catch {}
+  return result;
+}
+function scopedRequestInit(init, token) {
+  if (!token) return init;
+  let headers = init.headers;
+  if (headers && Object.prototype.hasOwnProperty.call(headers, 'x-agent-token')) {
+    headers = { ...headers, 'x-agent-token': token };
+  }
+  let body = init.body;
+  if (typeof body === 'string') {
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          && Object.prototype.hasOwnProperty.call(parsed, 'token')) {
+        parsed.token = token;
+        body = JSON.stringify(parsed);
+      }
+    } catch {}
+  }
+  return { ...init, headers, body };
+}
+const TRANSIENT_HTTP = new Set([429, 502, 503, 504]);
+function transientNetworkError(error) {
+  const code = String(error?.code ?? '');
+  return ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'EAI_AGAIN', 'ECONNABORTED'].includes(code)
+    || /socket hang up|桥接响应中断/i.test(String(error?.message ?? ''));
+}
+function backoffDelay(attempt, body) {
+  const hinted = Number(body?.retryAfterMs ?? body?.retryAfter);
+  if (Number.isFinite(hinted) && hinted >= 0) return Math.min(3000, Math.max(0, Math.round(hinted)));
+  const base = Math.min(1500, 200 * (2 ** attempt));
+  return base + Math.floor(Math.random() * Math.max(1, base / 2));
+}
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function loadConfig() {
@@ -177,6 +383,9 @@ function readConsoleToken() {
  * r3 的已知未修项里就记着 `qq_wait_for_messages` 出现过 `error: "\"Error: [object Object]\""`。
  */
 function errorText(value, fallback) {
+  if (value && typeof value === 'object' && value.structuredPayload) {
+    try { return JSON.stringify(value.structuredPayload); } catch {}
+  }
   if (typeof value === 'string' && value.trim()) return value.trim();
   if (value && typeof value === 'object') {
     try {
@@ -206,7 +415,7 @@ function errorText(value, fallback) {
  * 抛错文案不变（调用方按错误字符串匹配的逻辑不受影响）。
  */
 function agentHttpJson(path, init = {}) {
-  const timeoutMs = Math.max(1000, Number(init.timeoutMs) || 15000);
+  const timeoutMs = Math.max(1, Number(init.timeoutMs) || 15000);
   const url = new URL(`${agentApiBase()}${path}`);
   const transport = url.protocol === 'https:' ? https : http;
   const body = init.body == null ? '' : String(init.body);
@@ -263,24 +472,104 @@ function agentHttpJson(path, init = {}) {
 }
 
 async function agentApi(path, init = {}) {
-  const { timeoutMs = 15000, keepBusinessStatus = false, keepDeliveryStatus = false, ...rest } = init;
+  const { timeoutMs = 15000, keepBusinessStatus = false, keepDeliveryStatus = false, delivery = false, retry, idempotencyKey, ...rest } = init;
   // 预算再夹一次到宿主上限之内（HOST_TOOL_CAP_MS / WAIT_HOST_MARGIN_MS 在文件后段声明，
   // 这里只在**运行时**读，所有调用都发生在模块初始化之后，不存在 TDZ 问题）。
   // 越过宿主的失败面不是「请求超时」，而是整次工具调用被掐掉、连错误文本都拿不到 ——
   // qq_sing_song 曾经就写 1500000。
   const budgetMs = Math.max(1000, Math.min(Number(timeoutMs) || 15000, HOST_TOOL_CAP_MS - WAIT_HOST_MARGIN_MS));
-  const { status, body } = await agentHttpJson(path, { ...rest, timeoutMs: budgetMs });
-  if (keepDeliveryStatus && status === 409 && ['qq_context_changed', 'qq_target_recalled'].includes(body?.code) && body.sent === 0) return body;
-  if (keepDeliveryStatus && body?.code === 'qq_delivery_incomplete' && Array.isArray(body.results)) return body;
+  const ctx = TOOL_REQUEST_SCOPE.getStore();
+  const method = String(rest.method || 'GET').toUpperCase();
+  // 有限退避：只有只读 GET 请求才允许自动重试；
+  // 发送类请求（delivery:true）绝不自动重发，结果未知时返回「先核对再补发」的结构化错误。
+  const safeToRetry = !delivery && method === 'GET';
+  const maxAttempts = retry === false ? 1 : (safeToRetry ? 3 : 1);
+  const requestKey = idempotencyKey || newRequestId();
+  const deadline = Date.now() + budgetMs;
+  let response = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt && Date.now() >= deadline) {
+      if (response) break;
+      throw new Error('桥接读取超时');
+    }
+    const token = (method === 'GET' ? ctx?.activeToken : ctx?.providedToken) || '';
+    const baseHeaders = { ...(rest.headers || {}) };
+    if (!baseHeaders['x-idempotency-key']) baseHeaders['x-idempotency-key'] = requestKey;
+    const attemptInit = scopedRequestInit({ ...rest, headers: baseHeaders }, token);
+    try {
+      response = await agentHttpJson(path, { ...attemptInit, timeoutMs: Math.max(1, deadline - Date.now()) });
+    } catch (error) {
+      if (attempt + 1 < maxAttempts && transientNetworkError(error)) {
+        const delay = backoffDelay(attempt, null);
+        if (Date.now() + delay >= deadline) throw error;
+        await sleep(delay);
+        continue;
+      }
+      if (delivery) {
+        throw new StructuredToolError({
+          ok: false,
+          code: 'qq_delivery_unknown',
+          retryable: false,
+          retryPolicy: 'no-blind-retry',
+          error: `发送结果未知：${errorText(error, '传输失败')}。不要直接重发，先用 qq_get_recent_messages 核对 QQ 是否已送达，再只补未送达的内容。`,
+          nextAction: { type: 'verify_before_retry', tool: 'qq_get_recent_messages', doNotResendBlindly: true }
+        });
+      }
+      throw error;
+    }
+    const authFailed = isAuthFailure(response.status, response.body);
+    if (authFailed) forgetRejectedToken(ctx, token);
+    if (authFailed && attempt + 1 < maxAttempts && Date.now() < deadline && ctx && ctx.providedToken && ctx.providedToken !== token && !ctx.fallbackUsed) {
+      // 绑定的可信令牌可能已被轮换：用模型本次带来的 token 回退一次，成功则改绑。
+      ctx.fallbackUsed = true;
+      ctx.activeToken = ctx.providedToken;
+      continue;
+    }
+    if (TRANSIENT_HTTP.has(response.status) && attempt + 1 < maxAttempts) {
+      const delay = backoffDelay(attempt, response.body);
+      if (Date.now() + delay >= deadline) break;
+      await sleep(delay);
+      continue;
+    }
+    break;
+  }
+  const { status, body } = response;
+  if (isAuthFailure(status, body)) {
+    throw new StructuredToolError(authFailurePayload(status, body));
+  }
+  // 请求确实被桥接成功处理后才刷新绑定，避免把无效/被拒的令牌记成可信。
+  if (status >= 200 && status < 300 && body && body.ok !== false && ctx) bindTrustedToken(ctx.key, method === 'GET' ? ctx.activeToken : ctx.providedToken);
+  if (keepDeliveryStatus && status === 409 && ['qq_context_changed', 'qq_target_recalled', 'qq_reply_closed'].includes(body?.code) && body.sent === 0) {
+    return structuredBridgeError(body, status);
+  }
+  if (keepDeliveryStatus && body?.code === 'qq_delivery_incomplete' && Array.isArray(body.results)) {
+    return structuredBridgeError(body, status);
+  }
+  if (delivery && (TRANSIENT_HTTP.has(status) || status >= 500)) {
+    throw new StructuredToolError({
+      ok: false,
+      code: 'qq_delivery_unknown',
+      httpStatus: status,
+      retryable: false,
+      retryPolicy: 'no-blind-retry',
+      error: `发送结果未知（桥接 API HTTP ${status}）。不要直接重发，先用 qq_get_recent_messages 核对 QQ 是否已送达，再只补未送达的内容。`,
+      nextAction: { type: 'verify_before_retry', tool: 'qq_get_recent_messages', doNotResendBlindly: true }
+    });
+  }
   // 2026-10-29 修复：桥接把机器可读的 readThroughSeq / nextAction 放在 details 里，
   // 但 HTTP 错误到模型手里只剩 error 字符串，details 全被吞掉 —— 于是「throughSeq 越界」
   // 只能靠模型自己猜水位，实测 qq_mark_read 连错 15 次、qq_set_wake_config 连错 6 次。
   if (status < 200 || status >= 300) {
+    if (isStructuredBridgeBody(body)) throw new StructuredToolError(structuredBridgeError(body, status));
     throw new Error(withAuthHint(errorText(body?.error ?? body?.message, `桥接 API HTTP ${status}`) + retryHint(body)));
   }
   // 桥接的部分端点会用 200 + {ok:false,error} 表达业务失败（例如发送被审计拦截）。
   // 不检查 body.ok 会把「被拦截」当成「发送成功」上报给模型 —— 模型据此认为消息已发出，
   // 于是不再重试也不告诉用户，是典型的静默错误。
+  if (isStructuredBridgeBody(body)) {
+    if (keepBusinessStatus && body?.ok !== false && !body?.code) return body;
+    throw new StructuredToolError(structuredBridgeError(body, status));
+  }
   if (!keepBusinessStatus && body && typeof body === 'object' && body.ok === false) {
     throw new Error(withAuthHint(errorText(body.error, '桥接 API 返回 ok:false（未说明原因）')));
   }
@@ -352,79 +641,96 @@ function agentHeaders(extra = {}) {
  * （重新等待被 429），于是空转烧 token（见 issue #24）。`node:http` 没有默认响应超时，
  * 超时完全由这里的计时器按调用方预算控制。
  */
-function agentApiLongPoll(path, init = {}) {
+async function agentApiLongPoll(path, init = {}) {
   const timeoutMs = Math.max(1000, Number(init.timeoutMs) || 15000);
-  const url = new URL(`${agentApiBase()}${path}`);
-  const body = init.body == null ? '' : String(init.body);
-  const headers = agentHeaders(init.headers);
-  headers['content-length'] = Buffer.byteLength(body);
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let req;
-    let res;
-    const finish = (error, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve(value);
-    };
-    const timer = setTimeout(() => {
-      const error = new Error(`等待超时（${Math.round(timeoutMs / 1000)}s）`);
-      finish(error);
-      req?.destroy(error);
-      res?.destroy();
-    }, timeoutMs);
-    timer.unref?.();
-    try {
-      req = http.request({
-        hostname: url.hostname,
-        port: url.port || 80,
-        path: url.pathname + url.search,
-        method: init.method || 'GET',
-        headers,
-        timeout: 0
-      }, (response) => {
-        res = response;
-        const chunks = [];
-        let size = 0;
-        response.on('data', (chunk) => {
-          if (settled) return;
-          size += chunk.length;
-          // 桥接的 wait 响应本来就是小 JSON；超过 4MB 说明对端异常，别把内存吃光。
-          if (size > 4 * 1024 * 1024) {
-            finish(new Error('等待响应体过大，已中止'));
-            response.destroy();
-            return;
-          }
-          chunks.push(chunk);
+  const ctx = TOOL_REQUEST_SCOPE.getStore();
+  const rawBody = init.body == null ? '' : String(init.body);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = ctx?.activeToken || '';
+    const scoped = scopedRequestInit({ headers: init.headers, body: rawBody }, token);
+    const url = new URL(`${agentApiBase()}${path}`);
+    const body = scoped.body == null ? '' : String(scoped.body);
+    const headers = agentHeaders(scoped.headers);
+    headers['content-length'] = Buffer.byteLength(body);
+    const result = await new Promise((resolve, reject) => {
+      let settled = false;
+      let req;
+      let res;
+      const finish = (error, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(value);
+      };
+      const timer = setTimeout(() => {
+        const error = new Error(`等待超时（${Math.round(timeoutMs / 1000)}s）`);
+        finish(error);
+        req?.destroy(error);
+        res?.destroy();
+      }, timeoutMs);
+      timer.unref?.();
+      try {
+        req = http.request({
+          hostname: url.hostname,
+          port: url.port || 80,
+          path: url.pathname + url.search,
+          method: init.method || 'GET',
+          headers,
+          timeout: 0
+        }, (response) => {
+          res = response;
+          const chunks = [];
+          let size = 0;
+          response.on('data', (chunk) => {
+            if (settled) return;
+            size += chunk.length;
+            // 桥接的 wait 响应本来就是小 JSON；超过 4MB 说明对端异常，别把内存吃光。
+            if (size > 4 * 1024 * 1024) {
+              finish(new Error('等待响应体过大，已中止'));
+              response.destroy();
+              return;
+            }
+            chunks.push(chunk);
+          });
+          response.on('error', (error) => finish(error));
+          response.on('aborted', () => finish(new Error('等待响应中断')));
+          response.on('close', () => { if (!response.complete) finish(new Error('等待响应中断')); });
+          response.on('end', () => {
+            if (settled) return;
+            let parsed = null;
+            try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { parsed = null; }
+            finish(null, { status: response.statusCode || 0, parsed });
+          });
         });
-        response.on('error', (error) => finish(error));
-        response.on('aborted', () => finish(new Error('等待响应中断')));
-        response.on('close', () => { if (!response.complete) finish(new Error('等待响应中断')); });
-        response.on('end', () => {
-          if (settled) return;
-          let parsed = null;
-          try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { parsed = null; }
-          const status = response.statusCode || 0;
-          if (status < 200 || status >= 300) {
-            finish(new Error(errorText(parsed?.error, `桥接 API HTTP ${status}`)));
-            return;
-          }
-          if (parsed && typeof parsed === 'object' && parsed.ok === false) {
-            finish(new Error(errorText(parsed.error, '桥接 API 返回 ok:false（未说明原因）')));
-            return;
-          }
-          finish(null, parsed);
-        });
-      });
-      req.on('error', (error) => finish(error));
-      req.end(body);
-    } catch (error) {
-      finish(error);
-      req?.destroy();
+        req.on('error', (error) => finish(error));
+        req.end(body);
+      } catch (error) {
+        finish(error);
+        req?.destroy();
+      }
+    });
+    if (isAuthFailure(result.status, result.parsed)) {
+      forgetRejectedToken(ctx, token);
+      if (ctx && ctx.providedToken && ctx.providedToken !== token && !ctx.fallbackUsed) {
+        ctx.fallbackUsed = true;
+        ctx.activeToken = ctx.providedToken;
+        continue;
+      }
+      throw new StructuredToolError(authFailurePayload(result.status, result.parsed));
     }
-  });
+    if (result.status >= 200 && result.status < 300 && ctx && ctx.activeToken) bindTrustedToken(ctx.key, ctx.activeToken);
+    if (result.status < 200 || result.status >= 300) {
+      if (isStructuredBridgeBody(result.parsed)) throw new StructuredToolError(structuredBridgeError(result.parsed, result.status));
+      throw new Error(errorText(result.parsed?.error, `桥接 API HTTP ${result.status}`));
+    }
+    if (result.parsed && typeof result.parsed === 'object' && result.parsed.ok === false) {
+      if (isStructuredBridgeBody(result.parsed)) throw new StructuredToolError(structuredBridgeError(result.parsed, result.status));
+      throw new Error(errorText(result.parsed.error, '桥接 API 返回 ok:false（未说明原因）'));
+    }
+    return result.parsed;
+  }
+  throw new Error('等待失败：令牌重试后仍未通过鉴权');
 }
 
 async function authorizeRead(key) {
@@ -526,6 +832,7 @@ const disabledTools = [];
     const handler = rest[rest.length - 1];
     const aliases = TOOL_ARGUMENT_ALIASES[name] || {};
     const { shape, required } = prepareToolInputSchema(schema ?? {}, aliases, name);
+    const hasTokenParam = Object.prototype.hasOwnProperty.call(shape, 'token');
     const guarded = async (args, ...tail) => {
       let canonicalArgs;
       try { canonicalArgs = normalizeToolArguments(name, args, { aliases, required }); }
@@ -542,7 +849,23 @@ const disabledTools = [];
           return { content: [{ type: 'text', text: denial }], isError: true };
         }
       }
-      return handler(canonicalArgs, ...tail);
+      if (!hasTokenParam) return Promise.resolve(handler(canonicalArgs, ...tail)).then(unwrapStructuredErrorResult);
+      // 令牌绑定在**工具调用的请求生命周期**内生效：同一会话已绑定可信令牌时，
+      // 模型从旧上下文带来的过期 token 会被可信令牌替换（不改变鉴权口径，桥接仍会校验）。
+      const providedToken = typeof canonicalArgs.token === 'string' ? canonicalArgs.token.trim() : '';
+      const bindingKey = sessionBindingKey(canonicalArgs.key);
+      const boundToken = providedToken && trustedTokenFor(bindingKey);
+      const activeToken = boundToken || providedToken;
+      if (providedToken) canonicalArgs.token = providedToken;
+      const ctx = {
+        callId: newRequestId(),
+        name,
+        key: bindingKey,
+        providedToken,
+        activeToken,
+        fallbackUsed: false
+      };
+      return TOOL_REQUEST_SCOPE.run(ctx, async () => unwrapStructuredErrorResult(await handler(canonicalArgs, ...tail)));
     };
     // 旧 tool(rawShape) 的默认策略是 strip；改用公开注册接口保留 strict，未知键明确失败。
     return registerTool(name, { description: rest[0], inputSchema: z.object(shape).strict() }, guarded);
@@ -711,7 +1034,8 @@ server.tool(
         method: 'POST',
         ...(token ? { headers: { 'x-agent-token': token } } : {}),
         body: JSON.stringify({ groupId: String(groupId), replyToMessageId, message: cleanMessage, token: token || undefined }),
-        keepDeliveryStatus: true
+        keepDeliveryStatus: true,
+        delivery: true
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }], ...(data?.ok === false ? { isError: true } : {}) };
     } catch (error) {
@@ -879,7 +1203,8 @@ server.tool(
         body: JSON.stringify({ key, messages: finalMessages, force: force === true }),
         headers: { 'x-agent-token': token },
         timeoutMs: 300000,
-        keepDeliveryStatus: true
+        keepDeliveryStatus: true,
+        delivery: true
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }], ...(data?.ok === false ? { isError: true } : {}) };
     } catch (error) {
@@ -928,7 +1253,8 @@ server.tool(
         body: JSON.stringify({ key, messages: finalMessages, targetSeq, replyToMessageId, atUserId: atUserId ?? null, gapMode, gapMs, gaps, force: force === true }),
         headers: { 'x-agent-token': token },
         timeoutMs: 300000,
-        keepDeliveryStatus: true
+        keepDeliveryStatus: true,
+        delivery: true
       });
       return { content: [{ type: 'text', text: serializeModelData(data) }], ...(data?.ok === false ? { isError: true } : {}) };
     } catch (error) {
@@ -1530,7 +1856,7 @@ server.tool(
     url: z.string().describe('页面/账号/帖子链接，例如 https://x.com/用户名/media'),
     count: z.number().optional().describe('最多抓几项，默认 6，上限 20'),
     maxImageMB: z.number().optional().describe('单张图片体积上限（MB），默认 8'),
-    maxVideoMB: z.number().optional().describe('单个视频体积上限（MB），默认 100'),
+    maxVideoMB: z.number().optional().describe('单个视频体积上限（MB），默认及最高 200'),
     send: z.boolean().optional().describe('默认 true；false 只下载并返回文件路径')
   },
   async ({ key, token, url, count, maxImageMB, maxVideoMB, send }) => {
@@ -1539,7 +1865,8 @@ server.tool(
         method: 'POST',
         headers: token ? { 'x-agent-token': token } : {},
         body: JSON.stringify({ key, url, count, maxImageMB, maxVideoMB, send: send !== false }),
-        timeoutMs: 420000
+        timeoutMs: 420000,
+        delivery: send !== false
       });
       if (!data?.ok) return { content: [{ type: 'text', text: `抓图集失败：${data?.error || '未知原因'}（共发现 ${data?.total ?? 0} 项）` }], isError: true };
       if (send === false) return { content: [{ type: 'text', text: serializeModelData(data) }] };
@@ -1893,14 +2220,16 @@ server.tool(
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
     path: z.string().describe('本地图片的绝对路径，或网图的 https 直链（两种都支持）'),
     sourceUrl: z.string().url().optional().describe('该本地视频对应的原始视频页链接。发送下载后的视频时建议提供，桥接可跨转码/重封装按来源与自动回传去重'),
+    targetSeq: z.number().int().positive().optional().describe('群聊填触发这次发图的原话 seq（也就是你在回复谁/哪条），用于绑定听者、避免拿群里最新一条别人消息的口味误判拒收。私聊不用传'),
+    replyToMessageId: z.union([z.number(), z.string()]).optional().describe('配合 targetSeq：要引用/回复的那条消息 id（可选，QQ 上不显示引用）'),
     force: z.boolean().optional().describe('旧版兼容字段。外发由当前 QQ 回合决定；DSH 手打内容请由操作者在桥接控制台发送。')
   },
-  async ({ key, token, path, sourceUrl, force }) => {
+  async ({ key, token, path, sourceUrl, targetSeq, replyToMessageId, force }) => {
     try {
       const isVideo = /\.(?:mp4|mov|webm|mkv|flv|m4v)$/i.test(String(path).trim());
       const data = await agentApi('/api/images/send-file', {
         method: 'POST',
-        body: JSON.stringify({ key, path, sourceUrl, force: force === true }),
+        body: JSON.stringify({ key, path, sourceUrl, targetSeq, replyToMessageId, force: force === true }),
         headers: { 'x-agent-token': token },
         timeoutMs: isVideo ? 620000 : 120000,
         // 【2026-12-07 修】必须自己接住 200 + ok:false：
@@ -2022,7 +2351,7 @@ server.tool(
 );
 server.tool(
   'qq_sing_song',
-  '让她开嗓唱歌：整首完整歌（默认最多 5 分钟）换成她的嗓子清唱出来——旋律和原唱的气口都保留，只换音色，自动去伴奏、自动跳过前奏空白。唱完会自动切成每条 ≤60 秒的语音条依次发给对方，发完返回每条的 messageId，你不用再手动 qq_send_voice。也可以只唱一小段：传 maxSeconds。source 支持 http(s) 链接（B站/抖音/YouTube，自动抽音频）、本机音频路径、或语音库里的文件名。一分钟歌大约要跑 40~90 秒，长歌先跟对方说一声在录。超时行为：单次调用最多等 700 秒（宿主单次工具调用硬上限 725 秒，超过就不是「超时」而是整次调用被掐掉、连错误文本都读不到）；5 分钟内的整首通常够，机器慢或歌更长时先用 maxSeconds 缩成一小段，别硬等 —— 被掐后重试等于从头再唱一遍。',
+  '让她开嗓唱歌：整首完整歌（默认最多 5 分钟）换成她的嗓子清唱出来——旋律和原唱的气口都保留，只换音色，自动去伴奏、自动跳过前奏空白。唱完会自动切成每条 ≤60 秒的语音条依次发给对方，发完返回每条的 messageId，你不用再手动 qq_send_voice。也可以只唱一小段：传 maxSeconds。source 支持 http(s) 链接（B站/抖音/YouTube，自动抽音频）、本机音频路径、或语音库里的文件名。一分钟歌大约要跑 40~90 秒，桥接确认音源后自动报歌名和原唱，不要重复发送在录提示。超时行为：单次调用最多等 700 秒（宿主单次工具调用硬上限 725 秒，超过就不是「超时」而是整次调用被掐掉、连错误文本都读不到）；5 分钟内的整首通常够，机器慢或歌更长时先用 maxSeconds 缩成一小段，别硬等 —— 被掐后重试等于从头再唱一遍。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】'),

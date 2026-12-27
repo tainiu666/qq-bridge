@@ -1,4 +1,7 @@
+import { empathyHint } from './chat-empathy.js';
+import { expressionHint } from './chat-expression.js';
 import { chatThread } from './chat-threads.js';
+import { pendingQuestions } from './chat-questions.js';
 import { pickRelevantStickers, formatRelevantStickerHint } from './chat-relevance.js';
 
 export function createGroupWakePrompt(deps) {
@@ -174,9 +177,9 @@ export function createGroupWakePrompt(deps) {
     const voiceLine = deps.mediaBlocked?.(key,'voice',wakeTarget) ? '' : voiceEnabled && !thisRoundWantsVoiceV2(key, triggeredSeq) ? VOICE_HOOK_LINE_V2 : voiceEnabled && compactGroup && agentVoiceTools
       ? '【语音】需要语音时用 [voice:要说的话] 或 qq_send_voice，写成简短口语。换音色用 qq_voice_profiles / qq_voice_switch，唱歌用 qq_sing_song；耗时任务先接一句。\n\n'
       : voiceEnabled && !agentVoiceTools
-      ? '【语音·标记法】（语音工具当前没开，用标记就行）想开口直接写 [voice:要说的话]，一条消息最多两条；指定音色档写 [voice:sweet:...]（daily/sweet/spicy/explain/coax/sad/angry/sleepy/excited/whisper），日语写 [voice:ja:...] 会自动选日语音色。想唱歌写 [sing:歌名或链接]，桥接后台唱完切成每条不超过 60 秒的语音条依次发，开唱前先跟对方说一句「在录了」。他说「发语音/说句话/叫一声/用声音说/让我听听」就真的发一条，别只回文字；撒娇、道晚安、哄人也主动发一条。语音要像刚张嘴：一句话 8~40 字、全口语、至少一个语气词（啊/嘛/啦/呀/哦/诶/哼/呜/欸），句尾别堆整齐句号，允许「…」「～」拖音；不念 emoji/颜文字/数字/英文缩写，不念书面长句。频率克制：普通闲聊十句最多一条。TTS 冷启动要十几秒，语音会晚一点到，别催也别当没发出去。\n\n'
+      ? '【语音·标记法】（语音工具当前没开，用标记就行）想开口直接写 [voice:要说的话]，一条消息最多两条；指定音色档写 [voice:sweet:...]（daily/sweet/spicy/explain/coax/sad/angry/sleepy/excited/whisper），日语写 [voice:ja:...] 会自动选日语音色。想唱歌写 [sing:歌名或链接]，桥接后台唱完切成每条不超过 60 秒的语音条依次发，桥接自动报歌名和原唱，不另发在录提示。他说「发语音/说句话/叫一声/用声音说/让我听听」就真的发一条，别只回文字；撒娇、道晚安、哄人也主动发一条。语音要像刚张嘴：一句话 8~40 字、全口语、至少一个语气词（啊/嘛/啦/呀/哦/诶/哼/呜/欸），句尾别堆整齐句号，允许「…」「～」拖音；不念 emoji/颜文字/数字/英文缩写，不念书面长句。频率克制：普通闲聊十句最多一条。TTS 冷启动要十几秒，语音会晚一点到，别催也别当没发出去。\n\n'
       : voiceEnabled
-      ? '【语音】你不是只能打字，你有两条路开口：① 正文里直接写 [voice:要说的话]（或 [语音:要说的话]），桥接会用本机中文女声合成一条语音条发出去，方括号标记不会出现在气泡里，一条消息最多带两条语音；② 工具 qq_send_voice 的 text 参数也能现场合成（如果它在你工具面里）。他说「发语音/说句话/叫一声/用声音说/让我听听」就一定要真的发一条语音出来，别只回文字；撒娇、道晚安、哄人也可以主动发一条。语音要像刚张嘴说话：一句话 8~40 字、全用口语词、至少带一个语气词（啊/嘛/啦/呀/哦/诶/哼/呜/欸），句尾不要堆整齐的句号，允许「…」「～」表示拖音；情绪靠词带出来（撒娇就软、开心就快带笑音、生气就短促带「哼」），不要写括号旁白、不要念 emoji/颜文字/数字/英文缩写、不要念书面长句和列表，别把大段话念成播报。想换嗓子：qq_voice_profiles 看你现在有哪些嗓子，qq_voice_switch 换一个（几秒生效，不用重启桥接），qq_voice_learn 传链接或音频文件就能学一个新的；对方说「用谁谁的声音说话」「换个声音」「学一下这个人」就直接办，别说你只有一种声音。想唱歌：qq_sing_song 传歌名或链接或语音库里的文件名，它会换成你的嗓子清唱出来（默认只留人声、去掉伴奏、自动跳过前奏空白，从开口第一句开始），整首唱完会自动切成每条不超过 60 秒的语音条依次发出去，你不用再手动 qq_send_voice；对方说「唱一个/唱首歌/唱完整首/你唱」就直接调用它，传了链接就是整首，别只念歌词糊弄，别自己按 60 秒截断——不填 maxSeconds 就是整首。一首歌要跑几分钟，开唱前先跟对方说一声「在录了」。频率克制：普通闲聊十句里最多一条，不要连着刷。\n\n'
+      ? '【语音】你不是只能打字，你有两条路开口：① 正文里直接写 [voice:要说的话]（或 [语音:要说的话]），桥接会用本机中文女声合成一条语音条发出去，方括号标记不会出现在气泡里，一条消息最多带两条语音；② 工具 qq_send_voice 的 text 参数也能现场合成（如果它在你工具面里）。他说「发语音/说句话/叫一声/用声音说/让我听听」就一定要真的发一条语音出来，别只回文字；撒娇、道晚安、哄人也可以主动发一条。语音要像刚张嘴说话：一句话 8~40 字、全用口语词、至少带一个语气词（啊/嘛/啦/呀/哦/诶/哼/呜/欸），句尾不要堆整齐的句号，允许「…」「～」表示拖音；情绪靠词带出来（撒娇就软、开心就快带笑音、生气就短促带「哼」），不要写括号旁白、不要念 emoji/颜文字/数字/英文缩写、不要念书面长句和列表，别把大段话念成播报。想换嗓子：qq_voice_profiles 看你现在有哪些嗓子，qq_voice_switch 换一个（几秒生效，不用重启桥接），qq_voice_learn 传链接或音频文件就能学一个新的；对方说「用谁谁的声音说话」「换个声音」「学一下这个人」就直接办，别说你只有一种声音。想唱歌：qq_sing_song 传歌名或链接或语音库里的文件名，它会换成你的嗓子清唱出来（默认只留人声、去掉伴奏、自动跳过前奏空白，从开口第一句开始），整首唱完会自动切成每条不超过 60 秒的语音条依次发出去，你不用再手动 qq_send_voice；对方说「唱一个/唱首歌/唱完整首/你唱」就直接调用它，传了链接就是整首，别只念歌词糊弄，别自己按 60 秒截断——不填 maxSeconds 就是整首。一首歌要跑几分钟，桥接自动报歌名和原唱，不另发在录提示。频率克制：普通闲聊十句里最多一条，不要连着刷。\n\n'
         + '【工具诊断】本地媒体工具报错或有人要求查服务时，用 qq_selfcheck，传当前会话 key 和 token，按返回的检查项说明结果。qq_read_page / qq_watch_video / comfy_draw / comfy_audit 返回错误或空结果时照实说明。只依据真实返回描述内容。'
       : '';
     const preSleepMs = preSleepObservationMs();
@@ -197,9 +200,23 @@ export function createGroupWakePrompt(deps) {
     if (lastMsg && looksLikeUnfinished(String(lastMsg.tail || lastMsg.plain || lastMsg.text || ''))) statusBits.push('对方可能没说完');
     if (lastAiMin != null) statusBits.push(`你上次发言 ${lastAiMin} 分钟前`);
     if (groupChat && triggeredSeq) {
+      // 群聊共用一条公开时间线，只给出序号，不注入其他会话或私聊信息。
+      const open = pendingQuestions(st.recentMessages)
+        .filter(m => !st.replyTasks?.some(t => t.targetSeq === m.seq || t.updateSeq === m.seq))
+        .map(m => m.seq).filter(n => Number.isSafeInteger(n) && n !== triggeredSeq);
+      if (open.length) statusBits.push('另核对尚未答复的提问序号 ' + open.join('、') + '，逐人分清。已答、取消或回执不明不要再发');
       const thread = chatThread(st.recentMessages, triggeredSeq);
       if (thread.relatedSeqs.length > 1) statusBits.push('同一话题优先看序号 ' + thread.relatedSeqs.slice(-10).join('、') + '，不要混入别人的提问');
       if (thread.switched) statusBits.push('前后可能有话题切换，先核实问题归属，不串话');
+    }
+    const chatInput = { recent: st.recentMessages ?? [], message: wakeTarget ?? lastMsg, kind: groupChat ? 'group' : 'private', now: Date.now() };
+    if (triggeredSeq && wakeTarget && !wakeTarget.recalled) {
+      const style = expressionHint({ ...chatInput, now: wakeTarget.time ?? triggeredSeq });
+      const empathy = empathyHint(chatInput);
+      if (empathy) statusBits.push(empathy);
+      if (style) statusBits.push(style);
+    } else if (reasonBase === 'proactiveCheck') {
+      statusBits.push('仅在有未完的具体话题、对方愿意继续时自然接上。无人回应、已结束或明确勿扰时保持安静');
     }
     const statusLine = `【此刻状态】${statusBits.join('；')}\n\n`;
     const wc = st.wakeConfig || {};
@@ -246,7 +263,10 @@ export function createGroupWakePrompt(deps) {
       : '【收尾·两选一】查看完当前消息后，用 qq_set_wake_config 设置下次唤醒，或用 qq_mark_read 确认已读。\n\n';
     const toolNameLine = '【工具名·逐字复制】MCP 工具名前缀是 mcp__snowluma__（是 luma，不是 luna）；工具名逐字照抄，拼错会被白名单直接拒绝、白烧一轮。\n\n';
     const lookupHint = '';
-    const base = toolNameLine + roleLine + identityLine + officialLookLine + tokenLine + initialPromptLine + antiAiLine + pathLine + approvalLine + proactiveLine + stickerLine + voiceLine + replyLine + groupPriorityLineFor(key) + statusLine + emotionLine + wakeLine + slotLine + memoryLine + memberAliasHintV2(key) + participationLine + preSleepLine + stickerNudge + timeSenseLine + (compactGroup ? '' : lookupHint) + wakeCloseNudge + groupReplyLine;
+    const playLine = voiceLine && !deps.mediaBlocked?.(key,'sing',wakeTarget)
+      ? '明确点歌、放歌、听原曲时，正文只写一个 [play:歌名 歌手]，歌手可省，标题含空格也照写。不要附链接或本机路径。发原曲语音，系统自动分段。点歌和翻唱由系统统一报歌名和原唱，不重复报幕或说在录了。明确要你唱、翻唱才用 [sing:歌名] 或唱歌工具。询问能力、拒绝或引用不触发。\n'
+      : '';
+    const base = toolNameLine + roleLine + identityLine + officialLookLine + tokenLine + initialPromptLine + antiAiLine + pathLine + approvalLine + proactiveLine + stickerLine + voiceLine + playLine + replyLine + groupPriorityLineFor(key) + statusLine + emotionLine + wakeLine + slotLine + memoryLine + memberAliasHintV2(key) + participationLine + preSleepLine + stickerNudge + timeSenseLine + (compactGroup ? '' : lookupHint) + wakeCloseNudge + groupReplyLine;
     // 唤醒原因里的那条消息本身多旧：`atMention@seq194` 这种形态能反查到原消息。
     const triggeredAgo = triggeredMsg ? describeAge(triggeredMsg.time, Date.now()) : '';
     const triggeredLine = triggeredAgo ? `（触发这条是 ${triggeredAgo} 前发的${triggeredMsg?.sender ? `，来自「${triggeredMsg.sender}」` : ''}，不是刚刚）` : '';

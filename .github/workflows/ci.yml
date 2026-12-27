@@ -183,7 +183,7 @@ jobs:
           QQ_BRIDGE_TEST_LIVE: '0'
         run: |
           node scripts/build-chat-core.mjs
-          node --test scripts/test-rust-chat-kernels.mjs scripts/test-rust-chat.mjs scripts/test-chat-threads.mjs
+          node --test scripts/test-rust-chat-kernels.mjs scripts/test-rust-chat.mjs scripts/test-context-integration.mjs
       - name: Compare chat core with JavaScript
         env:
           QQB_CHAT_CORE: shadow

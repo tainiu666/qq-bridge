@@ -46,6 +46,27 @@ test('多平台视频先尝试 yt-dlp，两个备选来源都失败才释放投�
   assert.deepEqual(failures, ['fixture']);
 });
 
+test('X 探测超时并冷却，第三方失败后恢复的四图只交付一次', async () => {
+  let probes = 0;
+  const delivered = [];
+  const photos = [1, 2, 3, 4].map(n => ({ url: 'https://pbs.twimg.com/media/' + n + '.jpg' }));
+  const { events, failures } = await run('https://x.com/demo/status/1234567890123456789', {
+    async getXMediaViaFx() {
+      if (++probes < 3) return { ok: false, kind: 'unavailable', error: probes === 1 ? 'aborted' : '冷却中' };
+      return { ok: true, kind: 'photos', photos };
+    },
+    async sendXPhotosV2(key, batch) {
+      delivered.push(...batch);
+      return { sent: 4, albumSent: 4, total: 4 };
+    },
+    appendActivity() {}, biliNoteIntroV2() {}, async sendXAlbumNoteV2() {},
+  });
+  assert.deepEqual(events, ['yt-dlp', 'ego', 'dyx', 'detach', 'save']);
+  assert.deepEqual(failures, []);
+  assert.deepEqual(delivered, photos);
+  assert.equal(probes, 3);
+});
+
 test('微博下载失败只记录一次，交接一次', async () => {
   const logs = [];
   const { events } = await run('https://weibo.com/1234567890/12345', {

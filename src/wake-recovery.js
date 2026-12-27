@@ -7,12 +7,12 @@ const ONE_HOUR_MS = 60 * 60 * 1000;
 
 // 约定中 reason 已经去掉 @seq 与 keyword:/speaker: 动态参数，只接受这些基础类型。
 const ALLOWED_WAKE_REASONS = new Set([
-  'anyMessage', 'atMention', 'nameMention', 'private', 'poke',
+  'anyMessage', 'atMention', 'nameMention', 'followup', 'private', 'poke',
   'videoClip', 'question', 'probability', 'keyword', 'speaker', 'bootstrap'
 ]);
 
 // 与 group-wake.js 的 isDirectedWakeReason 保持一致。
-const DIRECTED_WAKE_REASONS = new Set(['private', 'atMention', 'videoClip', 'poke', 'nameMention']);
+const DIRECTED_WAKE_REASONS = new Set(['private', 'atMention', 'videoClip', 'poke', 'nameMention', 'followup']);
 
 const isPositiveSafeInt = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -68,8 +68,9 @@ export function planWakeRecovery(st, now = Date.now()) {
   const lastReadThroughSeq = isFiniteNumber(state.lastReadThroughSeq) ? state.lastReadThroughSeq : 0;
   const maxDeliveredSeq = isFiniteNumber(state.maxDeliveredSeq) ? state.maxDeliveredSeq : 0;
 
-  const valid = [];
-  const seenSeq = new Set();
+  // 同一 seq 只保留一条：定向唤醒优先于泛泛唤醒，同类里保留最早到期的一条，
+  // 避免重启后因列表顺序丢掉 @/私聊等定向原因。
+  const chosen = new Map();
   for (const item of restartWakes) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const { reason, seq, owner, due } = item;
@@ -77,7 +78,6 @@ export function planWakeRecovery(st, now = Date.now()) {
     if (!isPositiveSafeInt(seq)) continue;
     if (typeof owner !== 'boolean') continue;
     if (!isPositiveSafeInt(due)) continue;
-    if (seenSeq.has(seq)) continue;
 
     const msg = active.get(seq);
     if (!msg) continue;
@@ -88,11 +88,23 @@ export function planWakeRecovery(st, now = Date.now()) {
     if (!isFiniteNumber(msg.time)) continue;
     if (msg.time > at + 60000 || at - msg.time > ONE_HOUR_MS) continue;
 
-    seenSeq.add(seq);
     // 身份以真实消息为准：队列里的 owner=true 不能给非主人消息提权。
-    valid.push({ reason, seq, owner: msg.isOwner === true, due });
+    const candidate = { reason, seq, owner: msg.isOwner === true, due };
+    const prev = chosen.get(seq);
+    if (!prev) {
+      chosen.set(seq, candidate);
+    } else {
+      const candidateDirected = DIRECTED_WAKE_REASONS.has(candidate.reason);
+      const prevDirected = DIRECTED_WAKE_REASONS.has(prev.reason);
+      if (candidateDirected && !prevDirected) {
+        chosen.set(seq, candidate);
+      } else if (candidateDirected === prevDirected && candidate.due < prev.due) {
+        chosen.set(seq, { ...prev, due: candidate.due });
+      }
+    }
   }
 
+  const valid = [...chosen.values()];
   let next = null;
   for (const item of valid) {
     if (item.due > at) continue;

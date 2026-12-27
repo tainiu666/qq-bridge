@@ -43,6 +43,34 @@ export function registerOperationsRoutes(on, deps) {
       sendJson({ ok: false, error: '投递记录尚未就绪，请稍后重试' }, 503);
     }
   });
+  // ── 运维：媒体风控闸门状态 / 手动解除冷却（仅控制台，拒绝 agent 身份）──────
+  // 只读状态包含 pausedUntil、剩余毫秒、lastReason、lastSubmitAt；解除只清冷却，不动投递账本。
+  on('GET', '/api/operations/media-risk', ({ req, sendJson }) => {
+    if (isAgentCall(req)) {
+      sendJson({ ok: false, error: '该接口仅控制台可用' }, 403);
+      return;
+    }
+    try {
+      const state = deps.getMediaRisk?.();
+      if (!state) { sendJson({ ok: false, error: '风控闸门尚未就绪，请稍后重试' }, 503); return; }
+      sendJson({ ok: true, ...state });
+    } catch {
+      sendJson({ ok: false, error: '风控闸门尚未就绪，请稍后重试' }, 503);
+    }
+  });
+  on('POST', '/api/operations/media-risk/clear', ({ req, sendJson }) => {
+    if (isAgentCall(req)) {
+      sendJson({ ok: false, error: '该接口仅控制台可用' }, 403);
+      return;
+    }
+    try {
+      if (typeof deps.clearMediaRisk !== 'function') { sendJson({ ok: false, error: '风控闸门尚未就绪，请稍后重试' }, 503); return; }
+      const state = deps.clearMediaRisk();
+      sendJson({ ok: true, ...state });
+    } catch {
+      sendJson({ ok: false, error: '风控闸门尚未就绪，请稍后重试' }, 503);
+    }
+  });
   // ── 运维：清除最近媒体投递展示记录（仅控制台）──────────────────────────
   // 只清事件账本，不动去重、发送与图集账本；进行中的投递行保留。
   on('POST', '/api/operations/media-deliveries/clear', ({ req, sendJson }) => {

@@ -33,7 +33,9 @@ import uuid
 import contextlib
 import urllib.error
 import urllib.request
-from draw_character import COSTUMES, character_traits, missing_traits, model_key, normalized, outfit_negative
+from draw_character import (COSTUMES, all_cards as card_info_all, card_info, card_raw,
+                            character_traits, missing_traits, model_key, normalized,
+                            outfit_negative, variant_triggers)
 
 from draw_policy import retry_fits, wait_for_images, STYLES as CHECK_STYLES, RetryPrompt, anime_intent, draw_seeds, history_timing, resolve_style
 from draw_spatial import condition_regions, handoff_guide, parse_spatial, styled_text
@@ -615,8 +617,86 @@ def _tuning_index():
     return _TUNING_CF
 
 
+_LORA_CN_CACHE = {"mtime": None, "data": {}}
+
+
+def _lora_cn_map():
+    """state/lora-cn.json（中文显示名），按 mtime 缓存；只当只读名称表用。"""
+    p = os.path.join(ROOT, "state", "lora-cn.json")
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        return {}
+    if _LORA_CN_CACHE["mtime"] != mt:
+        raw = _load_json_cache(p)
+        _LORA_CN_CACHE["data"] = {os.path.basename(str(k)).casefold(): str(v)
+                                  for k, v in (raw.items() if isinstance(raw, dict) else []) if v}
+        _LORA_CN_CACHE["mtime"] = mt
+    return _LORA_CN_CACHE["data"]
+
+
+def _norm_name(value):
+    return re.sub(r"[\s·・•_\-()（）\[\]【】]+", "", str(value or "").casefold())
+
+
+def lora_cn(name):
+    return _lora_cn_map().get(os.path.basename(str(name or "")).casefold(), "")
+
+
+def lora_cn_names(name):
+    """中文全名与可搜索短名：角色·纳西妲（原神） -> [全名, 纳西妲, 纳西妲（原神）]。"""
+    label = lora_cn(name)
+    if not label:
+        return []
+    out = [label]
+    body = label.split("·", 1)[1] if "·" in label else label
+    body = body.strip()
+    if body and body not in out:
+        out.append(body)
+    short = re.sub(r"（[^（）]*）\s*$", "", body).strip()
+    if short and short not in out:
+        out.append(short)
+    return out
+
+
+def lora_card_meta(name):
+    try:
+        return card_info(name)
+    except Exception:
+        return {"identity": [], "outfit": [], "notes": "", "aliases": [], "triggers": [],
+                "variants": [], "issues": []}
+
+
+def _card_tuning_fields(name, tuning):
+    """把角色卡里的可选字段补进调校条目（调校表显式值优先）。"""
+    meta = lora_card_meta(name)
+    out = dict(tuning)
+    aliases = list(out.get("aliases") or ())
+    for alias in meta.get("aliases") or ():
+        if alias not in aliases:
+            aliases.append(alias)
+    for alias in lora_cn_names(name):
+        if alias not in aliases:
+            aliases.append(alias)
+    if aliases:
+        out["aliases"] = aliases
+    if "trigger" not in out:
+        triggers = meta.get("triggers") or []
+        if triggers:
+            out["trigger"] = triggers[0]
+        elif meta.get("hasTriggers"):
+            out["trigger"] = ""
+    if "recommended_weight" not in out and meta.get("recommended_weight") is not None:
+        out["recommended_weight"] = meta["recommended_weight"]
+    if "outfit_trigger" not in out and meta.get("outfit_trigger"):
+        out["outfit_trigger"] = meta["outfit_trigger"]
+    if "usage" not in out and meta.get("usage"):
+        out["usage"] = meta["usage"]
+    return out
+
+
 def lora_tuning(name, metadata=None):
-    tuning = _tuning_index().get(os.path.basename(name).casefold(), {})
+    tuning = _card_tuning_fields(name, _tuning_index().get(os.path.basename(name).casefold(), {}))
     ov = lora_trigger_override(name)
     if ov:
         tuning = dict(tuning)
@@ -707,12 +787,48 @@ def _friendly_error(raw):
 # object_info：模型清单与节点签名
 # ----------------------------------------------------------------------------
 _OBJ = {"at": 0.0, "data": None}
+_OBJ_CACHE_FILE = os.environ.get("QQB_OBJECT_INFO_CACHE") or os.path.join(ROOT, "state", "comfy-object-info.json")
+_OBJ_CACHE_TTL = 600.0
+
+
+def _obj_cache_enabled():
+    if os.environ.get("QQB_OBJECT_INFO_CACHE_DISABLED") == "1":
+        return False
+    # Offline tests must not read/write the real state directory.
+    if os.environ.get("QQ_BRIDGE_TEST_LIVE") == "0":
+        return False
+    # Never share disk cache with a temporary mock ComfyUI unless explicitly configured.
+    if not os.environ.get("QQB_OBJECT_INFO_CACHE") and COMFY != "http://127.0.0.1:8188":
+        return False
+    return True
 
 
 def obj_info(force=False):
-    if _OBJ["data"] is None or force or (time.time() - _OBJ["at"] > 300):
-        _OBJ["data"] = _json("/object_info", timeout=90)
-        _OBJ["at"] = time.time()
+    now = time.time()
+    if _OBJ["data"] is not None and not force and (now - _OBJ["at"] <= 300):
+        return _OBJ["data"]
+    if not force and _obj_cache_enabled():
+        try:
+            with open(_OBJ_CACHE_FILE, encoding="utf-8") as f:
+                disk = json.load(f)
+            if (isinstance(disk, dict) and isinstance(disk.get("data"), dict)
+                    and disk.get("comfy") == COMFY
+                    and now - float(disk.get("at") or 0) <= _OBJ_CACHE_TTL):
+                _OBJ["data"], _OBJ["at"] = disk["data"], float(disk.get("at") or now)
+                return _OBJ["data"]
+        except (OSError, ValueError, TypeError):
+            pass
+    data = _json("/object_info", timeout=90)
+    _OBJ["data"], _OBJ["at"] = data, now
+    if _obj_cache_enabled():
+        try:
+            os.makedirs(os.path.dirname(_OBJ_CACHE_FILE), exist_ok=True)
+            tmp = _OBJ_CACHE_FILE + ".%d.tmp" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"comfy": COMFY, "at": now, "data": data}, f, ensure_ascii=False)
+            os.replace(tmp, _OBJ_CACHE_FILE)
+        except (OSError, TypeError, ValueError):
+            pass
     return _OBJ["data"]
 
 
@@ -822,13 +938,27 @@ def resolve(kind, want, required=True):
         aliases = [o for o in opts if low in {a.casefold() for a in lora_tuning(o).get("aliases", ())}]
         if len(aliases) == 1:
             return aliases[0]
+        # 中文名/别名按去标点归一后匹配，解决「简·杜」vs「简杜」、「可琳·威克斯」全名等差异。
+        want_norm = _norm_name(want)
+        by_norm = []
+        if want_norm:
+            for o in opts:
+                names = list(lora_tuning(o).get("aliases", ()) or ()) + lora_cn_names(o)
+                alias_label = str((lora_alias(o) or {}).get("label") or "")
+                if alias_label:
+                    names.append(alias_label)
+                if any(_norm_name(n) == want_norm for n in names if n):
+                    by_norm.append(o)
+        if len(by_norm) == 1:
+            return by_norm[0]
         # 别名表里的中文 label 也参与解析。这里只做名字映射：权重与触发词仍来自
         # LORA_TUNING / 文件头，别名不提供任何参数，所以「用中文名」和「写全文件名」
         # 出图结果完全一致，不会因为起中文名而改变质量。
         # 包含匹配而非全等：别名表存纯短名（赞妮），中文名表存带分类的全名
         # （角色·赞妮（鸣潮）），两种写法都得能用。命中必须唯一，模糊多义就不猜。
         by_label = [o for o in opts
-                    if low and low in str((lora_alias(o) or {}).get("label") or "").strip().casefold()]
+                    if low and (low in str((lora_alias(o) or {}).get("label") or "").strip().casefold()
+                                or any(low in n.casefold() for n in lora_cn_names(o)))]
         if len(by_label) == 1:
             return by_label[0]
     cands = [o for o in opts if low in o.lower()]
@@ -1086,11 +1216,24 @@ def resolve_lora_layers(loras, fallback_weight=1.0):
 def lora_prompt(prompt, loras, *, identity=False, negative=""):
     tags = {normalized(tag) for tag in re.split(r"[,，、;\n；]", prompt)}
     triggers = []
-    for name, weight in loras:
-        trigger = lora_tuning(name).get("trigger")
-        if weight > 0 and trigger and normalized(trigger) not in tags:
+
+    def add_trigger(trigger):
+        if trigger and normalized(trigger) not in tags:
             triggers.append(trigger)
             tags.add(normalized(trigger))
+
+    for name, weight in loras:
+        if weight <= 0:
+            continue
+        add_trigger(lora_tuning(name).get("trigger"))
+        # 角色卡里声明的形态/服装触发词：只有提示词命中形态别名时才补，避免默认套上某套服装。
+        for extra in variant_triggers(prompt, name):
+            for piece in [x.strip() for x in extra.split(",") if x.strip()]:
+                add_trigger(piece)
+        # 兼容旧的 outfit_trigger 字段：常见服装关键词命中时补上。
+        outfit_trigger = lora_tuning(name).get("outfit_trigger")
+        if outfit_trigger and re.search(r"女仆装|女仆|\bmaid(?:\s+dress)?\b", prompt, re.I):
+            add_trigger(outfit_trigger)
     traits = missing_traits(prompt, negative, loras) if identity else []
     if traits:
         print("[lora] 已补身份 " + ", ".join(traits), file=sys.stderr)
@@ -1667,19 +1810,9 @@ def submit(graph, save_id, timeout=600, out_dir=None, check_style=None, timing=N
 def stamp_png(paths, meta):
     """把生成参数写进 PNG 文本块，供 fish_check 判参数关（锯齿只能靠参数兜）。"""
     try:
-        from PIL import Image, PngImagePlugin
+        from draw_metadata import stamp_png as _stamp
         for p in paths:
-            if not str(p).lower().endswith(".png"):
-                continue
-            with Image.open(p) as im:
-                im2 = im.copy()
-                old = dict(getattr(im, "text", None) or {})
-            info = PngImagePlugin.PngInfo()
-            for k, v in old.items():          # 保留 ComfyUI 原有 prompt/workflow
-                info.add_text(str(k), str(v))
-            for k, v in meta.items():
-                info.add_text(k, str(v))
-            im2.save(p, pnginfo=info, compress_level=2)
+            _stamp(p, meta)
     except Exception as e:
         print("元数据写入失败（不影响出图）：%s" % e, file=sys.stderr)
 
@@ -1775,7 +1908,13 @@ def cmd_catalog(args):
         if args.kind not in (None, "lora"):
             raise SystemExit("catalog --base 用于筛选 LoRA。")
         args.kind = "lora"
-    loras = options("lora")
+    kind_key = {"ckpt": "checkpoints", "unet": "unets", "vae": "vaes", "clip": "clips",
+                "cn": "controlnets", "lora": "loras", "sampler": "samplers",
+                "scheduler": "schedulers", "upscale": "upscale_models",
+                "upscale_model": "upscale_models"}.get(args.kind) if args.kind else None
+    if args.kind and not kind_key:
+        raise SystemExit("--kind 只认 ckpt/unet/vae/clip/cn/lora/sampler/scheduler/upscale")
+    loras = options("lora") if (not args.kind or kind_key == "loras") else []
     if getattr(args, "refresh_meta", False):
         _META_CACHE["data"] = {}
     rows = []
@@ -1785,36 +1924,61 @@ def cmd_catalog(args):
         if args.base and kind != args.base:
             continue
         tuning = lora_tuning(n)
+        meta = lora_card_meta(n)
         detail = {key: tuning[key] for key in ("aliases", "recommended_weight", "cel_weight", "outfit_trigger", "usage")
                   if key in tuning}
-        label = (tuning.get("aliases") or [None])[0] or lora_label(n)
+        cn_label = lora_cn(n)
+        cn_names = lora_cn_names(n)
+        aliases = list(detail.get("aliases") or ())
+        for extra_alias in [*(meta.get("aliases") or ()), *cn_names]:
+            if extra_alias and extra_alias not in aliases:
+                aliases.append(extra_alias)
+        if aliases:
+            detail["aliases"] = aliases
+        short_cn = cn_names[-1] if cn_names else ""
+        label = (tuning.get("aliases") or [None])[0] or short_cn or lora_label(n)
+        if cn_label:
+            detail["cn"] = cn_label
+        if meta.get("notes"):
+            detail["notes"] = meta["notes"]
+        if meta.get("variants"):
+            detail["variants"] = meta["variants"]
+        if meta.get("avoid"):
+            detail["avoid"] = meta["avoid"]
+        if meta.get("weight_range"):
+            detail["weight_range"] = meta["weight_range"]
+        if "recommended_weight" not in detail and meta.get("recommended_weight") is not None:
+            detail["recommended_weight"] = meta["recommended_weight"]
+        if "outfit_trigger" not in detail and meta.get("outfit_trigger"):
+            detail["outfit_trigger"] = meta["outfit_trigger"]
         if character_traits(n):
             detail["identity_tags"] = character_traits(n)
         if model_key(n) in COSTUMES:
             detail["outfit_tags"] = COSTUMES[model_key(n)]
         rows.append({"name": n, "base": m.get("base", ""), "baseKind": kind, "source": m.get("source", ""),
                      "label": label, "triggers": tuning.get("trigger") or "",
+                     "cn": cn_label,
                      **detail})
-    data = {
-        "comfy": COMFY,
-        "checkpoints": options("ckpt"),
-        "unets": options("unet"),
-        "diffusion_models": options("unet"),
-        "vaes": options("vae"),
-        "clips": options("clip"),
-        "controlnets": options("cn"),
-        "upscale_models": options("upscale"),
-        "samplers": options("sampler"),
-        "schedulers": options("scheduler"),
-        "loras": rows,
-    }
+    data = {"comfy": COMFY}
+    loaders = {"checkpoints": "ckpt", "unets": "unet", "vaes": "vae", "clips": "clip",
+               "controlnets": "cn", "upscale_models": "upscale",
+               "samplers": "sampler", "schedulers": "scheduler"}
+    if not args.kind:
+        for key, kind in loaders.items():
+            data[key] = options(kind)
+        data["diffusion_models"] = data["unets"]
+        data["loras"] = rows
+    elif kind_key == "loras":
+        data["loras"] = rows
+    elif kind_key == "unets":
+        data["unets"] = options("unet")
+    else:
+        data[kind_key] = options({"checkpoints": "ckpt", "controlnets": "cn",
+                                  "upscale_models": "upscale", "vaes": "vae",
+                                  "clips": "clip", "samplers": "sampler",
+                                  "schedulers": "scheduler"}[kind_key])
     if args.kind:
-        key = {"ckpt": "checkpoints", "unet": "unets", "vae": "vaes", "clip": "clips",
-               "cn": "controlnets", "lora": "loras", "sampler": "samplers",
-               "scheduler": "schedulers", "upscale": "upscale_models",
-               "upscale_model": "upscale_models"}.get(args.kind)
-        if not key:
-            raise SystemExit("--kind 只认 ckpt/unet/vae/clip/cn/lora/sampler/scheduler/upscale")
+        key = kind_key
         if args.json:
             print(json.dumps({key: data[key]}, ensure_ascii=False, indent=1))
         else:
@@ -1875,7 +2039,52 @@ def cmd_nodes(args):
     return 0
 
 
+def color_polygon(raw):
+    points = json.loads(raw)
+    if not (isinstance(points, list) and 3 <= len(points) <= 32 and all(
+            isinstance(p, list) and len(p) == 2 and all(
+                type(v) in (int, float) and 0 <= v <= 1 for v in p) for p in points)):
+        raise ValueError("color_region 需要 3–32 个归一化坐标")
+    if not sum(x*b-y*a for (x, y), (a, b) in zip(points, points[1:] + points[:1])):
+        raise ValueError("改色区域面积为零")
+    return points
+
+
+def transfer_region_color(source, output, points):
+    """Transfer low-frequency colour before QA, keeping source detail and exterior pixels."""
+    from PIL import Image, ImageOps, ImageDraw, ImageFilter, ImageChops
+    with Image.open(source) as src:
+        original = ImageOps.exif_transpose(src).convert("RGBA")
+    w, h = original.size
+    with Image.open(output) as gen:
+        candidate = gen.convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
+        metadata = dict(gen.text)
+    mask = Image.new("L", (w, h))
+    ImageDraw.Draw(mask).polygon([(round(x*(w-1)), round(y*(h-1))) for x, y in points], fill=255)
+    mask = ImageChops.multiply(mask, mask.filter(ImageFilter.GaussianBlur(max(1, min(w,h)/300))))
+    rgb = original.convert("RGB")
+    blur = ImageFilter.GaussianBlur(max(1, min(w,h)/100))
+    delta = ImageChops.subtract(candidate.filter(blur), rgb.filter(blur), offset=128)
+    tinted = ImageChops.add(rgb, delta, offset=-128)
+    result = Image.composite(tinted, rgb, mask)
+    if original.getchannel("A").getextrema()[0] < 255:
+        result.putalpha(original.getchannel("A"))
+    from PIL.PngImagePlugin import PngInfo
+    info = PngInfo()
+    for key, value in metadata.items():
+        info.add_text(key, value)
+    info.add_text("dsh_color_region", json.dumps(points))
+    result.save(output, format="PNG", pnginfo=info)
+
+
 def cmd_draw(args):
+    region = getattr(args, "color_region", None)
+    if region:
+        if not args.image or args.edit_mode or args.spatial or args.hires or args.upscale or args.base not in (None, "illustrious"):
+            raise SystemExit("改色区域仅支持光辉单图 img2img，不叠加放大。")
+        args.base = "illustrious"
+        if args.denoise is None:
+            args.denoise = 0.5
     deadline = time.monotonic() + args.timeout
     prompt = args.prompt or ""
     args.spatial = parse_spatial(getattr(args, "spatial", None))
@@ -2041,6 +2250,9 @@ def cmd_draw(args):
                 files = submit(g.dump(), save, timeout=deadline - time.monotonic(), out_dir=args.out, check_style=args.check_style, timing=timing, engine="flow", base=base, seed=s)
             else:
                 raise
+        if region:
+            for file in files:
+                transfer_region_color(args.image, file, region)
         stamp_png(files, {
             "dsh_engine": "flow",
             "dsh_steps": steps,
@@ -2273,6 +2485,18 @@ def main():
     if "--dump-triggers" in sys.argv:
         # 空字符串也要导出：它是「显式无触发词」的声明，控制台靠它区分「没有」和「还没填」。
         out = {k: v.get("trigger", "") for k, v in LORA_TUNING.items() if "trigger" in v}
+        # 调校表里没有、但角色卡里声明了 triggers 的词也一起导出，避免控制台再回落训练词。
+        known = {k.casefold() for k in LORA_TUNING}
+        try:
+            for key, info in card_info_all().items():
+                if key in known:
+                    continue
+                if info.get("triggers"):
+                    out[key] = info["triggers"][0]
+                elif info.get("hasTriggers"):
+                    out[key] = ""
+        except Exception:
+            pass
         print(json.dumps(out, ensure_ascii=False, indent=1))
         return 0
     ap = argparse.ArgumentParser(prog="comfy_flow", description="大肥鱼自建工作流引擎（零预设）")
@@ -2317,6 +2541,7 @@ def main():
     c.add_argument("--paired-reference", action="store_true",
                    help="--image 为 refs.py compose 的合成图，左为角色，右为服装或姿势")
     c.add_argument("--denoise", type=float)
+    c.add_argument("--color-region", type=color_polygon)
     c.add_argument("--no-auto-denoise", action="store_true",
                    help="关闭源图自适应（线稿自动抬到 0.88 / 彩图 0.6）")
     c.add_argument("--controlnet", dest="controlnet", choices=["canny", "openpose", "depth"], help="锁姿势/构图（主）")

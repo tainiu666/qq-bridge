@@ -1480,3 +1480,17 @@ test('sing：守卫、参数映射、只生成不发、review 拦截、forceSend
   assert.deepEqual(r.json, { ok: false, error: 'deliver down' });
   assert.ok(h.calls.log.some(call => call[0] === '[sing] 失败：deliver down'));
 });
+
+test('工具翻唱在音源就绪时报幕，纯生成和失效任务不发',async()=>{
+  for(const mode of ['send','preview','expired']){
+    const h=makeHarness({fns:{notifySong:async()=>{},songTaskAllowed:()=>mode!=='expired',
+      singSong:async(root,opts)=>{
+        const source={title:'晴天',artist:'周杰伦'};
+        await opts.onSource?.(source);
+        return {ok:true,source};
+      }}});
+    await h.dispatch({method:'POST',url:'/api/socialV2/sing',body:{key:'group:123',source:'晴天',send:mode!=='preview'}});
+    assert.equal(callCount(h,'notifySong'),mode==='send'?1:0);
+    if(mode==='send')assert.match(h.calls.notifySong[0][1],/翻唱《晴天》.*原唱：周杰伦/);
+  }
+});

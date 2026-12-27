@@ -40,7 +40,7 @@ $PY tools/refs.py compose AUT-0029                      # 立绘+服装拼成单
 `-k`（kind）可选值：
 `spring summer autumn winter sexy lingerie swim party pose_full pose_sexy pose_upper pose_pair face`
 
-中文名/分类/标签来自 `anhao/ai-pose-gallery-zh` 的汉化数据（MIT 代码；图片版权归 ギア @giaaibusi），已用 `tools/merge_zh.py` 全量并入索引，原 4345 条 0 漏（瘦身后索引 3146 条）。字段：`nm` 中文名、`cls` 分类、`sys` 体系、`ang` 角度、`tg` 标签、`srch` 检索串。
+中文名/分类/标签来自 `anhao/ai-pose-gallery-zh` 的汉化数据（MIT 代码；图片版权归 ギア @giaaibusi），已一次性全量并入索引，原 4345 条 0 漏（瘦身后索引 3146 条；当时的合并脚本未随仓库保留）。字段：`nm` 中文名、`cls` 分类、`sys` 体系、`ang` 角度、`tg` 标签、`srch` 检索串。
 
 ## 五机位命名（pose 类）
 

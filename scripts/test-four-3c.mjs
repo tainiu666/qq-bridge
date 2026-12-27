@@ -174,9 +174,12 @@ try {
     const [key, kind, r] = state.ready[0];
     assert.equal(key, 'test-key');
     assert.equal(kind, 'dyx');
-    assert.equal(r.file, ytFile);
+    assert.equal(r.file, state.ready[0][2].file);
+    assert.notEqual(r.file, ytFile, 'sendable file is renamed to the unified platform_time_seq name');
+    assert.match(path.basename(r.file), /^youtube_\d{8}-\d{6}_\d{2,}_watch\.mp4$/);
     assert.equal(r.asGif, false);
-    assert.ok(fs.existsSync(ytFile), 'silent file must be kept for sending');
+    assert.ok(fs.existsSync(r.file), 'silent file must be kept for sending');
+    assert.equal(fs.existsSync(ytFile), false, 'old temp path is moved by rename');
   });
 
   await test('dyx 非B分支只做一次平台判定，第二次若返回 bilibili 也不触发不可达音轨探测', async () => {
@@ -197,7 +200,9 @@ try {
     assert.equal(state.calls.probeVideoAudio.length, 0, 'removed bilibili probe must not run');
     assert.equal(state.fail, 0);
     assert.equal(state.ready.length, 1);
-    assert.equal(state.ready[0][2].file, ytFile);
+    assert.notEqual(state.ready[0][2].file, ytFile);
+    assert.match(path.basename(state.ready[0][2].file), /^other_\d{8}-\d{6}_\d{2,}_silent2\.mp4$/);
+    assert.ok(fs.existsSync(state.ready[0][2].file));
   });
 
   await test('B站直连路径严格传 requireAudio=true 并保留 requireAudio 标记', async () => {

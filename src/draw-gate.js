@@ -18,7 +18,13 @@ import path from 'node:path';
 
 export const QA_THRESHOLD = 85;
 
-export const DRAW_ROUTE_RULE = '【出图：本地优先，云端兜底】默认 comfy_draw。本地确实连不上、显存不足或确认超时未产图才用可用的 generate_image（改图 edit_image），不要传 provider。云端明确报 Service temporarily unavailable（包括 400）或 503 时停止云端重试，若本轮本地未试且允许切换，保留要求和参考图改走一次 comfy_draw。已试过两端就说明原因并停止。超时结果未知先核对原任务，禁止重复提交。参数错误、内容拒绝、质检失败或限定通道不切换。换通道要说明，仍须自检。';
+// 发图质量闸默认严格判定。排障时可显式设 QQB_DRAW_SOFT=1 临时只提示不拦。
+export function drawGateSoft(env = process.env) {
+  const raw = String(env?.QQB_DRAW_SOFT ?? '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
+export const DRAW_ROUTE_RULE = '【出图：本地优先，云端兜底】默认 comfy_draw。本地确实连不上、显存不足或确认超时未产图才用可用的 generate_image（改图 edit_image），不要传 provider。云端明确报 Service temporarily unavailable（包括 400）或 503 时停止云端重试，若本轮本地未试且允许切换，保留要求和参考图改走一次 comfy_draw。已试过两端就说明原因并停止。超时结果未知先核对原任务，禁止重复提交。参数错误或限定通道不切换；云端内容拒绝就回本地重画，默认严格质量闸，FAIL/NEED_EYES 不直接发送。排障时才显式设置 QQB_DRAW_SOFT=1。换通道要说明，仍须自检。';
 
 export function isCloudDrawing(tool) {
   return tool === 'generate_image' || tool === 'generate_images' || tool === 'edit_image';
@@ -182,6 +188,7 @@ export function isGeneratedImage(buffer, opts = {}) {
  * （不能因为分数高就把「不知道是什么状态」当成通过）。
  */
 export function drawVerdict(rec, opts = {}) {
+  const soft = opts.soft === true || (opts.soft === undefined && drawGateSoft(opts.env));
   const threshold = Number.isFinite(opts.threshold) ? opts.threshold : QA_THRESHOLD;
   const audited = opts.audited === true || Boolean(rec && rec.auditedAt);
   const reasons = Array.isArray(rec && rec.reasons) ? [...rec.reasons] : [];
@@ -189,27 +196,28 @@ export function drawVerdict(rec, opts = {}) {
   const score = Number(rec && rec.score);
   const raw = String((rec && rec.verdict) || '').trim().toUpperCase();
   if (!rec) {
-    return { verdict: 'UNKNOWN', sendable: false, needsAudit: false, score: null,
-      reasons: ['没有质量记录：没跑过 qa.py，不能当作通过'], warnings };
+    return { verdict: 'UNKNOWN', sendable: soft, needsAudit: false, score: null,
+      reasons: ['没有质量记录：没跑过 qa.py，不能当作通过'], warnings, softened: soft };
   }
   if (!KNOWN_VERDICTS.includes(raw)) {
-    return { verdict: 'UNKNOWN', sendable: false, needsAudit: false,
+    return { verdict: 'UNKNOWN', sendable: soft, needsAudit: false,
       score: Number.isFinite(score) ? score : null,
-      reasons: reasons.concat('质量记录的状态不可识别（' + (raw || '空') + '），不算通过'), warnings };
+      reasons: reasons.concat('质量记录的状态不可识别（' + (raw || '空') + '），不算通过'), warnings, softened: soft };
   }
   if (!Number.isFinite(score)) {
-    return { verdict: 'FAIL', sendable: false, needsAudit: false, score: null,
-      reasons: reasons.concat('拿不到技术分（自检脚本不可用或超时），不算通过'), warnings };
+    return { verdict: 'FAIL', sendable: soft, needsAudit: false, score: null,
+      reasons: reasons.concat('拿不到技术分（自检脚本不可用或超时），不算通过'), warnings, softened: soft };
   }
   if (score < threshold) {
-    return { verdict: 'FAIL', sendable: false, needsAudit: false, score,
-      reasons: reasons.concat('技术分 ' + score + ' < ' + threshold), warnings };
+    return { verdict: 'FAIL', sendable: soft, needsAudit: false, score,
+      reasons: reasons.concat('技术分 ' + score + ' < ' + threshold), warnings, softened: soft };
   }
   if (raw === 'FAIL') {
-    return { verdict: 'FAIL', sendable: false, needsAudit: false, score, reasons, warnings };
+    return { verdict: 'FAIL', sendable: soft, needsAudit: false, score, reasons, warnings, softened: soft };
   }
   if (raw === 'NEED_EYES') {
-    return { verdict: 'NEED_EYES', sendable: audited, needsAudit: !audited, score, reasons, warnings };
+    // 严格模式要求绑定当前文件的复核确认，软闸仅用于显式排障。
+    return { verdict: 'NEED_EYES', sendable: soft || audited, needsAudit: !audited, score, reasons, warnings, softened: soft && !audited };
   }
   return { verdict: raw, sendable: true, needsAudit: false, score, reasons, warnings };
 }
@@ -226,12 +234,14 @@ export function drawVerdict(rec, opts = {}) {
 export function imageSendDecision(entry, opts = {}) {
   if (opts.isVideo) return { allow: true, code: 'video', message: '' };
   if (!opts.generated) return { allow: true, code: 'not_generated', message: '' };
+  const soft = opts.soft === true || (opts.soft === undefined && drawGateSoft(opts.env));
   if (!entry) {
+    if (soft) return { allow: true, code: 'qa_missing_soft', verdict: 'UNKNOWN', message: '软闸放行：这张生成图还没有质量记录，按提示放行（不再拦发）。' };
     return { allow: false, code: 'qa_missing', verdict: 'UNKNOWN',
       message: '这张是本地生成图，但还没有质量记录。先跑 qa.py / comfy_check 拿到技术分与结构判定，再发。' };
   }
   if (opts.fileSha && entry.sha256 && String(entry.sha256).toLowerCase() !== String(opts.fileSha).toLowerCase()) {
-    return { allow: false, code: 'qa_stale', verdict: 'UNKNOWN',
+    return soft ? { allow: true, code: 'qa_stale_soft', verdict: 'UNKNOWN', message: '软闸放行：sha256 不一致只提示不拦发。' } : { allow: false, code: 'qa_stale', verdict: 'UNKNOWN',
       message: '质量记录绑的不是这张图（sha256 不一致）：记录已过期或被换了文件。重新跑一次 qa.py。' };
   }
   const v = drawVerdict({
@@ -240,11 +250,13 @@ export function imageSendDecision(entry, opts = {}) {
     auditedAt: entry.auditedAt
   }, { threshold: opts.threshold });
   if (v.verdict === 'FAIL') {
+    if (soft) return { allow: true, code: 'qa_fail_soft', verdict: 'FAIL', message: '软闸放行：质量判定 FAIL（' + (v.reasons.join('；') || '结构或技术提示') + '），只作提示，不拦发。' };
     return { allow: false, code: 'qa_fail', verdict: 'FAIL',
       message: '这张图质量判定 FAIL，不许普通发送：' + (v.reasons.join('；') || '结构或技术不过关')
         + '。换种子/换构图重画，不要口头声称已经过关。' };
   }
   if (v.verdict === 'NEED_EYES') {
+    if (soft && !entry.auditedAt) return { allow: true, code: 'qa_needs_eyes_soft', verdict: 'NEED_EYES', message: '软闸放行：待复核图（NEED_EYES）只作提示，不拦发。' };
     if (v.sendable) {
       return { allow: true, code: 'qa_audited', verdict: 'NEED_EYES',
         message: '待复核图已有绑定本文件的复核确认（comfy_audit confirm），按人工确认放行。' };
@@ -256,12 +268,14 @@ export function imageSendDecision(entry, opts = {}) {
         + '只生成拼版不算确认，口头宣称也不算。' };
   }
   if (v.verdict === 'UNKNOWN') {
+    if (soft) return { allow: true, code: 'qa_unknown_soft', verdict: 'UNKNOWN', message: '软闸放行：质量状态不可识别，只作提示，不拦发。' };
     return { allow: false, code: 'qa_unknown', verdict: 'UNKNOWN',
       message: '质量状态不可识别或记录不完整，先重跑 qa.py 再发。' };
   }
   return { allow: true, code: v.verdict === 'WARN' ? 'qa_warn' : 'qa_pass', verdict: v.verdict,
     message: v.verdict === 'WARN'
-      ? '已放行，但有结构提示要自己核对：' + (v.warnings.slice(0, 3).join('；') || '见 qa.py 输出')
+      ? (opts.cloud ? '云端图已放行。WARN 是提醒，不代表细节判定失败，不要仅因 WARN 转回本地重画。' : '已放行，但有结构提示要自己核对：')
+        + (v.warnings.slice(0, 3).join('；') || '见 qa.py 输出')
       : '' };
 }
 
@@ -385,15 +399,36 @@ export function translateFlowArgs(input = {}) {
   return { args, notes };
 }
 
-/**
- * 模型路由：与 tools/comfy_flow.py cmd_draw 开头那段同一条规则。
- * 显式 SDXL 的控制项（ckpt / denoise / ControlNet）一定优先走光辉；
- * 文生图默认光辉；传 image 不给 base 时走千问并补 restyle；显式 base 优先。
- */
+// 旧会话可能显式填了 qwen21 + restyle，单图局部改色需要优先纠正。
+export function isLocalizedColorEdit(input = {}) {
+  if (!input.image || input.editReference || input.spatial ||
+      (input.editMode && input.editMode !== 'restyle')) return false;
+  if (input.colorRegion) return true;
+  const color = /[红橙黄绿青蓝紫粉黑白灰棕金银褐靛]|色系|#[\da-f]{6}\b|\b(?:pink|red|blue|green|yellow|purple|orange|black|white|gold|silver|teal|brown|grey|gray)\b/i;
+  return [input.brief, input.prompt].some(value => String(value || '').split(/[\n。！？；;]/).some(line => {
+    if (/整张图|全图|整体色调|全局|entire image|whole image/i.test(line)) return false;
+    return line.split(/[,，]/).some(part => {
+      if (/(?:别|不要|禁止|无需|不必|不能|不)(?:把|将|改|换)|(?:换成|改为|变成|改成).{0,15}(?:画风|风格|连衣裙|套装|礼服)/.test(part)) return false;
+      if (/^(?:只|仅)(?:改|换).{1,20}颜色/.test(part.trim())) return true;
+      if (/局部(?:改色|换色|调色)|(?:把|将|只改|仅改|只换|仅换|给).{1,30}(?:改色|换色|调色)/.test(part)) return true;
+      const change = part.match(/(.+?)(?:改成|改为|换成|换为|变成|调成|染成|涂成|变为|调为|颜色为|颜色改|改到|染为)(.+)/);
+      if (change && color.test(change[2]) && !/^(?:把|将)?(?:这张图|图片|画面|原图)$/.test(change[1].trim())) return true;
+      return /\b(?:recolou?r|tint|change|turn|paint|dye|make|switch)\b/i.test(part) && color.test(part)
+        && /\b(?:only|just|recolou?r|tint|change .{1,50} to|keep the rest|leave everything else)\b/i.test(line)
+        && !/\b(?:do not|don't|style|outfit change)\b/i.test(part);
+    });
+  }));
+}
+
 export function routeDraw(input = {}) {
+  if (isLocalizedColorEdit(input)) {
+    const denoise = input.denoise ?? 0.5;
+    return { base: 'illustrious', editMode: undefined, denoise,
+      notes: ['局部改色使用光辉 img2img，denoise=' + denoise + '。对照原图检查目标颜色和其他区域，未达标时说明原因，禁止用脚本反复试坐标。'] };
+  }
   const explicitSdxl = Boolean(input.ckpt || input.denoise != null
     || input.controlnet || input.controlnetImage || input.spatial);
-  const out = { base: input.base, editMode: input.editMode, notes: [] };
+  const out = { base: input.base, editMode: input.editMode, denoise: input.denoise, notes: [] };
   if (!out.base) {
     if (input.editMode || input.editReference) out.base = 'qwen21';
     else if (input.image && !explicitSdxl) { out.base = 'qwen21'; out.editMode = 'restyle'; out.notes.push('图生图默认千问，已补 edit_mode=restyle'); }

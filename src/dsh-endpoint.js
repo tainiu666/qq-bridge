@@ -23,8 +23,8 @@ const execFileAsync = promisify(execFile);
 
 /** 单个候选端点的探测上限。探测发生在 5 秒探活循环里，必须短。 */
 const PROBE_TIMEOUT_MS = 1500;
-/** 单次枚举最多探测多少个端口，避免用户机器上开了一堆服务时扫太久。 */
-const MAX_CANDIDATES = 12;
+/** 单次枚举最多探测多少个端口。探测已并行化（最坏 1.5s），上限放宽到 24，避免 DSH 端口被一堆 node 端口挤出候选。 */
+const MAX_CANDIDATES = 24;
 const IS_WINDOWS = process.platform === 'win32';
 
 /** 规范化 DSH 基址：去掉尾部斜杠；不是合法 http(s) 地址时返回 ''。 */
@@ -125,16 +125,36 @@ export async function probeDshBaseUrl(baseUrl, { timeoutMs = PROBE_TIMEOUT_MS, r
  * @param options.current - 配置里的 baseUrl。
  * @returns 去重后的候选基址数组。
  */
-export async function listDshCandidateBaseUrls({ current } = {}) {
+/**
+ * 纯函数：合并候选基址。顺序：DSH_WEB_URL → 配置地址 → harness 进程端口 → node 端口，
+ * 去重后截断到上限。harness 端口整体排在 node 之前，不会被 node 挤掉。
+ */
+export function orderDshCandidateBaseUrls({ envUrl = '', current = '', harnessPorts = [], nodePorts = [], limit = MAX_CANDIDATES } = {}) {
   const candidates = [];
-  const push = (value) => {
+  const seen = new Set();
+  const add = (value) => {
+    if (candidates.length >= limit) return;
     const base = normalizeDshBaseUrl(value);
-    if (base && !candidates.includes(base)) candidates.push(base);
+    if (!base || seen.has(base)) return;
+    seen.add(base);
+    candidates.push(base);
   };
-  push(process.env.DSH_WEB_URL);
-  push(current);
-  if (IS_WINDOWS) for (const port of await windowsListeningPorts()) push(`http://127.0.0.1:${port}`);
-  return candidates.slice(0, MAX_CANDIDATES);
+  add(envUrl);
+  add(current);
+  for (const port of harnessPorts || []) add(`http://127.0.0.1:${port}`);
+  for (const port of nodePorts || []) add(`http://127.0.0.1:${port}`);
+  return candidates;
+}
+
+export async function listDshCandidateBaseUrls({ current } = {}) {
+  const ports = IS_WINDOWS ? await windowsListeningPorts() : { harness: [], node: [] };
+  return orderDshCandidateBaseUrls({
+    envUrl: process.env.DSH_WEB_URL,
+    current,
+    harnessPorts: ports.harness,
+    nodePorts: ports.node,
+    limit: MAX_CANDIDATES,
+  });
 }
 
 /**
@@ -143,7 +163,7 @@ export async function listDshCandidateBaseUrls({ current } = {}) {
  * 只认进程名是 DeepSeek Harness / dsh / electron 的（桌面版就是
  * "DeepSeek Harness.exe"）；`node.exe` 兜底垫后——CLI 方式跑起来的 `dsh web`
  * 是 node.exe，但 node.exe 也可能是任何开发服务器，所以排在最后。
- * @returns 端口号数组（去重、按「像 harness」优先排序）。
+ * @returns {{harness:number[],node:number[]}} 监听端口（像 harness 的在前）。
  */
 async function windowsListeningPorts() {
   let netstatOut = '';
@@ -156,7 +176,7 @@ async function windowsListeningPorts() {
     netstatOut = netstat.stdout;
     tasklistOut = tasklist.stdout;
   } catch {
-    return [];
+    return { harness: [], node: [] };
   }
   const imageByPid = new Map();
   for (const line of tasklistOut.split(/\r?\n/)) {
@@ -175,7 +195,7 @@ async function windowsListeningPorts() {
     if (/deepseek|harness|dsh|electron/i.test(image)) harness.add(port);
     else if (/^node(\.exe)?$/i.test(image)) node.add(port);
   }
-  return [...harness, ...node];
+  return { harness: [...harness], node: [...node] };
 }
 
 /**
@@ -187,9 +207,12 @@ async function windowsListeningPorts() {
  */
 export async function discoverDshBaseUrl({ current, log = () => {}, requiredPresets = [] } = {}) {
   const candidates = await listDshCandidateBaseUrls({ current });
-  for (const base of candidates) {
-    if (await probeDshBaseUrl(base, { requiredPresets })) return base;
-  }
+  if (!candidates.length) return null;
+  // 并行探测（每个候选自带 PROBE_TIMEOUT_MS 上限），按优先级顺序取第一个真正可用的：
+  // 串行探 12 个地址最坏 18s，远超 5s 探活周期；并行后最坏一个超时时间。
+  const results = await Promise.all(candidates.map((base) => probeDshBaseUrl(base, { requiredPresets }).catch(() => false)));
+  const found = candidates.find((_, index) => results[index]);
+  if (found) return found;
   if (candidates.length > 1) {
     const requiredForLog = normalizeRequiredPresets(requiredPresets);
     const suffix = requiredForLog === null || requiredForLog.length ? '（且提供所需 preset）' : '';

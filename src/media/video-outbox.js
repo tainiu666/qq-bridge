@@ -292,9 +292,11 @@ export function createVideoOutbox(deps) {
   const videoNoticeAt = new Map();
   function notifyVideoGate(key, text) {
     try {
-      const last = Number(videoNoticeAt.get(key) || 0);
+      const noticeKey = key + '\n' + String(text || '');
+      const last = Number(videoNoticeAt.get(noticeKey) || 0);
       if (Date.now() - last < 180000) return;
-      videoNoticeAt.set(key, Date.now());
+      videoNoticeAt.set(noticeKey, Date.now());
+      if (videoNoticeAt.size > 500) { for (const [k, at] of videoNoticeAt) if (Date.now() - at >= 180000) videoNoticeAt.delete(k); }
       void sendToQQ(key, text, { ai: true }).catch(() => {});
     } catch {}
   }
@@ -403,12 +405,26 @@ export function createVideoOutbox(deps) {
       log('[video] ' + key + ' 回执未确认，保持原格式不补发：' + String(result.note || '').slice(0, 80));
       const media = result.format === 'gif' ? '动图' : result.format === 'frames' ? '视频预览' : '视频';
       const chat = key.startsWith('group:') ? '群消息' : '聊天记录';
-      const notice = delivery?.historyRetried
-        ? retryNotice(media)
-        : `QQ 没给${media}回执，可能已经发出。请先核对${chat}，我不会自动重发。`;
-      if (!finalNoticeStarted && (!noticeStarted || delivery?.historyRetried)) {
-        const text = noticeStarted ? notice : notice + `${VIDEO_DEDUPE_MS / 60000} 分钟内重贴同一链接会被跳过，确认没收到请等这段时间过后再发。`;
-        await sendToQQ(key, text, { ai: true }).catch(() => {});
+      if (result.riskHold) {
+        // QQ 空回执 = 媒体风控：发送器已按冷却策略处理（冷却结束后最多补发一次），
+        // 这里不再承诺额外重发，也不把「未确认」讲成「肯定没发出去」。
+        const riskNotice = delivery?.historyRetried
+          ? `QQ 空回执（疑似媒体风控），冷却后已按原格式补发一次，仍没有回执。请先核对${chat}，我不会再自动补发。`
+          : `QQ 没给${media}回执（空回执，疑似媒体风控）。请先核对${chat}，我不会自动重发。`;
+        if (!finalNoticeStarted && (!noticeStarted || delivery?.historyRetried)) {
+          const text = noticeStarted || delivery?.historyRetried
+            ? riskNotice
+            : riskNotice + `${VIDEO_DEDUPE_MS / 60000} 分钟内重贴同一链接会被跳过，确认没收到请等这段时间过后再发。`;
+          await sendToQQ(key, text, { ai: true }).catch(() => {});
+        }
+      } else {
+        const notice = delivery?.historyRetried
+          ? retryNotice(media)
+          : `QQ 没给${media}回执，可能已经发出。请先核对${chat}，我不会自动重发。`;
+        if (!finalNoticeStarted && (!noticeStarted || delivery?.historyRetried)) {
+          const text = noticeStarted ? notice : notice + `${VIDEO_DEDUPE_MS / 60000} 分钟内重贴同一链接会被跳过，确认没收到请等这段时间过后再发。`;
+          await sendToQQ(key, text, { ai: true }).catch(() => {});
+        }
       }
     } else if (result.sendStatus === 'failed') {
       if (item.parentSource) downloads.forget(key, item.parentSource);

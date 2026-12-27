@@ -12,7 +12,7 @@ const CATS = {
 };
 const CAT_LABEL = { all: '全部', char: '角色', style: '风格画质', pose: '姿势表情', cloth: '服装', anatom: '解剖', video: '视频', other: '其他' };
 
-let state = { data: null, q: '', cat: 'char', base: 'all', target: 'guanghui', series: '', view: 'cards', lastSig: '', timer: null, flash: '' };
+let state = { data: null, q: '', cat: 'char', base: 'all', target: 'guanghui', series: '', card: 'all', editing: null, view: 'cards', lastSig: '', timer: null, flash: '' };
 
 const catOf = (cn) => {
   const head = String(cn || '').split('·')[0];
@@ -61,6 +61,9 @@ function loraCopy(text, notice = '') {
 }
 
 const items = () => (state.data && state.data.loras) || [];
+const cardTags = (it, key) => (Array.isArray(it && it[key]) ? it[key] : []);
+const hasCard = (it) => cardTags(it, 'identityTags').length > 0 || cardTags(it, 'outfitTags').length > 0;
+const issuesOf = (it) => (Array.isArray(it && it.cardIssues) ? it.cardIssues : []);
 
 function filtered() {
   const q = state.q.trim().toLowerCase();
@@ -68,8 +71,15 @@ function filtered() {
     if (state.cat !== 'all' && catOf(it.cn) !== state.cat) return false;
     if (state.base !== 'all' && groupOf(it) !== state.base) return false;
     if (state.series && seriesOf(it) !== state.series) return false;
+    if (state.card === 'has' && !hasCard(it)) return false;
+    if (state.card === 'missing' && !(catOf(it.cn) === 'char' && !hasCard(it))) return false;
+    if (state.card === 'issue' && !issuesOf(it).length) return false;
     if (!q) return true;
-    return [it.cn, it.group, it.file, it.trigger, it.outputName, seriesOf(it)].join(' ').toLowerCase().includes(q);
+    const variants = Array.isArray(it.variants) ? it.variants : [];
+    return [it.cn, it.group, it.file, it.trigger, it.outputName, seriesOf(it), it.notes || '',
+      ...cardTags(it, 'identityTags'), ...cardTags(it, 'outfitTags'),
+      ...cardTags(it, 'cardAliases'), ...cardTags(it, 'cardTriggers'), ...cardTags(it, 'avoid'),
+      ...variants.flatMap((v) => [v.name || '', v.trigger || '', ...(v.aliases || []), v.notes || ''])].join(' ').toLowerCase().includes(q);
   }).sort((a, b) => String(a.cn || a.file).localeCompare(String(b.cn || b.file), 'zh') || (b.mb - a.mb));
 }
 
@@ -127,12 +137,17 @@ function renderStats() {
   const gb = all.reduce((n, x) => n + (x.mb || 0), 0) / 1024;
   const missChar = all.filter((x) => catOf(x.cn) === 'char' && !x.trigger).length;
   const needless = all.filter((x) => catOf(x.cn) !== 'char' && !x.trigger).length;
+  const missingCard = all.filter((x) => catOf(x.cn) === 'char' && !hasCard(x)).length;
+  const cardIssueCount = all.filter((x) => issuesOf(x).length).length;
   const cells = [
     ['总计', all.length, '条 LoRA'],
     ['光辉', all.filter((x) => groupOf(x) === 'guanghui').length, '条 SDXL 可用'],
     ['千问', all.filter((x) => groupOf(x) === 'qwen').length, '条 qwen21 专用'],
     ['H3 视频', all.filter((x) => groupOf(x) === 'h3').length, '条视频专用'],
-    ['角色', chars.length, '条角色卡'],
+    ['角色', chars.length, '条角色'],
+    ['已建卡', all.filter((x) => hasCard(x)).length, '条有身份词'],
+    ['缺角色卡', missingCard, '条待补'],
+    ['卡片告警', cardIssueCount, '条待核对'],
     ['作品', series.size, '个系列'],
     ['缺触发词', missChar, '条角色待补'],
     ['无需触发词', needless, '条画质/视频类'],
@@ -177,6 +192,19 @@ function renderCards(list) {
     const pct = Math.max(0, Math.min(100, Number(score || 0) / 6 * 100));
     const series = seriesOf(it);
     const mismatch = groupOf(it) !== state.target;
+    const tags = cardTags(it, 'identityTags');
+    const issues = issuesOf(it);
+    const cardRow = cat === 'char' || tags.length
+      ? '<div class="lr-row lr-cardrow">'
+        + (tags.length ? '<span class="lr-badge lr-card-ok">角色卡 ' + tags.length + '</span>' : '<span class="lr-badge lr-card-missing">缺角色卡</span>')
+        + (issues.length ? '<span class="lr-badge lr-card-warn" title="' + esc(issues.join('；')) + '">⚠ ' + esc(issues[0]) + '</span>' : '')
+        + '</div>'
+        + (tags.length ? '<div class="lr-tags" title="' + esc(tags.join(', ')) + '">' + tags.slice(0, 6).map((t) => '<span class="lr-tag">' + esc(t) + '</span>').join('') + (tags.length > 6 ? '<span class="lr-tag more">+' + (tags.length - 6) + '</span>' : '') + '</div>' : '')
+      : '';
+    const actions = '<div class="lr-actions">'
+      + (tags.length ? '<button class="small" type="button" data-copy="' + encodeURIComponent(tags.join(', ')) + '" title="复制角色卡外观词">复制外观</button>' : '')
+      + (cat === 'char' || tags.length ? '<button class="small" type="button" data-card-edit="' + encodeURIComponent(it.file) + '">' + (tags.length ? '编辑' : '建卡') + '</button>' : '')
+      + copyUsageButton(it) + '</div>';
     return '<div class="lr-card' + (mismatch ? ' lr-bad' : '') + '" style="--lr-accent:' + color + '">'
       + '<h4 title="' + esc(it.cn || it.file) + '">' + esc(it.cn || it.group || it.file) + '</h4>'
       + (mismatch
@@ -190,9 +218,10 @@ function renderCards(list) {
       + '<div class="lr-row"><span class="lr-badge" style="color:' + color + '">' + esc(series) + '</span>'
         + '<span class="lr-badge" style="color:' + baseColor(it.base, it) + '" title="底座 ' + esc(it.base || '未知') + '">' + esc(baseShort(it.base, it)) + (it.dim ? ' · dim ' + it.dim : '') + '</span>'
         + '<span class="lr-badge">' + it.mb + 'MB</span></div>'
+      + cardRow
       + '<div class="lr-bar" title="启发式评分 ' + esc(String(score ?? 0)) + '"><i style="width:' + pct + '%"></i></div>'
       + '<div class="lr-footrow"><span title="' + esc(it.file) + '">' + esc(String(it.file).split('\\').pop()) + '</span>'
-        + copyUsageButton(it) + '</div>'
+        + actions + '</div>'
       + '</div>';
   }).join('');
 }
@@ -204,15 +233,23 @@ function copyUsageButton(it) {
 function renderTable(list) {
   const body = document.getElementById('loraRolesBody');
   if (!body) return;
-  if (!list.length) { body.innerHTML = '<tr><td colspan="7" class="meta">没有匹配的 LoRA</td></tr>'; return; }
+  if (!list.length) { body.innerHTML = '<tr><td colspan="8" class="meta">没有匹配的 LoRA</td></tr>'; return; }
   body.innerHTML = list.map((it) => {
     const cat = catOf(it.cn);
     const color = (CATS[cat] || CATS.other).color;
     const trig = it.trigger || '';
     const score = (it.rank !== null && it.rank !== undefined) ? (it.rank + '（人工）') : String(it.heuristic ?? '');
+    const tags = cardTags(it, 'identityTags');
+    const issues = issuesOf(it);
+    const cardCell = cat === 'char' || tags.length
+      ? (tags.length ? '<span class="lr-tag">' + tags.length + ' 词</span>' : '<span class="lr-badge lr-card-missing">缺卡</span>')
+        + (issues.length ? ' <span class="lr-badge lr-card-warn" title="' + esc(issues.join('；')) + '">⚠</span>' : '')
+        + ' <button class="small" type="button" data-card-edit="' + encodeURIComponent(it.file) + '">' + (tags.length ? '编辑' : '建卡') + '</button>'
+      : '<span class="meta">—</span>';
     return '<tr>'
       + '<td><span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:' + color + ';margin-right:6px"></span><strong>' + esc(it.cn || it.group || it.file) + '</strong></td>'
       + '<td>' + (trig ? '<code style="cursor:pointer" data-copy="' + encodeURIComponent(trig) + '">' + esc(trig) + '</code>' : '<span class="meta">—</span>') + '</td>'
+      + '<td>' + cardCell + '</td>'
       + '<td class="meta">' + esc(it.file) + '</td>'
       + '<td class="meta"' + (groupOf(it) !== state.target ? ' style="color:#e03131"' : '') + '>' + esc(baseShort(it.base, it)) + (it.dim ? ' · dim ' + it.dim : '') + (groupOf(it) !== state.target ? ' ⚠' : '') + '</td>'
       + '<td class="meta">' + it.mb + 'MB</td>'
@@ -263,6 +300,79 @@ async function loadLoraRoles(force) {
   }
 }
 
+function openCardEditor(file) {
+  const it = items().find((x) => x.file === file);
+  const modal = document.getElementById('loraCardModal');
+  if (!it || !modal) return;
+  state.editing = it;
+  const tags = cardTags(it, 'identityTags');
+  const issues = issuesOf(it);
+  document.getElementById('loraCardTitle').textContent = (it.cn || it.group || it.file) + ' · 角色卡';
+  document.getElementById('loraCardFile').textContent = it.file;
+  document.getElementById('loraCardIssues').innerHTML = issues.length
+    ? issues.map((x) => '<span class="lr-badge lr-card-warn">⚠ ' + esc(x) + '</span>').join(' ')
+    : '<span class="lr-badge lr-card-ok">' + (hasCard(it) ? '结构校验通过' : '尚未建卡，保存后生成覆盖层') + '</span>';
+  document.getElementById('loraCardTrigger').value = it.trigger || '';
+  document.getElementById('loraCardIdentity').value = tags.join(', ');
+  document.getElementById('loraCardOutfit').value = cardTags(it, 'outfitTags').join(', ');
+  document.getElementById('loraCardWeight').value = it.recommendedWeight ?? '';
+  document.getElementById('loraCardAliases').value = cardTags(it, 'cardAliases').join(', ');
+  document.getElementById('loraCardOutfitTrigger').value = it.outfitTrigger || '';
+  document.getElementById('loraCardAvoid').value = cardTags(it, 'avoid').join(', ');
+  document.getElementById('loraCardVariants').value = JSON.stringify(Array.isArray(it.variants) ? it.variants : [], null, 1);
+  document.getElementById('loraCardNotes').value = it.notes || '';
+  state.cardDefaults = {
+    weight: String(it.recommendedWeight ?? ''),
+    aliases: cardTags(it, 'cardAliases').join(', '),
+    outfitTrigger: it.outfitTrigger || '',
+    avoid: cardTags(it, 'avoid').join(', '),
+    variants: JSON.stringify(Array.isArray(it.variants) ? it.variants : []),
+  };
+  modal.hidden = false;
+  document.getElementById('loraCardIdentity').focus();
+}
+
+function closeCardEditor() {
+  const modal = document.getElementById('loraCardModal');
+  if (modal) modal.hidden = true;
+  state.editing = null;
+}
+
+function saveCardEditor(reset) {
+  const it = state.editing;
+  if (!it) return;
+  const payload = reset ? { file: it.file, reset: true } : {
+    file: it.file,
+    identity: document.getElementById('loraCardIdentity').value,
+    outfit: document.getElementById('loraCardOutfit').value,
+    notes: document.getElementById('loraCardNotes').value,
+  };
+  if (!reset) {
+    const trigger = document.getElementById('loraCardTrigger').value.trim();
+    if (trigger !== (it.trigger || '')) payload.trigger = trigger;
+    const defaults = state.cardDefaults || {};
+    const weight = document.getElementById('loraCardWeight').value.trim();
+    if (weight !== (defaults.weight ?? '')) payload.recommended_weight = weight === '' ? null : Number(weight);
+    const aliases = document.getElementById('loraCardAliases').value.trim();
+    if (aliases !== (defaults.aliases ?? '')) payload.aliases = aliases;
+    const outfitTrigger = document.getElementById('loraCardOutfitTrigger').value.trim();
+    if (outfitTrigger !== (defaults.outfitTrigger ?? '')) payload.outfit_trigger = outfitTrigger;
+    const avoid = document.getElementById('loraCardAvoid').value.trim();
+    if (avoid !== (defaults.avoid ?? '')) payload.avoid = avoid;
+    const variantsRaw = document.getElementById('loraCardVariants').value.trim() || '[]';
+    if (variantsRaw !== (defaults.variants ?? '[]')) {
+      try { payload.variants = JSON.parse(variantsRaw); }
+      catch { showConsoleToast('形态 variants 不是合法 JSON'); return; }
+    }
+  }
+  api('/api/loras/card', 'POST', payload).then((d) => {
+    if (!d || d.ok !== true) throw new Error((d && d.error) || '接口返回失败');
+    showConsoleToast(reset ? '已恢复内置角色卡' : '角色卡已保存');
+    closeCardEditor();
+    void loadLoraRoles(true);
+  }).catch((e) => showConsoleToast('保存失败：' + e.message));
+}
+
 function startPolling() {
   if (state.timer) return;
   state.timer = setInterval(() => {
@@ -282,10 +392,14 @@ document.addEventListener('DOMContentLoaded', () => {
   const refresh = document.getElementById('loraRolesRefresh');
   if (!search) return;
   search.addEventListener('input', () => { state.q = search.value; render(); });
+  const cardFilter = document.getElementById('loraCardFilter');
+  cardFilter && cardFilter.addEventListener('change', () => { state.card = cardFilter.value; render(); });
   seg && seg.addEventListener('click', (ev) => {
     const b = ev.target.closest('button[data-cat]');
     if (!b) return;
-    state.cat = b.dataset.cat; state.series = ''; render();
+    state.cat = b.dataset.cat; state.series = ''; state.card = 'all';
+    if (cardFilter) cardFilter.value = 'all';
+    render();
   });
   document.getElementById('loraBaseSeg')?.addEventListener('click', (ev) => {
     const b = ev.target.closest('button[data-base]');
@@ -315,6 +429,8 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   refresh && refresh.addEventListener('click', () => void loadLoraRoles(true));
   const onClick = (ev) => {
+    const edit = ev.target.closest('[data-card-edit]');
+    if (edit) { openCardEditor(decodeURIComponent(edit.dataset.cardEdit)); return; }
     const t = ev.target.closest('[data-copy]');
     if (t) { loraCopy(decodeURIComponent(t.dataset.copy)); return; }
     const fill = ev.target.closest('[data-fill]');
@@ -342,6 +458,19 @@ document.addEventListener('DOMContentLoaded', () => {
   };
   document.getElementById('loraRolesCards')?.addEventListener('click', onClick);
   document.getElementById('loraRolesBody')?.addEventListener('click', onClick);
+  const modal = document.getElementById('loraCardModal');
+  document.getElementById('loraCardClose')?.addEventListener('click', closeCardEditor);
+  document.getElementById('loraCardSave')?.addEventListener('click', () => saveCardEditor(false));
+  document.getElementById('loraCardReset')?.addEventListener('click', () => {
+    if (window.confirm('恢复为内置角色卡？运行期覆盖会删除。')) saveCardEditor(true);
+  });
+  document.getElementById('loraCardCopy')?.addEventListener('click', () => {
+    const tags = cardTags(state.editing, 'identityTags');
+    if (!tags.length) { showConsoleToast('还没有外观词'); return; }
+    loraCopy(tags.join(', '), '已复制角色卡外观词');
+  });
+  modal && modal.addEventListener('click', (ev) => { if (ev.target === modal) closeCardEditor(); });
+  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && modal && !modal.hidden) closeCardEditor(); });
   startPolling();
 });
 

@@ -125,7 +125,31 @@ def sync_once():
     if org_code != 0:
         return False
     dump_triggers()
+    audit_cards()
     return True
+
+
+def audit_cards():
+    """把角色卡缺卡/告警写进日志，避免新 LoRA 加进来后没人发现没建卡。"""
+    code, out, sec = run([os.path.join(ROOT, "tools", "character_cards.py"), "audit", "--json"], full=True)
+    if code not in (0, 1):
+        log("角色卡审计失败 exit=%d" % code)
+        return
+    try:
+        data = json.loads(out.strip())
+    except Exception as e:
+        log("角色卡审计解析失败 %s" % e)
+        return
+    missing = data.get("missing") or []
+    issues = data.get("issues") or {}
+    if missing or issues:
+        log("角色卡待处理：缺卡 %d / 告警 %d" % (len(missing), len(issues)))
+        for key in missing[:8]:
+            log("  | 缺卡 " + str(key))
+        for key, rows in list(issues.items())[:8]:
+            log("  | 告警 %s：%s" % (key, "；".join(rows)))
+    else:
+        log("角色卡审计通过（%d 张）" % data.get("cards", 0))
 
 
 def dump_triggers():

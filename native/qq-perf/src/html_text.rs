@@ -73,56 +73,86 @@ fn wb(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn no_comment(s: &[u8]) -> Vec<u8> {
-    let mut o = vec![];
+fn no_comment(s: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    // Most pages have no comments. Borrow the input until a complete pair is found.
+    let mut o = Vec::new();
+    let mut start = 0;
     let mut i = 0;
-    while i < s.len() {
-        if eq(s, i, b"<!--") {
-            if let Some(p) = find(s, b"-->", i + 4) {
-                o.push(b' ');
-                i = p + 3;
-                continue;
-            }
+    while let Some(offset) = s[i..].iter().position(|&c| c == b'<') {
+        i += offset;
+        if s[i..].starts_with(b"<!--") {
+            let Some(end) = find(s, b"-->", i + 4) else {
+                break;
+            };
+            o.extend_from_slice(&s[start..i]);
+            o.push(b' ');
+            i = end + 3;
+            start = i;
+        } else {
+            i += 1;
         }
-        o.push(s[i]);
-        i += 1
     }
-    o
+    if start == 0 {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    o.extend_from_slice(&s[start..]);
+    std::borrow::Cow::Owned(o)
 }
 
-fn raw_strip(s: &[u8]) -> Vec<u8> {
-    let mut o = vec![];
+fn raw_strip(s: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut out = Vec::new();
+    let mut start = 0;
     let mut i = 0;
-    'a: while i < s.len() {
-        if s[i] == b'<' {
-            for n in RAW {
-                let b = n.as_bytes();
-                let a = i + 1 + b.len();
-                if eq(s, i + 1, b) && (a >= s.len() || !wb(s[a])) && s[a..].contains(&b'>') {
-                    let mut f = a + s[a..].iter().position(|&c| c == b'>').unwrap() + 1;
-                    while let Some(q) = find(s, b"</", f) {
-                        let z = q + 2;
-                        if eq(s, z, b) && z + b.len() < s.len() && s[z + b.len()] == b'>' {
-                            o.push(b' ');
-                            i = z + b.len() + 1;
-                            continue 'a;
-                        }
-                        f = q + 1
-                    }
-                }
-            }
+    // A failed search proves there is no closing tag of this kind in the suffix.
+    let mut missing = [false; RAW.len()];
+    'scan: while let Some(offset) = s[i..].iter().position(|&c| c == b'<') {
+        i += offset + 1;
+        if !matches!(
+            s.get(i),
+            Some(b's' | b'S' | b'n' | b'N' | b't' | b'T' | b'i' | b'I')
+        ) {
+            continue;
         }
-        o.push(s[i]);
-        i += 1
+        for (index, name) in RAW.iter().enumerate() {
+            let tag = name.as_bytes();
+            let a = i + tag.len();
+            if missing[index] || !eq(s, i, tag) || a >= s.len() || wb(s[a]) {
+                continue;
+            }
+            let Some(end) = s[a..].iter().position(|&c| c == b'>') else {
+                break 'scan;
+            };
+            let mut from = a + end + 1;
+            while let Some(q) = find(s, b"</", from) {
+                let after = q + 2 + tag.len();
+                if eq(s, q + 2, tag) && s.get(after) == Some(&b'>') {
+                    out.extend_from_slice(&s[start..i - 1]);
+                    out.push(b' ');
+                    i = after + 1;
+                    start = i;
+                    continue 'scan;
+                }
+                from = q + 2;
+            }
+            missing[index] = true;
+        }
     }
-    o
+    if start == 0 {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    out.extend_from_slice(&s[start..]);
+    std::borrow::Cow::Owned(out)
 }
 
 fn tags(s: &[u8]) -> Vec<u8> {
-    let mut o = vec![];
+    let mut o = Vec::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
         if s[i] == b'<' {
+            if !s[i + 1..].contains(&b'>') {
+                o.extend_from_slice(&s[i..]);
+                break;
+            }
             if eq(s, i + 1, b"br") {
                 let mut j = i + 3;
                 while j < s.len() && s[j].is_ascii_whitespace() {
@@ -244,45 +274,73 @@ fn decode(s: &str) -> String {
     o
 }
 
+// JS trim includes BOM and excludes NEXT LINE.
+fn trim_js(c: char) -> bool {
+    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
+}
+
 pub fn html_to_text(html: &str) -> String {
-    let t = String::from_utf8_lossy(&tags(&raw_strip(&no_comment(html.as_bytes())))).into_owned();
-    let d = decode(&t);
-    let mut u = String::with_capacity(d.len());
-    let mut sp = false;
-    for c in d.chars() {
-        if c == '\r' {
-            continue;
-        }
-        if c == ' ' || c == '\t' || c == '\u{a0}' {
-            if !sp {
-                u.push(' ')
+    let bytes = tags(&raw_strip(&no_comment(html.as_bytes())));
+    // Tags only cut at ASCII boundaries. Avoid copying the tag buffer to decode it.
+    let text = String::from_utf8(bytes).expect("tag boundaries preserve UTF-8");
+    let decoded = if text.contains('&') {
+        decode(&text)
+    } else {
+        text
+    };
+    let mut out = String::with_capacity(decoded.len());
+    let mut space = false;
+    let mut newlines = 0;
+    for c in decoded.chars() {
+        match c {
+            '\r' => continue,
+            ' ' | '\t' | '\u{a0}' => space = newlines == 0,
+            '\n' => {
+                space = false;
+                if newlines < 2 {
+                    out.push('\n');
+                    newlines += 1;
+                }
             }
-            sp = true
-        } else {
-            u.push(c);
-            sp = false
+            _ => {
+                if space {
+                    out.push(' ');
+                    space = false;
+                }
+                newlines = 0;
+                out.push(c);
+            }
         }
     }
-    let v: Vec<&str> = u.split('\n').map(|x| x.trim_matches(' ')).collect();
-    let j = v.join("\n");
-    let mut z = String::new();
-    let mut n = 0;
-    for c in j.chars() {
-        if c == '\n' {
-            n += 1
-        } else {
-            n = 0
-        }
-        if n <= 2 {
-            z.push(c)
-        }
+    let end = out.trim_end_matches(trim_js).len();
+    out.truncate(end);
+    let start = out.len() - out.trim_start_matches(trim_js).len();
+    if start > 0 {
+        out.drain(..start);
     }
-    z.trim().to_string()
+    out
 }
 
 #[cfg(test)]
 mod t {
     use super::html_to_text;
+    #[test]
+    fn edge_cases() {
+        assert_eq!(
+            html_to_text("a<!--x-->b<!--unfinished"),
+            "a b<!--unfinished"
+        );
+        assert_eq!(
+            html_to_text("甲<script>x</script>乙<svg>z</svg>丙"),
+            "甲 乙 丙"
+        );
+        assert_eq!(html_to_text("a<script>one<script>two"), "a one two");
+        assert_eq!(
+            html_to_text("\u{feff}甲 \r \n \n\n 乙 \u{feff}"),
+            "甲\n\n乙"
+        );
+        assert_eq!(html_to_text("x<角度"), "x<角度");
+    }
     #[test]
     fn aligns() {
         let h = html_to_text;

@@ -1,5 +1,6 @@
 import { resolveMediaFfmpegPath } from '../ffmpeg-path.js';
 import { albumQuietNotice } from '../album-delivery.js';
+import { nameVideoFile, platformKeyForVideo } from '../video-file-name.js';
 
 export function createVideoWorkers(deps) {
   const {
@@ -130,6 +131,10 @@ export function createVideoWorkers(deps) {
         try { fs.unlinkSync(r.file); } catch {}
         return;
       }
+      try {
+        const named = nameVideoFile(r.file, { url, platform: 'bili' });
+        if (named && named !== r.file) { r.file = named; log('[bili] 视频命名：' + path.basename(named)); }
+      } catch {}
       await rememberVideoFileSource(key, r.file, [url, r.sourceUrl]);
       r.asGif = asGif;
       r.requireAudio = !asGif;
@@ -169,6 +174,10 @@ export function createVideoWorkers(deps) {
         const durationSec = Number((await probeVideoMetaV2(file)).duration) || Number(video.duration) || 0;
         if (durationSec > BILI_LIMITS.maxDurationSec) throw new Error('视频时长超限');
         if (!autoVideoAllowed(key, item.delivery, [source])) break;
+        try {
+          const named = nameVideoFile(file, { url: source || video.url, platform: 'x' });
+          if (named && named !== file) { file = named; log('[dyx] X 视频命名：' + path.basename(named)); }
+        } catch {}
         await rememberVideoFileSource(key, file, [video.url, result.sourceUrl].filter(Boolean));
         await sendReadyVideo(key, 'dyx', {
           file, title: '[' + (index + 1) + '/' + probe.videos.length + '] ' + (probe.title || ''),
@@ -204,6 +213,7 @@ export function createVideoWorkers(deps) {
       // 三条路谁成用谁：抖音直取 / yt-dlp 直连 / 第三方站兜底
       let got = null;
       let nativeGif = false;
+      let xMeta = null;
       const selectedX = isXStatusLinkV2(url) && xVideoNumber(url) > 0;
       // X 可提前探测和下载单项。共享浏览器、图集和整帖操作等前项退出。
       if (turn && !isXStatusLinkV2(url)) {
@@ -288,7 +298,7 @@ export function createVideoWorkers(deps) {
           if (dy.ok && dy.buffer && dy.buffer.length > 4096) {
             const f = path.join(dir, 'dyx-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.mp4');
             await writeMediaBuffer(f, dy.buffer);
-            got = { ok: true, file: f, bytes: dy.bytes || dy.buffer.length, title: '', author: '', sourceUrl: dy.sourceUrl || finalUrl, source: 'douyin' };
+            got = { ok: true, file: f, bytes: dy.bytes || dy.buffer.length, title: dy.title || '', author: dy.author || '', sourceUrl: dy.sourceUrl || finalUrl, source: 'douyin' };
             log('[dyx] 抖音直取成功 ' + ((dy.bytes || 0) / 1048576).toFixed(2) + 'MB' + (dy.note ? '（' + dy.note + '）' : ''));
           } else {
             got = { ok: false, error: '抖音未返回指定作品的可用视频流' };
@@ -300,17 +310,35 @@ export function createVideoWorkers(deps) {
         }
       } else {
         // ②.0 【2026-11-29】X 先判类型：图集直接发图，别拿 yt-dlp / 第三方站硬啃
-        if (isXStatusLinkV2(url)) {
+        let missingX = false;
+        async function classifyX(refresh404 = false) {
           let probe = null;
-          try { probe = await getXMediaViaFx(url, { timeoutMs: 12000 }); }
+          try { probe = await getXMediaViaFx(url, refresh404
+            ? { timeoutMs: 8000, getxbotTimeoutMs: 5000, refresh404, waitTransient: true, alternateSources: true }
+            : { timeoutMs: 12000 }); }
           catch (e) { probe = { ok: false, kind: 'unavailable', error: String(e?.message ?? e) }; }
+          if (probe && (probe.title || probe.author)) {
+            xMeta = {
+              title: String(probe.title || '').trim() || xMeta?.title || '',
+              author: String(probe.author || '').trim() || xMeta?.author || ''
+            };
+          }
+          missingX = probe?.kind === 'unavailable';
+          if (refresh404) {
+            log('[dyx] X 重新解析 kind=' + probe?.kind);
+            if (deferIfPaused?.()) return;
+          }
+          if (missingX) {
+            const reason = String(probe.error || '').match(/HTTP \d{3}|冷却中|timeout|timed out|aborted|fetch failed/i);
+            log('[dyx] X 暂不可用 reason=' + (reason?.[0] || 'unknown'));
+          }
           log('[dyx] X 探测 kind=' + String(probe && probe.kind)
             + ' photos=' + ((probe && probe.photos && probe.photos.length) || 0)
             + ' videos=' + ((probe && probe.videos && probe.videos.length) || 0)
             + ' url=' + String(url).slice(0, 100));
-          if (turn && (probe?.kind !== 'video' || probe.videos?.length !== 1 || item.completed)) {
-            await turn;
-            if (deferIfPaused()) return;
+          if (probe?.kind !== 'video' || probe.videos?.length !== 1 || item.completed) {
+            if (turn) await turn;
+            if (deferIfPaused?.()) return;
           }
           if (probe && probe.kind === 'photos') {
             // 图集由逐张回执账本管理，不要把已开始发图的任务当作视频下载重放。
@@ -393,7 +421,9 @@ export function createVideoWorkers(deps) {
               log('[dyx] X 直链未成：' + String(x.error).slice(0, 100));
             }
           }
+          return 'continue';
         }
+        if (isXStatusLinkV2(url) && await classifyX() !== 'continue') return;
         if (turn) await turn;
         // ② 非抖音：yt-dlp 原生支持的平台先直连（快、绕开第三方站与 Cloudflare）
         const plat = ytdlpPlatform(url);
@@ -421,7 +451,10 @@ export function createVideoWorkers(deps) {
           } catch (e) { log('[dyx] yt-dlp 异常：' + String(e?.message ?? e).slice(0, 120)); }
         }
         // yt-dlp 失败后可重试 X 来源，原生动图仍走 GIF 发送链路。
-        if (!got && isXStatusLinkV2(url)) {
+        // 首次接口失败可能是暂时的。视频专用接口会丢掉恢复后的图集或多项媒体。
+        if (!got && missingX) {
+          if (await classifyX(true) !== 'continue') return;
+        } else if (!got && isXStatusLinkV2(url)) {
           const x = await downloadXDirectBuffer(url, BILI_LIMITS.maxBytes);
           if (x.ok) {
             const file = path.join(dir, 'fx-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6) + '.mp4');
@@ -446,6 +479,8 @@ export function createVideoWorkers(deps) {
             maxBytes: BILI_LIMITS.maxBytes,
             log: (m) => log(m)
           });
+          // 慢速兜底结束后只再查一次。只有仍未解析、未交付任何媒体时才会进入。
+          if (!got?.ok && missingX && await classifyX(true) !== 'continue') return;
         }
       }
       if (!got) got = { ok: false, error: selectedX ? '没有取到链接指定的 X 视频' : '没有可用的下载路径' };
@@ -466,6 +501,17 @@ export function createVideoWorkers(deps) {
       }
       const probe = await probeVideoMetaV2(got.file);
       const durationSec = Number(got.durationSec) || Number(probe.duration) || 0;
+      // X 走第三方站/yt-dlp 兜底时标题作者可能是站点给的；有 X 侧探测结果就以推文自身元数据为准。
+      if (isXStatusLinkV2(url) && xMeta && got?.ok) {
+        if (xMeta.title) got.title = xMeta.title;
+        if (xMeta.author) got.author = xMeta.author;
+      }
+      if (got.file) {
+        try {
+          const named = nameVideoFile(got.file, { url, platform: platformKeyForVideo(url, platform), hint: platform });
+          if (named && named !== got.file) { got.file = named; log('[dyx] 视频命名：' + path.basename(named)); }
+        } catch {}
+      }
       const r = { file: got.file, title: got.title, uploader: got.author, durationSec,
         asGif: asGif || nativeGif || got.asGif === true };
       const downloadedSource = videoSourceId(got.sourceUrl);

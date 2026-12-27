@@ -5,6 +5,17 @@ import { assertApplyAcceptance, buildDispatchPlan, chooseRoute, normalizeTaskSpe
 const base = { title: '小修复', goal: '修复一个明确问题', files: ['src/a.mjs'], tests: ['src/a.mjs'] };
 
 test('简单单文件任务留在主会话', () => assert.equal(chooseRoute(base), 'direct'));
+test('重复规范化仍保留固定模型，缺项、空值或非字符串不会静默退回默认线路', () => {
+  const pinned = normalizeTaskSpec({ ...base, dispatch: true, provider: ' fixture ', model: ' vendor/worker ' });
+  const plan = buildDispatchPlan(pinned);
+  assert.deepEqual(plan.args.slice(6, 10), ['--provider', 'fixture', '--model', 'vendor/worker']);
+  assert.equal(plan.spec.model, 'vendor/worker');
+  assert.equal(chooseRoute({ ...base, provider: 'p', model: 'm' }), 'direct');
+  for (const pair of [{ provider: 'p' }, { model: 'm' }, { provider: ' ', model: 'm' },
+    { provider: 'p', model: null }, { provider: 1, model: 'm' }]) {
+    assert.throws(() => buildDispatchPlan({ ...base, dispatch: true, ...pair }), /provider.*model/);
+  }
+});
 test('明确分发、多文件或并行任务进入 DSH', () => {
   assert.equal(chooseRoute({ ...base, dispatch: true }), 'dsh');
   assert.equal(chooseRoute({ ...base, files: ['src/a.mjs', 'src/b.mjs'] }), 'dsh');

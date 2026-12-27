@@ -237,3 +237,134 @@ test('detail_prescreen：提示与总检人数/手数约定一致，不再越权
   assert.doesNotMatch(r.unknown_no_faces_no_hands.flags.join(' | '), /重画/);
   assert.deepEqual(r.unknown_2_faces_3_hands.limit, [2, false]);
 });
+const CHARACTER_CARD_CODE = `
+import json, sys
+sys.path.insert(0, 'tools')
+import draw_character as dc
+sunna = next(k for k in dc._CARDS if 'sunna' in k)
+traits = list(dc.character_traits(sunna))
+missing = dc.missing_traits('1girl, solo, sunna, standing, city street', '', [(sunna, 0.8)])
+outfit = dc.outfit_negative('1girl, solo, sunna, completely nude', '', [(sunna, 0.8)])
+conflict = dc.missing_traits('1girl, solo, sunna, mint green hair, green eyes, standing', '', [(sunna, 0.8)])
+noacc = dc.missing_traits('1girl, sunna, no accessories', '', [(sunna, 0.8)])
+info = dc.card_info(sunna)
+print(json.dumps({'traits': traits, 'missing': missing, 'outfit': outfit, 'conflict': conflict, 'noacc': noacc, 'hasCard': info['hasCard'], 'issues': info['issues']}, ensure_ascii=False))
+`;
+
+test('draw_character：千夏(Sunna) 角色卡（绿发/绿眼）与服装表，冲突外观不会硬覆盖', () => {
+  const r = pyJSON(CHARACTER_CARD_CODE);
+  for (const t of ['green hair', 'long wavy hair', 'green eyes', 'pink pupils', 'black hairpins', 'green shuriken hair ornament', 'black choker', 'musical note earring', 'pink nails'])
+    assert.ok(r.traits.includes(t), t);
+  assert.ok(!r.traits.includes('blonde hair'));
+  assert.ok(!r.traits.includes('hazel eyes'));
+  for (const t of ['green hair', 'green eyes', 'black hairpins', 'green shuriken hair ornament']) assert.ok(r.missing.includes(t), t);
+  assert.match(r.outfit, /white shirt/);
+  assert.match(r.outfit, /pink boots/);
+  assert.ok(!r.conflict.includes('green hair'), 'prompt 已写绿发时 green hair 按冲突跳过');
+  assert.ok(!r.conflict.includes('green eyes'), 'prompt 已写绿眼时 green eyes 按冲突跳过');
+  assert.ok(r.conflict.includes('long wavy hair'), '未给出的外观照常补');
+  for (const t of ['black hairpins', 'green shuriken hair ornament', 'black choker', 'musical note earring'])
+    assert.ok(!r.noacc.includes(t), '不要饰品时不补：' + t);
+  assert.ok(r.noacc.includes('green hair'));
+  assert.equal(r.hasCard, true);
+  assert.deepEqual(r.issues, []);
+});
+
+const CARD_OVERRIDE_CODE = `
+import json, os, shutil, sys, tempfile
+d = tempfile.mkdtemp(prefix='qqb-card-')
+try:
+    p = os.path.join(d, 'override.json')
+    with open(p, 'w', encoding='utf-8') as f:
+        json.dump({'version': 1, 'cards': {'zzz_sunna_ilv1.0.safetensors': {'identity': ['blue hair', 'blue eyes'], 'notes': 'override note'}}}, f, ensure_ascii=False)
+    os.environ['QQB_LORA_CARD_OVERRIDES'] = p
+    sys.path.insert(0, 'tools')
+    import draw_character as dc
+    sunna = next(k for k in dc._CARDS if 'sunna' in k)
+    info = dc.card_info(sunna)
+    print(json.dumps({'traits': list(dc.character_traits(sunna)), 'outfit': info['outfit'][:3], 'notes': info['notes'], 'issues': info['issues']}, ensure_ascii=False))
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+`;
+
+test('draw_character：state 覆盖层只改指定字段，原服装保留', () => {
+  const r = pyJSON(CARD_OVERRIDE_CODE);
+  assert.deepEqual(r.traits, ['blue hair', 'blue eyes']);
+  assert.ok(r.outfit.includes('white shirt'));
+  assert.equal(r.notes, 'override note');
+  assert.deepEqual(r.issues, []);
+});
+
+const CARD_SCHEMA_CODE = `
+import json, os, shutil, sys, tempfile
+from types import SimpleNamespace
+d = tempfile.mkdtemp(prefix='qqb-card-schema-')
+try:
+    p = os.path.join(d, 'cards.json')
+    with open(p, 'w', encoding='utf-8') as f:
+        json.dump({'version': 2, 'cards': {
+            'hero.safetensors': {
+                'identity': ['green hair', 'green eyes', 'long hair'],
+                'outfit': ['white dress'],
+                'triggers': ['hero trigger'],
+                'aliases': ['英雄', 'Hero'],
+                'recommended_weight': 0.75,
+                'weight_range': [0.65, 0.9],
+                'outfit_trigger': 'hero_maid',
+                'avoid': ['extra ears'],
+                'variants': [{'name': 'moonout', 'trigger': 'hero trigger, moonout', 'aliases': ['月装', 'moonout']}],
+                'notes': '测试形态'
+            }
+        }}, f, ensure_ascii=False)
+    os.environ['QQB_LORA_CARDS_FILE'] = p
+    sys.path.insert(0, 'tools')
+    import draw_character as dc
+    info = dc.card_info('hero.safetensors')
+    variants = dc.variant_triggers('1girl, 月装, smile', 'hero.safetensors')
+    no_variant = dc.variant_triggers('1girl, smile', 'hero.safetensors')
+    print(json.dumps({'info': info, 'variants': variants, 'no_variant': no_variant,
+                      'issues': dc.card_issues('hero.safetensors')}, ensure_ascii=False))
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+`;
+
+test('draw_character：角色卡 v2 可选字段与形态触发词', () => {
+  const r = pyJSON(CARD_SCHEMA_CODE);
+  assert.deepEqual(r.issues, []);
+  assert.deepEqual(r.info.triggers, ['hero trigger']);
+  assert.deepEqual(r.info.aliases, ['英雄', 'Hero']);
+  assert.equal(r.info.recommended_weight, 0.75);
+  assert.deepEqual(r.info.weight_range, [0.65, 0.9]);
+  assert.equal(r.info.outfit_trigger, 'hero_maid');
+  assert.deepEqual(r.info.avoid, ['extra ears']);
+  assert.equal(r.info.variants[0].name, 'moonout');
+  assert.deepEqual(r.variants, ['hero trigger, moonout']);
+  assert.deepEqual(r.no_variant, []);
+});
+
+const CARD_RESOLVE_CODE = `
+import json, sys
+sys.path.insert(0, 'tools')
+import comfy_flow as cf
+opts = ['角色/原神/nahida.safetensors', '角色/绝区零/jane.safetensors']
+cf.options = lambda kind: list(opts)
+cf._lora_cn_map = lambda: {
+    'nahida.safetensors': '角色·纳西妲（原神）',
+    'jane.safetensors': '角色·简·杜（绝区零）',
+}
+cf.lora_tuning = lambda name: {'aliases': [], 'trigger': ''}
+cf.lora_alias = lambda name: {}
+print(json.dumps({
+    'nahida': cf.resolve('lora', '纳西妲'),
+    'jane_dot': cf.resolve('lora', '简·杜'),
+    'jane_flat': cf.resolve('lora', '简杜'),
+}, ensure_ascii=False))
+`;
+
+test('comfy_flow：中文角色名/省略间隔号别名可解析', () => {
+  const r = pyJSON(CARD_RESOLVE_CODE);
+  assert.match(r.nahida, /nahida\.safetensors$/);
+  assert.match(r.jane_dot, /jane\.safetensors$/);
+  assert.match(r.jane_flat, /jane\.safetensors$/);
+});
+

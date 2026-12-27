@@ -24,6 +24,7 @@ export const WAKE_TRIGGER_KEYS = Object.freeze(['atMention', 'nameMention', 'spe
 export const WAKE_PRIORITY = Object.freeze({
   private: 100,
   atMention: 90,
+  followup: 82,
   videoClip: 88,
   poke: 85,
   question: 80,
@@ -39,7 +40,7 @@ export const WAKE_PRIORITY = Object.freeze({
 });
 
 /** 只有这些唤醒是由具体某条消息触发的，@seq 后缀才有意义。 */
-export const SEQ_WAKE_BASES = Object.freeze(['private', 'atMention', 'videoClip', 'nameMention', 'keyword', 'question', 'speaker', 'anyMessage', 'probability']);
+export const SEQ_WAKE_BASES = Object.freeze(['private', 'atMention', 'videoClip', 'nameMention', 'followup', 'keyword', 'question', 'speaker', 'anyMessage', 'probability']);
 
 /** 与「未读消息」无关的唤醒原因（定时器/引导）。它们不该被塞假 seq。 */
 export const TIMER_WAKE_REASONS = Object.freeze(['timeout', 'replyCheck', 'proactiveCheck', 'bootstrap', 'admin']);
@@ -241,6 +242,63 @@ export function preSleepWaitBlocked(state, { socialV2Config = {}, waitToolEnable
 }
 
 /**
+ * 沉睡前观察窗口的可复现状态快照（mark_read 的 needWait 与离线回归共用）。
+ *
+ * waitId 标记本轮观察要求，不表示等待工具已经启动。
+ *   · 新消息到达（lastIncomingAt）会刷新起点；
+ *   · 已经过期的 satisfied/observed 时间不算进度（preSleepWaitBlocked 已经这样判）；
+ *   · episodeStart 由调用方持久化（落在 preSleepWaitAccumMs），重启后仍是同一轮，幂等；
+ *   · 只有完整等待才算满足，不能用上次来信或被拦截后的时间折抵。
+ *   · suggested.timeoutMs 永远是整窗 —— 等待工具只认单次 >= 观察窗口 的等待。
+ */
+export function preSleepWaitPlan(state, {
+  socialV2Config = {},
+  waitToolEnabled = true,
+  blocked,
+  totalMs,
+  now = Date.now(),
+  episodeStart = 0
+} = {}) {
+  const waitMs = Number.isFinite(Number(totalMs)) && Number(totalMs) >= 0
+    ? Math.round(Number(totalMs))
+    : preSleepObservationMs(socialV2Config);
+  const isBlocked = blocked === undefined
+    ? preSleepWaitBlocked(state, { socialV2Config, waitToolEnabled })
+    : !!blocked;
+  if (!isBlocked || waitMs <= 0) {
+    return {
+      blocked: false,
+      totalMs: waitMs,
+      elapsedMs: waitMs,
+      remainingMs: 0,
+      episodeStart: 0,
+      rolled: false,
+      nextAction: null,
+      suggested: { purpose: 'messages', timeoutMs: 0 },
+      waitId: null
+    };
+  }
+  const startHint = Math.max(
+    Number(episodeStart) > 0 ? Number(episodeStart) : 0,
+    Number(state?.lastIncomingAt) > 0 ? Number(state.lastIncomingAt) : 0,
+    Number(state?.preSleepWaitSatisfiedAt) > 0 ? Number(state.preSleepWaitSatisfiedAt) : 0,
+    Number(state?.preSleepWaitObservedAt) > 0 ? Number(state.preSleepWaitObservedAt) : 0
+  );
+  const start = startHint > 0 && startHint <= now ? startHint : now;
+  return {
+    blocked: true,
+    totalMs: waitMs,
+    elapsedMs: 0,
+    remainingMs: waitMs,
+    episodeStart: start,
+    rolled: false,
+    nextAction: { tool: 'qq_wait_for_messages', args: { purpose: 'messages', timeoutMs: waitMs } },
+    suggested: { purpose: 'messages', timeoutMs: waitMs },
+    waitId: 'psw-' + start
+  };
+}
+
+/**
  * 唤醒安全性：hard（事件类）/ timed（定时）/ soft（概率）三档，加上「配置是否过期未确认」。
  * 端点把这份结果原样回给模型与控制台，字段名与取值形态保持原样（含非布尔真值）。
  */
@@ -305,7 +363,7 @@ export function wakeReasonWithSeq(reason, seq) {
 }
 
 export function isDirectedWakeReason(reason) {
-  return ['private', 'atMention', 'videoClip', 'nameMention', 'poke'].includes(wakeReasonBase(reason));
+  return ['private', 'atMention', 'videoClip', 'nameMention', 'followup', 'poke'].includes(wakeReasonBase(reason));
 }
 
 export function isTimerWakeReason(reason) {

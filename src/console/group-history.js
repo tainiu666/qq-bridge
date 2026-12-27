@@ -1,4 +1,5 @@
 import { historyDetail, historyPage } from '../chat-core.js';
+import { preSleepWaitPlan } from '../group-wake.js';
 
 export function registerGroupHistoryRoutes(on, deps) {
   const {
@@ -49,42 +50,97 @@ export function registerGroupHistoryRoutes(on, deps) {
     if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return; }
     if (!authorizeGroup(req, key, 'markRead', sendJson)) return;
     const st = getSocialV2State(key);
-    // 控制台可清空；智能体没有给游标时也只能确认连续展示过的部分。
-    const throughSeq = requestedReadThroughSeqV2(st, body, !!req.headers['x-agent-token']);
-    // 夹取提示要立刻取走：后面可能被沉睡前闸门挡住提前 return，残留会串到下一条响应里。
-    const readClamp = st.readClampNote || null;
-    if (readClamp) delete st.readClampNote;
+    const agentToken = !!req.headers['x-agent-token'];
+    const agentCall = isAgentCall(req);
+    const lastUnreadSeq = Number(st.lastUnreadSeq) || 0;
+    const lastReadSeq = Number(st.lastReadThroughSeq) || 0;
+    const safeSeq = readThroughSeqV2(st);
+    const ceiling = Math.min(safeSeq, lastUnreadSeq);
+    const hasThrough = Object.prototype.hasOwnProperty.call(body, 'throughSeq');
+    const requestedSeq = body.throughSeq;
+    // 校验口径与共享校验器一致：非法水位直接交给它抛出 400（带 readThroughSeq / nextAction）；
+    // 合法但越过安全水位的仍按夹取处理。这里只计算「会确认到哪个水位」，不落任何状态。
+    if (hasThrough && (!Number.isSafeInteger(requestedSeq) || requestedSeq < 0 || requestedSeq > lastUnreadSeq)) {
+      requestedReadThroughSeqV2(st, body, agentToken);
+      return;
+    }
+    const effectiveSeq = !hasThrough
+      ? (agentToken ? safeSeq : null)
+      : (agentToken ? Math.min(requestedSeq, ceiling) : requestedSeq);
+    const readClamp = hasThrough && agentToken && requestedSeq > ceiling && requestedSeq <= lastUnreadSeq
+      ? { requested: requestedSeq, applied: ceiling, kept: Math.max(0, requestedSeq - ceiling) }
+      : null;
+    const unreadAll = unreadMessagesV2(st);
+    const hasUnread = unreadAll.length > 0;
     // 如果当前已经是“潜水”唤醒配置，且最近还有对话/刚被唤醒，不允许用 mark_read 直接回到潜水；
     // 必须先等够沉睡前观察窗口，避免“聊两句又去潜水”。
     // 【2026-11-13】主人亲口叫她去睡 → 跳过闸门，立刻能收尾。
     const ownerSaidSleepOnRead = ownerSleepCommandV2(st);
-    if (ownerSaidSleepOnRead) log(`[reserved2] ${key} 主人叫去睡，mark_read 跳过沉睡前观察`);
+    if (ownerSaidSleepOnRead) log('[reserved2] ' + key + ' 主人叫去睡，mark_read 跳过沉睡前观察');
     // 【2026-11-14 修·活锁】mark_read 的语义是「我看过了」，不是「我要潜水」。
-    // 原来它和 set_wake_config 共用沉睡前闸门：群里持续有人说话 → 闸门永不放行
-    // → 未读永远清不掉 → 快照只能反复发最旧的同一批 → 水位钉死 → catchup 无限重排。
     // 与 7593 对齐：catchup 回合里的标记读不该被潜水闸门拦。
     const catchupTurnOnRead = wakeReasonBase(st.lastWakeReason) === 'catchup';
-    if (catchupTurnOnRead) log(`[reserved2] ${key} catchup 回合标记读，跳过沉睡前观察闸门`);
-    if (isAgentCall(req) && isSleepingConfigV2(st.wakeConfig) && !ownerSaidSleepOnRead && !catchupTurnOnRead && preSleepWaitBlockedV2(st)) {
-      // 2026-11-14：收尾归桥接管，不再让她自己排等待、不再产生第二轮唤醒。
-      const _waitMs = preSleepObservationMs();
+    if (catchupTurnOnRead) log('[reserved2] ' + key + ' catchup 回合标记读，跳过沉睡前观察闸门');
+
+    // 幂等 no-op：队列已空且没有水位可推进时，重复 mark_read 直接成功，不再撞沉睡前闸门。
+    // 以前这会反复 409，水位既推不动也形不成进展（活锁）；这里不碰水位、不改唤醒配置、不落盘。
+    const wouldAdvance = effectiveSeq !== null && effectiveSeq > lastReadSeq;
+    if (!hasUnread && !wouldAdvance) {
+      markReadCalledKeys.add(key); { const _ck = canonicalV2Key(key); if (_ck) markReadCalledKeys.add(_ck); }
+      const wakeSafety = computeWakeSafetyV2(st.wakeConfig);
+      sendJson({
+        ok: true, key, markedCount: 0, idempotent: true, noOp: true, readClamp,
+        unreadCount: unreadCountV2(st), readThroughSeq: safeSeq,
+        wakeGuaranteed: wakeSafety.guaranteed, wakeSafety, wakeConfig: st.wakeConfig
+      });
+      return;
+    }
+
+    if (hasUnread && agentCall && isSleepingConfigV2(st.wakeConfig) && !ownerSaidSleepOnRead && !catchupTurnOnRead && preSleepWaitBlockedV2(st)) {
       // 【2026-11-14 四次修·主人定「让大肥鱼自己等就行了，别让桥接帮她看」】
       // 桥接彻底退出收尾计时：不量安静窗口、不排队代收尾、没有第 2 次兜底。
       // 没等够就一直挡回去，直到她自己 qq_wait_for_messages 等满一轮。
-      st.preSleepBlockAt = Date.now();
-      saveSocialV2State();
+      const now = Date.now();
+      const _waitMs = preSleepObservationMs();
+      const prevEpisode = Math.max(Number(st.preSleepBlockAt) || 0, Number(st.preSleepWaitAccumMs) || 0);
+      const plan = preSleepWaitPlan(st, { blocked: true, totalMs: _waitMs, now, episodeStart: prevEpisode });
+      // 同一轮观察里重复调用必须幂等：不重写起点、不重复落盘；起点持久化在 preSleepWaitAccumMs，
+      // 重启后仍是同一轮（等待工具完成真实等待时会把它清零，正好开启下一轮）。
+      const alreadyBlocked = prevEpisode > 0 && prevEpisode === plan.episodeStart;
+      if (!alreadyBlocked) {
+        st.preSleepBlockAt = plan.episodeStart;
+        st.preSleepWaitAccumMs = plan.episodeStart;
+        saveSocialV2State();
+      } else if (st.preSleepBlockAt !== plan.episodeStart) {
+        st.preSleepBlockAt = plan.episodeStart;
+      }
       sendJson({
         ok: false,
         needWait: true,
         key,
-        preSleepWaitMs: _waitMs,
-        preSleepWaitRemainingMs: _waitMs,
-        message: '还不能收尾：你自己还没等满一轮，桥接不会替你等、也不会替你收尾。现在调 qq_wait_for_messages(purpose="messages", timeoutMs=' + _waitMs + ')：等到人就来接话，等满 ' + Math.round(_waitMs / 1000) + ' 秒都没人说话，再回来调 qq_mark_read(throughSeq=已读水位)。不要把这段提示发到群里或私聊里。',
+        idempotent: true,
+        alreadyBlocked,
+        waitId: plan.waitId,
+        blockedSince: plan.episodeStart,
+        readClamp,
+        readThroughSeq: safeSeq,
+        unreadCount: unreadCountV2(st),
+        preSleepWaitMs: plan.totalMs,
+        preSleepWaitRemainingMs: plan.remainingMs,
+        remainingMs: plan.remainingMs,
+        message: '还不能收尾：你自己还没等满一轮，桥接不会替你等、也不会替你收尾。现在调 qq_wait_for_messages(purpose="messages", timeoutMs=' + plan.totalMs + ')：等到人就来接话，等满 ' + Math.round(plan.totalMs / 1000) + ' 秒都没人说话，再回来调 qq_mark_read(throughSeq=已读水位)。重复调用 qq_mark_read 不会推进水位。不要把这段提示发到群里或私聊里。',
         nextAction: 'qq_wait_for_messages',
-        suggested: { purpose: 'messages', timeoutMs: _waitMs }
+        nextActionArgs: plan.suggested,
+        suggested: plan.suggested
       }, 409);
       return;
     }
+
+    // 控制台可清空；智能体没有给游标时也只能确认连续展示过的部分。
+    const throughSeq = requestedReadThroughSeqV2(st, body, agentToken);
+    // 夹取提示要立刻取走：后面可能被沉睡前闸门挡住提前 return，残留会串到下一条响应里。
+    const readClampNote = st.readClampNote || null;
+    if (readClampNote) delete st.readClampNote;
     const markedCount = acknowledgeMessagesV2(st, throughSeq);
     st.lastActionAt = Date.now();
     st.wakeConfig.noActionCount = 0;
@@ -97,8 +153,15 @@ export function registerGroupHistoryRoutes(on, deps) {
     st.wakeConfig.confirmedBy = 'mark_read';
     markReadCalledKeys.add(key); { const _ck = canonicalV2Key(key); if (_ck) markReadCalledKeys.add(_ck); }
     saveSocialV2State();
-    log(`[reserved2] 控制台/工具标记 ${key} 未读已读：${markedCount} 条，已确认下一次唤醒配置`);
-    sendJson({ ok: true, key, markedCount, readClamp, unreadCount: unreadCountV2(st), readThroughSeq: readThroughSeqV2(st), wakeGuaranteed: computeWakeSafetyV2(st.wakeConfig).guaranteed, wakeSafety: computeWakeSafetyV2(st.wakeConfig), wakeConfig: st.wakeConfig });
+    log('[reserved2] 控制台/工具标记 ' + key + ' 未读已读：' + markedCount + ' 条，已确认下一次唤醒配置');
+    const wakeSafety = computeWakeSafetyV2(st.wakeConfig);
+    sendJson({
+      ok: true, key, markedCount,
+      ...(markedCount === 0 ? { idempotent: true } : {}),
+      readClamp: readClampNote ?? readClamp,
+      unreadCount: unreadCountV2(st), readThroughSeq: readThroughSeqV2(st),
+      wakeGuaranteed: wakeSafety.guaranteed, wakeSafety, wakeConfig: st.wakeConfig
+    });
   });
 
   on('GET', '/api/socialV2/my-recent', ({ req, url, sendJson }) => {

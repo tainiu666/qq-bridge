@@ -131,6 +131,22 @@ function makeHarness(overrides = {}) {
   assert.deepEqual(st.restartWakes, [{ reason: 'anyMessage', seq: 99, owner: true, due: 123 }]);
 }
 
+// 4.1) 高频忙时只保留主人/群友两个槽位的最新唤醒，高优先级原因不被低优先级覆盖。
+{
+  const h = makeHarness();
+  const st = h.st;
+  h.setBusy(true);
+  h.scheduler.deferBusyWakeV2('group:1', st, 'atMention@seq10', 10, true, 'owner');
+  h.scheduler.deferBusyWakeV2('group:1', st, 'anyMessage@seq11', 11, true, 'owner');
+  h.scheduler.deferBusyWakeV2('group:1', st, 'keyword:fish@seq12', 12, false, 'guest');
+  h.scheduler.deferBusyWakeV2('group:1', st, 'keyword:fish@seq13', 13, false, 'guest');
+  assert.equal(st.pendingWakeReasons.length, 2);
+  assert.deepEqual(st.pendingWakeReasons.map(({ reason, seq, owner }) => ({ reason, seq, owner })), [
+    { reason: 'atMention', seq: 11, owner: true },
+    { reason: 'keyword:fish', seq: 13, owner: false }
+  ]);
+}
+
 // 5) 明确取消：清掉聚合定时器并保存。
 {
   const h = makeHarness();

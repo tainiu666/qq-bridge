@@ -117,11 +117,18 @@ async function test(name, fn) {
 
 // ── 多进程 worker 模式 ────────────────────────────────────────────────────────
 async function workerMain() {
-  const [, , , lockPath, root, holdMsRaw, startAtRaw] = process.argv
+  const [, , , lockPath, root, holdMsRaw, startAtRaw, barrierDir, indexRaw] = process.argv
   const holdMs = Number(holdMsRaw)
   const startAt = Number(startAtRaw)
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-  while (Date.now() < startAt) await sleep(2)
+  if (barrierDir) {
+    // 文件屏障：等所有子进程都完成启动并报到后再同时放行，避免慢机器上起跑时间漂移。
+    fs.mkdirSync(barrierDir, { recursive: true })
+    fs.writeFileSync(path.join(barrierDir, 'ready-' + indexRaw), String(process.pid))
+    while (!fs.existsSync(path.join(barrierDir, 'go'))) await sleep(5)
+  } else {
+    while (Date.now() < startAt) await sleep(2)
+  }
   // 合成进程查询：PID 活着就当它是本项目的 guard（测试里没有真 guard 进程）。
   const queryProcess = (pid) => {
     if (!Number.isSafeInteger(pid) || pid <= 0) return null
@@ -147,10 +154,11 @@ async function workerMain() {
   process.stdout.write(JSON.stringify({ pid: process.pid, result, logs, exits }))
 }
 
-function spawnWorker(lockPath, root, holdMs, startAt) {
+function spawnWorker(lockPath, root, holdMs, startAt, barrierDir = '', index = '') {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [
-      fileURLToPath(import.meta.url), '--worker', lockPath, root, String(holdMs), String(startAt)
+      fileURLToPath(import.meta.url), '--worker', lockPath, root, String(holdMs), String(startAt),
+      barrierDir, String(index)
     ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     let out = ''
     let err = ''
@@ -172,6 +180,23 @@ function makeTempDir() {
   const parent = process.env.GUARD_ATOMIC_TMP || os.tmpdir()
   fs.mkdirSync(parent, { recursive: true })
   return fs.mkdtempSync(path.join(parent, 'guard-atomic-'))
+}
+
+async function runConcurrentWorkers(dir, lockPath, count = 8, holdMs = 1500) {
+  const barrier = fs.mkdtempSync(path.join(dir, 'barrier-'))
+  const workers = Array.from({ length: count }, (_, index) =>
+    spawnWorker(lockPath, dir, holdMs, 0, barrier, index))
+  const deadline = Date.now() + 20000
+  for (;;) {
+    const ready = fs.readdirSync(barrier).filter((name) => name.startsWith('ready-'))
+    if (ready.length >= count) break
+    if (Date.now() > deadline) {
+      throw new Error(`workers failed to report ready: ${ready.length}/${count}`)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  fs.writeFileSync(path.join(barrier, 'go'), '1')
+  return Promise.all(workers)
 }
 
 async function testMain() {
@@ -474,8 +499,7 @@ async function testMain() {
     try {
       const lockPath = path.join(dir, 'state', 'guard.lock')
       fs.mkdirSync(path.dirname(lockPath), { recursive: true })
-      const startAt = Date.now() + 600
-      const results = await Promise.all(Array.from({ length: 8 }, () => spawnWorker(lockPath, dir, 1800, startAt)))
+      const results = await runConcurrentWorkers(dir, lockPath)
       const winners = results.filter((r) => r.result?.acquired === true)
       const losers = results.filter((r) => r.result?.acquired === false)
       assert.equal(winners.length, 1, JSON.stringify(results))
@@ -503,8 +527,7 @@ async function testMain() {
       fs.utimesSync(lockPath, old, old)
       fs.writeFileSync(lockPath + '.reclaim', JSON.stringify({ pid: 999998, reclaim: true, at: 1 }) + '\n')
       fs.utimesSync(lockPath + '.reclaim', old, old)
-      const startAt = Date.now() + 600
-      const results = await Promise.all(Array.from({ length: 8 }, () => spawnWorker(lockPath, dir, 1800, startAt)))
+      const results = await runConcurrentWorkers(dir, lockPath)
       const winners = results.filter((r) => r.result?.acquired === true)
       const losers = results.filter((r) => r.result?.acquired === false)
       assert.equal(winners.length, 1, JSON.stringify(results))

@@ -1,6 +1,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -196,6 +197,31 @@ test('强证据下也保守调权，只取已见安全权重', () => {
   const stayed = query(marginal);
   assert.equal(stayed.weight, 0.8);
   assert.ok(stayed.reasons.some(line => line.includes('保持默认权重')));
+});
+
+test('短暂占用只重试同一次替换，磁盘故障保留旧文件', () => {
+  const { dir, file } = makeTemp('rename');
+  const rename = fs.renameSync;
+  const attempts = [];
+  try {
+    fs.default.renameSync = (from, to) => {
+      attempts.push(from);
+      if (attempts.length === 1) throw Object.assign(Error('busy'), { code: 'EBUSY' });
+      if (attempts.length > 2) throw Object.assign(Error('disk'), { code: 'EIO' });
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+    recordTuning(file, baseEntry());
+    assert.equal(attempts[0], attempts[1]);
+    assert.throws(() => recordTuning(file, baseEntry({ seed: 2 })), { code: 'EIO' });
+    assert.equal(attempts.length, 3);
+    assert.deepEqual(readTuning(file).map(x => x.seed), [1]);
+    assert.deepEqual(fs.readdirSync(dir), ['tuning.json']);
+  } finally {
+    fs.default.renameSync = rename;
+    syncBuiltinESMExports();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('recordTuning 多进程并发不丢记录', async () => {

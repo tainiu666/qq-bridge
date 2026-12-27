@@ -411,17 +411,19 @@ def _check_identity(qa, src, gen):
 # repair
 # ---------------------------------------------------------------------------
 
-def repair(path, regions, prompt, negative=None, seed=0, ckpt=None, out_dir=None, deadline=None):
+def repair(path, regions, prompt, negative=None, seed=0, ckpt=None, out_dir=None, deadline=None,
+           before_check=None):
     """可选局部修复。返回 {"path", "accepted", "reason"}；未通过返回原图。"""
     original = path
     try:
-        return _repair_impl(original, regions, prompt, negative, seed, ckpt, out_dir, deadline)
+        return _repair_impl(original, regions, prompt, negative, seed, ckpt, out_dir, deadline,
+                            before_check=before_check)
     except Exception as e:
         return {"path": original, "accepted": False,
                 "reason": "修复失败：%s" % (str(e) or e.__class__.__name__)}
 
 
-def _repair_impl(path, regions, prompt, negative, seed, ckpt, out_dir, deadline):
+def _repair_impl(path, regions, prompt, negative, seed, ckpt, out_dir, deadline, before_check=None):
     original = path
     if not isinstance(path, str) or not os.path.isfile(path):
         return {"path": original, "accepted": False, "reason": "原图不存在"}
@@ -461,7 +463,7 @@ def _repair_impl(path, regions, prompt, negative, seed, ckpt, out_dir, deadline)
         return {"path": original, "accepted": False,
                 "reason": "依赖模块不可用：%s" % (str(e) or e.__class__.__name__)}
     sha_before = _sha256(path)
-    before_fish = _qa_fish(qa, path)
+    before_fish = before_check if isinstance(before_check, dict) and _num(before_check.get("score")) is not None else _qa_fish(qa, path)
 
     work = None
     candidate = None

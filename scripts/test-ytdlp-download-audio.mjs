@@ -166,7 +166,7 @@ test('B站回退拒绝 ffprobe 未知音轨并删除不合格文件', async () =
   assert.equal(result.ok, false);
   assert.equal(result.stage, 'download');
   assert.equal(fs.existsSync(fallbackFile), false);
-  assert.equal(stub.calls.length, 1, 'PCDN 命中时跳过本机正文下载');
+  assert.equal(stub.calls.length, 3, '首次探测 + 两次换 CDN 重探，正文下载仍跳过');
 });
 
 test('B站正文下载后音轨未知会走已校验回退且不把未知成品返回', async () => {

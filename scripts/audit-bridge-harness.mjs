@@ -139,6 +139,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 // （discoverDshBaseUrl）—— 真实实现会去扫本机端口，测试不该做那件事。
 const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本地模块
   "../src/config-store.js",
+  "../src/emotion/storage.js",
   "../src/role-store.js",
   "../src/console/router.js",
   "../src/group-delivery.js",
@@ -146,6 +147,7 @@ const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本�
   "../src/group-wake-delivery.js",
   "../src/voice-synthesis.js", "../src/voice-defaults.js", "../src/ffmpeg-path.js",
   "../src/media/video-workers.js",
+  "../src/video-send/index.js",
   "../src/media/video-sender.js",
   "../src/media/image-sender.js",
   "../src/media/video-outbox.js",
@@ -215,7 +217,7 @@ const OPTIONAL_BRIDGE_MODULES = [ // 路径相对本文件：../src/ 下的本�
   "../src/console/memory.js",
   "../src/console/loras.js",
   "../src/console/tokens.js",
-    "../src/group-context.js", "../src/group-history.js", "../src/group-state.js", "../src/group-scheduler.js",
+    "../src/context-replies.js", "../src/chat-persona.js", "../src/group-context.js", "../src/group-history.js", "../src/group-state.js", "../src/group-scheduler.js",
     "../src/wake-checkpoint.js", "../src/wake-recovery.js", "../src/wake-resume.js",
    "../src/meme-wiki.js", "../src/draw-gate.js", "../src/draw-prompt.js", "../src/lookup.js",
   "../src/http-client.js", "../src/voice-clone.js", "../src/voice-plan.js", "../src/voice-review.js", "../src/voice-quality.js", "../src/singing.js",

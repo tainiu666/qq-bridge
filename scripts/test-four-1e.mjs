@@ -207,4 +207,13 @@ step('安全包装：私聊 owner 的兜底保留角色卡角色名', () => {
   assert.ok(!text.includes('上一轮没收尾'));
 });
 
+step('原曲点歌与翻唱分开，私聊群里提示一致', () => {
+  for (const key of ['group:900','private:900']) {
+    const h=makeHarness({voiceCfg:()=>({enabled:true}),VOICE_HOOK_LINE_V2:'语音已启用'});
+    const text=h.api.buildWakePromptV2(key,'atMention@seq7');
+    assert.ok(text.includes('[play:歌名 歌手]'));
+    assert.ok(text.includes('[sing:歌名]'));
+  }
+});
+
 console.log('PASS ' + passed + ' checks');

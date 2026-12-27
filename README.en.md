@@ -32,7 +32,7 @@ QQ ↔ SnowLuma ↔ qq-bridge ↔ DeepSeek Harness ↔ Model provider
 
 - **Modularization**: message, media, video, voice, group-chat, console and drawing-routing modules were split out of the monolithic `src/bridge.js`; shared config/role storage, ffmpeg paths and helper functions were unified.
 - **Voice and GPU arbitration**: TTS profiles are wired in, clone TTS stops when idle, singing has its own queue and review flow, and `src/gpu-lease.js` / `tools/gpu_lease.py` make `draw` / `tts` / `sing` share one lease so drawing no longer fights singing or TTS for VRAM.
-- **Drawing pipeline upgrade (2026-12-20)**: GPU lease, single-flight waiting, job ledger `state/draw-jobs.jsonl` with timeout reconciliation (`tools/draw_jobs.py`); resident QA worker (`tools/qa_worker.py`); identity check (`tools/identity_check.py`) and extra fidelity metrics; draft candidate selection; recipe v2 + lint; cloud provenance detection (`src/cloud-provenance.js`) and send-time gate; OpenPose skeleton convention, `pose_fill.py` and `refs_watch.py`. See [upgrade and acceptance notes (2026-12-20)](docs/audit-fixes-2026-12-20.md).
+- **Drawing pipeline upgrade (2026-12-20)**: GPU lease, single-flight waiting, job ledger `state/draw-jobs.jsonl` with timeout reconciliation (`tools/draw_jobs.py`); resident QA worker (`tools/qa_worker.py`); identity check (`tools/identity_check.py`) and extra fidelity metrics; draft candidate selection; recipe v2 + lint; cloud provenance detection (`src/cloud-provenance.js`) and send-time gate; OpenPose skeleton convention, `pose_fill.py` and `refs_watch.py`. See [upgrade and acceptance notes (2026-12-20)](docs/archive/audit-fixes-2026-12-20.md).
 - **Media and group chat**: Bilibili / X / Douyin video and gallery pipelines, receipt deduplication, catch-up of messages arriving during long tasks, stickers, meme wiki and aliases, and tool switches.
 - **Operations and tests**: token-protected actions on the 7799 console, `refs_watch` wired into lifecycle scripts, offline/online/live test tiers, and drawing-pipeline regressions.
 
@@ -108,7 +108,7 @@ Most detailed documentation is currently in Chinese.
 | Modes, permissions, and commands | [Usage rules](RULES.md) |
 | Drawing prompts, parameters and pose control | [SDXL guide](docs/DRAW-SDXL.md) · [Qwen guide](docs/DRAW-QWEN21.md) · [Reference library](docs/DRAW-REFS.md) |
 | Drawing tool parameters and debugging | [ComfyUI tools](docs/guides/COMFY-FLOW.md) |
-| Drawing pipeline upgrade acceptance (2026-12-20) | [Upgrade and acceptance notes](docs/audit-fixes-2026-12-20.md) |
+| Drawing pipeline upgrade acceptance (2026-12-20) | [Upgrade and acceptance notes](docs/archive/audit-fixes-2026-12-20.md) |
 | Repository conventions, test tiers and layout | [AGENTS.md](AGENTS.md) |
 | Model usage and cost estimates | [Usage dashboard](docs/guides/TOKEN_USAGE_CONSOLE.md) |
 | Contribute | [Contributing](CONTRIBUTING.md) · [Security baseline](docs/guides/SECURITY_BASELINE.md) |

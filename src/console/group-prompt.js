@@ -9,9 +9,9 @@ function voiceSummary(voice, toolsEnabled, voiceLibrary) {
     total: files.length,
     names: files.slice(0, 12).map(file => file.name),
     maxSeconds: voice.maxSeconds,
-    hint: toolsEnabled
+    hint: '点歌放原曲写 [play:歌名 歌手]，歌手可省。' + (toolsEnabled
       ? '可用 qq_list_voices 查看语音库，再用 qq_send_voice 把其中一个当语音发出去'
-      : '语音用 [voice:要说的话]，唱歌用 [sing:歌名或链接]。'
+      : '语音用 [voice:要说的话]，唱歌用 [sing:歌名或链接]。')
   };
 }
 

@@ -9,12 +9,12 @@
 | [仓库目录](FOLDER_MAP.md) | 源码、脚本、运行数据和测试入口的位置 |
 | [配置参考](config-reference.md) | 配置项及其用途 |
 | [DSH 安装](guides/DSH_SETUP.md) | 安装预设与 MCP 服务 |
-| [DSH 0.2.1 适配](guides/DSH_021_ADAPTATION.md) | 版本兼容、环境变更和升级核对（历史记录） |
-| [DSH 0.2.0 适配](guides/DSH_020_ADAPTATION.md) | 协议迁移、升级清单和验证方法（历史记录） |
 | [DSH 派工](guides/DSH_DISPATCH.md) | 派工、监看、验收和应用补丁 |
+| [DSH 重启](guides/DSH_RESTART.md) | 服务重启和运行状态核对 |
 | [SnowLuma 冻结与恢复](guides/SNOWLUMA-FROZEN.md) | 版本锁定、离线恢复与故障处理 |
 | [控制台测试](guides/CONSOLE-UI-TESTING.md) | 离线预览、基线和回归测试 |
 | [令牌与花费](guides/TOKEN_USAGE_CONSOLE.md) | 看板数据来源、计价、API 和配置 |
+| [语音与唱歌](guides/VOICE_SINGING.md) | 音色调优、说话档位、点歌与唱歌链路 |
 | [情绪系统](guides/EMOTION_SYSTEM.md) | 情绪、关系、语音偏置和调试工具 |
 | [安全基线](guides/SECURITY_BASELINE.md) | 威胁模型、实现边界和发布回归 |
 | [隐私检查](guides/PRIVACY.md) | 文件与 Git 历史的发布前扫描 |
@@ -25,20 +25,21 @@
 | --- | --- |
 | [SDXL 画图](DRAW-SDXL.md) | 提示词、LoRA、默认参数、画质与姿势控制 |
 | [千问写实](DRAW-QWEN21.md) | 写实提示词、换装和 LoRA |
-| [特写与素材重绘](DRAW-EXPLICIT.md) | 历史试验记录；现行成人向流程见 [SDXL 成年角色插画](DRAW-SDXL.md#成年角色插画) |
 | [参考图库](DRAW-REFS.md) | 服装、姿势和人像检索与取图 |
 | [ComfyUI 工具](guides/COMFY-FLOW.md) | 节点组合、工具参数和调试 |
-| [本地模型清单](MODELS-INVENTORY.md) | 模型与 LoRA |
+| [本地模型清单](MODELS-INVENTORY.md) | 当前模型目录、索引来源和刷新方法 |
+| [画图选优与回收](draw-selection-2026-12-20.md) | 试稿选优、身份参考、局部修复和任务对账 |
 
-## 历史审计与重构记录
+## 当前架构与验收
 
 | 文档 | 用途 |
 | --- | --- |
-| [画图链路升级与验收（2026-12-20）](audit-fixes-2026-12-20.md) | GPU 租约/排队对账、QA worker、身份与保真指标、试稿选优、云端质检、配方 lint、姿势素材与索引监听 |
-| [修复与验收记录（2026-12-19）](audit-fixes-2026-12-19.md) | 当日只读体检缺陷的逐条修复与回归口径 |
-| [AGENTS 归档（2026-12-19）](AGENTS-archive-2026-12-19.md) | 精简前的完整约定、历史踩坑与旧行号 |
-| [功能与体验核查（2026-12-12）](functional-audit-2026-12-12.md) | 21 项问题的原始复现证据 |
-| [修复与验收（2026-12-12）](functional-audit-regression-2026-12-12.md) | 21 项修复的验收与回归记录 |
-| [重载与实机补测（2026-12-12）](functional-audit-live-2026-12-12.md) | 上线后的实机验证记录 |
-| [重构缺陷记录](refactor-defects.md) | 12 月重构中发现的问题、性能基线与修复说明 |
-| [重构回归索引](refactor-regression-index.md) | 回归用例编号、场景与对应测试位置 |
+| [五批升级验收](five-batch-upgrade.md) | 当前功能升级总览和验收入口 |
+| [六批性能与 Rust 验收](performance-six-batches.md) | 性能、资源限制和 Rust 试点边界 |
+| [七批底层性能验收](performance-seven-batches.md) | 当前基准、回退和启用说明 |
+| [八批架构升级](performance-eight-batches.md) | 当前资源、存储和索引开关 |
+| [Rust 群聊计算内核](rust-chat-core.md) | WASM 内核职责、构建和回退方式 |
+
+## 历史资料
+
+历史审计、旧版本适配、早期画图试验和完整约定统一归档在 [`archive/`](archive/README.md)，不作为现行执行规则。

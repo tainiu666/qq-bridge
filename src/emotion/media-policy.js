@@ -66,6 +66,14 @@ const REQUEST_RE = {
   ],
 };
 const SOFT = /给我|帮我|求你|请|能不能|可不可以|能(?:发|唱|画|来|放|说|哼|整)|吗|呗|吧|[？?]|(?:发|唱|画|来|整|放|说|哼|吼|录)(?:一?[个首张句条段点])/;
+// 承接式点播：机器人刚问“要看吗/发出来吗”后，对方回“发出来/发吧/唱一个”这类短答，
+// 不重复说媒体名词也要算单次点播（否则带媒体限制的人会一直点不动）。
+const FOLLOW_UP = {
+  art: /^(?:那|你|就|快|赶紧)?(?:发出来|发过来|发一下|发吧|发来看看|发我|拿出来)(?:吧|呗|啊|呀|嘛|！|!)?$/,
+  sing: /^(?:那|你|就|快)?(?:唱吧|唱一个|唱一首|来一个|来一首|来一句)(?:吧|呗|啊|呀|嘛|！|!)?$/,
+  voice: /^(?:那|你|就|快)?(?:发吧|发出来|发一个|发一条|来一条|来一个|来一句)(?:吧|呗|啊|呀|嘛|！|!)?$/,
+  sticker: /^(?:那|你|就|快)?(?:发吧|发出来|发一个|发一张|发一套|来一张|来一套)(?:吧|呗|啊|呀|嘛|！|!)?$/,
+};
 const PAST = /上次|之前|刚才|以前|昨天|前天|那次|已经|曾经|发过了|唱过了|画过了|说过了|听到过|看过/;
 const NOT_REQUEST = /你在(?:唱|画|发|听|看)|正在(?:唱|画|发)|会不会|是不是在|有没有(?:发|唱)|(?:能不能|可不可以|能|会)(?:发|唱|画|用|放|来|说|哼|整)(?:语音|声音|歌|图|画|表情包|表情|斗图)?(?:吗|么)/;
 
@@ -128,6 +136,8 @@ export function mediaRequest(text, kind) {
     if (isRefusal(part)) continue;
     if (LONG_TERM.test(part) && ALLOW.test(part)) continue;
     const cleaned = part.replace(NON_MEDIA, '');
+    const followPart = cleaned.replace(/^(?:@(?:\d+|\{\{[^}]+\}\})[\s,，:：]*)+/, '');
+    if (FOLLOW_UP[kind]?.test(followPart)) return true;
     if (!KIND_RE[kind].test(cleaned)) continue;
     if (!REQUEST_RE[kind].some((re) => re.test(part))) continue;
     if (GOOD.test(part) && !SOFT.test(part)) continue;

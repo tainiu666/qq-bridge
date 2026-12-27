@@ -32,7 +32,7 @@ QQ ↔ SnowLuma ↔ qq-bridge ↔ DeepSeek Harness ↔ 模型服务
 
 - **工程拆分**：从单体 `src/bridge.js` 拆出消息、媒体、视频、语音、群聊、控制台、画图路由等模块（`src/media/`、`src/console/`、`src/console-ui/`、`src/draw-*.js` 等），统一配置与角色存储、ffmpeg 路径和辅助函数。
 - **语音与 GPU 仲裁**：情绪档位接线、克隆语音按需回收、唱歌队列、歌词/音质复核；`src/gpu-lease.js` 与 `tools/gpu_lease.py` 让 `draw` / `tts` / `sing` 共用租约，画图与唱歌/TTS 不再互相抢显存。
-- **画图链路升级（2026-12-20）**：GPU 租约、单飞等待、任务台账 `state/draw-jobs.jsonl` 与超时对账（`tools/draw_jobs.py`）；QA 常驻 worker（`tools/qa_worker.py`）；身份检查（`tools/identity_check.py`）与保真辅助指标；试稿选优；配方 v2 + lint；云端兜底来源识别（`src/cloud-provenance.js`）与发图闸；OpenPose 骨架图约定、`pose_fill.py` 和 `refs_watch.py`。详见 [画图链路升级与验收记录（2026-12-20）](docs/audit-fixes-2026-12-20.md)。
+- **画图链路升级（2026-12-20）**：GPU 租约、单飞等待、任务台账 `state/draw-jobs.jsonl` 与超时对账（`tools/draw_jobs.py`）；QA 常驻 worker（`tools/qa_worker.py`）；身份检查（`tools/identity_check.py`）与保真辅助指标；试稿选优；配方 v2 + lint；云端兜底来源识别（`src/cloud-provenance.js`）与发图闸；OpenPose 骨架图约定、`pose_fill.py` 和 `refs_watch.py`。详见 [画图链路升级与验收记录（2026-12-20）](docs/archive/audit-fixes-2026-12-20.md)。
 - **媒体与群聊体验**：B 站 / X / 抖音等视频与图集链路、回执去重、群聊上下文补看、表情包、梗百科与别名表、工具开关。
 - **运维与测试**：7799 动作接口令牌、生命周期管理接入 `refs_watch`、离线/联网/实机测试分层与画图链路回归。
 
@@ -106,7 +106,7 @@ Windows 也可双击 `start.bat` 以守护模式运行，关闭窗口即停止�
 | 了解模式、权限与管理命令 | [使用规则](RULES.md) |
 | 画图提示词、参数与姿势控制 | [SDXL 分册](docs/DRAW-SDXL.md) · [千问分册](docs/DRAW-QWEN21.md) · [参考图库](docs/DRAW-REFS.md) |
 | 画图工具参数与调试 | [ComfyUI 工具](docs/guides/COMFY-FLOW.md) |
-| 2026-12-20 画图链路升级验收 | [修复与验收记录](docs/audit-fixes-2026-12-20.md) |
+| 2026-12-20 画图链路升级验收 | [修复与验收记录](docs/archive/audit-fixes-2026-12-20.md) |
 | 仓库维护约定、测试分层与目录约定 | [AGENTS.md](AGENTS.md) |
 | 查看模型用量与费用口径 | [用量看板](docs/guides/TOKEN_USAGE_CONSOLE.md) |
 | 参与开发 | [贡献指南](CONTRIBUTING.md) · [安全基线](docs/guides/SECURITY_BASELINE.md) |

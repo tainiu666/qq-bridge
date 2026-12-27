@@ -1,5 +1,51 @@
 """Read positive conditioning from generated PNGs for both quality checks."""
 import json
+import os
+import tempfile
+
+
+def stamp_png(path, extra, *, preserve_meta=True):
+    """Atomically add text chunks while keeping ComfyUI blocks and color/profile metadata."""
+    from PIL import Image, PngImagePlugin
+    if not str(path).lower().endswith('.png'):
+        return False
+    old = {}
+    icc = exif = dpi = None
+    with Image.open(path) as im:
+        im.load()
+        image = im.copy()
+        old = dict(getattr(im, 'text', None) or {})
+        if preserve_meta:
+            icc = im.info.get('icc_profile')
+            exif = im.info.get('exif')
+            dpi = im.info.get('dpi')
+    info = PngImagePlugin.PngInfo()
+    for k, v in old.items():
+        info.add_text(str(k), str(v))
+    for k, v in (extra or {}).items():
+        if v is None:
+            continue
+        info.add_text(str(k), str(v))
+    folder = os.path.dirname(os.path.abspath(path)) or '.'
+    fd, tmp = tempfile.mkstemp(prefix='.meta-', suffix='.png', dir=folder)
+    os.close(fd)
+    try:
+        kwargs = {'format': 'PNG', 'pnginfo': info, 'compress_level': 2}
+        if icc:
+            kwargs['icc_profile'] = icc
+        if exif:
+            kwargs['exif'] = exif
+        if dpi:
+            kwargs['dpi'] = dpi
+        image.save(tmp, **kwargs)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+    return True
 
 
 def _node_text(graph, nid, depth=0):

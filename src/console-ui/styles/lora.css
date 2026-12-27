@@ -36,3 +36,20 @@
         #section-lora-roles table th{white-space:nowrap}
         #section-lora-roles table td{vertical-align:middle}
         #section-lora-roles table td:nth-child(5),#section-lora-roles table td:nth-child(6){white-space:nowrap}
+        #section-lora-roles .lr-tags{display:flex;flex-wrap:wrap;gap:4px;margin-top:1px}
+        #section-lora-roles .lr-tag{font-size:11px;line-height:1.5;background:var(--surface-hover);border-radius:5px;padding:1px 6px;color:var(--text-secondary);white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+        #section-lora-roles .lr-tag.more{color:var(--muted)}
+        #section-lora-roles .lr-badge.lr-card-ok{color:#2f9e6d;background:rgba(47,158,109,.12)}
+        #section-lora-roles .lr-badge.lr-card-missing{color:#d9a441;background:rgba(217,164,65,.14)}
+        #section-lora-roles .lr-badge.lr-card-warn{color:#e03131;background:rgba(224,49,49,.12)}
+        #section-lora-roles .lr-actions{display:flex;gap:4px;flex:none;align-items:center}
+        #section-lora-roles .lr-cardrow{row-gap:4px}
+        #section-lora-roles .lr-modal{position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.42);display:flex;align-items:center;justify-content:center;padding:18px}
+        #section-lora-roles .lr-modal[hidden]{display:none}
+        #section-lora-roles .lr-modal-panel{background:var(--surface);color:var(--text);border:1px solid var(--card-border);border-radius:14px;width:min(720px,96vw);max-height:90vh;overflow:auto;padding:16px 18px;box-shadow:0 18px 50px rgba(0,0,0,.35)}
+        #section-lora-roles .lr-modal-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:4px}
+        #section-lora-roles .lr-modal-panel label{display:block;margin-top:10px;font-size:12px;color:var(--text-secondary)}
+        #section-lora-roles .lr-modal-panel input,#section-lora-roles .lr-modal-panel textarea{display:block;width:100%;margin-top:4px;box-sizing:border-box;padding:8px 10px;border:1px solid var(--card-border);border-radius:8px;background:var(--surface-hover);color:inherit;font:13px/1.5 ui-monospace,Consolas,monospace}
+        #section-lora-roles .lr-modal-panel textarea{resize:vertical;min-height:54px}
+        #section-lora-roles .lr-card-issues{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
+        #section-lora-roles .lr-modal-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;justify-content:flex-end}

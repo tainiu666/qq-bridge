@@ -1,3 +1,5 @@
+import { restoreReplyTasks } from './context-replies.js';
+import { normalizeReplyTasks } from './context-ledger.js';
 import crypto from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -54,7 +56,7 @@ const WAKE_BUCKET_TTL_MS = 60 * 60 * 1000;
 
 // 重启唤醒检查点：只恢复约定的白名单字段，不重新创建计时器。
 const RESTART_WAKE_REASONS = new Set([
-  'anyMessage', 'atMention', 'nameMention', 'private', 'poke', 'videoClip',
+  'anyMessage', 'atMention', 'nameMention', 'followup', 'private', 'poke', 'videoClip',
   'question', 'probability', 'keyword', 'speaker', 'bootstrap',
 ]);
 
@@ -277,6 +279,7 @@ export function createGroupState({
         lastReadThroughSeq: 0,
         maxDeliveredSeq: 0,
         restartWakes: [],
+        replyTasks: [],
         modelSeenSeqs: new Set(),
         // 轻量记忆分槽：owner=群里管理员那一路，guest=群友那一路（私聊两槽等价，只写 owner）。
         memory: { owner: emptyMemoryBucket(), guest: emptyMemoryBucket() }
@@ -387,6 +390,7 @@ export function createGroupState({
               ? Math.min(val.lastReadThroughSeq, Number(val.lastUnreadSeq) || 0) : 0,
             maxDeliveredSeq: clampMaxDeliveredSeqV2(val.maxDeliveredSeq, Number(val.lastUnreadSeq) || 0),
             restartWakes: normalizeRestartWakesV2(val.restartWakes),
+            replyTasks: restoreReplyTasks(val.replyTasks),
             // 与 saveSocialV2State 对应：把落盘的「已展示」序号还原成 Set，
             // 否则重启后每轮补看都会从头再补一遍同一批消息。
             modelSeenSeqs: new Set((Array.isArray(val.modelSeenSeqs) ? val.modelSeenSeqs : [])
@@ -497,6 +501,7 @@ export function createGroupState({
           lastReadThroughSeq: st.lastReadThroughSeq || 0,
           maxDeliveredSeq: clampMaxDeliveredSeqV2(st.maxDeliveredSeq, st.lastUnreadSeq || 0),
           restartWakes: captureWakeCheckpoint(st),
+          ...(st.replyTasks?.length ? { replyTasks: normalizeReplyTasks(st.replyTasks, now) } : {}),
           // 【2026-11-13 修·补看死循环】modelSeenSeqs 之前**完全没进这个落盘对象**，
           // 读回时又被硬编码成空 Set ⇒ 「哪些消息已经展示给她」永远为空：
           // 每轮补看都判定「这 100 条全都没看过」，于是每 10 秒重排一次 catchup，

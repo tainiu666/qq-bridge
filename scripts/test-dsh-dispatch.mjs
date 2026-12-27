@@ -5,7 +5,10 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import test from 'node:test';
-import { createDispatchApi, deliverDispatch, DISPATCH_PRESET, dispatchEvents, projectDispatch, readDispatch } from '../src/dsh-dispatch.mjs';
+import {
+  createDispatchApi, deliverDispatch, DISPATCH_PRESET, dispatchEvents,
+  isDispatchConnectionError, projectDispatch, projectLocalDispatch, readDispatch
+} from '../src/dsh-dispatch.mjs';
 import { DispatchFiles, dispatchFileName, dispatchPrompt, supplementParts, supplementText } from '../src/dsh-dispatch-files.mjs';
 
 // Keep every fixture and shared workspace under the current project's
@@ -322,6 +325,68 @@ test('未接到回执的本地消息保持待派发，只有真实队列才计�
 test('发现会话游标回退时不把任务误报成已完成', async () => {
   const api = { async read() { return { cursor: 2 }; } };
   await assert.rejects(readDispatch(api, { sessionReady: true }, [event(3, 'turn/end')]), /游标回退/);
+});
+
+test('DSH 断线时使用保守本地投影，不把已接单任务误报为完成', () => {
+  const job = {
+    sessionReady: true,
+    messages: [
+      { id: 'accepted', accepted: true },
+      { id: 'pending', accepted: false }
+    ]
+  };
+  const offline = projectLocalDispatch(job, new Error('找不到已登录的本机 DeepSeek Harness'));
+  assert.equal(offline.status, 'ready');
+  assert.equal(offline.connection, 'unavailable');
+  assert.equal(offline.localPending, 1);
+  assert.equal(offline.localAccepted, 1);
+  assert.notEqual(offline.status, 'completed');
+  assert.equal(isDispatchConnectionError(new Error('找不到已登录的本机 DeepSeek Harness')), true);
+  assert.equal(isDispatchConnectionError(new Error('DSH 当前模型不一致')), false);
+  const acceptedOnly = projectLocalDispatch({ sessionReady: true, messages: [{ accepted: true }] }, new Error('fetch failed'));
+  assert.equal(acceptedOnly.status, 'disconnected');
+  assert.equal(acceptedOnly.localPending, 0);
+});
+
+test('新派工跟随当前 DSH 默认线路，旧任务仍保持固定线路', async () => {
+  const follow = {
+    sessionReady: false,
+    modelPolicy: 'follow-default',
+    messages: [{ id: 'follow', accepted: false }]
+  };
+  const saved = [];
+  const api = { async read(method) {
+    if (method === 'session/modelCatalog') return { default: { provider: 'magpie', model: 'gig/gpt-6.3-astra' } };
+    if (method === 'session/projections') return { values: { modelSelection: { next: { provider: 'magpie', model: 'gig/gpt-6.3-astra' } } } };
+    if (method === 'agentPresets/list') return { presets: [{ id: DISPATCH_PRESET }] };
+    throw new Error(`unexpected read ${method}`);
+  } };
+  await deliverDispatch({
+    ...api,
+    base: 'http://127.0.0.1:7001',
+    async write(method) {
+      if (method === 'agentPresets/list') return { presets: [{ id: DISPATCH_PRESET }] };
+      if (method === 'workspace/create') return { workspace: { workspaceId: 'w', title: 'fixture', sessionIds: [] }, created: true };
+      if (method === 'workspace/rename') return { workspace: { title: 'fixture' } };
+      if (method === 'session/create') return { sessionId: 'session-follow', agentPreset: DISPATCH_PRESET };
+      return { accepted: true };
+    }
+  }, {
+    ...follow,
+    provider: null,
+    model: null,
+    workspaceRoot: path.join(os.tmpdir(), 'dispatch-follow-root'),
+    workspace: path.join(os.tmpdir(), 'dispatch-follow-root', 'job-follow'),
+    workspaceTitle: 'fixture',
+    title: 'follow',
+    sessionId: 'session-follow',
+    files: []
+  }, (job) => saved.push({ ...job }));
+  assert.equal(saved.at(-1).provider, 'magpie');
+  assert.equal(saved.at(-1).model, 'gig/gpt-6.3-astra');
+
+  const pinned = { modelPolicy: 'pinned', provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash' };
+  assert.equal(pinned.model, 'opencode-go/deepseek-v4.1-flash');
 });
 
 function fixture(t) {

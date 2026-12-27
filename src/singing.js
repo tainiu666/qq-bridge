@@ -332,7 +332,8 @@ export async function downloadSongAudio(sourceUrl, work, { onLog = () => {}, exe
   const temp = path.join(work, 'tmp');
   fs.mkdirSync(temp, { recursive: true });
   const options = { timeoutMs: 900000, env: { ...process.env, TMP: temp, TEMP: temp, TMPDIR: temp } };
-  const args = ['--no-playlist', '-f', 'bestaudio/best', '--extract-audio', '--audio-format', 'wav', '--audio-quality', '0',
+  const args = ['--no-playlist', '--no-simulate', '--print-to-file', 'before_dl:%(.{track,artist,title})j',
+    path.join(work, 'song-meta.jsonl'), '-f', 'bestaudio/best', '--extract-audio', '--audio-format', 'wav', '--audio-quality', '0',
     ...(ffmpegDir ? ['--ffmpeg-location', ffmpegDir] : []), '-o', path.join(work, 'src.%(ext)s'), sourceUrl];
   try {
     await execute(python, ['-m', 'yt_dlp', ...args], options);
@@ -530,10 +531,16 @@ async function singSongCore(root, opts, started, onWorkDir) {
   } catch { /* workRoot 读不了就算了 */ }
 
   const stage = songStages(root, onLog);
-  const fetchTrack = async (url, get) => {
+  const fetchTrack = async (url, get, withMeta = false) => {
     const targets = { audio: path.join(work, 'download.wav') };
-    const result = await stage('source', { url, maxSeconds, day: Math.floor(Date.now() / 86400000) }, [], targets,
-      async () => ({ audio: await get() }));
+    if (withMeta) targets.meta = path.join(work, 'song-meta.jsonl');
+    const result = await stage(withMeta ? 'source-track' : 'source', { url, maxSeconds, day: Math.floor(Date.now() / 86400000) }, [], targets,
+      async () => {
+        const audio = await get();
+        if (!withMeta) return { audio };
+        if (!fs.existsSync(targets.meta)) fs.writeFileSync(targets.meta, '{}');
+        return { audio, meta: targets.meta };
+      });
     return result.audio;
   };
 
@@ -541,6 +548,7 @@ async function singSongCore(root, opts, started, onWorkDir) {
   let input = null;
   let sourceUrl = /^https?:\/\//i.test(rawSource) ? rawSource : '';
   let sourceMeta = null;
+  let requestedTitle = '';
   if (!sourceUrl) {
     const abs = path.isAbsolute(rawSource) ? rawSource : path.join(root, rawSource);
     let isFile = false;
@@ -567,6 +575,7 @@ async function singSongCore(root, opts, started, onWorkDir) {
       } else {
         const guess = await searchAudioSource(rawSource, { onLog, root });
         if (guess) {
+          requestedTitle = rawSource;
           sourceUrl = guess;
         } else if (hit) {
           onLog('[sing] 官方源和 B站都没拿到，退用近似版本：' + hit.title);
@@ -579,9 +588,22 @@ async function singSongCore(root, opts, started, onWorkDir) {
   }
   if (!input && sourceUrl) {
     onLog('[sing] 下载音源 ' + sourceUrl.slice(0, 100));
-    input = await fetchTrack(sourceUrl, () => downloadSongAudio(sourceUrl, work, { onLog }));
+    input = await fetchTrack(sourceUrl, () => downloadSongAudio(sourceUrl, work, { onLog }), true);
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(work, 'song-meta.jsonl'), 'utf8').trim().split(/\r?\n/).at(-1));
+      sourceMeta = { provider: 'link', title: meta.track || requestedTitle || meta.title, artist: meta.artist, fallback: true };
+    } catch { sourceMeta = {provider:'link',title:requestedTitle}; }
+  }
+  if (!sourceMeta && !sourceUrl && opts.onSource) {
+    try {
+      const probe = FFMPEG_DIR ? path.join(FFMPEG_DIR, process.platform==='win32'?'ffprobe.exe':'ffprobe') : 'ffprobe';
+      const { tail } = await run(probe,['-v','error','-show_entries','format_tags=title,artist','-of','json',input],{timeoutMs:5000});
+      const tags = JSON.parse(tail.join('')).format?.tags;
+      if (tags) sourceMeta = {provider:'local',title:tags.title,artist:tags.artist,fallback:true};
+    } catch { /* 不把本机路径当作歌名 */ }
   }
   const srcSeconds = await probeSeconds(input);
+  if (opts.onSource) await opts.onSource(sourceMeta || {});
   onLog('[sing] 素材 ' + path.basename(input) + '，' + srcSeconds + 's');
   // 唱转/审核/人声分离共用同一份 singing 配置里的 svcPython，避免各调各的 Python。
   const singCfg = readSingingConfig(root);

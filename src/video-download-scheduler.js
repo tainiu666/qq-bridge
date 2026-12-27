@@ -1,18 +1,19 @@
-import { createBudget } from './resource-budget.js';
+import { createBudget, DOWNLOAD_LIMIT } from './resource-budget.js';
 import { VIDEO_DEDUPE_MS, videoSourceId } from './video-delivery.js';
 
 const VIDEO_FAIL_COOLDOWN_MS = 60 * 1000;
+const LANE_LIMIT = 4;
 const MAX_WAITING_LINKS = 16;
 
-// 每个会话每通道最多两个任务并行下载，按启动顺序交接。成品交接后不再参与下载恢复，但仍占用通道直到任务退出。
+// 每个会话每通道最多四个任务并行下载，按启动顺序交接。成品交接后不再参与下载恢复，但仍占用通道直到任务退出。
 export function createVideoDownloadScheduler({
   videoDelivery, gifDeliveryPolicy, hasClipIntent, autoMediaAllowed, notifyVideoGate,
-  videoPlatformName, savePendingVideoV2, log, getLimits, ttlMs, workers, budget = createBudget(4), maxPending = 128,
+  videoPlatformName, savePendingVideoV2, log, getLimits, ttlMs, workers, budget = createBudget(DOWNLOAD_LIMIT), maxPending = 128,
 }) {
   const videoLinkPending = new Map();
   const videoLinkActive = new Map();
   const videoLinkDrainTimers = new Map();
-  const full = k => budget.full || (videoLinkActive.get(k)?.length ?? 0) >= 2;
+  const full = k => budget.full || (videoLinkActive.get(k)?.length ?? 0) >= LANE_LIMIT;
   const videoSenderHits = new Map();
   const recent = { bili: new Map(), dyx: new Map() };
   const videoFailCooldown = new Map();
@@ -81,7 +82,7 @@ export function createVideoDownloadScheduler({
 
   function videoSenderLimits() {
     const c = getLimits() || {};
-    const max = Math.max(1, Math.min(20, Math.round(Number(c.senderMaxPer10min) || 6)));
+    const max = Math.max(1, Math.min(20, Math.round(Number(c.senderMaxPer10min) || 12)));
     const winMin = Math.max(1, Math.min(120, Math.round(Number(c.senderWindowMin) || 10)));
     return { max, winMin, windowMs: winMin * 60 * 1000 };
   }
@@ -323,10 +324,11 @@ export function createVideoDownloadScheduler({
     }
     const item = { url, senderId, asGif, at: queuedItem?.at ?? now, delivery, status: 'processing', completed: queuedItem?.completed };
     const slots = videoLinkActive.get(queueKey) ?? [];
+    const batch = slots.at(-1)?.batch ?? Symbol();
     const turn = slots.at(-1)?.done;
     const { promise: done, resolve } = Promise.withResolvers();
     lastGranted = queueKey;
-    const slot = { item, done, detached: false };
+    const slot = { item, done, batch, detached: false };
     slots.push(slot);
     videoLinkActive.set(queueKey, slots);
     savePendingVideoV2();
@@ -339,7 +341,12 @@ export function createVideoDownloadScheduler({
       rollbackQuota();
       cache.delete(jobId);
       if (!hasClipIntent(key, delivery.ids) && videoDelivery.update(delivery, 'queued', item.asGif ? 'gif' : 'video')) {
-        videoLinkPending.set(queueKey, [item, ...(videoLinkPending.get(queueKey) || [])]);
+        // 同批任务按 turn 依次返回。插在已退回任务之后，不能反复插到首位。
+        const pending = videoLinkPending.get(queueKey) || [];
+        const index = pending.findIndex(entry => entry.deferredBatch !== batch);
+        item.deferredBatch = batch;
+        pending.splice(index < 0 ? pending.length : index, 0, item);
+        videoLinkPending.set(queueKey, pending);
       }
       return true;
     }

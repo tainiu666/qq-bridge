@@ -327,6 +327,17 @@ test('start 运行中且无本地 pending 时也放行 stop', () => {
   assert.equal(pure.isActionLocked('stop', ctx), false);
   assert.equal(pure.isActionLocked('start', ctx), true);
 });
+test('服务端操作僵死超过超时上限后不再锁死按钮', () => {
+  const op = { action: 'dshRestart', attempt: 'a-1', running: true, startedAt: NOW - 200000, phase: 'verifying' };
+  const ctx = { busy: false, restartRunning: false, operation: op, pending: null, now: NOW };
+  assert.equal(pure.actionLockState(ctx).stale, true);
+  assert.equal(pure.isActionLocked('start', ctx), false);
+  assert.equal(pure.isActionLocked('dshRestart', ctx), false);
+  assert.equal(pure.isActionLocked('stop', ctx), false);
+  const fresh = { ...ctx, operation: { ...op, startedAt: NOW - 5000 } };
+  assert.equal(pure.actionLockState(fresh).stale, false);
+  assert.equal(pure.isActionLocked('start', fresh), true);
+});
 
 // 汇总
 let failed = 0;

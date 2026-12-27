@@ -156,7 +156,18 @@ function writeStore(file, rows) {
   const tmp = path.join(dir, '.' + path.basename(file) + '.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(36).slice(2, 8) + '.tmp');
   try {
     fs.writeFileSync(tmp, JSON.stringify(rows), 'utf8');
-    fs.renameSync(tmp, file);
+    // 写锁仍在手中。短暂占用时只重试替换，不再追加记录，也不先删除旧文件。
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(tmp, file);
+        break;
+      } catch (error) {
+        const busy = error?.code === 'EBUSY' ||
+          (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error?.code));
+        if (!busy || attempt >= 5) throw error;
+        sleepSync(10 * 2 ** attempt);
+      }
+    }
   } catch (error) {
     try { fs.unlinkSync(tmp); } catch { /* 清理失败不掩盖原因 */ }
     throw error;

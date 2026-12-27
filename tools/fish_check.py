@@ -81,23 +81,40 @@ def load_work(path):
     return im, (W, H), visible, stored_style
 
 
+def edge_connected(mask):
+    """4-connected components touching any image border. Uses cv2 when present, else numpy growth."""
+    mask = np.asarray(mask, dtype=bool)
+    if not mask.any():
+        return np.zeros(mask.shape, bool)
+    try:
+        import cv2
+        _n, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=4)
+        border = np.unique(np.concatenate((labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1])))
+        border = border[border > 0]
+        return np.isin(labels, border) if border.size else np.zeros(mask.shape, bool)
+    except Exception:
+        pass
+    m = np.zeros(mask.shape, bool)
+    m[0, :] = mask[0, :]; m[-1, :] = mask[-1, :]
+    m[:, 0] = mask[:, 0]; m[:, -1] = mask[:, -1]
+    for _ in range(4000):
+        prev = int(m.sum())
+        g = m.copy()
+        g[1:, :] |= m[:-1, :]; g[:-1, :] |= m[1:, :]
+        g[:, 1:] |= m[:, :-1]; g[:, :-1] |= m[:, 1:]
+        m = g & mask
+        if int(m.sum()) == prev:
+            break
+    return m
+
+
 def subject_mask(im):
     """从四边洪泛填充近白背景（>=244），剩下的算主体。没有白底时等于全图。"""
     a = np.asarray(im).astype(np.int16)
     near = a.min(axis=2) >= 244
     if not near.any() or near.all():
         return np.ones(near.shape, bool)
-    m = np.zeros(near.shape, bool)
-    m[0, :] = near[0, :]; m[-1, :] = near[-1, :]
-    m[:, 0] = near[:, 0]; m[:, -1] = near[:, -1]
-    for _ in range(4000):
-        prev = int(m.sum())
-        g = m.copy()
-        g[1:, :] |= m[:-1, :]; g[:-1, :] |= m[1:, :]
-        g[:, 1:] |= m[:, :-1]; g[:, :-1] |= m[:, 1:]
-        m = g & near
-        if int(m.sum()) == prev:
-            break
+    m = edge_connected(near)
     subj = ~m
     if int(subj.sum()) < 100:
         return np.ones(near.shape, bool)
@@ -249,21 +266,7 @@ def evaluate(path, style=None, ignore_size=False, profile="auto"):
 
     # 2026-12-02：逆光窗户/大亮背景是「贴着画面四边的亮区」，不算主体过曝。
     # subject_mask 只剔纯白(>=244)，230 左右的窗光会漏进来，把「高光无细节」算到主体头上。
-    def _edge_connected(mask):
-        m = np.zeros_like(mask)
-        m[0, :] |= mask[0, :]; m[-1, :] |= mask[-1, :]
-        m[:, 0] |= mask[:, 0]; m[:, -1] |= mask[:, -1]
-        for _ in range(4000):
-            prev = int(m.sum())
-            g2 = m.copy()
-            g2[1:, :] |= m[:-1, :]; g2[:-1, :] |= m[1:, :]
-            g2[:, 1:] |= m[:, :-1]; g2[:, :-1] |= m[:, 1:]
-            m = g2 & mask
-            if int(m.sum()) == prev:
-                break
-        return m
-
-    bright_bg = _edge_connected(L >= 232)
+    bright_bg = edge_connected(L >= 232)
     if float(bright_bg.sum()) / float(W * H) < 0.02:
         bright_bg = np.zeros_like(subj)
     keep = subj & ~bright_bg

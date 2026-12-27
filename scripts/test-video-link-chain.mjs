@@ -312,7 +312,7 @@ ok('旧的先记账后干活函数已移除', !/function biliSenderAllowed/.test
 ok('待发队列落盘', /function savePendingVideoV2/.test(outbox) && /function loadPendingVideoV2/.test(outbox));
 ok('B站下载完成标记发送前必须确认音轨（GIF 除外）', /r\.requireAudio = !asGif/.test(workers) && /requireAudio: !asGif/.test(workers));
 ok('旧版 B 站待发队列根据来源指纹或文件名补上音轨校验（GIF 除外）', /ids\.some\(\(id\) => String\(id\)\.startsWith\('bili:'\)\)[\s\S]{0,320}requireAudio: biliSource \? !it\.asGif : it\.requireAudio === true/.test(outbox));
-ok('本地 B 站缓存文件发视频段前也确认音轨', /const isBiliCache = \/\^b23_\/i\.test\(path\.basename\(abs\)\) \|\| \/\^BV/.test(fileSend)
+ok('本地 B 站缓存文件发视频段前也确认音轨', /const isBiliCache = \/\^\(\?:b23_\|bili_\)\/i\.test\(path\.basename\(abs\)\) \|\| \/\^BV/.test(fileSend)
   && /sendVideoToQQ\(key, abs, \{ urls: sourceUrl \? \[sourceUrl\] : \[\], requireAudio: isBiliCache \}\)/.test(fileSend));
 ok('入队即落盘', /biliPending\.set\(key, list\);\s*savePendingVideoV2\(\)/.test(outbox));
 ok('冷启动与重连不依赖群内新消息', /restoreVoiceOutboxWhenReady\(\);\s*resumeVideoWorkV2\(\)/.test(bridge));

@@ -635,18 +635,11 @@ def download_image(comfy_url, img, out_dir, timeout=30.0):
 def stamp_reconciled(path, job):
     """给对账找回的 PNG 补最小元数据；保留 ComfyUI 原有文本块，PIL 不可用时保留原文件。"""
     try:
-        from PIL import Image, PngImagePlugin
-    except Exception:
-        return False
-    try:
         if not str(path).lower().endswith('.png'):
             return False
+        from PIL import Image
         with Image.open(path) as im:
-            im2 = im.copy()
             old = dict(getattr(im, 'text', None) or {})
-        info = PngImagePlugin.PngInfo()
-        for k, v in old.items():
-            info.add_text(str(k), str(v))
         extra = {
             'dsh_engine': str(job.get('engine') or 'flow'),
             'dsh_job_id': str(job.get('id') or ''),
@@ -654,11 +647,11 @@ def stamp_reconciled(path, job):
         }
         if job.get('seed') not in (None, ''):
             extra['dsh_seed'] = str(job.get('seed'))
-        for k, v in extra.items():
-            if k not in old and v:
-                info.add_text(k, v)
-        im2.save(path, pnginfo=info, compress_level=2)
-        return True
+        extra = {k: v for k, v in extra.items() if k not in old and v}
+        if sys.path and str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from draw_metadata import stamp_png
+        return stamp_png(path, extra)
     except Exception:
         return False
 
@@ -1011,7 +1004,10 @@ def main(argv=None):
                          'pending': sum(1 for j in jobs if j.get('status') in PENDING_STATUSES)})
         else:
             if not jobs:
-                print('暂无画图任务记录：%s' % file)
+                if args.command == 'pending' or getattr(args, 'pending', False):
+                    print('暂无未完成画图任务：%s' % file)
+                else:
+                    print('暂无画图任务记录：%s' % file)
             for j in jobs:
                 path = (j.get('files') or [None])[-1]
                 print('%s %s prompt_id=%s engine=%s base=%s%s' % (

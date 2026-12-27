@@ -8,6 +8,42 @@ import { decideExpression } from './expression.js';
 import { getRelation, listRelations } from './relations.js';
 import { toneProfile, voiceToneParams } from './tone.js';
 
+// ---------------------------------------------------------------- 提示词不变式
+// 行为底线句子统一放这里，测试与运行期共用同一份文本；改文案只改这一处。
+export const PROMPT_RULES = Object.freeze({
+  ownerDuty: (boss) => '- 心情只改语气，不改该做的事：' + boss + '叫你干活、' + boss + '问你话、' + boss + '@你，照常回应，该调工具就调，不许拿情绪当借口不干。',
+  ownerOnly: (boss) => '- 这条只对' + boss + '一个人开后门。其他人不在豁免里：你印象不好的人，可以冷着、可以骂回去、可以不帮；心情不好就是不好，不用对谁强撑。',
+  moodChanges: '- 心情会被他下一句话改：被夸会飘、被凶会冷、被冷落会蔫。别解释自己在什么情绪里，也别报数值，让它从说话的样子里露出来。',
+  groupTone: '下面是对群友的语气参考。逐条确认对象，回主人时按对他的专属设定。',
+  groupGrace: '- 日常接话、感谢和熟人打趣先按原话的善意接住。需要冷淡或回击时，只针对当下确实挑衅的群友。',
+  grudgeBoundary: (ownerLabel) => '。对当事人不许撒娇，遇到挑衅明确表达边界，正事照常处理。名单外的人（包括' + ownerLabel + '）照旧。'
+});
+
+// 返回缺失的不变式名（空数组 = 通过）。只给回归用，不参与业务逻辑。
+export function promptInvariantMisses(text, opts = {}) {
+  const s = String(text || '');
+  const boss = String(opts?.ownerLabel || '爸爸');
+  const misses = [];
+  const mode = opts?.mode || (opts?.group ? 'group' : opts?.ownerReply ? 'ownerReply' : 'default');
+  if (mode === 'group') {
+    if (!s.includes('逐条确认对象')) misses.push('group-target-check');
+    if (!s.includes('只针对当下确实挑衅的群友')) misses.push('group-grace');
+  } else if (mode === 'ownerReply') {
+    if (!s.includes('他有事找你就照常回应')) misses.push('owner-reply');
+    if (!s.includes('按对他的专属设定')) misses.push('owner-special');
+  } else {
+    if (!s.includes('心情只改语气，不改该做的事：' + boss)) misses.push('owner-duty');
+    if (!s.includes('不许拿情绪当借口不干')) misses.push('owner-no-excuse');
+    if (!s.includes('这条只对' + boss + '一个人开后门')) misses.push('owner-only');
+  }
+  if (opts?.grudge) {
+    if (!s.includes('对当事人不许撒娇')) misses.push('grudge-boundary');
+    if (!s.includes('照旧')) misses.push('grudge-outsiders');
+  }
+  return misses;
+}
+
+
 function moodNumbers(mood) {
   return EMOTION_PRIMITIVES.map((p) => p + ' ' + num(mood?.[p], 0).toFixed(2)).join('｜');
 }
@@ -27,19 +63,19 @@ export function renderMoodPrompt(snapshot, cfg, opts) {
     lines.push('群友的火气留在上一句。主人明确开玩笑时顺着接，认真指出作品或做事的问题时先接反馈，按他说的方向改。');
     return lines.join('\n');
   }
-  lines.push(opts?.group ? '下面是对群友的语气参考。逐条确认对象，回主人时按对他的专属设定。' : '这一阵只能这么说话：');
+  lines.push(opts?.group ? PROMPT_RULES.groupTone : '这一阵只能这么说话：');
   lines.push('- 语气：' + tone.text);
   lines.push('- 句子：' + tone.length + '；基调 ' + tone.tone + '。');
   lines.push('- 主动：' + tone.initiative + '。');
   lines.push('- 表情包：' + tone.sticker + '。');
   if (opts?.group) {
-    lines.push('- 日常接话、感谢和熟人打趣先按原话的善意接住。需要冷淡或回击时，只针对当下确实挑衅的群友。');
+    lines.push(PROMPT_RULES.groupGrace);
     return lines.join('\n');
   }
   const boss = String(opts?.ownerLabel || '爸爸');
-  lines.push('- 心情只改语气，不改该做的事：' + boss + '叫你干活、' + boss + '问你话、' + boss + '@你，照常回应，该调工具就调，不许拿情绪当借口不干。');
-  lines.push('- 这条只对' + boss + '一个人开后门。其他人不在豁免里：你印象不好的人，可以冷着、可以骂回去、可以不帮；心情不好就是不好，不用对谁强撑。');
-  lines.push('- 心情会被他下一句话改：被夸会飘、被凶会冷、被冷落会蔫。别解释自己在什么情绪里，也别报数值，让它从说话的样子里露出来。');
+  lines.push(PROMPT_RULES.ownerDuty(boss));
+  lines.push(PROMPT_RULES.ownerOnly(boss));
+  lines.push(PROMPT_RULES.moodChanges);
   return lines.join('\n');
 }
 
@@ -85,7 +121,8 @@ export function finishConcern(store,key,target,at) {
 }
 
 export function expressionFor(store, key, cfg, target, at = Date.now(), owner = false, global) {
-  if (!cfg.enabled || cfg.mode !== 'v3' || !key.startsWith('group:')) return null;
+  const scopeOk = key.startsWith('group:') || (key.startsWith('private:') && cfg.privateScope === 'full');
+  if (!cfg.enabled || cfg.mode !== 'v3' || !scopeOk) return null;
   const locked=ownerLocked(cfg,target);
   if (locked) owner=true;
   const u = target && store.users[emotionKey(key, target)];
@@ -250,7 +287,7 @@ export function formatEmotionPrompt(store, convKey, cfg, opts) {
   const held = grudgeEntries.filter(e => e.tier >= 1).slice(0,8);
   const grudgeText = group && c.mode === 'v3'
     ? (held.length ? '【脾气·记仇名单】' + held.map(e => e.name + '（' + e.tierText + '）').join('、')
-      + '。对当事人不许撒娇，遇到挑衅明确表达边界，正事照常处理。名单外的人（包括' + (opts?.ownerLabel || '主人') + '）照旧。' : '')
+      + PROMPT_RULES.grudgeBoundary(opts?.ownerLabel || '主人') : '')
     : renderAttitudePrompt(grudgeEntries, { ownerLabel: opts?.ownerLabel });
   if (grudgeText) parts.push(grudgeText);
   const goodwillText = renderGoodwillPrompt(c.grudge, { ownerLabel: opts?.ownerLabel });

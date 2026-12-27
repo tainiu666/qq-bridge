@@ -119,7 +119,7 @@ export class DispatchFiles {
     return workspace;
   }
 
-  create({ title, base, provider, model, prompt, files, support = [], requiredTests = [], subagents = false }) {
+  create({ title, base, provider, model, modelPolicy = 'pinned', prompt, files, support = [], requiredTests = [], subagents = false }) {
     const names = files.map(dispatchFileName).sort();
     const frozen = support.map(dispatchFileName).sort();
     const keys = names.map((name) => process.platform === 'win32' ? name.toLowerCase() : name);
@@ -164,7 +164,7 @@ export class DispatchFiles {
       return { name, original: hash(original.bytes), mode: original.mode };
     });
     const job = {
-      version: 1, id, title, base, provider, model, workspaceRoot, workSubdir, workspace, files: manifest,
+      version: 1, id, title, base, provider, model, modelPolicy, workspaceRoot, workSubdir, workspace, files: manifest,
       support: dependencies, requiredTests: required, drafts: [], subagents: Boolean(subagents),
       workspaceTitle: 'qq-bridge · Codex 派工', sessionId: `session-${randomUUID()}`,
       sessionReady: false, paused: false,

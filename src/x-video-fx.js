@@ -6,6 +6,7 @@
 //   fx 未取得媒体时用 getxbot 补视频直链。来源不可用与已确认无公开媒体保留不同状态。
 const FX_BASE = 'https://api.fxtwitter.com/status/';
 const GX_BASE = 'https://www.getxbot.com/api/parse';
+const VX_BASE = 'https://api.vxtwitter.com/';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 export function xStatusId(input) {
@@ -97,6 +98,48 @@ export async function getXVideoViaGetxbot(id, opts = {}) {
   }
 }
 
+/** 第二个匿名只读备用源。它常能覆盖 fxtwitter 短暂 404，返回结构与 fx 不同。 */
+export async function getXMediaViaVx(input, opts = {}) {
+  const id = xStatusId(input);
+  if (!id) return { ok: false, kind: 'unavailable', error: '不是有效的 X 链接' };
+  const user = String(input || '').match(/(?:x|twitter)\.com\/([^/?#]+)\/status\//i)?.[1] || 'i';
+  const ctl = new AbortController();
+  const tid = setTimeout(() => ctl.abort(), Math.max(5000, Number(opts.timeoutMs) || 10000));
+  try {
+    const r = await fetch(VX_BASE + encodeURIComponent(user) + '/status/' + id, {
+      signal: ctl.signal, headers: { 'user-agent': UA, accept: 'application/json' }
+    });
+    if (!r.ok) return { ok: false, kind: 'unavailable', error: 'vxtwitter HTTP ' + r.status };
+    const j = await r.json();
+    const media = Array.isArray(j?.media_extended) ? j.media_extended : [];
+    const videos = [], photos = [];
+    for (const item of media) {
+      const type = String(item?.type || '').toLowerCase();
+      const variants = Array.isArray(item?.variants) ? item.variants : [];
+      const candidates = variants.map(v => ({ url: v?.url, width: num(v?.width), height: num(v?.height), bitrate: num(v?.bitrate) }))
+        .filter(v => /^https?:\/\//i.test(String(v.url || '')));
+      const main = String(item?.url || item?.src || '');
+      if (/video|gif/.test(type)) {
+        if (/^https?:\/\//i.test(main) && !candidates.some(v => v.url === main)) candidates.push({ url: main, width: num(item?.width), height: num(item?.height), bitrate: 0 });
+        candidates.sort((a, b) => Math.max(b.width, b.height) - Math.max(a.width, a.height) || b.bitrate - a.bitrate);
+        if (candidates[0]) videos.push({ ...candidates[0], type: xVideoType(type, candidates[0].url), duration: num(item?.duration), variants: candidates });
+      } else if (/^https?:\/\//i.test(main)) {
+        photos.push({ url: toOrig(main), width: num(item?.width), height: num(item?.height) });
+      }
+    }
+    const requested = xVideoNumber(input);
+    if (requested) return { ok: false, kind: 'unavailable', id, videos: [], photos: [], error: '备用源不支持指定视频位次' };
+    const text = String(j?.text || j?.tweet?.text || '').replace(/\s+/g, ' ').slice(0, 200);
+    const author = String(
+      j?.user_screen_name || j?.user?.screen_name || j?.user?.screenName
+      || j?.author?.screen_name || j?.author?.screenName || ''
+    ).trim().replace(/^@+/, '');
+    const kind = videos.length ? (photos.length ? 'mixed' : 'video') : photos.length ? 'photos' : 'unavailable';
+    return { ok: Boolean(videos.length || photos.length), kind, id, videos, photos, title: text, author, source: 'vxtwitter', error: kind === 'unavailable' ? 'vxtwitter 没有返回媒体' : '' };
+  } catch (e) { return { ok: false, kind: 'unavailable', error: 'vxtwitter ' + String(e?.message || e) }; }
+  finally { clearTimeout(tid); }
+}
+
 /**
  * 探一条推文的媒体构成（fx 判类型，必要时 getxbot 补视频）。
  * kind 区分 video、photos、mixed、none（无公开媒体）和 unavailable（取流状态未知）。
@@ -162,7 +205,7 @@ export async function getXMediaViaFx(input, opts = {}) {
       const photos = (requested ? [] : rawPhotos)
         .map((p) => ({ url: toOrig(p && p.url), width: num(p && p.width), height: num(p && p.height) }))
         .filter((p) => /^https?:\/\//i.test(p.url));
-      const text = String(tweet.text || '').replace(/\s+/g, ' ').slice(0, 200);
+      const text = String(tweet.text || tweet.raw_text?.text || '').replace(/\s+/g, ' ').slice(0, 200);
       const kind = videos.length ? (photos.length ? 'mixed' : 'video') : photos.length ? 'photos'
         : noVideoAtSlot ? 'none' : requested || rawVideos.length ? 'unavailable' : 'none';
       base = {
@@ -172,7 +215,7 @@ export async function getXMediaViaFx(input, opts = {}) {
         videos,
         photos,
         title: text,
-        author: String((tweet.author && tweet.author.screen_name) || ''),
+        author: String((tweet.author && (tweet.author.screen_name || tweet.author.screenName || tweet.author.name)) || '').trim().replace(/^@+/, ''),
         source: 'fxtwitter',
         error: kind === 'unavailable' ? 'fx 没有返回目标视频的直链'
           : kind === 'none' ? (requested ? '链接指定的媒体位置没有视频' : '这条推文没有公开媒体') : ''
@@ -183,14 +226,29 @@ export async function getXMediaViaFx(input, opts = {}) {
   } finally {
     clearTimeout(tid);
   }
+  if (base.error === 'fx HTTP 429') return base;
   // 图集或已有视频直接返回，其余交给 getxbot 补一次。
   // getxbot 只列视频，无法证明某项是原帖第 N 个媒体。
   if (!requested && (base.kind === 'none' || base.kind === 'unavailable')) {
     const gx = await getXVideoViaGetxbot(id, { timeoutMs: Number(opts.getxbotTimeoutMs) || 15000 });
     if (gx.ok && gx.videos && gx.videos.length) {
-      return { ...base, ok: true, kind: 'video', videos: gx.videos, error: '', source: 'getxbot' };
+      let title = String(base.title || '').trim();
+      let author = String(base.author || '').trim();
+      // getxbot 只给视频直链，不带标题/作者；fx 抓不到元数据时从备用源补一次，别让信息条空着或标错。
+      if ((!title || !author) && opts.alternateSources !== false) {
+        const vx = await getXMediaViaVx(input, { timeoutMs: Number(opts.vxTimeoutMs) || 10000 });
+        if (!title && vx?.title) title = String(vx.title).trim();
+        if (!author && vx?.author) author = String(vx.author).trim();
+      }
+      return { ...base, ok: true, kind: 'video', videos: gx.videos, title, author, error: '', source: 'getxbot' };
     }
     if (gx.error && base.error) base.error = base.error + '；' + gx.error;
+    if (gx.error === 'getxbot HTTP 429') return base;
+    if (opts.alternateSources !== false) {
+      const vx = await getXMediaViaVx(input, { timeoutMs: Number(opts.vxTimeoutMs) || 10000 });
+      if (vx.ok) return vx;
+      if (vx.error && base.error) base.error = base.error + '；' + vx.error;
+    }
   }
   return base;
 }

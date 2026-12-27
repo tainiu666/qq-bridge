@@ -91,7 +91,7 @@ test('没有到期项时 next 为 null，future 有效项留在 keep', () => {
   assert.deepEqual(out.keep.map((w) => w.seq), [41]);
 });
 
-test('按 seq 精确去重，保留首个有效项', () => {
+test('按 seq 精确去重，定向原因覆盖泛化原因', () => {
   const st = state({
     unread: [msg(51)],
     restartWakes: [
@@ -101,7 +101,7 @@ test('按 seq 精确去重，保留首个有效项', () => {
   });
   const out = planWakeRecovery(st, NOW);
   assert.equal(out.keep.length, 1);
-  assert.equal(out.next.reason, 'anyMessage');
+  assert.equal(out.next.reason, 'atMention');
 });
 
 test('过期按真实消息时间算：超过 1 小时丢弃，恰好 1 小时保留', () => {

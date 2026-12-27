@@ -87,6 +87,16 @@ for (const second of [missing, Error('timeout'), { status: 'failed', retcode: 10
   });
 }
 
+test('图集重试后迟到图片只复核，不发探测消息或第三次提交', async t => {
+  const h = setup(t, { second: missing, histories: [start, covered, covered, covered,
+    [...covered, row(13, 1011, 1, 'image')]] });
+  const send = () => h.sendAlbumImage('group:123', 'album', 'late', photo);
+  assert.equal((await send()).status, 'unconfirmed');
+  assert.equal(h.reads(), 5);
+  assert.equal((await send()).duplicate, true);
+  assert.equal(h.calls.length, 2);
+});
+
 test('静默群 GIF 复用提示后仍须两次覆盖，重试不换格式', async t => {
   const after = [...start, row(12, 1013, 1)];
   const h = setup(t, { histories: [start, start, start, after, after] });

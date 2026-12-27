@@ -6,7 +6,7 @@
 为什么要它：seed-vc 唱转完直接发出去，跑偏了也没人知道——提示词里要求
 「先自己听一下」，但模型听不见音频。这个脚本把「听」换成可量化的指标：
 音高命中率、有声区重合度、包络/起音相关性、静音比例、削波。分数太低
-singing.js 会自动换原唱音色重唱一次，两次取高分。
+由上层决定局部修复或同音色重唱，未经明确允许不切换原唱。
 
 用法：
     python scripts/sing-review.py --ref 原唱干轨.wav --gen 她唱的.wav \
@@ -109,6 +109,32 @@ def key_alignment(vocal_y, inst_y, sr):
         if s > best_s:
             best_s, best_k = s, k
     return base, best_s, best_k
+
+
+def review_windows(ref, sr, length, count):
+    """按原唱干声的有效时长分层，不根据生成效果挑选片段。"""
+    total = len(ref)
+    if length >= total or length < 5 * sr:
+        return [0]
+    step = max(1, sr // 10)
+    rms = rms_frames(ref, frame=step, hop=step)
+    threshold = max(1e-3, float(np.percentile(rms, 95)) * 0.10)
+    active = np.flatnonzero(rms >= threshold)
+    # 短歌尽量覆盖全曲；静音素材保持均匀取样，让原有发声帧检查拦截。
+    count = max(1, min(int(count), int(np.ceil(total / length))))
+    if not len(active) or total <= count * length:
+        if count == 1:
+            return [(total - length) // 2]
+        return np.linspace(0, total - length, count, dtype=int).tolist()
+    # 人声稀疏时减少重复或落在空白处的窗口。
+    count = min(count, max(1, (len(active) * step + length - 1) // length))
+    starts = []
+    for i in range(count):
+        mid = int(active[(2*i + 1) * len(active) // (2*count)]) * step + step // 2
+        lo = starts[-1] + length if starts else 0
+        hi = total - (count - i) * length
+        starts.append(max(lo, min(hi, mid - length // 2)))
+    return starts
 
 
 def analyze_segment(ref, gen, sr):
@@ -242,14 +268,8 @@ def main():
     dur_gen = len(gen) / sr
     duration_drift = abs(dur_gen - dur_ref) / max(1e-6, dur_ref)
 
-    # 均匀取样：开头/中间/结尾各一段，既覆盖全曲又不至于让 pYIN 跑十几分钟
-    seg_len = int(min(args.segment_seconds, total / sr) * sr)
-    if seg_len < int(sr * 5):
-        starts = [0]
-    else:
-        k = max(1, int(args.segments))
-        span = total - seg_len
-        starts = [int(span * i / max(1, k - 1)) if k > 1 else 0 for i in range(k)]
+    seg_len = min(total, max(sr, int(args.segment_seconds * sr)))
+    starts = review_windows(ref[:total], sr, seg_len, args.segments)
 
     parts = []
     for st in starts:
@@ -364,6 +384,7 @@ def main():
         "metrics": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in agg.items()},
         "duration": {"ref": round(dur_ref, 2), "gen": round(dur_gen, 2), "drift": round(duration_drift, 4)},
         "segments": len(parts),
+        "sampleStartsSec": [round(st / sr, 2) for st in starts],
         "globalShiftCents": round(agg.get("globalShiftCents", 0.0), 1),
         "audioQuality": {
             "flatness": round(agg.get("flatness", 0.0), 5),

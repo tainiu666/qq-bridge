@@ -1,5 +1,16 @@
-import { defaultQueueMetrics } from './queue-metrics.js';
 import { planWakeRecovery } from './wake-recovery.js';
+
+// 指标模块在完整部署里一定存在；离线回归只带核心模块时退化为空实现，
+// 不能因为观测模块缺席导致提示队列无法加载、进而无法验收恢复逻辑。
+let chatLatency = { mark() {} };
+let defaultQueueMetrics = {
+  enqueue() { return null; },
+  start() { return null; },
+  finish() {},
+  cancelWaiting() {},
+};
+try { ({ chatLatency } = await import('./chat-observer.js')); } catch {}
+try { ({ defaultQueueMetrics } = await import('./queue-metrics.js')); } catch {}
 
 export function createMessagePromptQueue(deps) {
   const {
@@ -13,6 +24,15 @@ export function createMessagePromptQueue(deps) {
   } = deps;
   // 共享队列监测只记录数值聚合，不保存消息或会话标识。
   const metrics = deps.metrics ?? defaultQueueMetrics;
+
+  // 只有「请求肯定还没到 DSH」的错误才允许自动重排；连接超时、读响应失败等
+  // 可能是 DSH 已经接单后断线，重投会制造重复回合，必须按未确认处理。
+  function definitelyNotSubmitted(error) {
+    if (error?.definitelyNotSubmitted === true || error?.preSend === true) return true;
+    const code = String(error?.code ?? error?.cause?.code ?? '');
+    if (['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ERR_INVALID_URL'].includes(code)) return true;
+    return /当前模式不允许会话|投递前会话已重置或权限已变化/.test(String(error?.message ?? ''));
+  }
 
   // 实际的 DSH prompt 投递（不再直接对外暴露，统一走 promptQueues 串行队列）。
   async function deliverPromptNow(key, promptText, opts = {}) {
@@ -64,6 +84,7 @@ export function createMessagePromptQueue(deps) {
         : /^bootstrap(?:@seq\d+)?$/.test(opts.wakeReason) ? 'admin' : opts.wakeReason;
       const forcedOwner = typeof opts.scope === 'string' ? opts.scope === 'owner' : null;
       promptText = buildWakePromptSafeV2(key, promptReason, forcedOwner);
+      if (opts.review) promptText += '\n【上下文拦截复核】' + opts.review.hint;
       wakeSnapshot = buildWakeSnapshotV2(key, opts.wakeReason);
       if (wakeSnapshot) {
         promptText += `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n以上消息已提供，无需重复查询；catchup=true 时 messages 是尚未展示的一批消息，可能早于全队列最新消息。不能把全局 newestAgo 当成本批消息时间；先按 displayedSeqRange 和 displayedNewestAgo 识别本批时间，再用 qq_get_unread_messages(afterSeq=readThroughSeq) 继续读取。partial=true 时用 qq_get_unread_messages(afterSeq=readThroughSeq) 继续读取。先处理当前消息${v2ToolEnabled('waitMessages') ? '；回复前如需确认后续补充，用 qq_wait_for_messages(purpose="reply") 补足短静默，已安静够久会立即返回，不要先长等' : ''}。收尾只确认你已处理的 readThroughSeq（本地 seq，非 QQ messageId），传给 qq_mark_read 或 qq_set_wake_config 的 throughSeq；新到消息留待处理。`;
@@ -109,6 +130,19 @@ export function createMessagePromptQueue(deps) {
     if (wakeState && !opts.recovery && wakeState.dispatchingWakes?.delete(wakeReasonSeq(opts.wakeReason))) {
       saveSocialV2State();
     }
+    // 把本次认领但没送达的唤醒放回列表尾部并退避；只恢复仍存在的同 seq 项，
+    // 且要求会话 token / 状态对象没在提交期间被替换，避免污染新会话。
+    const restoreClaimed = (delayMs) => {
+      if (!claimed || !Array.isArray(claimed) || claimed.length === 0) return;
+      if (socialV2.conversations.get(canonicalV2Key(key)) !== wakeState
+          || wakeState.agentToken !== wakeToken) return;
+      const list = Array.isArray(wakeState.restartWakes) ? wakeState.restartWakes : (wakeState.restartWakes = []);
+      const due = Date.now() + delayMs;
+      for (const item of claimed) {
+        if (!list.some(other => other && other.seq === item.seq)) list.push({ ...item, due });
+      }
+      saveSocialV2State();
+    };
     if (opts.recovery) {
       const { state, seq, owner } = opts.recovery;
       if (wakeBlocked() || !deps.dshReady || !isSessionAllowedInCurrentMode(key) ||
@@ -128,24 +162,28 @@ export function createMessagePromptQueue(deps) {
         return skipWake();
       }
     }
+    if (opts.review && (wakeBlocked() || !deps.dshReady || !isSessionAllowedInCurrentMode(key) ||
+        wakeState !== opts.review.state || socialV2.conversations.get(canonicalV2Key(key)) !== wakeState ||
+        wakeState.agentToken !== wakeToken || !opts.review.claim())) return skipWake();
     if (opts.farewell) social.exitingSessions.add(sessionId);
     let accepted;
     try {
       accepted = await submitBridgePrompt(sessionId, content, opts);
     } catch (error) {
-      if (claimed) log(`[reserved2] 恢复唤醒提交结果未确认，停止自动重投 seq=${opts.recovery.seq}`);
+      if (claimed) {
+        if (definitelyNotSubmitted(error)) {
+          restoreClaimed(60000);
+          log(`[reserved2] 恢复唤醒提交前失败，已重新排队 seq=${opts.recovery.seq}: ${error?.message ?? error}`);
+        } else {
+          log(`[reserved2] 恢复唤醒提交结果未确认，停止自动重投 seq=${opts.recovery.seq}`);
+        }
+      }
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       throw error;
     }
     if (!accepted.result.ok) {
-      if (claimed && accepted.result.ok === false && !wakeBlocked() && isSessionAllowedInCurrentMode(key) &&
-          socialV2.conversations.get(canonicalV2Key(key)) === wakeState && wakeState.agentToken === wakeToken) {
-        for (const item of claimed) {
-          if (!wakeState.restartWakes.some(other => item.seq === other.seq)) {
-            wakeState.restartWakes.push({ ...item, due: Date.now() + 60000 });
-          }
-        }
-        saveSocialV2State();
+      if (claimed && !wakeBlocked() && isSessionAllowedInCurrentMode(key)) {
+        restoreClaimed(60000);
       }
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       const errText = `${accepted.result.error.code}: ${accepted.result.error.message}`;
@@ -156,6 +194,7 @@ export function createMessagePromptQueue(deps) {
     if (wakeState && isCurrentSession(slotKeyForScope(key, opts?.scope ?? 'guest'), sessionId)
         && socialV2.conversations.get(canonicalV2Key(key)) === wakeState
         && wakeState.agentToken === wakeToken) {
+      if (!opts.silent) chatLatency.mark(key, wakeReasonSeq(opts.wakeReason), 'dispatched', wakeState);
       // Acceptance grants visibility, never acknowledgement. New arrivals and
       // rejected/stale deliveries must not be cleared by an old cursor.
       if (wakeSnapshot) {

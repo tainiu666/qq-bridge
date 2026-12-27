@@ -290,18 +290,23 @@ for (const type of ['end', 'error']) {
     const events = socket.frames.find((frame) => frame.endpoint === '$events');
     socket.frame({ type, streamId: events.streamId, error: type === 'error' ? { code: 'gateway/internal' } : undefined });
     await tick();
-    const marker = {};
-    const result = await Promise.race([next, Promise.resolve(marker)]);
+    const result = await next;
     const closed = socket.readyState === FakeWebSocket.CLOSED;
-    abort.abort();
-    await next;
-    assert.equal(result.done, true, 'logical stream failure must wake the generator');
+    if (result.done === false) {
+      try {
+        const ending = await Promise.race([iterator.next(), tick().then(() => null)]);
+        assert.equal(ending?.done, true, 'logical stream failure must end after the classified error frame');
+      } finally { abort.abort(); }
+    } else {
+      abort.abort();
+    }
+    assert.ok(result.done === true || result.value?.payload?.type === 'stream/error', 'logical stream failure must wake the generator');
     assert.ok(closed);
     assert.ok(api._desiredFollows.has('session-a'));
   });
 }
 
-test('transient follow errors preserve subscriptions and close transport for retry', async () => {
+test('transient follow errors preserve subscriptions and keep the transport open', async () => {
   globalThis.WebSocket = FakeWebSocket;
   const api = client();
   api.cookie = 'fixture=ok';
@@ -314,13 +319,15 @@ test('transient follow errors preserve subscriptions and close transport for ret
   socket.open();
   const follow = socket.frames.find((frame) => frame.endpoint === 'session/follow');
   socket.frame({ type: 'error', streamId: follow.streamId, error: { code: 'gateway/internal' } });
-  await next;
-  const ending = iterator.next();
-  await tick();
-  const ended = await Promise.race([ending, Promise.resolve({ done: false })]);
-  abort.abort(); await ending;
-  assert.ok(api._desiredFollows.has('session-a'));
-  assert.equal(ended.done, true);
+  try {
+    assert.equal((await next).value?.payload?.type, 'stream/error');
+    const ending = iterator.next();
+    await tick();
+    assert.ok(api._desiredFollows.has('session-a'));
+    assert.equal(socket.readyState, FakeWebSocket.OPEN);
+    abort.abort();
+    assert.equal((await ending).done, true);
+  } finally { abort.abort(); }
   assert.equal(socket.readyState, FakeWebSocket.CLOSED);
 });
 

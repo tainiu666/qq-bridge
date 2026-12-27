@@ -208,6 +208,33 @@ export function awemeUnavailableReason(apis, wantId) {
   return '';
 }
 
+/** 从详情响应提取作品标题和作者。抖音同一响应里常混有推荐作品，必须同时匹配 aweme_id。 */
+export function extractDouyinMeta(apis, wantId) {
+  const want = String(wantId || '').trim();
+  if (!/^\d{15,25}$/.test(want)) return { title: '', author: '' };
+  let found = null;
+  const clean = (value, max) => String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  const walk = (node, depth) => {
+    if (!node || depth > 12 || found) return;
+    if (Array.isArray(node)) { for (const item of node) walk(item, depth + 1); return; }
+    if (typeof node !== 'object') return;
+    const id = node.aweme_id ?? node.awemeId ?? node.group_id;
+    if (id && String(id) === want) {
+      const author = node.author_user_info || node.author || node.user || {};
+      const share = node.share_info || {};
+      const title = clean(node.desc || node.title || node.video?.desc || share.share_desc, 100);
+      const name = clean(author.nickname || author.unique_id || author.short_id || node.author_name || node.nickname, 40);
+      if (title || name) found = { title, author: name };
+    }
+    for (const key of Object.keys(node)) walk(node[key], depth + 1);
+  };
+  for (const api of apis || []) {
+    if (found) break;
+    try { walk(JSON.parse(String(api?.body || '')), 0); } catch {}
+  }
+  return found || { title: '', author: '' };
+}
+
 /** 把一批直链按顺序挂到 aweme 上（接口里详情对象通常按出现顺序排列，够粗略地配对）。 */
 export function pairPlayUrls(apis) {
   const pairs = [];
@@ -261,10 +288,16 @@ export function makePlayCache(file) {
       if (Date.now() - Number(hit.at || 0) > CACHE_TTL_MS) return null;
       return hit.urls;
     },
-    put(id, urls) {
+    getMeta(id) {
+      const hit = data[String(id || '')];
+      if (!hit || Date.now() - Number(hit.at || 0) > CACHE_TTL_MS) return null;
+      return hit.meta && typeof hit.meta === 'object' ? hit.meta : null;
+    },
+    put(id, urls, meta = null) {
       const key = String(id || '');
       if (!key || !Array.isArray(urls) || !urls.length) return;
-      data[key] = { urls: urls.slice(0, 6), at: Date.now() };
+      const old = data[key];
+      data[key] = { urls: urls.slice(0, 6), at: Date.now(), ...(meta?.title || meta?.author ? { meta } : {}), ...(old?.meta && !meta ? { meta: old.meta } : {}) };
       // 顺手裁掉过期项，避免文件无限涨
       const now = Date.now();
       for (const k of Object.keys(data)) {
@@ -341,11 +374,12 @@ export async function downloadDouyinVideo(rawUrl, opts = {}) {
   // 1) 缓存命中：秒回
   if (id) {
     const cached = cache?.get(id);
+    const cachedMeta = cache?.getMeta?.(id) || { title: '', author: '' };
     step('缓存' + (cached ? `命中 ${cached.length} 条` : '未命中'));
     if (cached) {
       for (const u of cached.slice(0, 3)) {
         const got = await fetchPlayUrl(u, { maxBytes, timeoutMs: opts.fetchTimeoutMs || 45000 });
-        if (got.ok) return { ...got, via: 'cache', sourceUrl: sourceUrl() };
+        if (got.ok) return { ...got, ...cachedMeta, via: 'cache', sourceUrl: sourceUrl() };
       }
     }
   }
@@ -357,7 +391,7 @@ export async function downloadDouyinVideo(rawUrl, opts = {}) {
       step('ego 取直链 ' + (eg.ok && eg.src ? 'ok' : '未成：' + String(eg.error || '').slice(0, 60)));
       if (eg.ok && eg.src && id && eg.awemeId === id) {
         const got = await fetchPlayUrl(eg.src, { maxBytes, timeoutMs: opts.fetchTimeoutMs || 45000 });
-        if (got.ok) return { ...got, via: 'ego', sourceUrl: sourceUrl() };
+        if (got.ok) return { ...got, title: String(eg.title || '').trim(), author: String(eg.author || '').trim(), via: 'ego', sourceUrl: sourceUrl() };
         step('ego 直链取流失败：' + String(got.error || '').slice(0, 100) + '，回落原生');
       }
     } catch (e) { step('ego 异常：' + (e && e.message ? e.message : e)); }
@@ -387,6 +421,7 @@ export async function downloadDouyinVideo(rawUrl, opts = {}) {
 
   const pairs = pairPlayUrls(r.apis || []);
   if (pairs.length && cache) cache.absorb(pairs);
+  const meta = extractDouyinMeta(r.apis || [], id);
 
   // 精确路线：只认「aweme_id === 这个 id」那个对象里的 play_addr。
   let exact = [];
@@ -402,13 +437,13 @@ export async function downloadDouyinVideo(rawUrl, opts = {}) {
     const reason = awemeUnavailableReason(r.apis || [], id);
     return { ok: false, error: `抖音详情页没有目标作品的播放地址（抓到 ${(r.apis || []).length} 个接口）${reason ? '：' + reason : ''}` };
   }
-  if (cache) cache.put(id, exact);
+  if (cache) cache.put(id, exact, meta);
 
   let last = null;
   for (const u of exact.slice(0, 4)) {
     const got = await fetchPlayUrl(u, { maxBytes, timeoutMs: opts.fetchTimeoutMs || 45000 });
     if (got.ok) {
-      return { ...got, via: 'browse', sourceUrl: sourceUrl() };
+      return { ...got, ...meta, via: 'browse', sourceUrl: sourceUrl() };
     }
     last = got.error;
   }

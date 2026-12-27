@@ -1,3 +1,4 @@
+import { chatLatency } from './chat-observer.js';
 import { runChat, historyIndex, historyBatch } from './chat-core.js';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { groupLinks, inferLikelyAddressee } from './group-context.js';
@@ -253,6 +254,7 @@ export function createGroupHistory({
       time: Date.now()
     };
     rememberIncoming(st, msg);
+    chatLatency.mark(key, msg.seq, 'incoming');
     // 合并转发：后台先把聊天记录正文/图片拉下来，唤醒时 0 延迟可用。
     if (safeForwardIds.length > 0) prefetchForward(safeForwardIds);
     refreshTopicMentions(st, String(plainContent ?? textContent ?? ''));
@@ -323,7 +325,7 @@ export function createGroupHistory({
         isOwner: false,
         ownerLabel: '',
         isSelf: true,
-        time: now + i * 1000
+        time: Number.isFinite(item?.confirmedAt) ? item.confirmedAt : now
       });
     }
     if (st.recentMessages.length > recentLimit) st.recentMessages.splice(0, st.recentMessages.length - recentLimit);

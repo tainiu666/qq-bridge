@@ -311,8 +311,9 @@ try {
       eq(arr[0].detector, 'ok', 'detector');
       ok(typeof arr[0].faces === 'number' && arr[0].faces >= 0, 'faces');
       ok(typeof arr[0].hands === 'number' && arr[0].hands >= 0, 'hands');
-      const annotated = path.join(PICK_DIR, 'prescreen_' + path.basename(IMG, '.png') + '.jpg');
-      ok(fs.existsSync(annotated), '预筛标注图应写到 QQB_QA_PICK 覆盖目录：' + annotated);
+      const annotatedName = fs.readdirSync(PICK_DIR).find(n => n.startsWith('prescreen_' + path.basename(IMG, '.png')) && n.endsWith('.jpg'));
+      const annotated = annotatedName ? path.join(PICK_DIR, annotatedName) : '';
+      ok(annotated && fs.existsSync(annotated), '预筛标注图应写到 QQB_QA_PICK 覆盖目录：' + annotated);
       ok(!fs.existsSync(LEDGER_DIR), '未 --record 不应写账本');
     });
 

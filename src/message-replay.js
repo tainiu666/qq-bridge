@@ -1,3 +1,5 @@
+import { reasonKindOf } from './dsh-turn-collector.js';
+
 export function createMessageReplay(deps) {
   const {
     eventSeq, isSendToolName, toolSendBlocksFallback, canReplyToQQ, shouldBlockSilentReply, cfg, socialV2,
@@ -58,13 +60,15 @@ export function createMessageReplay(deps) {
         if (wasSend && toolSendBlocksFallback(event.data.message)) current.sendToolSucceeded = true;
       } else if (event.type === 'turn/end') {
         if (String(event.data?.turn ?? '') !== current.turn) continue;
-        current.reasonKind = String(event.data?.reason?.kind ?? '');
+        // 与实时 collector 共用判定：兼容字符串 completed，畸形/缺失归 unknown。
+        current.reasonKind = reasonKindOf(event.data?.reason ?? event.reason);
         current.endSeq = Math.max(current.maxSeq, seq);
         current = null;
         pendingSends.clear();
       }
     }
-    return turns.filter((turn) => turn.reasonKind);
+    // 只保留可识别的完成/失败/中止；unknown（缺失/畸形）不当作可补发的已完成回合。
+    return turns.filter((turn) => turn.reasonKind && turn.reasonKind !== 'unknown');
   }
 
   function fallbackReplyTextV2(key, plain, origin) {
@@ -74,7 +78,12 @@ export function createMessageReplay(deps) {
     const reason = String(origin.wakeReason ?? '');
     const directed = isPrivate ? /^private@seq\d+$/ : /^(atMention|reply)@seq\d+$/;
     if (!directed.test(reason) || Date.now() - origin.at > 180000) return '';
-    if (!isPrivate && groupReplyUpdateV2(key, { seq: wakeReasonSeq(reason) })) return '';
+    if (!isPrivate) {
+      const seq = wakeReasonSeq(reason);
+      const tasks = socialV2.conversations?.get(key)?.replyTasks;
+      if (tasks?.some(t => t.targetSeq === seq || t.updateSeq === seq)) return '';
+      if (groupReplyUpdateV2(key, { seq })) return '';
+    }
     const reply = parseVoiceMarkersV2(parseStickerMarkers(plain).text).text.trim();
     if (reply.length < 2 || reply.length > (isPrivate ? 1000 : 120) || isSilentMarker(reply) || isInternalNarration(reply)) return '';
     return reply;
@@ -105,21 +114,24 @@ export function createMessageReplay(deps) {
     if (watermark != null && hasAllSeqs) {
       // 首选 seq 水位：即使旧游标已经掉出快照窗口，窗口内 endSeq > 水位的回合仍然是新的。
       missed = completed.filter((turn) => turn.endSeq > watermark);
-    } else {
+    } else if (cursor?.deliveredTurn) {
       // 旧版游标（或事件没有 seq）：退回 turn id 锚点。
-      if (cursor?.deliveredTurn) {
-        const index = completed.findIndex((turn) => turn.turn === cursor.deliveredTurn);
-        if (index >= 0) missed = completed.slice(index + 1);
+      const index = completed.findIndex((turn) => turn.turn === cursor.deliveredTurn);
+      if (index >= 0) {
+        missed = completed.slice(index + 1);
+      } else if (completed.length > 0 && (cursor.inflightTurn || cursor.inflightSeq >= 0)) {
+        // 已交付锚点掉出窗口，但窗口里的已完成回合都晚于它；若只从 inflight
+        // 起点截取会漏掉 inflight 之前已完成、尚未交付的回合，这里全量纳入。
+        missed = completed;
       }
-      // 已交付锚点不在窗口内时，仍可用「已开始但未结束」的回合兜底（首轮崩溃/窗口截断）。
-      if (missed == null && (cursor?.inflightTurn || cursor?.inflightSeq >= 0)) {
-        if (cursor.inflightTurn) {
-          const index = completed.findIndex((turn) => turn.turn === cursor.inflightTurn);
-          if (index >= 0) missed = completed.slice(index);
-        }
-        if (!missed && cursor.inflightSeq >= 0 && hasAllSeqs) {
-          missed = completed.filter((turn) => turn.endSeq >= cursor.inflightSeq);
-        }
+    } else if (cursor?.inflightTurn || cursor?.inflightSeq >= 0) {
+      // 没有 deliveredTurn 锚点（首次升级/首轮崩溃）：由 inflight 起点兜底。
+      if (cursor.inflightTurn) {
+        const index = completed.findIndex((turn) => turn.turn === cursor.inflightTurn);
+        if (index >= 0) missed = completed.slice(index);
+      }
+      if (missed == null && cursor.inflightSeq >= 0 && hasAllSeqs) {
+        missed = completed.filter((turn) => turn.endSeq >= cursor.inflightSeq);
       }
     }
     if (missed == null && !cursor?.retryTurns?.size) {
@@ -181,16 +193,27 @@ export function createMessageReplay(deps) {
       const reply = isV2 ? fallbackReplyTextV2(key, plain, origins.get(turn.turn)) : plain;
       if (reply) {
         log(`重连补发断线期间完成的回复 (${key}, turn ${turn.turn}, seq ${turn.endSeq}, ${reply.length} 字)`);
-        const result = isV2 ? await sendFallbackReplyV2(key, sessionId, reply) : await sendToQQ(key, reply, { ai: true });
+        let result;
+        try {
+          result = isV2 ? await sendFallbackReplyV2(key, sessionId, reply) : await sendToQQ(key, reply, { ai: true });
+        } catch (error) {
+          // sendToQQ 抛错：无法排除消息已经到达 QQ；按未确认处理并停止自动补发，
+          // 不能直接重试造成同一段正文重复发送。
+          log(`重连补发发送异常，结果未确认，停止自动重发 (${key}, turn ${turn.turn}): ${error?.message ?? error}`);
+          completeDelivery();
+          continue;
+        }
         if (!isCurrentSession(key, sessionId)) return;
         if (!result.sent && result.unconfirmed) {
+          // 网关没有给出确定回执：可能已经送达。推进游标、不再自动重发。
           log(`重连补发回执未确认，停止自动重发 (${key}, turn ${turn.turn})`);
           completeDelivery();
           continue;
         }
         if (!result.sent) {
+          // 明确失败（未送达）才保留重试标记，等下一次快照安全重试。
           markTurnForRetry(sessionId, turn.turn);
-          log(`重连补发发送失败，保留交付游标 (${key}, turn ${turn.turn})`);
+          log(`重连补发发送失败，保留交付游标待重试 (${key}, turn ${turn.turn})`);
           return;
         }
         appendActivity(`${key} 重连补发 agent 回复：${reply.slice(0, 80)}${reply.length > 80 ? '…' : ''}`);

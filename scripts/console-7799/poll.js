@@ -180,9 +180,15 @@ function actionLockState(ctx) {
   const now = Number.isFinite(c.now) ? c.now : Date.now();
   const wait = operationWaitState(op, pending, now);
   const running = Boolean(op && op.running);
-  const base = Boolean(c.busy || c.restartRunning || running || wait.waiting);
-  const allowStop = Boolean(running && op && op.action === 'start' && !c.busy && !c.restartRunning);
-  return { base: base, allowStop: allowStop, waiting: wait.waiting, timedOut: wait.timedOut };
+  // 2026-12-26：服务端 operation 卡死（例如 DSH 重启拖了 3 分钟）时 running 一直是 true，
+  // 按钮会被一直锁住。超过该动作的超时上限就视为僵死、不再锁按钮；
+  // 并发安全由服务端命名管道互斥兜底（真的还在跑会返回 409「已有运维操作执行中」）。
+  const startedAt = op ? Number(op.startedAt) : NaN;
+  const stale = running && Number.isFinite(startedAt) && startedAt > 0 && now - startedAt > operationTimeout(op && op.action);
+  const activeRunning = running && !stale;
+  const base = Boolean(c.busy || c.restartRunning || activeRunning || wait.waiting);
+  const allowStop = Boolean(activeRunning && op && op.action === 'start' && !c.busy && !c.restartRunning);
+  return { base: base, allowStop: allowStop, waiting: wait.waiting, timedOut: wait.timedOut, stale: stale };
 }
 function isActionLocked(action, ctx) {
   const state = actionLockState(ctx);

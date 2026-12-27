@@ -20,6 +20,8 @@
   /sheet     -> {"ok": true, "sheet": <输出路径或 null>, ...}
 """
 import atexit
+import collections
+import copy
 import http.client
 import json
 import os
@@ -42,6 +44,39 @@ import detail_prescreen  # noqa: E402  （只依赖标准库，模型延迟加�
 DEFAULT_IDLE_MIN = 15.0
 STATE_VERSION = 1
 MAX_BODY = 1_048_576
+RESULT_CACHE_LIMIT = 128
+_CACHE_LOCK = threading.Lock()
+_FISH_CACHE = collections.OrderedDict()
+_IDENTITY_CACHE = collections.OrderedDict()
+
+
+def _file_ident(path):
+    try:
+        st = os.stat(path)
+        return (os.path.abspath(path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _cache_get(cache, key):
+    if key is None:
+        return None
+    with _CACHE_LOCK:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+            return copy.deepcopy(value)
+    return None
+
+
+def _cache_put(cache, key, value):
+    if key is None:
+        return
+    with _CACHE_LOCK:
+        cache[key] = copy.deepcopy(value)
+        cache.move_to_end(key)
+        while len(cache) > RESULT_CACHE_LIMIT:
+            cache.popitem(last=False)
 
 
 def worker_file():
@@ -344,6 +379,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(405, {"ok": False, "error": "POST only"})
                     return
                 self._handle_fish()
+            elif path == "/identity":
+                if method != "POST":
+                    self._send(405, {"ok": False, "error": "POST only"})
+                    return
+                self._handle_identity()
             elif path == "/sheet":
                 if method != "POST":
                     self._send(405, {"ok": False, "error": "POST only"})
@@ -414,10 +454,65 @@ class Handler(BaseHTTPRequestHandler):
         profile = body.get("profile") or "auto"
         if profile not in ("auto", "real", "anime"):
             profile = "auto"
+        ignore_size = bool(body.get("ignoreSize"))
+        key = (_file_ident(image), style or None, profile, ignore_size)
+        cached = _cache_get(_FISH_CACHE, key if key[0] else None)
+        if cached is not None:
+            self._send(200, cached)
+            return
         try:
-            res = fish_check.evaluate(image, style or None, bool(body.get("ignoreSize")), profile)
+            res = fish_check.evaluate(image, style or None, ignore_size, profile)
         except Exception as e:
             res = {"file": image, "error": str(e)}
+        if key[0] and not res.get("error"):
+            _cache_put(_FISH_CACHE, key, res)
+        self._send(200, res)
+
+    def _handle_identity(self):
+        body = self._read_json()
+        src, gen = body.get("src"), body.get("gen")
+        if not src or not gen:
+            self._send(400, {"ok": False, "error": "src and gen required"})
+            return
+        src, gen = str(src), str(gen)
+        if not os.path.isfile(src) or not os.path.isfile(gen):
+            self._send(200, {"available": False, "backend": "none", "identity": None,
+                             "verdict": "UNKNOWN", "reasons": ["图片不存在"], "note": "图片不存在"})
+            return
+        fallback = body.get("fallback") or os.environ.get("QQB_FACE_FALLBACK", "center")
+        if fallback not in ("center", "whole"):
+            fallback = "center"
+        face_model = body.get("faceModel") or None
+        hand_probe = bool(body.get("handProbe"))
+        hand_model = body.get("handModel") or None
+        try:
+            conf = float(body.get("conf", 0.35))
+        except (TypeError, ValueError):
+            conf = 0.35
+        try:
+            hand_conf = float(body.get("handConf", 0.5))
+        except (TypeError, ValueError):
+            hand_conf = 0.5
+        key = (_file_ident(src), _file_ident(gen), fallback, face_model, conf,
+               hand_probe, hand_model, hand_conf)
+        cached = _cache_get(_IDENTITY_CACHE, key if key[0] and key[1] else None)
+        if cached is not None:
+            self._send(200, cached)
+            return
+        try:
+            import identity_check
+            report = identity_check.evaluate(src, gen, face_model=face_model,
+                                             fallback=fallback, conf=conf)
+            if hand_probe:
+                report["hand_probe"] = identity_check.probe_hands(
+                    src, gen, hand_model=hand_model, conf=conf, hand_conf=hand_conf)
+            res = report
+        except Exception as e:
+            res = {"available": False, "backend": "none", "identity": None,
+                   "verdict": "UNKNOWN", "reasons": ["identity worker error: %s" % str(e)[:200]],
+                   "note": "identity worker error: %s" % str(e)[:200]}
+        if key[0] and key[1] and not res.get("error"):
+            _cache_put(_IDENTITY_CACHE, key, res)
         self._send(200, res)
 
     def _handle_sheet(self):

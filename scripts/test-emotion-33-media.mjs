@@ -92,6 +92,12 @@ test('mediaRequest 识别单次点播', () => {
   assert.equal(mediaRequest('给我画张图', 'art'), true);
   assert.equal(mediaRequest('给我画一张', 'art'), true);
   assert.equal(mediaRequest('发张图给我', 'art'), true);
+  // 承接机器人上一句 offer 的短答也算单次点播（“要看吗”→“发出来”）
+  assert.equal(mediaRequest('发出来', 'art'), true);
+  assert.equal(mediaRequest('发出来吧', 'art'), true);
+  assert.equal(mediaRequest('发过来', 'art'), true);
+  assert.equal(mediaRequest('唱一个', 'sing'), true);
+  assert.equal(mediaRequest('别再发出来了', 'art'), false);
   assert.equal(mediaRequest('给我发个语音', 'art'), false);
   assert.equal(mediaRequest('给我发个语音', 'nope'), false);
 });

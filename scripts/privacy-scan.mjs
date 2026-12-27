@@ -247,7 +247,7 @@ const bundledRoots = new Map([
   [
     "E:\\qq-bridge\\",
     [
-      "docs/AGENTS-archive-2026-12-19.md",
+      "docs/archive/AGENTS-archive-2026-12-19.md",
       "dsh/agent-presets/qq-chat-v2-owner/agent.cordis.yml",
       "dsh/agent-presets/qq-chat-v2/agent.cordis.yml",
       "plugins/qq-agent-presets/presets/qq-chat-v2-owner.patch.yml",
@@ -269,7 +269,7 @@ const bundledRoots = new Map([
   [
     "F:\\ai\\",
     [
-      "docs/AGENTS-archive-2026-12-19.md",
+      "docs/archive/AGENTS-archive-2026-12-19.md",
       "docs/DRAW-REFS.md",
       "tools/pose_fill.py",
       "tools/refs.py",

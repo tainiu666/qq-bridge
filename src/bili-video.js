@@ -7,7 +7,8 @@
 //   · yt-dlp 2026.10.21 已装，B 站支持完善；
 //   · 缺的只是「识别链接」—— bridge 里原来是 0 处。
 //
-// 主人 2026-11-12 定的规矩：私聊群聊都自动、群里不用问直接发、≤10 分钟 且 ≤100MB。
+// 主人 2026-11-12 定的规矩：私聊群聊都自动、群里不用问直接发、按 VIDEO_LIMITS 控制时长和体积。
+import { VIDEO_LIMITS } from './video-limits.js';
 import fs from 'node:fs';
 import { resolveBiliPartUrl } from './bili-links.js';
 import { BILI_RE, videoLinkPart, videoSegmentTexts } from './share-card.js';
@@ -16,13 +17,15 @@ import { finalizeDownloadAsync, probeAudioAsync } from './media/finish-video.js'
 import { spawn } from 'node:child_process';
 import { runMediaProcess } from './ffmpeg-async.js';
 import { downloadViaDyx, siteDownloadUrl } from './dyx-video.js';
+import { safeFetchRawToFile } from './safe-fetch.js';
+import { safeFetchRangedToFile } from './range-fetch.js';
+import { downloadRayburstFile, shouldUseRayburst } from './rayburst-download.js';
 import { buildYtDlpDownloadArgs, resolveFfmpegDir, YTDLP_FORMAT_1080P } from './ytdlp-merge.js';
 import { buildYtDlpSectionArgs, resolveVideoClipRange } from './video-clip.js';
 import { biliPartNumber } from './video-delivery.js';
 
 export const BILI_LIMITS = Object.freeze({
-  maxDurationSec: 600,          // 10 分钟
-  maxBytes: 100 * 1024 * 1024,  // 100MB
+  ...VIDEO_LIMITS,
   timeoutMs: 300000,            // 下载硬超时 5 分钟
   keepDays: 1                   // 落盘文件保留 1 天（2026-11-12 主人要求：缓存一律只留一天）
 });
@@ -143,6 +146,58 @@ export function pickBiliError(stderr, fallback = '下载失败') {
  *  这类域只在运营商内网 DNS 里有记录，公网/代理链路一律 TLS 握手失败
  *  （实测 EOF occurred in violation of protocol, _ssl.c:1007，yt-dlp 白跑 10 次重试 0 字节）。
  *  命中就直接换第三方下载代理，省掉那几分钟。 */
+/** 这个 format 的直链是否落在不可达的 PCDN 边缘域。 */
+function isPcdnFormat(f) {
+  for (const u of [f?.url, f?.fragment_base_url]) {
+    if (!u) continue;
+    try { if (/(^|\.)mountaintoys\.cn$/i.test(new URL(u).hostname)) return true; } catch {}
+  }
+  return false;
+}
+
+/** 从元数据里挑出非 PCDN 的直连格式（video/audio/combined 原对象，供直连分片下载复用）。 */
+export function biliDirectFormats(meta, { preferQqAvc = false, maxHeight = 1080 } = {}) {
+  const formats = Array.isArray(meta?.formats) ? meta.formats : [];
+  const idOf = (f) => String(f?.format_id || f?.id || '');
+  const usable = (f) => !!f && idOf(f) && !isPcdnFormat(f);
+  const hasV = (f) => !!f.vcodec && f.vcodec !== 'none';
+  const hasA = (f) => !!f.acodec && f.acodec !== 'none';
+  const inHeight = (f) => !(Number(f.height || 0) > 0) || Number(f.height) <= maxHeight;
+  const best = (list, key) => list.slice().sort((a, b) => (Number(b[key] || 0) - Number(a[key] || 0)) || (Number(b.height || 0) - Number(a.height || 0)))[0];
+  let videos = formats.filter((f) => usable(f) && hasV(f) && !hasA(f) && Number(f.height || 0) > 0 && inHeight(f));
+  if (preferQqAvc) {
+    const avc = videos.filter((f) => /^(avc1|h264)/i.test(String(f.vcodec || '')));
+    if (avc.length) videos = avc;
+  }
+  const video = best(videos, 'tbr');
+  const audio = best(formats.filter((f) => usable(f) && !hasV(f) && hasA(f)), 'tbr');
+  const combined = best(formats.filter((f) => usable(f) && hasV(f) && hasA(f) && inHeight(f)), 'height');
+  const format = video && audio ? idOf(video) + '+' + idOf(audio) : combined ? idOf(combined) : '';
+  return { video: video || null, audio: audio || null, combined: combined || null, format };
+}
+
+/** 从元数据里挑出非 PCDN 的直连格式组合（video+audio 或合并档）；没有可用直连档返回空串。 */
+export function biliPcdnFreeFormat(meta, opts = {}) {
+  return biliDirectFormats(meta, opts).format;
+}
+
+function biliFormatExt(f, fallback) {
+  const ext = String(f?.ext || '').toLowerCase();
+  return /^(mp4|m4a|webm|mkv|flv)$/.test(ext) ? ext : fallback;
+}
+
+function biliFormatFileName(base, f, fallbackExt) {
+  const id = String(f?.format_id || f?.id || 'x').replace(/[^0-9A-Za-z_-]/g, '_') || 'x';
+  return base + '.f' + id + '.' + biliFormatExt(f, fallbackExt);
+}
+
+async function biliHeadSize(url, referer) {
+  try {
+    const r = await fetch(url, { method: 'HEAD', redirect: 'follow', headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36', referer }, signal: AbortSignal.timeout(8000) });
+    const len = Number(r.headers.get('content-length') || 0);
+    return r.ok && Number.isFinite(len) && len > 0 ? len : 0;
+  } catch { return 0; }
+}
 export function deadPcdnHost(meta) {
   const hosts = [];
   const push = (u) => {
@@ -196,7 +251,7 @@ function run(cmd, args, { timeoutMs = BILI_LIMITS.timeoutMs } = {}) {
 /**
  * 用 yt-dlp 下载 B 站视频。
  * 返回 { ok, file, title, durationSec, bytes, error }。
- * 先「只探元数据」再决定要不要真下：超 10 分钟的连字节都不浪费。
+ * 先「只探元数据」再决定要不要真下：超时长上限的连字节都不浪费。
  */
 export async function downloadBiliVideo(url, {
   dir,
@@ -234,7 +289,7 @@ export async function downloadBiliVideo(url, {
   const ffmpegDir = resolveFfmpegDir(ffmpegPath);
   if (!ffmpegDir) say('[bili] 找不到 ffmpeg，dash 音视频无法合并（下载将失败并尝试站点回退）');
   fs.mkdirSync(outDir, { recursive: true });
-  const byteLimit = Math.max(1, Math.min(200 * 1024 * 1024, Number(maxBytes) || BILI_LIMITS.maxBytes));
+  const byteLimit = Math.max(1, Math.min(VIDEO_LIMITS.maxBytes, Number(maxBytes) || BILI_LIMITS.maxBytes));
   let cookieTemp = '';
   const sourceCookie = String(cookieFile || '').trim();
   if (sourceCookie && fs.existsSync(sourceCookie)) {
@@ -264,6 +319,22 @@ export async function downloadBiliVideo(url, {
     meta = line ? JSON.parse(line) : null;
   } catch { meta = null; }
   if (!meta) return { ok: false, stage: 'probe', error: '拿不到视频元数据（可能是番剧/付费/地区限制）' };
+  // 所有档位都落在 PCDN 时可能是本次 API 下发了边缘域；重探一次换 CDN，仍不行才回落站点代理。
+  for (let attempt = 0; attempt < 2 && deadPcdnHost(meta) && !biliPcdnFreeFormat(meta, { preferQqAvc }); attempt++) {
+    say('[bili] 所有档位都在 PCDN 边缘域，重新探一次元数据换 CDN');
+    const again = await runYtDlp(bin, [...prefix,
+      '--no-playlist', '--no-warnings', '--skip-download', '--dump-single-json',
+      ...cookieArgs, '--referer', referer,
+      '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      url
+    ], { timeoutMs: 60000 });
+    if (!again.ok) break;
+    try {
+      const line = again.out.split('\n').reverse().find((l) => l.trim().startsWith('{'));
+      const nextMeta = line ? JSON.parse(line) : null;
+      if (nextMeta) meta = nextMeta;
+    } catch {}
+  }
 
   const requestedPart = biliPartNumber(url);
   const extractedPart = Number(/_p(\d+)$/.exec(String(meta.id || ''))?.[1]) || null;
@@ -344,18 +415,76 @@ export async function downloadBiliVideo(url, {
     }
   };
 
+  // ②b 直连分片并发：大视频不走 yt-dlp 单连接，video 4 片 Range + audio 同时下，再交给 finalize 合并。
+  let directVia = '';
+  const directBase = path.basename(tpl).replace('.%(ext)s', '');
+  if (!requestedSection && !exactPart && requireAudio) {
+    const sel = biliDirectFormats(meta, { preferQqAvc });
+    const vUrl = sel.video && /^https?:\/\//i.test(String(sel.video.url || '')) ? String(sel.video.url) : '';
+    const aUrl = sel.audio && /^https?:\/\//i.test(String(sel.audio.url || '')) ? String(sel.audio.url) : '';
+    if (vUrl && aUrl) {
+      try {
+        const [vBytes, aBytes] = await Promise.all([biliHeadSize(vUrl, referer), biliHeadSize(aUrl, referer)]);
+        if (vBytes > 0 && aBytes > 0 && vBytes + aBytes <= byteLimit) {
+          const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
+          const vFile = path.join(outDir, biliFormatFileName(directBase, sel.video, 'mp4'));
+          const aFile = path.join(outDir, biliFormatFileName(directBase, sel.audio, 'm4a'));
+          const rbVideo = shouldUseRayburst(vBytes);
+          const rbAudio = shouldUseRayburst(aBytes);
+          say('[bili] 直连下载：视频 ' + (vBytes / 1048576).toFixed(1) + 'MB' + (rbVideo ? ' → Rayburst' : ' × 4') + ' + 音频 ' + (aBytes / 1048576).toFixed(1) + 'MB' + (rbAudio ? ' → Rayburst' : ''));
+          const fetchVideo = async () => {
+            if (rbVideo) {
+              try {
+                await downloadRayburstFile(vUrl, vFile, { totalBytes: vBytes, referer, userAgent: ua, timeoutMs: BILI_LIMITS.timeoutMs });
+                say('[bili] Rayburst 视频下载完成 ' + (vBytes / 1048576).toFixed(1) + 'MB');
+                return;
+              } catch (error) {
+                say('[bili] Rayburst 视频未成，回落分片并发：' + String(error?.message || error).slice(0, 100));
+                for (const file of [vFile, vFile + '.aria2']) { try { fs.unlinkSync(file); } catch {} }
+              }
+            }
+            await safeFetchRangedToFile(vUrl, vFile, vBytes, { referer, userAgent: ua, timeoutMs: BILI_LIMITS.timeoutMs, chunks: 4 });
+          };
+          const fetchAudio = async () => {
+            if (rbAudio) {
+              try {
+                await downloadRayburstFile(aUrl, aFile, { totalBytes: aBytes, referer, userAgent: ua, timeoutMs: BILI_LIMITS.timeoutMs });
+                say('[bili] Rayburst 音频下载完成 ' + (aBytes / 1048576).toFixed(1) + 'MB');
+                return;
+              } catch (error) {
+                say('[bili] Rayburst 音频未成，回落单连接：' + String(error?.message || error).slice(0, 100));
+                for (const file of [aFile, aFile + '.aria2']) { try { fs.unlinkSync(file); } catch {} }
+              }
+            }
+            await safeFetchRawToFile(aUrl, aFile, aBytes, { referer, userAgent: ua, timeoutMs: BILI_LIMITS.timeoutMs });
+          };
+          await Promise.all([fetchVideo(), fetchAudio()]);
+          directVia = 'direct-parallel';
+          say('[bili] 直连下载完成 ' + ((vBytes + aBytes) / 1048576).toFixed(1) + 'MB');
+        }
+      } catch (error) {
+        cleanupDownloadParts();
+        say('[bili] 直连分片未成，回落 yt-dlp：' + String(error?.message || error).slice(0, 100));
+      }
+    }
+  }
+
   // 【2026-11-24 修·PCDN 直链】B 站把直链下发到 *.edge.mountaintoys.cn:4483 时，
   // 本机（FlClash TUN + fake-ip）与任何代理出口都握不上手，yt-dlp 只会白跑 10 次重试。
   // 先看元数据里的 CDN 域，命中就直接走站点下载代理；否则照常 yt-dlp，失败也回落代理。
   const pcdn = deadPcdnHost(meta);
+  const pcdnFreeFormat = pcdn && !exactPart
+    ? biliPcdnFreeFormat(meta, { preferQqAvc: preferQqAvc && !section && requireAudio })
+    : '';
   let dl = { ok: false, out: '', err: '' };
   let ytErr = '';
-  if (pcdn && !exactPart) {
+  if (!directVia && pcdn && !exactPart && !pcdnFreeFormat) {
     ytErr = '直链落在 PCDN 边缘域 ' + pcdn + '（本机不可达）';
     say('[bili] ' + ytErr + '，跳过 yt-dlp 改用站点下载代理');
-  } else {
-    const format = preferQqAvc && !section && requireAudio ? qqBiliFormat(meta, byteLimit) : YTDLP_FORMAT_1080P;
-    if (format !== YTDLP_FORMAT_1080P) say('[bili] 同档优先下载 H.264，避免 QQ 上传前转码');
+  } else if (!directVia) {
+    const format = pcdnFreeFormat || (preferQqAvc && !section && requireAudio ? qqBiliFormat(meta, byteLimit) : YTDLP_FORMAT_1080P);
+    if (pcdnFreeFormat) say('[bili] 检测到 PCDN，改用非 PCDN 直连档位：' + pcdnFreeFormat);
+    else if (format !== YTDLP_FORMAT_1080P) say('[bili] 同档优先下载 H.264，避免 QQ 上传前转码');
     dl = await runYtDlp(bin, buildYtDlpDownloadArgs({
       prefix,
       commonArgs: [
@@ -378,7 +507,7 @@ export async function downloadBiliVideo(url, {
     }
   }
 
-  if (!dl.ok) {
+  if (!dl.ok && !directVia) {
     cleanupDownloadParts();
     if (requestedSection) {
       return { ok: false, stage: 'clip', title, durationSec, error: ytErr || 'yt-dlp 片段下载失败，未回退为整条视频' };
@@ -446,19 +575,32 @@ export async function downloadBiliVideo(url, {
   }
 }
 
-/** 清理 N 天前的落盘视频（每会话定期调，不阻塞）。 */
+/** 封面统一放视频目录下的 covers/ 子目录，和视频分开存放。 */
+export const BILI_COVERS_DIRNAME = 'covers';
+export function biliCoversDir(dir) {
+  const d = String(dir || '').trim();
+  return d ? path.join(d, BILI_COVERS_DIRNAME) : '';
+}
+
+/** 清理 N 天前的落盘视频与封面（每会话定期调，不阻塞）。 */
 export function cleanupBiliCache(dir, keepDays = BILI_LIMITS.keepDays) {
   const d = String(dir || '').trim();
   if (!d || !fs.existsSync(d)) return 0;
   const cutoff = Date.now() - keepDays * 24 * 60 * 60 * 1000;
   let removed = 0;
-  for (const f of fs.readdirSync(d)) {
-    const p = path.join(d, f);
-    try {
-      const st = fs.statSync(p);
-      if (st.isFile() && st.mtimeMs < cutoff) { fs.unlinkSync(p); removed++; }
-    } catch {}
-  }
+  const sweep = (folder) => {
+    let names;
+    try { names = fs.readdirSync(folder); } catch { return; }
+    for (const f of names) {
+      const p = path.join(folder, f);
+      try {
+        const st = fs.statSync(p);
+        if (st.isFile() && st.mtimeMs < cutoff) { fs.unlinkSync(p); removed++; }
+      } catch {}
+    }
+  };
+  sweep(d);
+  sweep(biliCoversDir(d));
   return removed;
 }
 

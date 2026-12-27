@@ -250,15 +250,29 @@ export function resolveLoraRow(name, rows) {
   else hits = list.filter(row => { const key = keyOf(row); return key && baseOf(key) === want; });
   if (hits.length) return finishLookup(display, hits, 'path');
 
-  hits = list.filter(row => {
-    const aliases = [row.label, ...(Array.isArray(row.aliases) ? row.aliases : [])];
-    return aliases.some(alias => { const key = normalizeLoraName(alias); return key && key === want; });
-  });
+  const aliasKeys = row => {
+    const raw = [row.label, row.cn, ...(Array.isArray(row.aliases) ? row.aliases : [])];
+    const keys = new Set();
+    for (const value of raw) {
+      const key = normalizeLoraName(value);
+      if (!key) continue;
+      keys.add(key);
+      const body = key.includes('·') ? key.slice(key.indexOf('·') + 1) : key;
+      const short = body.replace(/（[^（）]*）$/, '');
+      for (const piece of [body, short]) {
+        if (!piece) continue;
+        keys.add(piece);
+        keys.add(piece.replace(/[·・_\-\s]/g, ''));
+      }
+    }
+    return [...keys];
+  };
+  const wantFlat = want.replace(/[·・_\-\s]/g, '');
+  hits = list.filter(row => aliasKeys(row).some(key => key === want || key === wantFlat));
   if (hits.length) return finishLookup(display, hits, 'alias');
 
   hits = list.filter(row => {
-    const keys = [keyOf(row), normalizeLoraName(row.label),
-      ...(Array.isArray(row.aliases) ? row.aliases.map(normalizeLoraName) : [])];
+    const keys = [keyOf(row), ...aliasKeys(row)];
     return keys.some(key => key && key.includes(want));
   });
   if (hits.length) return finishLookup(display, hits, 'fuzzy');

@@ -3,10 +3,10 @@
         <h2 style="margin:0">LoRA 角色表</h2>
         <span class="lr-live" id="loraRolesLive">● 自动刷新 25s</span>
       </div>
-      <div class="meta">按分类和作品筛选，卡片上直接点触发词复制。数据由 <code>lora_watch.py</code> 自动建表后经 <code>/api/loras/list</code> 提供，新增 LoRA 会在下一次轮询自动出现。</div>
+      <div class="meta">按分类和作品筛选，卡片上直接点触发词复制。角色卡（外观词/原服装）来自 <code>tools/lora_cards.json</code>，点「编辑」可改运行期覆盖（<code>state/lora-card-overrides.json</code>）。数据由 <code>lora_watch.py</code> 自动建表后经 <code>/api/loras/list</code> 提供，新增 LoRA 会在下一次轮询自动出现。</div>
       <div class="lr-stats" id="loraRolesStats"></div>
       <div class="lr-toolbar">
-        <input id="loraRolesSearch" type="search" placeholder="搜角色 / 文件 / 触发词 / 作品" />
+        <input id="loraRolesSearch" type="search" placeholder="搜角色 / 文件 / 触发词 / 外观词 / 作品" />
         <div class="lr-seg" id="loraRolesSeg">
           <button data-cat="char" class="active">角色</button>
           <button data-cat="all">全部</button>
@@ -23,6 +23,14 @@
             <option value="h3">H3 视频</option>
           </select>
         </label>
+        <label class="meta" style="display:flex;align-items:center;gap:6px;font-size:12px;white-space:nowrap">角色卡
+          <select id="loraCardFilter" style="font-size:12px;padding:4px 8px;border-radius:8px;border:1px solid var(--card-border);background:transparent;color:inherit">
+            <option value="all">全部</option>
+            <option value="has">已建卡</option>
+            <option value="missing">缺卡</option>
+            <option value="issue">有告警</option>
+          </select>
+        </label>
         <button class="small" id="loraRolesView" type="button">表格视图</button>
         <button class="small" id="loraRolesRefresh" type="button">刷新</button>
       </div>
@@ -37,9 +45,33 @@
       <div class="lr-grid" id="loraRolesCards"><div class="lr-empty">加载中…</div></div>
       <div style="overflow:auto;margin-top:10px;border:1px solid var(--card-border);border-radius:10px;max-height:560px" id="loraRolesTableWrap" hidden>
         <table>
-          <thead><tr><th>角色</th><th>触发词</th><th>文件</th><th>底座</th><th>大小</th><th>评分</th><th>操作</th></tr></thead>
-          <tbody id="loraRolesBody"><tr><td colspan="7" class="meta">加载中…</td></tr></tbody>
+          <thead><tr><th>角色</th><th>触发词</th><th>角色卡</th><th>文件</th><th>底座</th><th>大小</th><th>评分</th><th>操作</th></tr></thead>
+          <tbody id="loraRolesBody"><tr><td colspan="8" class="meta">加载中…</td></tr></tbody>
         </table>
       </div>
       <div class="lr-foot"><span id="loraRolesMsg"></span><span id="loraRolesUpdated"></span></div>
+      <div class="lr-modal" id="loraCardModal" hidden>
+        <div class="lr-modal-panel" role="dialog" aria-modal="true" aria-labelledby="loraCardTitle">
+          <div class="lr-modal-head">
+            <b id="loraCardTitle">角色卡</b>
+            <button class="small" id="loraCardClose" type="button">关闭</button>
+          </div>
+          <div class="meta" id="loraCardFile"></div>
+          <div class="lr-card-issues" id="loraCardIssues"></div>
+          <label>触发词<input id="loraCardTrigger" type="text" maxlength="120" /></label>
+          <label>外观词 identity（逗号或换行分隔，用于角色身份补全）<textarea id="loraCardIdentity" rows="3"></textarea></label>
+          <label>原服装 outfit（只用于全裸时的 --remove-outfit 排除）<textarea id="loraCardOutfit" rows="3"></textarea></label>
+          <label>推荐权重<input id="loraCardWeight" type="number" min="0" max="2" step="0.05" placeholder="例如 0.8" /></label>
+          <label>别名 aliases（逗号分隔，中文/英文短名都写）<textarea id="loraCardAliases" rows="2"></textarea></label>
+          <label>服装触发词 outfit_trigger<input id="loraCardOutfitTrigger" type="text" maxlength="120" /></label>
+          <label>回避词 avoid（逗号或换行分隔，容易串出的特征）<textarea id="loraCardAvoid" rows="2"></textarea></label>
+          <label>形态 variants（JSON 数组，每项 name/trigger/aliases/identity_add/outfit/notes）<textarea id="loraCardVariants" rows="3"></textarea></label>
+          <label>备注<textarea id="loraCardNotes" rows="2" maxlength="1000"></textarea></label>
+          <div class="lr-modal-actions">
+            <button class="small" id="loraCardCopy" type="button">复制外观词</button>
+            <button class="small" id="loraCardReset" type="button">恢复内置卡</button>
+            <button class="small" id="loraCardSave" type="button">保存</button>
+          </div>
+        </div>
+      </div>
     </section>

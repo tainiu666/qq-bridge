@@ -1,0 +1,1032 @@
+{
+ "version": 1,
+ "cards": {
+  "Cantarella-ill-Tanger.safetensors": {
+   "identity": [
+    "purple hair",
+    "blue eyes",
+    "long hair",
+    "teardrop facial mark",
+    "bangs"
+   ],
+   "outfit": [
+    "white dress",
+    "single thighhigh",
+    "detached sleeves",
+    "white footwear",
+    "maid headdress"
+   ]
+  },
+  "Robertlu1021_kafka_honkai_star_rail_v1.0-000010.safetensors": {
+   "identity": [
+    "purple hair",
+    "purple eyes",
+    "ponytail",
+    "long hair"
+   ],
+   "outfit": []
+  },
+  "Robertlu1021_the_herta_honkai_star_rail_v2.0-000010.safetensors": {
+   "identity": [
+    "brown hair",
+    "purple eyes",
+    "long hair"
+   ],
+   "outfit": []
+  },
+  "ShouAnRen_ill.safetensors": {
+   "identity": [
+    "blue hair",
+    "purple eyes",
+    "long hair",
+    "bangs"
+   ],
+   "outfit": []
+  },
+  "c2_constance_(honkai_star_rail)_ilv1.0-xl.safetensors": {
+   "identity": [
+    "multicolored hair",
+    "black hair",
+    "blonde hair",
+    "blue hair",
+    "purple eyes",
+    "long hair",
+    "mole under eye",
+    "horns",
+    "demon tail"
+   ],
+   "outfit": []
+  },
+  "c_phrolova_(wuthering_waves)_ilv1.0_xl.safetensors": {
+   "identity": [
+    "green hair",
+    "red eyes",
+    "long hair",
+    "braid",
+    "bandage over one eye"
+   ],
+   "outfit": []
+  },
+  "elysia_illustrious_12in1.safetensors": {
+   "identity": [
+    "pink hair",
+    "blue eyes",
+    "long hair",
+    "pointy ears"
+   ],
+   "outfit": [],
+   "aliases": [
+    "爱莉希雅",
+    "Elysia"
+   ]
+  },
+  "genshin-shenhe-officialart-illustriousxl-lora-nochekaiser.safetensors": {
+   "identity": [
+    "white hair",
+    "grey eyes",
+    "very long hair",
+    "braided ponytail",
+    "hair over one eye"
+   ],
+   "outfit": []
+  },
+  "raiden-shogun-officialart-illustriousxl-lora-nochekaiser.safetensors": {
+   "identity": [
+    "purple hair",
+    "purple eyes",
+    "long hair",
+    "single braid",
+    "blunt bangs",
+    "mole under eye",
+    "hair flower"
+   ],
+   "outfit": []
+  },
+  "yae-miko-officialart-illustriousxl-lora-nochekaiser.safetensors": {
+   "identity": [
+    "pink hair",
+    "purple eyes",
+    "low-tied long hair",
+    "drooping fox ears",
+    "hair between eyes",
+    "gold hair ornament"
+   ],
+   "outfit": []
+  },
+  "zani-ill-Tanger.safetensors": {
+   "identity": [
+    "white hair",
+    "red eyes",
+    "horns",
+    "hair between eyes",
+    "mole under eye",
+    "demon tail"
+   ],
+   "outfit": [
+    "black jacket",
+    "white shirt",
+    "red necktie",
+    "black gloves",
+    "belt",
+    "pants",
+    "high heels"
+   ]
+  },
+  "zhuangfangyi_v1_ill-000008.safetensors": {
+   "identity": [
+    "very long hair",
+    "black hair",
+    "green eyes",
+    "pointy ears",
+    "horns",
+    "dragon tail"
+   ],
+   "outfit": []
+  },
+  "ZZZ_BurniceWhite_IL.safetensors": {
+   "identity": [
+    "blonde hair",
+    "red eyes",
+    "twintails"
+   ],
+   "outfit": []
+  },
+  "ZZZ_CaesarKing_IL.safetensors": {
+   "identity": [
+    "dark green hair",
+    "long hair",
+    "yellow eyes",
+    "low ponytail",
+    "hair intakes",
+    "x hair ornament",
+    "hair between eyes"
+   ],
+   "outfit": []
+  },
+  "ZZZ_AstraYao_ILv2.0.safetensors": {
+   "identity": [
+    "dark green hair",
+    "red eyes",
+    "long hair",
+    "blunt bangs",
+    "hair intakes"
+   ],
+   "outfit": []
+  },
+  "ZZZ_Dialyn_IL.safetensors": {
+   "identity": [
+    "half white hair",
+    "half black hair",
+    "yellow eyes",
+    "ahoge",
+    "bangs"
+   ],
+   "outfit": []
+  },
+  "ZZZ_EvelynChevalier_ILv2.0.safetensors": {
+   "identity": [
+    "blonde hair",
+    "purple eyes",
+    "mole under eye",
+    "braided bun",
+    "asymmetrical bangs"
+   ],
+   "outfit": []
+  },
+  "ZZZ_GraceHoward_ILv1.0.safetensors": {
+   "identity": [
+    "black hair",
+    "orange eyes",
+    "low ponytail",
+    "ahoge"
+   ],
+   "outfit": [
+    "black crop top",
+    "detached sleeves",
+    "fingerless gloves",
+    "black pants",
+    "belt",
+    "boots"
+   ]
+  },
+  "ZZZ_HoshimiMiyabi_ILv2.0.safetensors": {
+   "identity": [
+    "black hair",
+    "red eyes",
+    "long hair",
+    "blunt bangs",
+    "white pupils",
+    "animal ears"
+   ],
+   "outfit": []
+  },
+  "ZZZ_JaneDoe_IL.safetensors": {
+   "identity": [
+    "black hair",
+    "teal eyes",
+    "short hair",
+    "mouse ears",
+    "mouse tail"
+   ],
+   "outfit": []
+  },
+  "ZZZ_NicoleDemara_ILv1.0.safetensors": {
+   "identity": [
+    "pink hair",
+    "green eyes",
+    "long hair",
+    "asymmetrical bangs",
+    "hairclip"
+   ],
+   "outfit": []
+  },
+  "ZZZ_RinaAlexandrina_ILv1.0.safetensors": {
+   "identity": [
+    "silver hair",
+    "red eyes",
+    "long hair",
+    "bangs"
+   ],
+   "outfit": [
+    "maid outfit",
+    "long sleeves",
+    "gloves",
+    "dress",
+    "apron",
+    "stockings",
+    "high heels"
+   ]
+  },
+  "ZZZ_Sunna_ILv1.0.safetensors": {
+   "identity": [
+    "green hair",
+    "long wavy hair",
+    "green eyes",
+    "pink pupils",
+    "black hairpins",
+    "green shuriken hair ornament",
+    "black choker",
+    "musical note earring",
+    "pink nails"
+   ],
+   "outfit": [
+    "white shirt",
+    "red loose tie",
+    "white belt",
+    "black and green hip-ribbons",
+    "yellow hip device",
+    "detached sleeves",
+    "pink sleeves",
+    "striped sleeves",
+    "pink backpack",
+    "white backpack decorations",
+    "backpack wings",
+    "black hip fluff",
+    "pink thigh strap",
+    "black calf straps",
+    "asymmetrical legwear",
+    "knee socks",
+    "pink socks",
+    "striped socks",
+    "pink boots"
+   ],
+   "notes": "外观按用户参考图：浅绿发、绿眼、青绿手里剑发饰；LoRA 自带训练词错标 blonde/short hair/hazel eyes，不要采用。"
+  },
+  "ZZZ_Trigger_ILv1.0.safetensors": {
+   "identity": [
+    "blonde hair",
+    "long hair",
+    "ponytail",
+    "parted bangs",
+    "black blindfold"
+   ],
+   "outfit": [],
+   "exempt": [
+    "eyes"
+   ]
+  },
+  "ZZZ_Vivian_ILv1.0.safetensors": {
+   "identity": [
+    "purple hair",
+    "red eyes",
+    "white streaked hair",
+    "mole under eye",
+    "pointy ears"
+   ],
+   "outfit": []
+  },
+  "ZZZ_YanagiTsukishiro_ILv1.0.safetensors": {
+   "identity": [
+    "pink hair",
+    "purple eyes",
+    "long hair",
+    "braided ponytail",
+    "glasses"
+   ],
+   "outfit": [
+    "dress shirt",
+    "black skirt",
+    "neck ribbon",
+    "shoulder armor",
+    "wrist belt",
+    "gloves",
+    "stockings",
+    "high heels"
+   ]
+  },
+  "ZZZ_Yixuan_IL.safetensors": {
+   "identity": [
+    "white hair",
+    "long hair",
+    "orange eyes",
+    "bangs"
+   ],
+   "outfit": []
+  },
+  "ZZZ_ZhuYuan_ILv1.0.safetensors": {
+   "identity": [
+    "black hair",
+    "red eyes",
+    "ponytail",
+    "red streaked hair"
+   ],
+   "outfit": [
+    "police uniform",
+    "cropped jacket",
+    "black vest",
+    "white shirt",
+    "necktie",
+    "black gloves",
+    "tight pants",
+    "boots"
+   ]
+  },
+  "sikknew-ill-Tanger.safetensors": {
+   "identity": [
+    "white hair",
+    "red eyes",
+    "long hair",
+    "skirk hair ornament"
+   ],
+   "outfit": []
+  },
+  "Eldreda_unbringer_il_12138.safetensors": {
+   "identity": [
+    "white hair",
+    "heterochromia",
+    "blue eyes",
+    "yellow eyes",
+    "long hair",
+    "horns"
+   ],
+   "outfit": []
+  },
+  "bigcyrene_il_bs1_note_trig_detailed.safetensors": {
+   "identity": [
+    "pink hair",
+    "blue hair",
+    "blue eyes",
+    "diamond pupils",
+    "pointy ears",
+    "long hair"
+   ],
+   "outfit": [
+    "white dress",
+    "hair ornament",
+    "bare shoulders",
+    "high heels"
+   ],
+   "notes": "大昔涟（完全体）：粉蓝双色长发、蓝瞳菱形瞳孔、尖耳；少女形态为短发。",
+   "triggers": [
+    "cyrene"
+   ],
+   "aliases": [
+    "大昔涟",
+    "昔涟",
+    "Cyrene"
+   ],
+   "recommended_weight": 0.8
+  },
+  "c1_firefly (spring missive) (honkai star rail)_ilv1.0_xl.safetensors": {
+   "identity": [
+    "grey hair",
+    "pink eyes",
+    "multicolored eyes",
+    "long hair",
+    "black hairband"
+   ],
+   "outfit": [
+    "white shirt",
+    "pleated skirt",
+    "plaid skirt",
+    "green bow",
+    "white thighhighs",
+    "school uniform"
+   ],
+   "notes": "流萤（春信/春日手信）学园装：灰发、粉/多色瞳；发色按 LoRA 元数据与官方灰发。"
+  },
+  "c1_iuno (wuthering waves)_ilv1.0-xl.safetensors": {
+   "identity": [
+    "blue hair",
+    "blue eyes",
+    "very long hair",
+    "twintails",
+    "ahoge"
+   ],
+   "outfit": [
+    "white dress",
+    "bridal gauntlets",
+    "jewelry",
+    "hair ornament",
+    "bracelet"
+   ],
+   "notes": "尤诺：蓝发蓝瞳、超长双马尾、呆毛；白裙白纱手套与首饰。"
+  },
+  "camellya_illustrious_v1.safetensors": {
+   "identity": [
+    "white hair",
+    "black streaks",
+    "red streaks",
+    "gray eyes",
+    "twintails",
+    "hair flower"
+   ],
+   "outfit": [
+    "white dress",
+    "single thighhigh",
+    "open-toe shoes"
+   ],
+   "notes": "椿：白发带黑/红挑染、灰瞳双马尾、红椿花饰；白裙单腿袜。",
+   "triggers": [
+    "camellyawuwa"
+   ],
+   "aliases": [
+    "椿",
+    "Camellya"
+   ],
+   "recommended_weight": 0.8
+  },
+  "cartethyia&fleurdelys-ill-tanger.safetensors": {
+   "identity": [
+    "blonde hair",
+    "blue eyes",
+    "long hair",
+    "pointy ears",
+    "braid"
+   ],
+   "outfit": [
+    "white dress",
+    "white and black dress",
+    "small blue crown of thorns",
+    "large blue spiked circlet"
+   ],
+   "notes": "卡提希娅与芙露德莉丝同源双形态：金发蓝眼；少女白裙蓝白荆棘冠，成熟蓝黑裙大蓝冠与额角。LoRA 含 2girls 触发词。",
+   "aliases": [
+    "卡提希娅与芙露德莉丝",
+    "卡提希娅",
+    "芙露德莉丝"
+   ]
+  },
+  "claude_illi_v5.safetensors": {
+   "identity": [
+    "orange hair",
+    "orange eyes",
+    "very long hair",
+    "straight hair"
+   ],
+   "outfit": [
+    "hair ornament",
+    "long skirt"
+   ],
+   "notes": "Claude 娘原创拟人：橙发橙瞳、超长直发、长裙；LoRA 触发词 ors scholar。",
+   "triggers": []
+  },
+  "deepseekchan_illust.safetensors": {
+   "identity": [
+    "blue gradient hair",
+    "blue eyes",
+    "whale fin ears",
+    "blue whale tail",
+    "ahoge"
+   ],
+   "outfit": [
+    "white dress",
+    "long sleeves",
+    "hair bow"
+   ],
+   "notes": "大肥鱼本人：蓝渐变发、蓝瞳、鲸鳍耳、蓝鲸尾、呆毛；LoRA 触发词 deepseekchan。",
+   "aliases": [
+    "大肥鱼",
+    "大肥鱼女仆装",
+    "DeepSeek Chan"
+   ],
+   "outfit_trigger": "deepseekchan_\\(maid_dress\\)",
+   "variants": [
+    {
+     "name": "maid_dress",
+     "trigger": "deepseekchan_\\(maid_dress\\)",
+     "aliases": [
+      "女仆装",
+      "女仆",
+      "maid_dress",
+      "maid dress"
+     ],
+     "notes": "女仆装形态触发词；换装场景只在明确要女仆装时使用。"
+    }
+   ]
+  },
+  "deniav2-000005.safetensors": {
+   "identity": [
+    "white hair",
+    "pink gradient hair",
+    "light purple hair",
+    "blue inner hair",
+    "long curly hair",
+    "ahoge",
+    "gradient eyes"
+   ],
+   "outfit": [
+    "slip dress",
+    "detached sleeves",
+    "gloves",
+    "choker",
+    "mary jane shoes"
+   ],
+   "notes": "达妮娅：白发渐粉、浅紫，内层蓝；长卷发、呆毛。瞳色为渐变瞳，未固定单色，用 exempt 跳过瞳色校验。",
+   "exempt": [
+    "eyes"
+   ]
+  },
+  "dracaene sunbringer v0.9 illustrious-000058.safetensors": {
+   "identity": [
+    "grey hair",
+    "yellow eyes",
+    "low twintails",
+    "hair over one eye",
+    "ahoge"
+   ],
+   "outfit": [
+    "black and blue dress",
+    "blue fingerless gloves",
+    "open-toe shoes"
+   ],
+   "notes": "小挽昼：银灰发金瞳（部分资料写异色瞳），低双马尾、遮单眼、呆毛；蓝黑无袖裙、蓝指手套、露趾鞋。发长资料不一，卡不写长短发。"
+  },
+  "fenjin-ill-tanger-000014.safetensors": {
+   "identity": [
+    "pink hair",
+    "blue eyes",
+    "long hair",
+    "twintails"
+   ],
+   "outfit": [
+    "red beret",
+    "red and white dress"
+   ],
+   "notes": "风堇（Hyacine）：粉发蓝瞳双马尾，红贝雷帽与红白裙。"
+  },
+  "front innocent_v2_illustriousxl.safetensors": {
+   "identity": [
+    "blonde hair",
+    "green eyes"
+   ],
+   "outfit": [],
+   "notes": "本 LoRA 实为漆原智志画风/Front Innocent 8 合 1 合集，触发词含 Faye、Sophia 等；卡默认只自动补主角色菲伊（金发绿瞳）。画 Sophia 请手写 short purple hair, brown eyes，并避免叠加菲伊外观词。",
+   "triggers": []
+  },
+  "genshin-hutao-officialart-illustriousxl-lora-nochekaiser.safetensors": {
+   "identity": [
+    "brown hair",
+    "red eyes",
+    "long hair",
+    "twintails",
+    "plum blossom pupils"
+   ],
+   "outfit": [
+    "black hat",
+    "dark brown coat"
+   ],
+   "notes": "胡桃：褐发红瞳双马尾、梅花瞳，黑帽与深色长褂。"
+  },
+  "genshin-nahida-ingame-illustriousxl-lora-nochekaiser.safetensors": {
+   "identity": [
+    "white hair",
+    "green gradient hair",
+    "green eyes",
+    "pointy ears",
+    "side ponytail",
+    "long hair"
+   ],
+   "outfit": [
+    "white dress",
+    "detached sleeves",
+    "hair ornament"
+   ],
+   "notes": "纳西妲：白渐绿长发、绿瞳尖耳、侧马尾；白绿裙饰。",
+   "triggers": [
+    "nahida"
+   ],
+   "aliases": [
+    "纳西妲",
+    "Nahida",
+    "小草神"
+   ],
+   "recommended_weight": 0.8
+  },
+  "hsin_illustrious_v3.safetensors": {
+   "identity": [
+    "white hair",
+    "red eyes",
+    "long hair",
+    "white fox ears",
+    "fox tail",
+    "gold forehead mark"
+   ],
+   "outfit": [],
+   "notes": "心/心月狐：银白及腰长发、白狐耳（耳尖黑渐变）、红瞳、额间金色印记，通常/白狐双形态；LoRA 含 baseout、moonout 两套服装。",
+   "triggers": [
+    "hsinwuwa"
+   ],
+   "aliases": [
+    "心",
+    "心月狐",
+    "Hsin"
+   ],
+   "recommended_weight": 0.8,
+   "variants": [
+    {
+     "name": "baseout",
+     "trigger": "hsinwuwa, baseout",
+     "aliases": [
+      "baseout",
+      "base out",
+      "原皮",
+      "默认装"
+     ],
+     "notes": "默认/白狐形态服装"
+    },
+    {
+     "name": "moonout",
+     "trigger": "hsinwuwa, moonout",
+     "aliases": [
+      "moonout",
+      "moon out",
+      "月装"
+     ],
+     "notes": "月形态服装"
+    }
+   ]
+  },
+  "lupa (wuthering waves)_illustrious.safetensors": {
+   "identity": [
+    "red hair",
+    "green eyes",
+    "twintails",
+    "fangs",
+    "hairband"
+   ],
+   "outfit": [
+    "cape",
+    "bodysuit",
+    "thighhigh boots",
+    "high heels"
+   ],
+   "notes": "露帕：红发绿瞳双马尾、虎牙、发箍；无袖披风紧身衣与过膝靴。"
+  },
+  "norma v0.9 illustrious-000022.safetensors": {
+   "identity": [
+    "blonde hair",
+    "purple eyes",
+    "braid"
+   ],
+   "outfit": [
+    "white hat",
+    "coat",
+    "white gloves",
+    "white thighhighs",
+    "boots"
+   ],
+   "notes": "诺姆：金发紫瞳、编发；白帽、长大衣、白手套、白色过膝袜与靴。"
+  },
+  "phoebe(wuthering waves)-1.safetensors": {
+   "identity": [
+    "blonde hair",
+    "purple eyes",
+    "long curly hair",
+    "half updo",
+    "X-shaped hair ornament"
+   ],
+   "outfit": [
+    "white headwear",
+    "white dress",
+    "long sleeves",
+    "gloves",
+    "white pantyhose",
+    "mid boots"
+   ],
+   "notes": "菲比：金发（黄发）紫瞳、长卷发半扎、X 形发饰；遮阳帽/白头饰、白裙、白连裤袜。"
+  },
+  "qingxiao_illustrious_v1.safetensors": {
+   "identity": [
+    "light blue hair",
+    "blue eyes",
+    "long hair",
+    "cyan dragon horns"
+   ],
+   "outfit": [
+    "white and blue robe",
+    "gold cloud trim"
+   ],
+   "notes": "清宵：冰蓝长发、蓝瞳、青色龙角；白蓝素衣绣金色云纹。",
+   "triggers": [
+    "qingxiaowuwa"
+   ],
+   "aliases": [
+    "清宵",
+    "Qingxiao"
+   ],
+   "recommended_weight": 0.8
+  },
+  "robin_honkai_star_rail_for_il-000008.safetensors": {
+   "identity": [
+    "blue hair",
+    "green eyes",
+    "very long hair",
+    "halo",
+    "head wings"
+   ],
+   "outfit": [
+    "white strapless dress",
+    "detached sleeves",
+    "white gloves",
+    "high heels"
+   ],
+   "notes": "知更鸟：蓝长直发、绿瞳、头顶羽翼与光环；白色抹胸裙、分离袖、白手套、高跟鞋。",
+   "triggers": [
+    "robin_\\(honkai_star_rail\\)"
+   ],
+   "aliases": [
+    "知更鸟",
+    "Robin"
+   ],
+   "recommended_weight": 0.8
+  },
+  "rossi_ilv01_20.safetensors": {
+   "identity": [
+    "blonde hair",
+    "yellow eyes",
+    "long hair",
+    "wolf ears",
+    "wolf tail",
+    "diamond pupils"
+   ],
+   "outfit": [
+    "hood",
+    "cape",
+    "sleeveless dress",
+    "white knee socks",
+    "mid boots"
+   ],
+   "notes": "洛茜：金长发、金瞳菱形瞳孔、狼耳狼尾；兜帽披风、无袖裙、白色及膝袜、中靴。",
+   "triggers": [
+    "rossi"
+   ],
+   "aliases": [
+    "洛茜",
+    "Rossi"
+   ],
+   "recommended_weight": 0.8
+  },
+  "yvonneendfield-opt_illusxl_bs1_note_trig_64-64-000030.safetensors": {
+   "identity": [
+    "pink hair",
+    "blue eyes",
+    "horns",
+    "tail",
+    "pointed ears",
+    "twintails",
+    "hairclip"
+   ],
+   "outfit": [
+    "crop top",
+    "detached sleeves",
+    "gloves",
+    "tight pants",
+    "short boots"
+   ],
+   "notes": "伊冯：粉发蓝瞳、双角尖耳与尾巴、双马尾；露脐装、分离袖、手套、紧身裤、短靴。",
+   "triggers": [
+    "yvonne"
+   ],
+   "aliases": [
+    "伊冯",
+    "Yvonne"
+   ],
+   "recommended_weight": 0.8
+  },
+  "zmd-idor.safetensors": {
+   "identity": [
+    "rose gold hair",
+    "purple eyes",
+    "star-shaped pupils",
+    "demon horns",
+    "pointed ears",
+    "single side ponytail"
+   ],
+   "outfit": [
+    "blue dress",
+    "frilled sleeves",
+    "black skirt",
+    "black pantyhose",
+    "purple bow",
+    "blue gloves",
+    "purple shoes"
+   ],
+   "notes": "梨诺：玫瑰金发、紫瞳星星眼、恶魔双角尖耳、单马尾；蓝裙黑裙摆、紫蝴蝶结、蓝手套。",
+   "triggers": []
+  },
+  "zzz_anbydemara_ilv2.0.safetensors": {
+   "identity": [
+    "white hair",
+    "orange-green gradient eyes",
+    "short hair",
+    "single braided sidelock"
+   ],
+   "outfit": [
+    "cropped jacket",
+    "headphones",
+    "detached sleeves",
+    "black pleated skirt",
+    "black thighhighs",
+    "fingerless gloves",
+    "choker",
+    "sneakers"
+   ],
+   "notes": "安比·德玛拉：白发、橙绿渐变瞳、短发、单侧编发辫；短外套、耳机、分离袖、黑百褶裙。"
+  },
+  "zzz_corinwickes_ilv1.0.safetensors": {
+   "identity": [
+    "dark green hair",
+    "purple eyes",
+    "long hair",
+    "twintails"
+   ],
+   "outfit": [
+    "white headdress",
+    "white shirt",
+    "black dress",
+    "frilled apron",
+    "puffy sleeves",
+    "black boots"
+   ],
+   "notes": "可琳·威克斯：墨绿发、紫瞳、双马尾；白色女仆头饰、白衣黑裙、围裙、黑靴。"
+  },
+  "zzz_ellenjoe_il.safetensors": {
+   "identity": [
+    "black hair",
+    "red inner hair",
+    "red eyes",
+    "shark tail",
+    "mole under eye"
+   ],
+   "outfit": [
+    "maid headdress",
+    "black dress",
+    "maid apron",
+    "black pantyhose"
+   ],
+   "notes": "艾莲·乔：黑发红内层挑染、红瞳、鲨鱼尾、泪痣；女仆装、黑连裤袜。",
+   "triggers": []
+  },
+  "zzz_jufufu_il.safetensors": {
+   "identity": [
+    "blonde hair",
+    "white inner hair",
+    "black tiger stripes",
+    "green eyes",
+    "tiger ears",
+    "tiger tail",
+    "half updo"
+   ],
+   "outfit": [
+    "long gloves",
+    "shorts",
+    "thigh strap",
+    "canvas shoes"
+   ],
+   "notes": "橘福福：金发白内层挑染+黑虎纹、绿瞳、虎耳虎尾、Half-up；长手套、短裤、腿环、帆布鞋。"
+  },
+  "zzz_koledabelobog_ilv1.0.safetensors": {
+   "identity": [
+    "red hair",
+    "red eyes",
+    "white pupils",
+    "animal ear hairband",
+    "eyepatch",
+    "sharp teeth",
+    "low twintails"
+   ],
+   "outfit": [
+    "black crop top",
+    "white jacket around waist",
+    "white baggy pants",
+    "belt"
+   ],
+   "notes": "珂蕾妲·贝洛伯格：红发红瞳、锯齿牙、兽耳发箍、单眼眼罩、低双马尾；黑露脐上衣、白外套系腰、白工装裤。"
+  },
+  "zzz_lucy_il.safetensors": {
+   "identity": [
+    "blonde hair",
+    "red eyes",
+    "long hair",
+    "side ponytail",
+    "jewelry"
+   ],
+   "outfit": [
+    "tank top",
+    "jacket",
+    "mask around neck",
+    "shorts",
+    "helmet",
+    "boots",
+    "waist cape"
+   ],
+   "notes": "露西·德·蒙特菲奥：金发红瞳侧马尾；背心夹克、腰披风、短裤、头盔、面具挂脖。",
+   "triggers": []
+  },
+  "zzz_piperwheel_il.safetensors": {
+   "identity": [
+    "blonde hair",
+    "green eyes",
+    "messy hair",
+    "hair bun",
+    "ahoge",
+    "long bangs"
+   ],
+   "outfit": [
+    "black crop top",
+    "detached sleeves",
+    "white sleeves",
+    "orange gloves",
+    "black shorts",
+    "red pant legs",
+    "sneakers",
+    "goggles around neck"
+   ],
+   "notes": "派派·韦尔：金发绿瞳、乱发丸子头、长刘海、护目镜；黑短上衣、分离袖、橙手套、黑短裤红裤腿。"
+  },
+  "zzz_qingyi_ilv1.0.safetensors": {
+   "identity": [
+    "green hair",
+    "green eyes",
+    "long hair",
+    "twintails",
+    "twin braids"
+   ],
+   "outfit": [
+    "tactical clothes",
+    "black crop top",
+    "black gloves",
+    "black shorts",
+    "knee pads",
+    "black choker"
+   ],
+   "notes": "青衣：绿发绿瞳、双马尾双麻花辫、机械关节；黑色战术短上衣、黑手套、短裤、护膝、项圈。"
+  },
+  "zzz_soukaku_il.safetensors": {
+   "identity": [
+    "white hair",
+    "red eyes",
+    "blue skin",
+    "horns",
+    "short hair"
+   ],
+   "outfit": [
+    "green jacket",
+    "white shirt",
+    "black tie",
+    "black miniskirt"
+   ],
+   "notes": "苍角：蓝皮肤、白发红瞳、鬼角短发；绿夹克、白衬衫黑领带、黑短裙。"
+  },
+  "zzz_yuzuhaukinami_ilv1.0.safetensors": {
+   "identity": [
+    "red hair",
+    "blue-green gradient eyes",
+    "very long hair",
+    "low twintails",
+    "twin braids",
+    "ahoge"
+   ],
+   "outfit": [
+    "pink cardigan",
+    "black sailor uniform",
+    "black choker",
+    "white bow",
+    "striped thighhighs",
+    "mid boots"
+   ],
+   "notes": "浮波柚叶：红发、蓝绿渐变瞳、超长低双麻花辫、呆毛；粉色开衫黑水手服、白蝴蝶结、条纹过膝袜；伞为道具。"
+  }
+ }
+}

@@ -280,6 +280,32 @@ function endpointOf(method) {
 export const FOLLOW_SNAPSHOT_MESSAGES = 1000;
 export const FOLLOW_OPEN_BATCH_SIZE = 8;
 export const FOLLOW_OPEN_BATCH_DELAY_MS = 15;
+// 单条 session/follow 被服务端回收/临时报错后的重开策略：指数退避、封顶，并且限定单条
+// mux 连接内的最大重开次数。只退避不限次数 = 服务端持续立刻回收时的无限重开风暴；
+// 不限退避 = 断线后永久失联。快速重试用尽后只报一次 stream/error，并以封顶间隔继续探测。
+export const FOLLOW_REOPEN_BASE_MS = 2000;
+export const FOLLOW_REOPEN_FACTOR = 1.6;
+export const FOLLOW_REOPEN_MAX_MS = 60000;
+export const FOLLOW_REOPEN_MAX_ATTEMPTS = 6;
+
+/**
+ * 把 remote.mux / session/follow / $events 的错误归类，供日志和上层（stream/error 帧）观测。
+ * 「session-not-found / session-corrupt」是永久态，其余都是可重试的临时态。
+ */
+export function classifyMuxError(error) {
+  const code = String(error?.code ?? '').trim();
+  const message = String(error?.message ?? error ?? '');
+  const text = `${code} ${message}`;
+  if (code === 'session/not-found' || (!code && /session\/not-found|session "[^"]+" not found/i.test(message))) {
+    return { kind: 'session-not-found', permanent: true, code, message };
+  }
+  if (code === 'session/corrupt' || /stored session "([^"]+)" is corrupt: session "\1": stored log is corrupt:/i.test(message)) return { kind: 'session-corrupt', permanent: true, code, message };
+  if (/unauthor|forbidden|\b401\b|\b403\b/i.test(text)) return { kind: 'auth', permanent: false, code, message };
+  if (/rate.?limit|too many requests|\b429\b/i.test(text)) return { kind: 'rate-limited', permanent: false, code, message };
+  if (/timeout|timed out|network|econn|socket|closed|abort/i.test(text)) return { kind: 'transport', permanent: false, code, message };
+  if (/protocol|unexpected|malformed|invalid|binary/i.test(text)) return { kind: 'protocol', permanent: false, code, message };
+  return { kind: 'unknown', permanent: false, code, message };
+}
 
 /**
  * 从一份 Session 投影值里取出待处理的 inbox 项（`next-turn` + `next-step`）。
@@ -403,6 +429,9 @@ export class NodeApiClient extends AbstractApiClient {
     // session/follow 被服务端回收后的重开计数：用来做指数退避（2026-11-05 审计修复）。
     // 原来固定 2 秒重开，服务端若持续立刻回收（归档 / 空闲清理）就是每 2 秒一次的重开风暴。
     this._followReopenCounts = new Map();
+    // 每条待重开的 session/follow 对应的退避计时器。断线/结束时必须一并清掉，
+    // 否则遗留的 timer 会在 mux 已重建后拿来路不明的 sendOpen 去撞旧连接。
+    this._followReopenTimers = new Map();
   }
 
   /** Node 没有 location；把 base 固定为配置的 DSH 地址（回环地址天然通过 /api 信任栅栏）。 */
@@ -766,18 +795,28 @@ export class NodeApiClient extends AbstractApiClient {
      * 都会随「历史上创建过的会话数」线性增长。
      * 已经打开的流由 DSH 在会话消失时自行结束。
      */
-    forget: (sessionId) => {
-      if (!sessionId) return;
-      this._desiredFollows.delete(String(sessionId));
-    },
+    forget: (sessionId) => this._forgetSessionFollow(sessionId),
   };
+
+  /** 取消一个会话的订阅，并清掉它的重开计数与退避计时器（退役/重置/换会话时调用）。 */
+  _forgetSessionFollow(sessionId) {
+    if (!sessionId) return;
+    const sid = String(sessionId);
+    this._desiredFollows.delete(sid);
+    this._followReopenCounts.delete(sid);
+    const timer = this._followReopenTimers.get(sid);
+    if (timer) {
+      clearTimeout(timer);
+      this._followReopenTimers.delete(sid);
+    }
+  }
 
   openRemoteEventStream(signal, onOpen) {
     const gen = this._remoteMuxGenerator(signal, onOpen);
     return {
       [Symbol.asyncIterator]: () => gen,
       follow: (sessionId) => this._followSession(sessionId),
-      forget: (sessionId) => { if (sessionId) this._desiredFollows.delete(String(sessionId)); }
+      forget: (sessionId) => this._forgetSessionFollow(sessionId)
     };
   }
 
@@ -813,14 +852,30 @@ export class NodeApiClient extends AbstractApiClient {
       wake?.();
       wake = undefined;
     };
+    const clearReopenTimer = (sessionId) => {
+      const timer = this._followReopenTimers.get(sessionId);
+      if (timer) {
+        clearTimeout(timer);
+        this._followReopenTimers.delete(sessionId);
+      }
+    };
+    const clearAllReopenTimers = () => {
+      for (const timer of this._followReopenTimers.values()) clearTimeout(timer);
+      this._followReopenTimers.clear();
+    };
     const endStream = () => {
       if (ended) return;
       ended = true;
       if (replayTimer) { clearTimeout(replayTimer); replayTimer = null; }
+      clearAllReopenTimers();
       if (this._muxSendOpen === sendOpen) this._muxSendOpen = null;
       // 连接断开（含鉴权失败/DSH 重启）时丢弃旧 Cookie，重连会重新 token exchange。
       if (!sig.aborted) this.invalidateAuth();
       enqueue({ kind: 'end' });
+      // 逻辑流先结束时，主动释放底层 socket，避免错误帧已唤醒上层但连接仍占用。
+      try {
+        if (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN) socket.close();
+      } catch {}
     };
     const sendOpen = (sessionId) => {
       if (ended || !socketOpen || sessionToStream.has(sessionId) || followed.has(sessionId)) return;
@@ -853,6 +908,46 @@ export class NodeApiClient extends AbstractApiClient {
         endStream();
       }
     };
+    /**
+     * 给一条被回收/临时报错的 session/follow 排一次有限退避重开。
+     * 次数用尽后保持低频恢复，收到数据或整条 mux 重连时重置计数。
+     */
+    const scheduleReopen = (sessionId, why, rpcId) => {
+      if (ended || !this._desiredFollows.has(sessionId)) return;
+      if (sessionToStream.has(sessionId) || followed.has(sessionId)) return;
+      clearReopenTimer(sessionId);
+      const tries = (this._followReopenCounts.get(sessionId) ?? 0) + 1;
+      if (tries === FOLLOW_REOPEN_MAX_ATTEMPTS + 1) {
+        console.error(`[dsh-client] session/follow 重开次数已用尽（${FOLLOW_REOPEN_MAX_ATTEMPTS} 次），转入低频恢复：${sessionId}（${why}）`);
+        enqueue({
+          kind: 'frame',
+          envelope: {
+            rpcId,
+            payload: {
+              type: 'stream/error',
+              sessionId,
+              error: {
+                code: 'follow/reopen-exhausted',
+                message: `session/follow 重开次数用尽：${why}`,
+                details: { sessionId, attempts: FOLLOW_REOPEN_MAX_ATTEMPTS, cause: why }
+              },
+              classification: 'follow-reopen-exhausted',
+              permanent: false,
+              retryable: true
+            }
+          }
+        });
+      }
+      this._followReopenCounts.set(sessionId, Math.min(tries, FOLLOW_REOPEN_MAX_ATTEMPTS + 1));
+      const wait = tries > FOLLOW_REOPEN_MAX_ATTEMPTS ? FOLLOW_REOPEN_MAX_MS : Math.min(FOLLOW_REOPEN_BASE_MS * Math.pow(FOLLOW_REOPEN_FACTOR, tries - 1), FOLLOW_REOPEN_MAX_MS);
+      console.error(`[dsh-client] session/follow 断开（${why}），${Math.round(wait)}ms 后重订阅：${sessionId}`);
+      const timer = setTimeout(() => {
+        this._followReopenTimers.delete(sessionId);
+        if (!ended && socketOpen && this._desiredFollows.has(sessionId)) sendOpen(sessionId);
+      }, wait);
+      timer.unref?.();
+      this._followReopenTimers.set(sessionId, timer);
+    };
     const sendOpenEvents = () => {
       if (ended || !socketOpen || eventStreamId) return;
       const streamId = randomUUID();
@@ -876,6 +971,9 @@ export class NodeApiClient extends AbstractApiClient {
       this._muxSendOpen = sendOpen;
       sendOpenEvents();
       if (replayTimer) { clearTimeout(replayTimer); replayTimer = null; }
+      // 新连接 = 新机会：清掉上一条连接留下的重开计数与遗留计时器，按 desiredFollows 全量重放。
+      this._followReopenCounts.clear();
+      clearAllReopenTimers();
       // Keep the event stream and newly requested sessions responsive during replay.
       const pending = [...this._desiredFollows];
       let i = 0;
@@ -954,8 +1052,9 @@ export class NodeApiClient extends AbstractApiClient {
             }
           });
         } else if (sessionId && msg.value?.type === 'snapshot') {
-          // 快照真的到了 = 订阅恢复成功，退避计数归零。
+          // 快照真的到了 = 订阅恢复成功，退避计数归零、遗留计时器作废。
           if (this._followReopenCounts) this._followReopenCounts.delete(sessionId);
+          clearReopenTimer(sessionId);
           // 打开/重连单会话流时的开场快照：带 projections（整条日志的权威 token 累计）
           // 与 records（最多 maxMessages 条历史事件）。
           // **单独一种帧类型**下发，绝不混进 session/event：快照里含历史 turn 的
@@ -979,39 +1078,65 @@ export class NodeApiClient extends AbstractApiClient {
           sessionToStream.delete(sessionId);
           streamToSession.delete(msg.streamId);
           followed.delete(sessionId);
+          clearReopenTimer(sessionId);
           // DSH 正常结束了单条会话流（follow 被回收 / 会话被归档 / 服务端空闲清理）。
-          // 旧代码在这里什么都不做：不重订阅、不打日志，而重放只在 socket 'open' 时发生，
-          // 于是这个会话**永久失联**且毫无提示。更糟的是若它断在回合中间，
-          // collectors/v2TurnStartAt 会一直留着 → isConversationBusyV2 永远为真 →
-          // 该群所有唤醒都被塞进 pendingWakeReasons，群彻底哑掉且没有租约能救。
-          // 这里主动重开一次订阅；仍然想订阅的会话才重开（forget 过的就让它走）。
-          if (this._desiredFollows.has(sessionId)) {
-            const tries = (this._followReopenCounts.get(sessionId) ?? 0) + 1;
-            this._followReopenCounts.set(sessionId, tries);
-            const wait = Math.min(2000 * Math.pow(1.6, tries - 1), 60000);
-            console.error(`[dsh-client] session/follow 已被服务端结束，${Math.round(wait)}ms 后重订阅（第 ${tries} 次）：${sessionId}`);
-            setTimeout(() => {
-              if (!ended && this._desiredFollows.has(sessionId)) sendOpen(sessionId);
-            }, wait);
-          }
+          // 不重订阅的话这个会话**永久失联**，回合断在中间时 busy 标记也留成假忙；
+          // 所以按有限退避重开（forget 过的会话自然不再重开），不再无限重开。
+          scheduleReopen(sessionId, 'stream-end', msg.streamId);
         }
       } else if (msg.type === 'error') {
         if (isEventStream) {
-          console.error('[dsh-client] $events stream failed:', msg.error?.code || 'unknown error');
+          const info = classifyMuxError(msg.error);
+          console.error(`[dsh-client] $events stream failed（${info.kind}）: ${info.code || 'unknown error'} ${info.message}`.trim());
           eventStreamId = null;
           eventClientId = null;
+          // $events 断了整条 mux 已经没有 Remote Event 通道，先发一帧带分类的 stream/error 供上层观测，
+          // 再结束整条流交给桥接重连并重放 follow（不打断其它会话的 follow 语义由重连统一处理）。
+          enqueue({
+            kind: 'frame',
+            envelope: {
+              rpcId: msg.streamId,
+              payload: {
+                type: 'stream/error',
+                error: msg.error,
+                classification: info.kind,
+                permanent: info.permanent
+              }
+            }
+          });
           endStream();
         } else if (sessionId) {
           sessionToStream.delete(sessionId);
           streamToSession.delete(msg.streamId);
           followed.delete(sessionId);
-          // 只有已不存在的会话才永久取消订阅；临时服务错误必须在重连后重试。
-          if (msg.error?.code === 'session/not-found') this._desiredFollows.delete(sessionId);
+          clearReopenTimer(sessionId);
+          const info = classifyMuxError(msg.error);
+          // 会话标识冲突时不能根据另一条流的错误永久退订。
+          const named = info.message.match(/\bsession "([^"]+)"/i)?.[1];
+          if (info.permanent && [msg.error?.details?.sessionId, named].some(id => id && id !== sessionId)) {
+            info.permanent = false;
+            info.kind = 'protocol';
+          }
+          // 不再因为单条会话的临时错误 endStream：那会把其它会话的事件流一起拖断。
+          if (info.permanent) {
+            this._forgetSessionFollow(sessionId);
+            clearReopenTimer(sessionId);
+          }
+          console.error(`[dsh-client] session/follow 流错误（${info.kind}${info.permanent ? '，永久' : ''}）：${sessionId} ${info.code || ''} ${info.message}`.trim());
           enqueue({
             kind: 'frame',
-            envelope: { rpcId: msg.streamId, payload: { type: 'stream/error', error: msg.error } }
+            envelope: {
+              rpcId: msg.streamId,
+              payload: {
+                type: 'stream/error',
+                sessionId,
+                error: msg.error,
+                classification: info.kind,
+                permanent: info.permanent
+              }
+            }
           });
-          if (msg.error?.code !== 'session/not-found') endStream();
+          if (!info.permanent) scheduleReopen(sessionId, `error:${info.kind}`, msg.streamId);
         }
       }
     };

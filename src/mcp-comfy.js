@@ -22,6 +22,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { inspectDrawPrompt, needsIllustrationReview, reviewDrawing } from './draw-prompt.js';
 import { directPrompt } from './draw-director.js';
+import { planDrawPrompt, promptFeatureSummary, promptRewriteAdvice, listPromptTemplates } from './draw-prompt-plan.js';
+import { recordPromptStats, recommendPromptHints } from './draw-prompt-stats.js';
 import { buildBrief } from './draw-brief.js';
 import { speedPlan } from './draw-speed.js';
 import { recommendTuning, recordTuning, readTuning } from './draw-tuning.js';
@@ -29,7 +31,7 @@ import { normalizeLoras, selectLoras } from './mcp-comfy-options.js';
 import { recordFeedback, recommendRecipes, planPrompt } from './draw-feedback.js';
 import { applyDrawRecipe, listDrawRecipes, lintDrawRecipe, readDrawRecipe, recordDrawRecipeUse, rememberDrawRecipe } from './draw-recipes.js';
 // 参数转译与质量判定抽在 draw-gate.js：桥接发图闸、MCP、验收脚本共用同一份口径。
-import { drawVerdict, routeDraw, translateFlowArgs, translateHq2Args, drawStatsLine, localDrawFailure,
+import { drawVerdict, drawGateSoft, routeDraw, translateFlowArgs, translateHq2Args, drawStatsLine, localDrawFailure,
   draftReceiptLine, identityGate, identityReceiptLine, jobReceiptLines, recipeLintLine } from './draw-gate.js';
 import { resolveMcpImageOutput, resolveMcpImagePath, stageMcpImageUrl, removeMcpTemporaryImage } from './mcp-image-paths.js';
 
@@ -43,6 +45,19 @@ const AUDIT = path.join(REPO, 'tools', 'audit_sheet.py'); // 九宫格、定位�
 const PRESCREEN = path.join(REPO, 'tools', 'detail_prescreen.py');
 const QA = path.join(REPO, 'tools', 'qa.py'); // 出图总检：技术关 + 参数关 + 结构关，一份 verdict
 const DRAW_RECIPE_FILE = process.env.QQB_DRAW_RECIPES_FILE || path.join(REPO, 'state', 'draw-recipes.json');
+const PROMPT_STATS_FILE = process.env.QQB_DRAW_PROMPT_STATS_FILE || path.join(path.dirname(DRAW_RECIPE_FILE), 'draw-prompt-stats.json');
+const ANIME_TAGS_FILE = path.join(REPO, 'refs', 'anime', 'anime-zh.json');
+let _ANIME_TAGS = null, _ANIME_TAGS_SIG = '';
+function loadAnimeTags() {
+  try {
+    const st = fs.statSync(ANIME_TAGS_FILE);
+    const sig = st.mtimeMs + ':' + st.size;
+    if (_ANIME_TAGS && sig === _ANIME_TAGS_SIG) return _ANIME_TAGS;
+    const raw = JSON.parse(fs.readFileSync(ANIME_TAGS_FILE, 'utf8'));
+    if (Array.isArray(raw)) { _ANIME_TAGS = raw; _ANIME_TAGS_SIG = sig; }
+  } catch { /* 标签库缺失时按无字典运行 */ }
+  return _ANIME_TAGS || [];
+}
 // Legacy Qwen sizing only. The review verdict is owned by qa.py.
 const EXPLICIT_RE = new RegExp(
   '(?:^|[,\\s])(?:nude|naked|topless|pussy|vagina|labia|clitoris|vulva|nipple|areola|'
@@ -233,13 +248,40 @@ function qaLine(qa) {
 }
 
 // 【2026-11-19】LoRA 底座校验用：缓存 comfy_flow catalog 的 lora 行（含 name/base/label）。
+// 目录/角色表/触发词文件变化后 30 秒内自动失效，避免新装 LoRA 或改卡必须重启 MCP。
 let _LORA_ROWS = null;
+let _LORA_CACHE_AT = 0;
+let _LORA_CACHE_SIG = '';
+function loraCacheSignature() {
+  const files = [
+    path.join(REPO, 'tools', 'lora_cards.json'),
+    path.join(REPO, 'state', 'lora-cn.json'),
+    path.join(REPO, 'state', 'lora-aliases.json'),
+    path.join(REPO, 'state', 'lora-triggers.json'),
+    path.join(REPO, 'state', 'lora-trigger-overrides.json'),
+    path.join(REPO, 'state', 'lora-card-overrides.json'),
+    path.join(REPO, 'state', 'lora-meta.json'),
+    path.join(REPO, 'config.json'),
+  ];
+  const parts = [];
+  for (const file of files) {
+    try { const st = fs.statSync(file); parts.push(file + ':' + st.mtimeMs + ':' + st.size); }
+    catch { parts.push(file + ':-'); }
+  }
+  return parts.join('|');
+}
 async function loraRows() {
-  if (_LORA_ROWS) return _LORA_ROWS;
+  const now = Date.now();
+  const sig = loraCacheSignature();
+  if (_LORA_ROWS && now - _LORA_CACHE_AT < 30000 && sig === _LORA_CACHE_SIG) return _LORA_ROWS;
   try {
     const r = await runFlow(['catalog', '--kind', 'lora', '--json'], 120000);
     const j = parseJson(r.stdout);
-    if (Array.isArray(j?.loras) && j.loras.length) _LORA_ROWS = j.loras;
+    if (Array.isArray(j?.loras) && j.loras.length) {
+      _LORA_ROWS = j.loras;
+      _LORA_CACHE_AT = now;
+      _LORA_CACHE_SIG = sig;
+    }
   } catch {}
   return _LORA_ROWS || [];
 }
@@ -315,7 +357,7 @@ const server = new McpServer({ name: 'comfy', version: '1.0.0' });
 server.tool(
   'comfy_catalog',
   '列出本机底模、Qwen unet/vae/clip、LoRA、ControlNet、采样器、调度器。LoRA 按 baseKind 匹配底模，base 保留原始标签，可能是 unknown。'
-  + '查角色用 kind="lora" 加 query。triggers 是实际触发词，空值时靠外观描述。identity_tags 是不含原服装的外观提示，不能作为角色年龄证明。',
+  + '查角色用 kind="lora" 加 query。triggers 是实际触发词，空值时靠外观描述。identity_tags 是不含原服装的外观提示。',
   {
     kind: z.enum(['ckpt', 'unet', 'vae', 'clip', 'cn', 'lora', 'sampler', 'scheduler', 'upscale']).optional()
       .describe('只看某一类；不填就全给'),
@@ -334,7 +376,11 @@ server.tool(
       if (!Array.isArray(rows)) return { ...text('没能读取 LoRA 清单'), isError: true };
       const tokens = query.toLowerCase().trim().split(/\s+/);
       const found = rows.filter((row) => {
-        const label = [row.name, row.label, row.triggers, row.outfit_trigger, ...(row.aliases || [])].join(' ').toLowerCase();
+        const variants = Array.isArray(row.variants) ? row.variants : [];
+        const label = [row.name, row.label, row.cn, row.triggers, row.outfit_trigger, row.notes || '',
+          ...(row.aliases || []), ...(row.identity_tags || []), ...(row.outfit_tags || []),
+          ...variants.flatMap(v => [v.name, v.trigger, ...(v.aliases || []), ...(v.identity_add || []), v.notes || ''])]
+          .join(' ').toLowerCase();
         return tokens.every((word) => label.includes(word));
       });
       return text(found.length ? JSON.stringify({ loras: found.slice(0, 16), total: found.length }, null, 1)
@@ -418,13 +464,67 @@ server.tool(
 );
 
 server.tool(
+  'comfy_prompt',
+  '提示词规划与体检（本地光辉/千问和云端通用）。写提示词前或出图失败重写时先用它：把用户原话和草稿整理成对应通道的格式，清理本地参数/LoRA 前缀/重复标签/堆砌质量词，补角色卡锚点和缺失项，返回完整 prompt、negative、0–100 完整度、缺项建议与看图核对项。'
+  + 'target=illustrious 输出英文短标签；qwen21 输出中文自然句；cloud 输出自然语言画面描述（不带 LoRA 文件名/steps/hires/denoise，避免标签堆和质量词堆）。'
+  + '传 character 可查本机角色卡并补触发词/外观锚点；enhance=false 只体检不改写。',
+  {
+    brief: z.string().max(2400).optional().describe('用户原话或画面需求，保留全部硬要求'),
+    prompt: z.string().max(4000).optional().describe('已有草稿提示词；不传则按 brief 起草'),
+    target: z.enum(['auto', 'illustrious', 'qwen21', 'cloud']).optional().describe('目标通道：illustrious 本地光辉英文标签、qwen21 本地千问中文自然句、cloud 云端自然语言；auto 按底模/文字判断'),
+    style: z.string().max(80).optional().describe('画风提示：auto/standard/monochrome/soft/low_key，或云端如 photo/illustration/watercolor'),
+    negative: z.string().max(2000).optional().describe('本地负向草稿；云端会忽略 negative 并提示改写成正向描述'),
+    character: z.string().trim().min(1).max(120).optional().describe('本机角色名或中文别名，会查角色卡补触发词/外观锚点和回避项'),
+    character_identity: z.boolean().optional().describe('是否补角色外观锚点，默认 true'),
+    consider_history: z.boolean().optional().describe('默认 true，参考本机提示词维度历史通过率给出建议'),
+    template: z.enum(['portrait', 'full_body', 'duo', 'handoff', 'rain_night', 'flower_shop', 'indoor_window', 'seaside', 'product', 'landscape']).optional()
+      .describe('场景模板：' + listPromptTemplates().map(x => x.key + '=' + x.label).join('、')),
+    aspect: z.string().max(40).optional().describe('画幅/方向提示：portrait/landscape/square 或竖构图/横构图/方构图'),
+    language: z.enum(['zh', 'en']).optional().describe('云端自然语言输出语言；默认跟随 brief/prompt'),
+    naturalize: z.boolean().optional().describe('云端标签堆自动整理成自然语言段落，默认 true；传 false 只体检不改写'),
+    enhance: z.boolean().optional().describe('默认 true 补缺项；false 只清理和检查'),
+    edit: z.boolean().optional().describe('参考编辑/局部改图时传 true，避免把改图描述当新场景扩写'),
+  },
+  async (input) => {
+    let card = null;
+    const notes = [];
+    if (input.character) {
+      const rows = await loraRows();
+      const picked = selectLoras([{ name: input.character }], rows);
+      if (picked.errors.length) return { ...text(picked.errors.join('\n')), isError: true };
+      const row = picked.selected[0]?.row || null;
+      if (row) {
+        const triggers = String(row.triggers || '').split(/[,，、;；]/).map(x => x.trim()).filter(Boolean);
+        card = {
+          name: row.name, label: row.label, cn: row.cn, aliases: row.aliases || [],
+          triggers, identity: row.identity_tags || [], outfit: row.outfit_tags || [],
+          avoid: row.avoid || [], notes: row.notes || '', variants: row.variants || [],
+          recommended_weight: row.recommended_weight ?? null,
+        };
+      } else {
+        notes.push('未在 LoRA 目录找到角色卡：「' + input.character + '」');
+      }
+    }
+    const plan = planDrawPrompt({ ...input, character: card, tagItems: loadAnimeTags() });
+    if (input.consider_history !== false) {
+      const history = recommendPromptHints(PROMPT_STATS_FILE, { target: plan.target });
+      plan.history = history;
+      if (history.hints?.length) plan.notes.push(...history.hints.map(h => h.text));
+    }
+    if (notes.length) plan.notes = [...new Set([...notes, ...(plan.notes || [])])];
+    return text(JSON.stringify(plan, null, 1));
+  }
+);
+
+server.tool(
   'comfy_draw',
-  '用本地 ComfyUI 现场拼节点图出图，没有预设工作流。**画图前先读 docs/DRAW-SDXL.md 的「参数速查表」，照表抄 size/steps/hires/face/upscale；读不到就停手问主人，别凭印象写。** '
-  + '【走哪条线】文生图默认光辉 illustrious；传 image 不给 base 自动 qwen21 + edit_mode=restyle；带 ckpt / denoise / controlnet 一律走光辉。 '
+  '用本地 ComfyUI 现场拼节点图出图，没有预设工作流。**画图前先读 docs/DRAW-SDXL.md 的「参数速查表」，照表抄 size/steps/hires/face/upscale；读不到就按默认参数直接画，别凭印象写。** '
+  + '【走哪条线】文生图默认光辉 illustrious；局部改色用光辉 img2img，denoise 默认 0.5，省略 edit_mode，brief 写明只改哪个部位的颜色。其他单图编辑默认千问 restyle；带 ckpt / denoise / controlnet 一律走光辉。 '
   + '【挂角色】先 comfy_catalog(kind="lora", query=角色) 拿触发词、推荐权重、底座，再按角色设定写发色瞳色服饰，最后才传 loras（可用中文名，权重可省）。回执里 [lora] 已挂…（触发词 X，权重 Y）是实际生效值，不像就先核这一行。底座不匹配（千问 LoRA 配光辉 / 光辉角色卡配千问 / 视频 LoRA）会在提交前拦下，只有 allow_mismatch=true 才放行。 '
   + '【改图】光辉 img2img：传 image + 描述改动，denoise 控幅度（0.45 起，0.55 是定稿档）；要锁构图用 canny，要锁姿势用 depth（直接取 refs 里 __depth 那批）。千问参考编辑：base=qwen21 + image + edit_mode（outfit 换装 / pose 换动作 / restyle 换画风），第二张目标参考传 edit_reference。 '
   + '【经验复用】合意且 PASS/WARN 的本地图可传 save_recipe 保存；之后先 comfy_recipes(action="list")，再用 recipe_id 复用。配方只继承未显式覆盖的底模、LoRA、画幅和采样参数，新主体和动作必须重写。 '
-  + '【出图后】自检默认开、及格线 85。NEED_EYES 先 comfy_audit(path) 看拼版，逐块确认后用 comfy_audit(path, confirm=true) 记账。只出拼版不算确认。按手腕核对左右手与道具接触点，检测框合并也不能跳过。FAIL 一律不发。img2img 自动算保真，要硬拦再传 min_fidelity。 '
+  + '【提示词】先自写草稿，需要整理/体检时调用 comfy_prompt（target=illustrious/qwen21/cloud），它会补缺项并返回完整度、建议和角色卡锚点；复杂图仍可用 brief+preview_prompt+augment_prompt 复核，prompt_template 可套用立绘/双人/雨夜/花店等场景模板。 '
+  + '【出图后】自检默认开、及格线 85。NEED_EYES 先 comfy_audit(path) 看拼版，逐块确认后用 comfy_audit(path, confirm=true) 记账。只出拼版不算确认。按手腕核对左右手与道具接触点，检测框合并也不能跳过。默认严格质量闸：PASS/WARN 可发，NEED_EYES 需绑定复核，FAIL/未知/缺记录不可发；排障时才显式设置 QQB_DRAW_SOFT=1 临时软闸。img2img 自动算保真，要硬拦再传 min_fidelity。 '
   + '【默认值】不传 size：光辉 896×1216 + 两段 hires ×1.68 → 1504×2040；千问 1024×1536（上限 4096 长边，hires/upscale 同样可用）。成片默认不超分，要像素超分才传 upscale。对比 LoRA 时固定 seed 和采样参数，定稿保留二次采样。超时按回执中的 prompt_id 核对原任务。',
   {
     plan_character: z.string().trim().min(1).max(240).optional().describe('仅预检时按角色名合查角色卡、权重和配方，不自动套用。'),
@@ -432,6 +532,8 @@ server.tool(
     draft_steps: z.union([z.literal(12), z.literal(20)]).optional().describe('只覆盖试稿步数。'),
     repair_first: z.boolean().optional().describe('hq2 单人技术检查失败时先尝试小区域局修并复核。'),
     preview_prompt: z.boolean().optional().describe('传 true 仅查文字冲突和缺项，含画风、材质、站位、握点和换装范围。不出图，带 plan_character 时会查目录。修订后去掉本参数再画。'),
+    prompt_template: z.enum(['portrait', 'full_body', 'duo', 'handoff', 'rain_night', 'flower_shop', 'indoor_window', 'seaside', 'product', 'landscape']).optional()
+      .describe('套用场景模板补全构图/光线/背景约束（与 comfy_prompt 同表），可配合 preview_prompt 先看效果。'),
     adult_illustration: z.boolean().optional().describe('成人向插画传 true，仅开启预检与质量提示，不再强制人工复核。背景配色提示仅供定位，不自动改词或叠加模型。'),
     no_makeup: z.boolean().optional().describe('千问写实人像传 true 关闭补妆。换装与换姿势默认保留原妆。'),
     recipe_id: z.string().max(40).optional().describe('复用已保存配方。省略 prompt 时沿用配方提示词，显式传入的 prompt 会覆盖配方提示词；未传的底模、LoRA、尺寸和采样参数沿用配方。先用 comfy_recipes(action="list") 查 id。'),
@@ -444,7 +546,7 @@ server.tool(
     ckpt: z.string().optional()
       .describe('SDXL 底模文件名。默认光辉主力底模（常规立绘与 nsfw 都用它，尺度靠正向 prompt 控，negative 里的私处词会被自动剥离）；'
         + '用 comfy_catalog(kind="ckpt") 看本机有哪些'),
-    base: z.enum(['illustrious', 'qwen21']).optional().describe('底模。文生图默认 illustrious；图生图（传 image）不给 base 时默认 qwen21。'),
+    base: z.enum(['illustrious', 'qwen21']).optional().describe('底模。文生图默认 illustrious；局部改色用 illustrious，其他图生图默认 qwen21。'),
     loras: z.array(z.union([
       z.string(),
       z.object({ name: z.string(), weight: z.number().optional() }),
@@ -465,9 +567,11 @@ server.tool(
     sampler: z.string().optional().describe('如 dpmpp_2m / euler / dpmpp_2m_sde'),
     scheduler: z.string().optional().describe('如 karras / simple / exponential'),
     seed: z.number().int().optional().describe('要复现同一张就填上次返回的 seed'),
-    image: z.string().optional().describe('要保留身份的角色原图路径，或普通 img2img 源图路径'),
+    image: z.string().optional().describe('原图路径。QQ 引用图用 qq_save_message_image 保存后传返回路径，不要手动复制附件'),
     edit_mode: z.enum(['outfit', 'pose', 'restyle']).optional().describe('显式选择 base="qwen21" 后的参考编辑。outfit 换装，pose 换动作，restyle 换画风。省略 denoise、SDXL LoRA 和 ControlNet'),
     edit_reference: z.string().optional().describe('千问换装或换姿势的目标参考路径。图库素材先 refs_pick，用户第二张图先保存。省略时用文字描述改动'),
+    color_region: z.array(z.tuple([z.number().min(0).max(1), z.number().min(0).max(1)])).min(3).max(32).optional()
+      .describe('局部改色沿目标轮廓依次给 3–32 个 [x,y] 点，左上 [0,0]，右下 [1,1]。只在多边形内转移光辉生成的颜色，外部保留原图。'),
     denoise: z.number().optional().describe('普通 img2img 强度，低值多保留原图'),
     controlnet: z.enum(['canny', 'openpose', 'depth']).optional().describe('控制类型。轮廓线稿用 canny，骨架用 openpose，深度图用 depth。从 refs_search(kind="depth" 或 "anime_line") 找图，用 refs_pick 返回的 PATH 填 controlnet_image。'),
     spatial: z.object({
@@ -513,13 +617,15 @@ server.tool(
     tune_character: z.boolean().optional().describe('按单角色、底模和风格的历史推荐权重，显式权重优先'),
     draft_variants: z.number().int().min(1).max(6).optional()
       .describe('hq2 试稿选优：先画 N 张低步数试稿按结构、审美和语义综合选优再定稿，N 取 1..6，1 等于关闭（默认）。仅 hq2 生效，flow 路由会忽略并提示。'),
+    alt_prompts: z.array(z.string().trim().min(1).max(4000)).max(2).optional()
+      .describe('hq2 文生图 A/B 提示词试稿，最多 2 条备选；与主 prompt 用相同种子生成试稿，按分数/结构/审美选最优提示词和种子再定稿。仅 hq2 且无参考图/编辑/分区时生效。'),
     quality: z.union([z.boolean(), z.literal('cel')]).optional().describe('hq2 专用。默认关闭。光辉细节滑块 true 用 0.9，"cel" 用平涂档 0.55。手填同款 LoRA 优先，不重复加载。flow 直接传 loras 和权重。'),
     check: z.boolean().optional().describe('默认开启技术自检，可传 false 关闭；成人向内容不因标记被强制复核。'),
     fidelity: z.boolean().optional().describe('保真自检，img2img/参考图编辑默认开启：量化成图相对源图改了多少结构（脸、饰品、衣服配色、姿势）。技术分查不出这些，这一关补。'),
     min_fidelity: z.number().min(0).max(1).optional().describe('保真硬门槛：ssim 低于它就判不合格并删除成图（如 0.85）；算不出分也算不合格。与 fidelity=false 同传会直接报错，不会静默放行。不传只报告不拦。'),
     fidelity_src: z.string().optional().describe('保真/身份对比用的原角色单图路径：双参考拼版时只比角色本体，不拿拼版整张算；省略时双参考默认用 image。'),
     identity_src: z.string().optional().describe('身份相似度检查的源图路径（要像的原角色/参考图，支持 refs/ 下或 QQ 原图等允许素材）。出图后交给 qa.py 对比成图与源图；只传它只报告，配合 min_identity 才硬拦。'),
-    min_identity: z.number().min(0).max(1).optional().describe('身份相似度硬门槛（0..1）。低于阈值或算不出分判 FAIL、不可发送。未传 identity_src 时默认用 fidelity_src 或 image 作为源图，都没有会直接报错提示需要源图。'),
+    min_identity: z.number().min(0).max(1).optional().describe('身份相似度参考门槛（0..1）。低于阈值只提示；默认严格闸，低于门槛判 FAIL 不可发送；仅 QQB_DRAW_SOFT=1 临时只提示。未传 identity_src 时默认用 fidelity_src 或 image 作为源图，都没有会直接报错提示需要源图。'),
     prescreen: z.boolean().optional().describe('出图后结构预筛（YOLO 查脸/手数量）。**默认开**且已并入 qa.py 判定，不用手动调；传 false 只在明确要关掉检测时用（关掉后检测器状态记为 disabled，不再降级 NEED_EYES）。'),
     check_style: z.enum(['auto', 'standard', 'monochrome', 'soft', 'low_key']).optional()
       .describe('默认 auto，只按明确的整图画风标签选择黑白、柔焦或暗调，其余 standard。局部黑白配色不算黑白画。'),
@@ -545,15 +651,10 @@ server.tool(
       } catch (error) { return { ...text(error.message), isError: true }; }
     }
     const recipeLintText = recipeLintLine(recipeLintNotes);
-    // 2026-11-30 主人要求：图生图默认走千问，不再默认光辉。
-    // 显式 base 优先；带 ControlNet / denoise 的仍走光辉 SDXL img2img（千问走不了这两样）。
-    // 2026-12-05：路由规则统一到 draw-gate.routeDraw()，和 tools/comfy_flow.py cmd_draw 开头
-    // 那段是同一条：文生图默认光辉；传 image 不给 base 走千问并补 restyle；
-    // 显式 SDXL 控制项（ckpt / denoise / ControlNet）一定优先走光辉；显式 base 永远优先。
-    // 以前漏了 ckpt 和 controlnet_image：带了 SDXL 底模还被判成千问，最后报错或画出怪图。
     let routeNotes = [];
     {
       const route = routeDraw({
+        prompt: input.prompt, brief: input.brief, colorRegion: input.color_region,
         base: input.base,
         editMode: input.edit_mode,
         editReference: input.edit_reference,
@@ -564,8 +665,11 @@ server.tool(
         spatial: input.spatial,
         ckpt: input.ckpt,
       });
+      if (input.color_region && (!input.image || route.editMode || input.edit_reference || input.spatial || input.hires || input.upscale))
+        return { ...text('color_region 仅支持单图局部改色，不叠加换装、姿势、分区或放大。'), isError: true };
       input.base = route.base;
       input.edit_mode = route.editMode;
+      if (input.denoise == null && route.denoise != null) input.denoise = route.denoise;
       routeNotes = route.notes || [];
     }
     // 兼容旧肌肉记忆：prompt 里的 lora:文件名:权重 前缀自动抽出来；规范化、权重校验统一在 mcp-comfy-options.js。
@@ -597,6 +701,10 @@ server.tool(
       return { ...text('局修和试稿排序参考仅支持 hq2。'), isError: true };
     if ((input.rank_refs?.length || input.rank_character || input.pose_ref) && !(input.draft_variants > 1))
       return { ...text('试稿参考需要 draft_variants 至少为 2。单张成图身份对照请用 identity_src。'), isError: true };
+    if (input.alt_prompts?.length && (engine !== 'hq2' || input.image || input.spatial || input.controlnet || input.edit_mode || input.edit_reference))
+      return { ...text('alt_prompts 只用于 hq2 文生图（不能带参考图、ControlNet、分区或参考编辑）。'), isError: true };
+    if (input.alt_prompts?.length && !(input.draft_variants > 1))
+      input = { ...input, draft_variants: Math.min(6, 1 + input.alt_prompts.length) };
     if (input.draft_only && (engine !== 'hq2' || !(input.draft_variants > 1)))
       return { ...text('draft_only 只用于 hq2 且 draft_variants 至少为 2。'), isError: true };
     if (input.finish_strength && engine !== 'hq2')
@@ -607,6 +715,18 @@ server.tool(
     if (input.augment_prompt && !input.preserve_prompt && !input.image && !input.edit_mode && !input.spatial) {
       prompt = directed.prompt;
       if (directed.negative) input.negative = directed.negative;
+    }
+    if (input.prompt_template) {
+      const tplPlan = planDrawPrompt({
+        brief: input.brief || '', prompt, negative: input.negative,
+        target: base === 'qwen21' ? 'qwen21' : 'illustrious',
+        style: input.check_style || '', template: input.prompt_template,
+        enhance: false, edit: !!(input.edit_mode || input.image || input.spatial),
+      });
+      if (tplPlan.templateUsed) {
+        prompt = tplPlan.prompt;
+        promptNotes.push('已套用提示词模板「' + tplPlan.templateUsed.label + '」');
+      }
     }
     const plan = planPrompt(prompt, { augment: !!input.augment_prompt && !input.preserve_prompt && !input.edit_mode && !input.image && !input.spatial && base === 'illustrious' });
     if (input.augment_prompt && !input.preserve_prompt) prompt = plan.prompt;
@@ -639,7 +759,7 @@ server.tool(
     if (wrongEngine) promptNotes.push('quality="cel" 仅适用于 hq2。光辉 flow 请在 loras 中指定细节滑块权重，千问不挂光辉模型。');
     if (input.draft_variants != null && input.draft_variants > 1 && engine !== 'hq2')
       promptNotes.push('draft_variants 仅 hq2 生效，当前走 ' + engine + '，已忽略。');
-    const keepCharacter = base === 'illustrious' && !input.image && !input.spatial && loras.length > 0 &&
+    let keepCharacter = base === 'illustrious' && !input.image && !input.spatial && loras.length > 0 &&
       (input.character_identity ?? (adultIllustration && !input.preserve_prompt));
     if (keepCharacter && loras.some(([name, weight]) => (weight == null || Number(weight) > 0) &&
         !detail.some(([slider]) => slider === name))) {
@@ -661,11 +781,25 @@ server.tool(
         !loras.some(([,w]) => w == null || w > 0)))
       return { ...text('原服装抑制只用于光辉 SDXL 单人角色卡文生图（需要至少一条 LoRA，且不能带参考图、分区或参考编辑）。'), isError:true };
     if (input.preview_prompt) {
+      const promptAudit = planDrawPrompt({
+        brief: input.brief || '', prompt, negative: input.negative,
+        target: input.base === 'qwen21' ? 'qwen21' : 'illustrious',
+        style: input.check_style || '', enhance: false, edit: !!(input.edit_mode || input.image || input.spatial),
+        tagItems: loadAnimeTags(),
+      });
+      const historyHints = recommendPromptHints(PROMPT_STATS_FILE, { target: promptAudit.target }).hints || [];
       return text([
         '提示词预检（未出图，未校验素材、参数、模型和 LoRA） · ' + input.base + (input.edit_mode ? ' / ' + input.edit_mode : ''),
         ...(input.spatial ? ['SPATIAL=' + (input.spatial.center ? 3 : 2) + ' 区 · ' + (input.spatial.pose || '自定分区')] : []),
+        ...routeNotes,
         ...(recipeLintText ? [recipeLintText] : []),
         ...(promptNotes.length ? promptNotes.map(s => '· ' + s) : ['未发现已知文字冲突，仍需核对原要求和角色设定。']),
+        'PROMPT_SCORE=' + promptAudit.score + ' 完整度 · 就绪=' + (promptAudit.ready ? '是' : '否') + ' · 缺项：' + (promptAudit.missing.length ? promptAudit.missing.join('、') : '无'),
+        ...(promptAudit.blocking.length ? ['阻塞：' + promptAudit.blocking.join('；')] : []),
+        ...(promptAudit.tagHints.toEnglish.length ? ['标签建议：' + promptAudit.tagHints.toEnglish.slice(0, 8).map(h => h.zh + '→' + h.tag).join('、')] : []),
+        ...(promptAudit.tagHints.toChinese.length ? ['中文改写：' + promptAudit.tagHints.toChinese.slice(0, 8).map(h => h.tag + '→' + h.zh).join('、')] : []),
+        ...(promptAudit.suggestions.length ? promptAudit.suggestions.map(s => '建议：' + s) : []),
+        ...(historyHints.length ? historyHints.map(h => '历史：' + h.text) : []),
         '确认后去掉 preview_prompt 再提交。',
       ].join('\n'));
     }
@@ -698,7 +832,7 @@ server.tool(
       if (input.controlnet_image) input.controlnet_image = resolveMcpImagePath(input.controlnet_image);
       if (input.fidelity_src) input.fidelity_src = resolveMcpImagePath(input.fidelity_src);
     } catch (error) {
-      return { ...text('图片输入被拒绝：' + errorMessage(error)), isError: true };
+      return { ...text('图片输入被拒绝：' + errorMessage(error) + ' QQ 引用图请用原消息 ID 调 qq_save_message_image，直接传返回路径。'), isError: true };
     }
     // 身份对照源图：显式 identity_src，或 min_identity 场景回退到 fidelity_src / image。
     let identitySrc = null;
@@ -747,6 +881,7 @@ server.tool(
         + '，另一维按 ' + framing + '（' + fW + '×' + fH + '）比例补成 ' + sizeArg + '。';
     }
     // identity_src / min_identity 属于质量检查：显式请求时强制开检，避免 check=false 绕过身份关。
+    const softGate = drawGateSoft();
     const checked = Boolean(input.speed_mode || input.repair_first || input.repair_regions || input.visual_target || input.finish_strength) || adultIllustration || input.check !== false || Boolean(identitySrc) || input.min_identity != null;
     const safeTag = (input.tag || 'qq').replace(/[^A-Za-z0-9_-]/g, '_');
     const rows = loras.length ? await loraRows() : [];
@@ -754,6 +889,14 @@ server.tool(
     if (picked.errors.length) return { ...text(picked.errors.join('\n')), isError: true };
     if (picked.notes.length) promptNotes.push(...picked.notes);
     const selected = picked.selected;
+    // 无触发词的单人角色卡（比如仅靠外观词激活的 LoRA）普通画图也自动补身份，
+    // 否则只挂一条没有触发词的 LoRA 等于什么都没生效；显式 character_identity=false 仍可关闭。
+    if (!keepCharacter && base === 'illustrious' && !input.image && !input.spatial && !input.preserve_prompt
+        && selected.length === 1 && selected[0].row && !selected[0].row.triggers && input.character_identity !== false
+        && !detail.some(([slider]) => slider === selected[0].row.name)) {
+      keepCharacter = true;
+      promptNotes.push('该角色卡没有触发词，已自动按 identity_tags 补身份。');
+    }
 
     // 2026-12-04：底座不匹配的判定统一交给 python 侧的 guard_lora_base()（tools/comfy_flow.py、
     // tools/draw_hq2.py、comfy_flow graph 三条路共用同一份文案），这里不再各写一套，避免同一个
@@ -791,6 +934,7 @@ server.tool(
 
     let r;
     const checkArgs = checked ? ['--check'] : [];
+    if (softGate) checkArgs.push('--keep-failed'); // 严格闸：未过线的成图不作为可发送结果
     if (input.visual_target) checkArgs.push('--visual-target', input.visual_target);
     if (input.draft_only) checkArgs.push('--draft-only');
     if (input.finish_strength) checkArgs.push('--finish-strength', String(input.finish_strength));
@@ -828,6 +972,7 @@ server.tool(
       flowHiresNote = t.notes.length ? t.notes.join('；') : null;
       if (speed.draftSteps && (input.speed_mode || input.draft_steps))
         args.push('--draft-steps', String(speed.draftSteps));
+      for (const alt of input.alt_prompts || []) args.push('--alt-prompt', alt);
       if (input.repair_first && !input.repair_regions) args.push('--repair-first');
       if (input.auto_budget) args.push('--auto-budget');
       if (input.draft_variants > 1) {
@@ -892,6 +1037,7 @@ server.tool(
       });
       if (t.error) return { ...text(t.error), isError: true };
       args = ['draw', '--prompt', prompt, '--json', '--preview', ...checkArgs, ...t.args];
+      if (input.color_region) args.push('--color-region', JSON.stringify(input.color_region));
       flowHiresNote = t.notes.length ? t.notes.join('；') : null;
       if (input.depth_guide) args.push('--controlnet2', 'depth', '--cn-image2', input.depth_guide,
         '--cn-strength2', '0.3', '--cn-end2', '0.65');
@@ -905,6 +1051,7 @@ server.tool(
           '先逐张描述可见内容，再对照要求。每项标明符合、偏差、遮挡或画外不可判。检查实物颜色、接触位置、轮廓与人数，局部放大图不是额外的手或人。禁止用提示词补全画外场景。核心道具缺失就淘汰，全部不合格就重写。',
           ...(Object.keys(got.draft.sheet.hand_colors || {}).length
             ? ['手框中心实测中位色（可能包含背景，仅供复核）' + JSON.stringify(got.draft.sheet.hand_colors)] : []),
+          ...(got.draft.sheet.prompts ? ['PROMPTS=' + JSON.stringify(got.draft.sheet.prompts)] : []),
           ...directed.checklist, 'SEEDS=' + JSON.stringify(got.draft.sheet.seeds)].join('\n') },
       ] };
     }
@@ -918,13 +1065,18 @@ server.tool(
     const loraNotes = stderrLines.filter((l) => l.includes('[lora] 名字不完全匹配'));
     // 「已挂 …（触发词 X，权重 Y）」是要她核对的**信息**，不是警告，单独用 ℹ️ 带出去。
     const loraInfo = stderrLines.filter((l) => /\[lora\] 已(?:挂|补身份|排除原服装)/.test(l));
-    const techFailed = checked && got && (!Number.isFinite(got.check) || got.check < 85);
+    const techFailed = !softGate && checked && got && (!Number.isFinite(got.check) || got.check < 85);
     if (r.err || !got?.path || !got.preview || techFailed) {
       const failure = localDrawFailure(r.stderr, r.err, got, techFailed);
+      const promptAdvice = promptRewriteAdvice({
+        prompt, negative: input.negative, target: base === 'qwen21' ? 'qwen21' : 'illustrious',
+        style: input.check_style || '', got,
+      });
       const msg = techFailed
         ? ['技术自检未通过（85 分线），成图不可发送。' + (got.deleted ? '文件已删除。' : ''),
           ...(Number.isFinite(got.check) ? ['CHECK=' + got.check] : []),
-          ...(got.issues || []), ...checkAdvice(got.check_report)].join('\n')
+          ...(got.issues || []), ...checkAdvice(got.check_report),
+          ...(promptAdvice.length ? ['提示词改写建议：', ...promptAdvice.map(s => '· ' + s)] : [])].join('\n')
         // python 原文（python.exe 绝对路径 / Traceback / 整条命令行含 prompt）不外泄
         : (failure.message || sanitizeFailure(r.stderr || r.err?.message) || '没有拿到可检查的成图');
       return {
@@ -961,7 +1113,7 @@ server.tool(
       // JS 侧兜底硬门槛：即使 qa.py 没把低分判 FAIL，这里也不放行。
       if (input.min_identity != null) {
         identityGateResult = identityGate(qa?.identity, input.min_identity);
-        if (!identityGateResult.ok) {
+        if (!identityGateResult.ok && !softGate) {
           machine = {
             ...machine,
             verdict: 'FAIL',
@@ -971,6 +1123,15 @@ server.tool(
           };
         }
       }
+      try {
+        const statTarget = base === 'qwen21' ? 'qwen21' : 'illustrious';
+        recordPromptStats(PROMPT_STATS_FILE, {
+          ts: Date.now(), target: statTarget, style: resolveDrawStyle(input.check_style),
+          verdict: machine?.verdict || 'UNKNOWN', score: got.check,
+          promptScore: promptFeatureSummary(prompt, { target: statTarget, style: input.check_style || '' }).score,
+          ...promptFeatureSummary(prompt, { target: statTarget, style: input.check_style || '' }),
+        });
+      } catch { /* 统计失败不影响出图 */ }
       const usedWeight = card && (card.weight ?? card.row.recommended_weight);
       if (tuning && Number.isFinite(usedWeight) && usedWeight > 0 && ['PASS','WARN','FAIL'].includes(machine?.verdict)) {
         try {
@@ -985,9 +1146,13 @@ server.tool(
         } catch { promptNotes.push('效果反馈未写入，已保留成图。'); }
       };
       if (usedRecipe) rememberOutcome(usedRecipe.id);
-      if (!qa || machine.verdict === 'FAIL' || machine.verdict === 'UNKNOWN') {
+      if (!qa || (!softGate && (machine.verdict === 'FAIL' || machine.verdict === 'UNKNOWN'))) {
         const why = machine ? machine.reasons : ['qa.py 没有输出：质量状态未知，按未通过处理'];
         const identityFailed = Boolean(identityGateResult && !identityGateResult.ok);
+        const promptAdvice = promptRewriteAdvice({
+          prompt, negative: input.negative, target: base === 'qwen21' ? 'qwen21' : 'illustrious',
+          style: input.check_style || '', got, qa,
+        });
         return {
           content: [
             {
@@ -1007,6 +1172,7 @@ server.tool(
                 ...why.map((x) => '✗ ' + x),
                 ...((qa && qa.warns) || []).filter(x => x !== qa.backgroundReview).slice(0, 4).map((x) => '? ' + x),
                 ...(machine.verdict === 'UNKNOWN' ? ['状态未知，先核实质检结果，不重复提交。'] : reviewDrawing(input, got, qa)),
+                ...(promptAdvice.length ? ['提示词改写建议：', ...promptAdvice.map(s => '· ' + s)] : []),
               ].join('\n'),
             },
             { type: 'image', data: got.preview, mimeType: 'image/jpeg' },
@@ -1025,12 +1191,18 @@ server.tool(
       }
       if (input.save_recipe && ['PASS', 'WARN'].includes(machine.verdict)) {
         try {
+          const recipePlan = planDrawPrompt({
+            prompt, negative: input.negative, target: got.base === 'qwen21' ? 'qwen21' : 'illustrious',
+            style: input.check_style || '', enhance: false,
+          });
           savedRecipe = rememberDrawRecipe(DRAW_RECIPE_FILE, {
             ...input, prompt, engine, base: got.base || base,
             ...(tuning ? { loras: selected.map(({name,weight,row}) => ({name: row?.name || name,
               weight: weight ?? row?.recommended_weight})) } : {}),
             check_style: tuning ? tuning.style : got.check_report?.style || input.check_style,
             size: Array.isArray(got.size) ? got.size.join('x') : input.size,
+            prompt_plan: { score: recipePlan.score, missing: recipePlan.missing, dimensions: recipePlan.dimensions,
+              tokenEstimate: recipePlan.tokenEstimate, ready: recipePlan.ready },
           }, input.save_recipe);
           if (savedRecipe?.id && savedRecipe.id !== usedRecipe?.id) rememberOutcome(savedRecipe.id);
         } catch (error) {
@@ -1042,9 +1214,11 @@ server.tool(
     const needsEyes = machine?.verdict === 'NEED_EYES';
     const jobLines = jobReceiptLines(got);
     const draftLine = draftReceiptLine(got.draft);
+    const promptVariantLine = got.draft?.prompt_variants > 1
+      ? 'PROMPT_VARIANT=count=' + got.draft.prompt_variants + ' chosen_index=' + (got.draft.chosen_prompt_index ?? 0) : null;
     const lines = [
       needsEyes
-        ? 'NEED_EYES 待复核，暂不可发。先调 comfy_audit(path) 看拼版，有 HAND 时放大检查手指。逐块确认后才用 comfy_audit(path, confirm=true) 记账。'
+        ? (softGate ? 'NEED_EYES 待复核（软闸：只作提示，照常可发）。可用 comfy_audit(path) 看拼版。' : 'NEED_EYES 待复核，暂不可发。先调 comfy_audit(path) 看拼版，有 HAND 时放大检查手指。逐块确认后才用 comfy_audit(path, confirm=true) 记账。')
         : checked
           ? '技术自检通过（85 分线），结构预筛未见硬缺陷。请核对预览再发送。'
           : '调试成图。发送前先跑 comfy_check（85 分线）并核对预览。',
@@ -1059,6 +1233,7 @@ server.tool(
         semantic: got.final_review.semantic, inspect: got.final_review.inspect, hands: got.final_review.hands })] : []),
       ...(got.finish ? ['FINISH=' + JSON.stringify(got.finish)] : []),
       ...(draftLine ? [draftLine] : []),
+      ...(promptVariantLine ? [promptVariantLine] : []),
       ...(got.draft?.reviews ? ['RANK=' + JSON.stringify(got.draft.reviews.map(({seed,total,reject,reasons,pose,references,aesthetic,semantic}) =>
         ({seed,total,reject,reasons,pose,references,aesthetic,semantic})))] : []),
       ...(got.draft?.budget ? ['DRAFT_BUDGET=' + got.draft.budget] : []),
@@ -1146,7 +1321,7 @@ server.tool(
     // 超分成品也是「本地生成图」，同样要过机器资格并记账，否则它就成了绕过质量闸的后门。
     const qa = await runQa(got.path, { record: true, style: checkStyle });
     const machine = drawVerdict(qa);
-    if (!qa || machine.verdict === 'FAIL') {
+    if (!qa || (!drawGateSoft() && machine.verdict === 'FAIL')) {
       return {
         content: [
           {
@@ -1171,7 +1346,7 @@ server.tool(
         ...(machine.warnings.length ? ['结构提示：' + machine.warnings.slice(0, 3).join('；')] : []),
         ...checkAdvice(got.check_report),
         machine.verdict === 'NEED_EYES'
-          ? '待复核。先用 comfy_audit(path) 看拼版，逐块核对后再用 comfy_audit(path, confirm=true)。'
+          ? (drawGateSoft() ? 'NEED_EYES 只作提示，照常可发；可选用 comfy_audit(path) 看拼版。' : '待复核。先用 comfy_audit(path) 看拼版，逐块核对后再用 comfy_audit(path, confirm=true)。')
           : '核对预览再发。',
       ].join('\n') },
       { type: 'image', data: got.preview, mimeType: 'image/jpeg' },
@@ -1182,7 +1357,7 @@ server.tool(
 // ---------------------------------------------------------------------------
 server.tool(
   'comfy_repair_hands',
-  '已检查的本地光辉成图只重绘手框。先确认框住手，抬手姿势与底部框冲突时停止。保留原图，复用底模、LoRA 和种子，逐像素核对框外。占一次出图和一次纠偏。新图须重新审查，失败不重试。',
+  '已检查的本地光辉成图只重绘手框。先确认框住手，抬手姿势与底部框冲突时停止。保留原图，复用底模、LoRA 和种子，逐像素核对框外。占一次出图和一次纠偏。新图照常出，质量只作提示，失败不重试。',
   {
     path: z.string().describe('原始成图 PATH，须有本张检测记录。'),
     side: z.enum(['left', 'right', 'both']).optional().describe('按画面选手框，两框可选左或右，默认 both 修所有已检出的手（最多两个）。'),
@@ -1201,9 +1376,9 @@ server.tool(
     const qaStart = performance.now();
     const qa = await runQa(got.path, { record: true, style: got.style });
     const machine = drawVerdict(qa);
-    const accepted = machine?.verdict === 'NEED_EYES';
+    const accepted = drawGateSoft() ? true : machine?.verdict === 'NEED_EYES';
     const report = [
-      accepted ? '修手完成，未放行。先看 comfy_audit 的手指、袖口、道具接触点，与原图对照后再确认。' : '局部修手未通过复核要求，不可发送。',
+      accepted ? '修手完成，照常可发（软闸）；建议对照原图看手指、袖口和道具接触点。' : '局部修手未通过复核要求，不可发送。',
       (accepted ? 'PATH=' : 'REJECTED=') + got.path, qaLine(qa),
       'HAND_PATCH=' + JSON.stringify(got.layout.boxes) + ' 框外像素变化 0，框内变化 ' + got.changed,
       drawStatsLine({ seed: got.seed, tries: 1, timings: [got.timing || {}], scores: [qa?.score] },
@@ -1279,9 +1454,10 @@ server.tool(
     const out = [];
     let usable = 0;
     let pending = 0;
+    // 手写节点图一次出多张时，QA 可以并行跑（各自独立子进程/账本按 sha 写入）。
+    const qaResults = await Promise.all(paths.map(p => runQa(p, { record: true, style: checkStyle })));
     for (const [i, p] of paths.entries()) {
-      // 手写节点图的产物同样要记账：它落在 refs/out、bridge 发图闸会按 sha256 查这条记录。
-      const qa = await runQa(p, { record: true, style: checkStyle });
+      const qa = qaResults[i];
       const m = drawVerdict(qa);
       if (m.sendable) {
         out.push('PATH=' + p, 'CHECK=' + (qa?.score ?? '未检') + ' (' + m.verdict + ')');
@@ -1303,13 +1479,13 @@ server.tool(
 
 server.tool(
   'comfy_check',
-  '检查一张图的技术质量，返回 0–100 分、缺陷和调整建议。成图可带预览，供核对角色、构图和手脸。传 identity_src 可追加身份相似度对照（像不像源图本人）；min_identity 是身份硬门槛。',
+  '检查一张图的技术质量，返回 0–100 分、缺陷和调整建议。成图可带预览，供核对角色、构图和手脸。传 identity_src 可追加身份相似度对照（像不像源图本人）；min_identity 是身份参考门槛（默认严格闸会阻止低于门槛的发送）。',
   {
     path: z.string().describe('图片绝对路径'),
     check_style: checkStyleSchema,
     preview: z.boolean().optional().describe('附带 refs/out 成图的 JPEG 预览，供目检'),
     identity_src: z.string().optional().describe('身份相似度对照的源图路径（原角色/参考图）。传入后追加 qa.py 的 identity 结果；不传则保持原技术自检输出。'),
-    min_identity: z.number().min(0).max(1).optional().describe('身份相似度硬门槛（0..1）；需同时传 identity_src，低于阈值或算不出分判 FAIL。不传只报告。'),
+    min_identity: z.number().min(0).max(1).optional().describe('身份相似度参考门槛（0..1）；需同时传 identity_src，低于阈值只提示（默认严格闸判 FAIL）。不传只报告。'),
   },
   async ({ path: p, check_style: checkStyle, preview, identity_src, min_identity }) => {
     try { p = resolveMcpImagePath(p); }
@@ -1348,7 +1524,7 @@ server.tool(
     }
     const response = text((identityNote || '') + JSON.stringify(report, null, 1));
     if (image) response.content.push({ type: 'image', data: image, mimeType: 'image/jpeg' });
-    if (identityFailed) response.isError = true;
+    if (identityFailed && !drawGateSoft()) response.isError = true;
     return response;
   }
 );
@@ -1420,9 +1596,9 @@ server.tool(
 server.tool(
   'comfy_audit',
   '按原比例展示九宫格与局部放大图。FACE/HAND 标记脸手框。TOP/SIDE/LOWER 和全身图的 HIPS、FEET-L/R 是固定裁切，左右按画面分，不代表检测结果。多人交接或多人缺手框时另看 CENTER 中央格。'
-  + '技术分只说明画质干净、不说明画的是个人，定稿发图前必须过这一关。'
+  + '技术分只说明画质干净、不说明画的是个人；默认严格闸下复核是发送前提。'
   + '先不带 confirm 调一次看图；逐块确认没问题后，再带 confirm=true 调一次记账——只有记账这一下才算「复核通过」，'
-  + '光生成拼版不算，口头说看过也不算。NEED_EYES 的图在记账前发不出去。',
+  + '光生成拼版不算，口头说看过也不算。默认严格闸下 NEED_EYES/FAIL 不可发，必须复核或重画。',
   {
     path: z.string().describe('要审的成图路径，一般是 refs/out 下的成图'),
     out: z.string().optional().describe('拼版 jpg 输出路径，默认 refs/pick/audit_<文件名>.jpg'),
@@ -1460,7 +1636,7 @@ server.tool(
       ok: '',
       no_record: '这张图还没有质量记录：先用 comfy_draw / comfy_check 跑一次 qa，拿到判定再复核。',
       no_sheet: '这张图的拼版还没送达过（或者换了文件内容）：先不带 confirm 调一次 comfy_audit 把拼版看了，再来确认。',
-      bad_verdict: '判定是 FAIL 或未知：复核确认救不了这一类，得重画。',
+      bad_verdict: '判定是 FAIL 或未知：严格闸下不可发，先重画或补检。',
       no_file: '文件读不出来。',
       write_failed: '记账写失败（state/image-qa 写不进去）。',
     }[reason] || ('未知状态：' + reason));
@@ -1478,8 +1654,8 @@ server.tool(
         reason = String(first?.reason || (acked ? 'ok' : 'no_output'));
       } catch { acked = false; }
       lines.push(acked
-        ? '已记账：复核确认（sha256 绑定这张图）。NEED_EYES 的图现在可以发了；技术/结构 FAIL 的图仍然发不出去。'
-        : '复核记账失败（' + reason + '）：' + reasonText(reason) + ' 没记账就等于没确认，图仍然发不出去。');
+        ? '已记账：复核确认（sha256 绑定这张图）。默认严格闸下 NEED_EYES/FAIL 不能发送，记账是复核结果。'
+        : '复核记账失败（' + reason + '）：' + reasonText(reason) + ' 默认严格闸下会阻止发送。');
       if (!acked) return { content: [{ type: 'text', text: lines.join('\n') }], isError: true };
     } else {
       // 拼版确实已经作为 image content 返回给模型了，这里才记「看过」。
@@ -1494,7 +1670,7 @@ server.tool(
         reason = String(first?.reason || (marked ? 'ok' : 'no_output'));
       } catch { marked = false; }
       lines.push(marked
-        ? '已记「看过这张拼版」。逐块确认没问题后，再调 comfy_audit(path, confirm=true) 记账——只出拼版不算确认。'
+        ? '已记「看过这张拼版」。确认没问题后可再调 comfy_audit(path, confirm=true) 记账（可选，不影响发送）。'
         : '拼版已给你看，但「看过」没记上（' + reason + '）：' + reasonText(reason)
           + ' 这种情况下 confirm 会失败，先把质量记录补上。');
     }

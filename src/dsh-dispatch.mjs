@@ -81,7 +81,9 @@ export function createDispatchApi({ base, discover, probe, createClient,
     } finally {
       probeMs = Math.round(performance.now() - probeStarted);
     }
-    if (!found || !isLoopbackBase(found)) throw new Error('找不到已登录的本机 DeepSeek Harness');
+    if (!found || !isLoopbackBase(found)) {
+      throw Object.assign(new Error('找不到已登录的本机 DeepSeek Harness'), { code: 'DISPATCH_ENDPOINT_UNAVAILABLE' });
+    }
     current = found;
     if (createClient) {
       client = createClient(current);
@@ -114,7 +116,9 @@ export function createDispatchApi({ base, discover, probe, createClient,
     async read(method, request) {
       try { return await call(method, request); }
       catch (error) {
-        if (error instanceof DshDispatchError) throw error;
+        // A negative RPC reply or an HTTP client error won't improve on reconnect.
+        if (error instanceof DshDispatchError || /\bHTTP 4\d\d\b/.test(error.message)
+            || error.code === 'DISPATCH_ENDPOINT_UNAVAILABLE') throw error;
         return call(method, request);
       }
     }
@@ -154,10 +158,62 @@ const phaseText = {
   queued: '排队', running: '执行中', editing: '正在改', testing: '正在测', tool: '正在调用工具',
   approval: '等待审批', question: '等待用户输入', other: '等待确认',
   stopping: '正在停止', paused: '已暂停', completed: '已完成', failed: '失败', ready: '等待派发',
+  disconnected: 'DSH 不可达',
+  'session-missing': '原会话不存在',
+  awaiting: '已接单，等待新回合记录',
 };
+
+const CONNECTION_ERROR_CODES = new Set([
+  'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET', 'FETCH_FAILED', 'DISPATCH_ENDPOINT_UNAVAILABLE'
+]);
+
+/**
+ * 判断错误是否属于可恢复的 DSH 连接故障。
+ * 模型线路不匹配、预设缺失和协议拒绝必须继续抛出，避免把配置错误伪装成
+ * 暂时离线。找不到本机 Harness 则允许 status/watch 展示本地状态并等待恢复。
+ */
+export function isDispatchConnectionError(error) {
+  if (!error || error instanceof DshDispatchError) return false;
+  if (error.name === 'TimeoutError' || CONNECTION_ERROR_CODES.has(error.code)
+      || CONNECTION_ERROR_CODES.has(error.cause?.code)) return true;
+  return /^(?:找不到已登录的本机 DeepSeek Harness|fetch failed|connection (?:refused|reset|closed)|socket hang up|timeout)\b/i
+    .test(String(error.message ?? error));
+}
+
+// Missing sessions are a response from a reachable host. Never report their queue
+// as empty or allow this local view to satisfy the review/verify/apply gate.
+export function projectLocalDispatch(job, error) {
+  const messages = Array.isArray(job?.messages) ? job.messages : [];
+  const pending = messages.filter((message) => !message.accepted).length;
+  const missing = error?.code === 'session/not-found';
+  const status = job?.paused ? 'paused' : missing ? 'session-missing'
+    : (!job?.sessionReady || pending ? 'ready' : 'disconnected');
+  return {
+    status,
+    label: phaseText[status],
+    cursor: -1,
+    tool: undefined,
+    turn: undefined,
+    finalText: '',
+    updates: [],
+    pendingUserInputs: [],
+    queued: null,
+    ownQueued: null,
+    connection: missing ? 'connected' : error ? 'unavailable' : 'not-checked',
+    ...(missing ? { sessionMissing: true, sessionError: error.code }
+      : error ? { connectionError: String(error.message ?? error) } : {}),
+    localPending: pending,
+    localAccepted: messages.length - pending,
+  };
+}
 
 export function projectDispatch(events, state, job) {
   const sentIds = new Set(job.messages.map((message) => message.id));
+  const lastMessage = job.messages.at(-1);
+  let lastInputSeq;
+  let seenOwnInput = false;
+  let observedRoute;
   const updates = [];
   const activeTools = new Map();
   let terminal;
@@ -169,6 +225,7 @@ export function projectDispatch(events, state, job) {
       turnStarted = true;
       terminal = undefined;
       finalText = '';
+      observedRoute = undefined;
       activeTools.clear();
     } else if (event.type === 'tool/call') {
       const info = { kind: toolPhase(data.name, data.arguments), tool: data.name };
@@ -182,9 +239,16 @@ export function projectDispatch(events, state, job) {
         updates.push({ seq: event.seq, kind: 'tool-result', tool: info.tool, ok: !data.message.isError });
       }
     } else if (event.type === 'assistant/message') {
+      const source = data.message?.source;
+      if (source?.provider && source.model) observedRoute = { provider: source.provider, model: source.model };
       const text = blocksToText(data.message?.content).trim();
       if (text) finalText = text;
-    } else if (event.type === 'user/message' && data.source?.kind === 'user' && !sentIds.has(data.source.rpcId)) {
+    } else if (event.type === 'user/message' && data.source?.kind === 'user') {
+      if (sentIds.has(data.source.rpcId)) {
+        seenOwnInput = true;
+        if (data.source.rpcId === lastMessage?.id) lastInputSeq = event.seq;
+        continue;
+      }
       const text = blocksToText(data.content).trim();
       if (text) updates.push({ seq: event.seq, kind: 'user-input', messageId: data.id ?? data.source.rpcId, text });
     } else if (event.type === 'turn/end') {
@@ -196,6 +260,11 @@ export function projectDispatch(events, state, job) {
   }
   const activeTool = [...activeTools.values()].at(-1);
   const pending = state?.pendingInput?.[0];
+  // A receipt can precede both the queue view and the next turn. An old turn/end
+  // cannot settle the new input. Older histories may have no rpcId at all.
+  const awaiting = seenOwnInput && lastMessage?.accepted && !lastMessage.held
+    && (lastInputSeq === undefined || (terminal && terminal.seq < lastInputSeq));
+  if (awaiting) terminal = undefined;
   let status;
   if (pending) status = phaseText[pending] ? pending : 'other';
   else if (job.paused) status = state?.running ? 'stopping' : 'paused';
@@ -209,6 +278,7 @@ export function projectDispatch(events, state, job) {
   // the queue shows it or recover replays it with the same requestId.
   else if (state?.queue?.length) status = 'queued';
   else if (job.messages.some((message) => !message.accepted)) status = 'ready';
+  else if (awaiting) status = 'awaiting';
   else if (terminal?.reason === 'completed') status = 'completed';
   else if (['aborted', 'canceled', 'cancelled'].includes(terminal?.reason)) status = 'paused';
   else if (terminal) status = 'failed';
@@ -224,8 +294,10 @@ export function projectDispatch(events, state, job) {
   // queued counts every item still waiting in the session queue, including the ones this
   // script dispatched; pendingUserInputs deliberately lists only outside input.
   const ownQueued = queue.filter((item) => item.rpcId && sentIds.has(item.rpcId)).length;
-  return { status, label: phaseText[status], cursor: state?.cursor ?? -1, tool: activeTool?.tool, turn: terminal,
-    finalText: terminal ? finalText : '', updates, pendingUserInputs, queued: queue.length, ownQueued };
+  const settled = ['completed', 'failed', 'paused'].includes(status) && !!terminal;
+  return { status, label: phaseText[status], cursor: state?.cursor ?? -1, tool: activeTool?.tool,
+    observedRoute: awaiting ? undefined : observedRoute, turn: settled ? terminal : undefined,
+    finalText: settled ? finalText : '', updates, pendingUserInputs, queued: queue.length, ownQueued };
 }
 
 async function assertDispatchRoute(api, job) {
@@ -237,8 +309,23 @@ async function assertDispatchRoute(api, job) {
   }
   if (!selection) selection = await defaultModelSelection(api);
   if (selection?.provider !== job.provider || selection?.model !== job.model) {
-    throw new Error(`DSH 当前模型 ${selection?.provider || '?'}/${selection?.model || '?'} 与本任务 ${job.provider}/${job.model} 不一致`);
+    throw Object.assign(new Error(`DSH 当前模型 ${selection?.provider || '?'}/${selection?.model || '?'} 与本任务 ${job.provider}/${job.model} 不一致`),
+      { code: 'DISPATCH_MODEL_MISMATCH' });
   }
+}
+
+async function resolveDispatchModel(api, job, save) {
+  if (job.sessionReady || job.modelPolicy !== 'follow-default') return;
+  const selection = await defaultModelSelection(api);
+  if (!selection || typeof selection.provider !== 'string' || typeof selection.model !== 'string'
+      || !selection.provider.trim() || !selection.model.trim()) {
+    throw new Error('DSH 当前没有可确认的默认模型，任务尚未投递');
+  }
+  job.provider = selection.provider;
+  job.model = selection.model;
+  job.modelPolicy = 'resolved-default';
+  job.modelResolvedAt = Date.now();
+  save(job);
 }
 
 async function defaultModelSelection(api) {
@@ -370,8 +457,9 @@ export async function deliverDispatch(api, job, save) {
 
 async function deliverNow(api, job, save) {
   if (job.paused || job.messages.every((message) => message.accepted)) return;
-  await assertDispatchRoute(api, job);
   if (!job.sessionReady) {
+    if (job.modelPolicy === 'follow-default') await resolveDispatchModel(api, job, save);
+    else await assertDispatchRoute(api, job);
     const { presets } = await api.read('agentPresets/list');
     if (!presets?.some(({ id }) => id === DISPATCH_PRESET)) {
       throw new Error('当前 DSH 没有 OPS (PTC) 预设（ops-ptc），任务尚未投递');
@@ -397,11 +485,11 @@ async function deliverNow(api, job, save) {
     job.sessionReady = true;
     job.base = api.base;
     save(job);
-    await assertDispatchRoute(api, job);
   }
   // Harness makes prompt admission idempotent by requestId. A timeout leaves the
   // durable ID intact, including a crash between admission and the local receipt.
   for (const message of job.messages.filter((item) => !item.accepted)) {
+    await assertDispatchRoute(api, job);
     const receipt = await api.write('session/prompt', {
       // Keep the delivery mode with the durable request so recovery preserves
       // whether this message was queued or meant to steer the active turn.
@@ -409,7 +497,7 @@ async function deliverNow(api, job, save) {
       mode: message.mode === 'steer' ? 'steer' : 'queue',
       content: [{ type: 'text', text: message.text }]
     });
-    if (!receipt?.accepted) throw new Error('DSH 未确认接单');
+    if (receipt?.accepted !== true) throw new Error('DSH 未确认接单');
     message.accepted = true;
     job.base = api.base;
     save(job);

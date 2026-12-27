@@ -68,6 +68,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert result['sheet']['seeds']=={'A':42} and result['ranked']==[42]
     assert result['sheet']['hand_colors']=={'A':['偏紫红 #511141']}
     assert os.path.exists(result['sheet']['path'])
+    a2 = SimpleNamespace(prompt='prompt A, 1girl, standing', alt_prompts=['prompt B, 1girl, soft light'],
+                         draft_variants=2, draft_only=False, multidimensional=True,
+                         seed=7, deadline=900., tag='ab', out_dir=tmp)
+    with patch.object(ds,'evaluate',side_effect=mock_review), patch.object(draft_sheet,'_prescreen',return_value={}):
+        result2=hq.prepare_drafts(a2,run_fn=lambda a:dict(path=dest, check=95 if a.prompt.startswith('prompt B') else 80),
+            cleanup_fn=lambda *args:[],clock=lambda:0,log=lambda _:None)
+    assert result2['chosen_prompt_index']==1 and result2['variants']==2
+    assert a2.prompt.startswith('prompt B') and a2.seed==7
     pose.render(p, dest)
     with Image.open(dest) as im:
         assert im.size == (100,150) and im.getbbox()

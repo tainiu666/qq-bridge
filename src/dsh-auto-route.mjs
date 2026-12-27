@@ -15,6 +15,15 @@ function unique(values, name) {
   return result;
 }
 
+// Both CLI and JSON specs must either pin an entire route or omit it.
+export function dispatchModelOptions({ provider, model }) {
+  if (provider === undefined && model === undefined) return {};
+  if (![provider, model].every(value => typeof value === 'string' && value.trim())) {
+    throw new Error('--provider 和 --model 必须同时提供非空字符串，或都省略以跟随 DSH 默认线路');
+  }
+  return { provider: provider.trim(), model: model.trim() };
+}
+
 export function normalizeTaskSpec(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('任务规格必须是对象');
   const title = String(input.title ?? '').trim();
@@ -36,7 +45,7 @@ export function normalizeTaskSpec(input) {
   const dispatch = input.dispatch === true;
   const longRunning = input.longRunning === true;
   return { title, goal, files, support, tests, acceptance: list(input.acceptance, 'acceptance'),
-    parallel, dispatch, longRunning, risk, subagents: input.subagents === true };
+    parallel, dispatch, longRunning, risk, subagents: input.subagents === true, ...dispatchModelOptions(input) };
 }
 
 export function chooseRoute(spec) {
@@ -49,6 +58,7 @@ export function buildDispatchPlan(input, { cwd = process.cwd(), script = 'script
   const spec = normalizeTaskSpec(input);
   const route = chooseRoute(spec);
   const args = ['start', '--title', spec.title, '--task', spec.goal];
+  if (spec.provider) args.push('--provider', spec.provider, '--model', spec.model);
   for (const file of spec.files) args.push('--file', file);
   for (const file of spec.support) args.push('--support', file);
   for (const file of spec.tests) args.push('--require-test', file);

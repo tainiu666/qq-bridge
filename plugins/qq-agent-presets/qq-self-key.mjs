@@ -102,12 +102,19 @@ export const QQ_PUBLIC_READ_TOOLS = new Set([
   // 也放行。传入 key 时仍走通用比对，避免借参数探测绑定会话。
   'qq_asmr_search', 'qq_asmr_tracks', 'qq_asmr_learn', 'qq_asmr_styles'
 ]);
-// 无 key 字段的全局工具兼容旧调用。学习笔记现在携带当前会话 key 和 token。
-const QQ_LOCAL_STORE_TOOLS = new Set(['qq_meme_add']);
+// 无 key 字段的全局工具兼容旧调用：梗百科是本地词库（不读写 QQ 会话、不按群过滤），
+// 查询与写入都不需要会话身份。2026-12-24 补回漏掉的 qq_meme_search —— 之前它没在名单里，
+// 模型一查梗就被统一闸判成需要 key，返回「该会话不可用」。
+const QQ_LOCAL_STORE_TOOLS = new Set(['qq_meme_search', 'qq_meme_add']);
+// 这两个工具 schema 里只有 token、没有 key 字段（严格 schema 下也传不了 key），
+// 会话身份由桥接侧校验 x-agent-token；但统一闸按「没传 key」直接拒绝，
+// 导致模型一调就吃「该会话不可用」（2026-12-24 私聊看 X 视频踩到）。
+const QQ_TOKEN_ONLY_TOOLS = new Set(['qq_read_page', 'qq_watch_video']);
 const QQ_TOOLS_WITHOUT_SESSION_KEY = new Set([
   'qq_status', 'qq_list_groups', 'qq_get_group_history',
   ...QQ_PUBLIC_READ_TOOLS,
-  ...QQ_LOCAL_STORE_TOOLS
+  ...QQ_LOCAL_STORE_TOOLS,
+  ...QQ_TOKEN_ONLY_TOOLS
 ]);
 const QQ_LEGACY_SEND_TARGETS = {
   qq_send_group_message: ['group', 'groupId'], qq_reply: ['group', 'groupId'],

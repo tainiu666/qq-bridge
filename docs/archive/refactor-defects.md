@@ -206,7 +206,7 @@ Harness 对 `0bfbf6d9`、`598fca80`、`da4ad309`、`f68f7d21`、`46b0c59e`、`a8
 
 - R01–R03 通过重置入口验证 Windows 路径、工作区目录边界和异常 cwd。测试只操作临时目录与模拟会话。
 - R24、R30 用 9 组配置核对提示、工具注册和调用结果。`sendVoice` 管理 11 个工具，其中 6 个发声相关工具还要求 `voice.enabled` 开启。语音启用且工具关闭时，提示引导使用语音与唱歌标记。
-- 完整控制台从 `src/console-ui/main.js` 和 `index.html` 构建为 `public/console.html`，源码与产物一致性检查通过。离线运维 43/43，浏览器 54/54，覆盖 225 个旧 ID、14 个导航视图、24 项写入契约、外号、LoRA 和用量页面直达、待处理跳转及滑块联动。已修复从 GIF 切到图片时继续查询 GIF 导致的空列表，并把投递自动刷新统一为每 5 秒一次。测试浏览器使用每轮独立的请求标识，夹具只接收本轮流量。复测方法见 [控制台离线预览与回归测试](guides/CONSOLE-UI-TESTING.md)。
+- 完整控制台从 `src/console-ui/main.js` 和 `index.html` 构建为 `public/console.html`，源码与产物一致性检查通过。离线运维 43/43，浏览器 54/54，覆盖 225 个旧 ID、14 个导航视图、24 项写入契约、外号、LoRA 和用量页面直达、待处理跳转及滑块联动。已修复从 GIF 切到图片时继续查询 GIF 导致的空列表，并把投递自动刷新统一为每 5 秒一次。测试浏览器使用每轮独立的请求标识，夹具只接收本轮流量。复测方法见 [控制台离线预览与回归测试](../guides/CONSOLE-UI-TESTING.md)。
 
 ## 2026-12-16 六阶段集成验收
 
@@ -335,4 +335,5 @@ Harness 对 `0bfbf6d9`、`598fca80`、`da4ad309`、`f68f7d21`、`46b0c59e`、`a8
 - bridge.js：`/api/media/video-clip` 智能体内联分支迁至 src/media/video-clip-route.js（18 项路由断言）；配置原子写/角色与预设读写抽到 src/config-store.js、src/role-store.js；11,251→10,935 行、617KB→602KB。
 - 元数据阻塞：200 个 src/scripts 文件原所有者为 Administrators 或旧机器孤儿 SID，OPS 写入报 METADATA_UNSUPPORTED；将所有者改回当前用户后 OPS 写入恢复。
 - 验收：全量离线 `node scripts/test-all.mjs` 141/141 通过、失败 0、按层级跳过 8（5 live + 3 online），用时 521.8s。新增回归 test-video-clip-route（18）、test-config-role-store（5/5）、test-html-text（9）、test-ego-run（9）、test-ffmpeg-run（10）、test-ffmpeg-path（54）。未重启在线服务。
+
 

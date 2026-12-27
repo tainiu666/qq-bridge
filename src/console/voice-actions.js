@@ -1,3 +1,4 @@
+import { songAnnouncement } from '../sing-outbox.js';
 /**
  * 语音动作路由：从 bridge.js 的 router 直连链抽离（原 6933–7428 行）。
  *
@@ -552,7 +553,17 @@ export function registerVoiceActionRoutes(on, deps) {
     const job = singKey && body.send !== false ? { key: singKey,audience,mediaKind:'sing', ...voiceTaskIdentity(singKey) } : null;
     try {
       log('[sing] 开始唱 ' + String(body.source ?? '').slice(0, 120));
+      let announced = false;
+      const onSource = async meta => {
+        if (!job || !deps.notifySong || announced) return;
+        if (!songTaskAllowed(job)) throw new Error('唱歌任务已失效');
+        announced = true;
+        try { await deps.notifySong(singKey, songAnnouncement(meta)); }
+        catch { log('[sing] 报幕未确认，不自动重发'); }
+        if (!songTaskAllowed(job)) throw new Error('唱歌任务已失效');
+      };
       const info = await singSong(ROOT, {
+        ...(job && deps.notifySong ? {onSource} : {}),
         source: body.source,
         voice: body.voice,
         name: body.name,
@@ -573,6 +584,7 @@ export function registerVoiceActionRoutes(on, deps) {
         return;
       }
       if (!singKey) { sendJson({ ...info, sent: [], warning: '没给 key：只生成了音频，没有发送' }); return; }
+      await onSource(info.source);
       const { sent, landed, unconfirmed, cancelled } = await deliverSongV2(singKey, info, () => {
         if (!songTaskAllowed(job)) throw new Error('唱歌任务已失效');
       });

@@ -53,7 +53,7 @@ export function registerMediaSaveRoutes(on, deps) {
         const duration = meta.duration || durationSec;
         if (ytdlpPlatform(rawUrl) === 'bilibili' && duration > BILI_LIMITS.maxDurationSec) {
           try { fs.unlinkSync(file); } catch {}
-          sendJson({ ok: false, saved: false, sent: false, error: 'B 站视频超过 10 分钟上限' }, 400, { safeError: true });
+          sendJson({ ok: false, saved: false, sent: false, error: 'B 站视频超过 ' + (BILI_LIMITS.maxDurationSec / 60) + ' 分钟上限' }, 400, { safeError: true });
           return;
         }
         const nativeGif = asGif === true || [rawUrl, sourceUrl].some((value) => {
@@ -81,7 +81,7 @@ export function registerMediaSaveRoutes(on, deps) {
         fs.mkdirSync(vidDir, { recursive: true });
         if (/pbs\.twimg\.com/i.test(rawUrl)) { sendJson({ ok: false, error: '这是图片/封面，不是视频链接；请给推文 /status/ 链接（带 /video/1 的那种）' }, 400); return; }
         if (/douyin\.com|iesdouyin|v\.douyin/i.test(rawUrl)) {
-          const d = await downloadDouyinVideo(rawUrl, douyinVideoOptions(rawUrl, { maxBytes: 200 * 1024 * 1024 }));
+          const d = await downloadDouyinVideo(rawUrl, douyinVideoOptions(rawUrl, { maxBytes: BILI_LIMITS.maxBytes }));
           if (!d || !d.ok || !d.buffer) { sendJson({ ok: false, error: '抖音视频下载失败：' + String((d && d.error) || '未知').slice(0, 160) }, 502, { safeError: true }); return; }
           const file = path.join(vidDir, 'dy-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6) + '.mp4');
           fs.writeFileSync(file, d.buffer);
@@ -91,7 +91,7 @@ export function registerMediaSaveRoutes(on, deps) {
         const isX = isXStatusLinkV2(rawUrl);
         let knownNativeGif = false;
         if (isX) {
-          const direct = await downloadXDirectBuffer(rawUrl, 200 * 1024 * 1024);
+          const direct = await downloadXDirectBuffer(rawUrl, BILI_LIMITS.maxBytes);
           knownNativeGif = direct?.asGif === true;
           if (direct.ok) {
             const file = path.join(vidDir, 'x-' + crypto.randomUUID() + '.mp4');
@@ -116,7 +116,7 @@ export function registerMediaSaveRoutes(on, deps) {
           try {
             r = await downloadBiliVideo(rawUrl, {
               dir: vidDir, python: biliPythonPath(), log, requireAudio: true,
-              maxBytes: 200 * 1024 * 1024, maxDurationSec: 600, ffmpegPath: saveFfmpeg,
+              maxBytes: BILI_LIMITS.maxBytes, maxDurationSec: BILI_LIMITS.maxDurationSec, ffmpegPath: saveFfmpeg,
             });
           } catch (error) {
             log('[攒视频] B站直连异常：' + String(error?.message ?? error).slice(0, 120));
@@ -130,7 +130,7 @@ export function registerMediaSaveRoutes(on, deps) {
           else log('[攒视频] B站直连未成（' + String((r && r.error) || '无返回').slice(0, 90) + '），回落 yt-dlp');
         }
         if (!r || !r.ok) {
-          r = await downloadWithYtDlp(rawUrl, { dir: vidDir, python: biliPythonPath(), maxBytes: 200 * 1024 * 1024, maxDurationSec: 600, referer: isX ? 'https://x.com/' : undefined, cookieFile: ckFile || undefined, requireAudio: isBili, ffmpegPath: saveFfmpeg });
+          r = await downloadWithYtDlp(rawUrl, { dir: vidDir, python: biliPythonPath(), maxBytes: BILI_LIMITS.maxBytes, maxDurationSec: BILI_LIMITS.maxDurationSec, referer: isX ? 'https://x.com/' : undefined, cookieFile: ckFile || undefined, requireAudio: isBili, ffmpegPath: saveFfmpeg });
         }
         if (!r.ok) {
           const msg = String(r.error || '未知');
@@ -144,7 +144,7 @@ export function registerMediaSaveRoutes(on, deps) {
           }
           // 兜底②：把链接交给第三方站（dyxhsdownloader），用 ego 解析下载
           try {
-            const dyx = await fetchVideoViaEgo(rawUrl, { dir: vidDir, maxBytes: 200 * 1024 * 1024 });
+            const dyx = await fetchVideoViaEgo(rawUrl, { dir: vidDir, maxBytes: BILI_LIMITS.maxBytes });
             if (dyx && dyx.ok && dyx.file) {
               const fallbackAudio = (isX || isBili) ? await probeVideoAudio(dyx.file) : true;
               if (fallbackAudio === true) {

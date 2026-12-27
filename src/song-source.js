@@ -128,6 +128,14 @@ function tokenInTitle(cand, tokens) {
   });
 }
 
+// 原曲点歌只接受完整标题，可在前后附歌手，不能用相似曲或翻唱替代。
+export function matchesOriginal(query, cand) {
+  if (!cand?.title || cand.fallback || BAD_TITLE.test(cand.title)) return false;
+  const normalize = value => normTitle(String(value || '').replace(/[（）()【】]/g, ' '));
+  const q = normalize(query), t = normalize(cand.title), a = normalize(cand.artist);
+  return !!t && (q === t || (!!a && (q === t + a || q === a + t || q === a + '的' + t)));
+}
+
 function artistHit(cand, tokens) {
   const a = normTitle(cand.artist);
   if (!a) return false;
@@ -353,11 +361,11 @@ function cacheToCandidate(entry, q) {
  * @param {{ root?: string, onLog?: (m: string) => void }} options
  * @returns {Promise<null | {url: string, provider: string, title: string, artist: string, duration: number, bitrate: number, kind: 'direct', headers: Record<string,string>, fallback: boolean}>}
  */
-export async function resolveSongSource(query, { root = '', onLog = () => {}, _noCache = false } = {}) {
+export async function resolveSongSource(query, { root = '', onLog = () => {}, _noCache = false, original = false } = {}) {
   const q = String(query || '').replace(/^[《"“]|[》"”]$/g, '').trim();
   if (!q) return null;
   const tokens = queryTokens(q);
-  const cacheKey = q.toLowerCase();
+  const cacheKey = (original ? 'original:' : '') + q.toLowerCase();
 
   let candidates = [];
   const cached = (root && !_noCache) ? cacheToCandidate(readCache(root)[cacheKey], q) : null;
@@ -381,10 +389,10 @@ export async function resolveSongSource(query, { root = '', onLog = () => {}, _n
   }
   if (!candidates.length) return null;
 
-  const primary = candidates.filter((c) => isPrimary(c, tokens));
+  const primary = candidates.filter((c) => original ? matchesOriginal(q, c) : isPrimary(c, tokens));
   // 次要候选只留「标题接近但没被打上坏词」的；伴奏/翻唱/Live/Remix 一律不要——
   // 给 demucs 一首伴奏，分离出来的「人声」是空的，唱出来就是空气。
-  const secondary = candidates.filter((c) => !isPrimary(c, tokens)
+  const secondary = original ? [] : candidates.filter((c) => !isPrimary(c, tokens)
     && !(c.title && BAD_TITLE.test(c.title))
     && tokenInTitle(c, tokens));
   const rank = (list) => list
@@ -471,7 +479,7 @@ export async function resolveSongSource(query, { root = '', onLog = () => {}, _n
   // 表现为「唱老歌静默退回 B站翻录」。现在缓存候选全废就回退在线重搜一次。
   if (cached) {
     logTo(onLog, '[song] 缓存音源已失效（下架/换签名），回退在线重搜：' + q);
-    return resolveSongSource(query, { root, onLog, _noCache: true });
+    return resolveSongSource(query, { root, onLog, original, _noCache: true });
   }
   return null;
 }

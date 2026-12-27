@@ -5,6 +5,9 @@ import https from 'node:https';
 import http from 'node:http';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const originalLookup = dns.promises.lookup;
 let holdSlowDns = false;
@@ -175,4 +178,22 @@ test('DNS 校验受调用方总时限约束', async (t) => {
     assert.ok(Date.now() - started < 1800, 'DNS lookup must not outlive the configured deadline');
     assert.equal(slowDnsLookups, 1, 'the slow DNS fixture must be reached');
   } finally { holdSlowDns = false; }
+});
+
+test('抖音详情按 aweme_id 提取标题和博主，跳过推荐作品', () => {
+  const body = JSON.stringify({ aweme_detail: {
+    aweme_id: '1234567890123456789', desc: '目标作品标题',
+    author: { nickname: '目标博主', unique_id: 'target_user' }
+  }, recommend: [{ aweme_id: '9876543210987654321', desc: '推荐标题', author: { nickname: '推荐博主' } }] });
+  assert.deepEqual(douyin.extractDouyinMeta([{ body }], '1234567890123456789'), {
+    title: '目标作品标题', author: '目标博主'
+  });
+});
+
+test('抖音直链缓存保留标题和博主', () => {
+  const file = path.join(os.tmpdir(), 'qqb-douyin-meta-' + Date.now() + '.json');
+  const cache = douyin.makePlayCache(file);
+  cache.put('1234567890123456789', ['https://media.douyinvod.com/a.mp4'], { title: '缓存标题', author: '缓存博主' });
+  assert.deepEqual(cache.getMeta('1234567890123456789'), { title: '缓存标题', author: '缓存博主' });
+  try { fs.unlinkSync(file); } catch {}
 });

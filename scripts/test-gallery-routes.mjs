@@ -476,7 +476,7 @@ test('X 选中位次：无直链文件时回落 yt-dlp，GIF 身份保留，ffmp
     dir: path.join(h.deps.stateDir, 'gallery-cache'),
     python: 'python-fixture',
     cookieFile: 'cookie-fixture.txt',
-    maxBytes: 100 * 1024 * 1024,
+    maxBytes: 200 * 1024 * 1024,
     ffmpegPath: 'ffmpeg-env',
   });
   assert.deepEqual(h.calls.sendVideoToQQ[0], { key: KEY, file: 'x-yt.mp4', opts: { urls: [X_VIDEO_2, X_VIDEO_2], asGif: true } });
@@ -501,7 +501,7 @@ test('X 选中位次：无直链文件时回落 yt-dlp，GIF 身份保留，ffmp
   assert.equal(h2.calls.sendVideoToQQ[0].opts.asGif, true);
   assert.equal(r.body.sent, 1);
 
-  // cfg 也没有时传 null，且默认体积上限为 100MB
+  // cfg 也没有时传 null，且默认体积上限为 200MB
   const h3 = createFixture({
     files: { 'x-yt3.mp4': VIDEO_BYTES },
     cfg: {},
@@ -513,7 +513,7 @@ test('X 选中位次：无直链文件时回落 yt-dlp，GIF 身份保留，ffmp
   r = onlyResponse(await h3.dispatch({ body: { key: KEY, url: X_VIDEO_2 } }));
   assert.equal(r.status, 200);
   assert.equal(h3.calls.downloadWithYtDlp[0].opts.ffmpegPath, null);
-  assert.equal(h3.calls.downloadWithYtDlp[0].opts.maxBytes, 100 * 1024 * 1024);
+  assert.equal(h3.calls.downloadWithYtDlp[0].opts.maxBytes, 200 * 1024 * 1024);
   assert.equal(h3.calls.sendVideoToQQ[0].opts.asGif, false);
 });
 

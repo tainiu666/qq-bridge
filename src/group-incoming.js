@@ -1,3 +1,4 @@
+import { chatAttention } from './chat-attention.js';
 import { localEmotionHint } from './emotion/model.js';
 import { analyzeMeaning } from './emotion/semantics.js';
 
@@ -129,14 +130,31 @@ export function createGroupIncoming(deps) {
       return;
     }
     const st = getSocialV2State(key);
+    if (!st.bootstrapSent && kind === 'group' &&
+        (address === 'declined' || (!quoteTargetIsSelf && (address === 'other' || address === 'discussion')))) {
+      // 首次建会话也尊重收件人，下一条有效输入仍能触发 bootstrap。
+      return;
+    }
     if (!st.bootstrapSent) {
-      scheduleWakeV2(key, 'bootstrap', { seq: Number(st.lastUnreadSeq) || 0, owner: isOwner });
+      scheduleWakeV2(key, 'bootstrap', { seq: appended.seq, owner: isOwner });
     } else {
-      const reason = evaluateWakeTriggerV2(key, st, event, kind, textContent, plainContent, quoteTargetIsSelf, directives, address);
+      let reason = evaluateWakeTriggerV2(key, st, event, kind, textContent, plainContent, quoteTargetIsSelf, directives, address);
+      if (reason && kind === 'group') {
+        const attention = chatAttention({ recent: st.recentMessages, message: appended, reason, now: Date.now() });
+        if (attention === 'quiet') reason = null;
+        if (attention === 'followup') {
+          // 连发不等于在追问机器人。只有上一句确实找她，或她已接话，才占用定向额度。
+          const last = st.recentMessages.findLast(m => !m.isSelf && !m.recalled && m.seq < appended.seq);
+          const engaged = last && (last.address === 'self' || last.address === 'name' || last.quoteTargetIsSelf ||
+            st.recentMessages.some(m => m.isSelf && !m.recalled && m.time >= last.time &&
+              (m.inReplyToSeq === last.seq || (!m.inReplyToSeq && m.time <= appended.time))));
+          if (engaged) reason = 'followup';
+        }
+      }
       if (reason) {
         // 触发消息是不是管理员发的，入站这一行已经算好了：直接带下去。
         // @ 她 = 进管理员槽（专属人格）；群友 @ 才是 #guest 槽，两者不再靠事后反查猜。
-        scheduleWakeV2(key, reason, { seq: Number(st.lastUnreadSeq) || 0, owner: isOwner });
+        scheduleWakeV2(key, reason, { seq: appended.seq, owner: isOwner });
       }
     }
     appendActivity(`${key} [reserved2] 消息已入未读：${textContent.slice(0, 80)}`);

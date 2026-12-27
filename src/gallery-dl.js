@@ -7,6 +7,7 @@
 //
 // Pixiv 注意：gallery-dl 1.32 起 pixiv 提取器强制 OAuth（refresh-token），
 // 旧的 PHPSESSID cookie 路线已废弃；这条只能 `gallery-dl oauth:pixiv` 人工授权。
+import { VIDEO_LIMITS } from './video-limits.js';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -19,7 +20,7 @@ const STATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 export const GALLERY_DEFAULTS = Object.freeze({
   limit: 6,
   maxImageBytes: 8 * 1024 * 1024,
-  maxVideoBytes: 100 * 1024 * 1024,
+  maxVideoBytes: VIDEO_LIMITS.maxBytes,
   listTimeoutMs: 120000,
   downloadTimeoutMs: 120000
 });

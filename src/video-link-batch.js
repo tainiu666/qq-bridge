@@ -1,4 +1,5 @@
 import { MULTI_PLATFORM_VIDEO_RE, videoMessageText, videoSegmentTexts } from './share-card.js';
+import { classifyVideoFailure } from './video-failure.js';
 
 /** Start every unique video URL extracted from one incoming message.
  *  Invoke in input order; isolate one failing URL so later links still start.
@@ -79,6 +80,7 @@ export async function reportVideoJobFailure({ error, url, platform, isDouyin, se
     await sendToQQ('抖音视频处理时出了问题，这条没有发出来：' + detail + '\n' + url);
     return 'reported';
   }
-  await handoff(url, platform, reason);
+  const { kind, label } = classifyVideoFailure(reason, url);
+  await handoff(url, platform, kind === 'unknown' ? reason : label + '：' + reason);
   return 'handed-off';
 }

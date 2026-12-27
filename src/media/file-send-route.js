@@ -1,4 +1,6 @@
 import * as cloudProvenance from '../cloud-provenance.js';
+import crypto from 'node:crypto';
+import { getSharedNativePipe, reportNativePipeFailure } from '../native-pipe.js';
 
 const QQ_IMG_MAX_BYTES = 12 * 1024 * 1024;
 
@@ -156,7 +158,18 @@ export function registerFileSendRoutes(on, deps) {
       const videoExt = /^(?:\.mp4|\.mov|\.webm|\.mkv|\.flv|\.m4v|\.ts)$/.test(ext);
       const st = fs.statSync(abs);
       if (!st.isFile()) throw new Error('路径不是文件');
-      const headBytes = readHeadBytes(abs, 16);
+      let headBytes;
+      {
+        const pipe = getSharedNativePipe();
+        if (pipe) {
+          try {
+            headBytes = await pipe.probeHead(abs, 16);
+          } catch (error) {
+            reportNativePipeFailure(pipe, error);
+          }
+        }
+        if (!headBytes) headBytes = readHeadBytes(abs, 16);
+      }
       const isVideoFile = videoExt || looksLikeVideoBuffer(headBytes);
       // AVIF/HEIF 也是 ftyp 容器，不能当 MP4；QQ 图片通道也不收它们，早点说清楚。
       const ftypImg = ftypImageBrand(headBytes);
@@ -187,7 +200,7 @@ export function registerFileSendRoutes(on, deps) {
           sendJson({ ok: duplicateResult.sendStatus !== 'unconfirmed', key, ...duplicateResult });
           return;
         }
-        const isBiliCache = /^b23_/i.test(path.basename(abs)) || /^BV[0-9A-Za-z]{8,12}\./i.test(path.basename(abs));
+        const isBiliCache = /^(?:b23_|bili_)/i.test(path.basename(abs)) || /^BV[0-9A-Za-z]{8,12}\./i.test(path.basename(abs));
         const result = await sendVideoToQQ(key, abs, { urls: sourceUrl ? [sourceUrl] : [], requireAudio: isBiliCache });
         if (result.sendStatus === 'failed') { sendJson({ ok: false, error: result.note, ...result }, 502); return; }
         // 与图片路径一致：ok 只代表已确认送达；回执未确认时必须让调用方先核对，不能当成功重发。
@@ -196,6 +209,8 @@ export function registerFileSendRoutes(on, deps) {
       } else {
         const buffer = await readBoundedImage(fs, abs);
         if (ext === '.gif') {
+          // Node's native crypto is faster for an in-memory Buffer than a
+          // child-process round trip. Rust is reserved for file-stream hashes.
           const hash = 'file:' + crypto.createHash('sha256').update(buffer).digest('hex');
           const ids = videoDelivery.sourceIds(canonicalV2Key(key), hash);
           if (ids.length) {

@@ -265,7 +265,8 @@ export async function getVideoDirect(url, opts) {
     '      const s = String(v.currentSrc || v.src || "");',
     '      if (s && !s.startsWith("blob:")) { src = s; awemeId = id; break; }',
     '    }',
-    '    return { src, awemeId, title: document.title, url: location.href };',
+    '    const author = String(document.querySelector("meta[name=author]")?.content || document.querySelector(".author-name,.author,.user-name,[data-e2e=video-author-name]")?.textContent || "").replace(/\\s+/g, " ").trim();',
+    '    return { src, awemeId, title: document.title, author, url: location.href };',
     '  }, ' + JSON.stringify(String(opts.awemeId || '')) + ');',
     '  guardActive = false;',
     '  await guardLoop.catch(() => {});',
@@ -282,5 +283,5 @@ export async function getVideoDirect(url, opts) {
   if (p.blockedNavigations > 0 || p.ge === '浏览导航被安全策略阻止') return { ok: false, error: 'ego 的导航或重定向目标被安全策略阻止' };
   const info = p.info || {};
   if (!info.src) return { ok: false, error: '页面没找到 <video> 直链' + (p.ge ? '（' + String(p.ge).slice(0, 100) + '）' : '') };
-  return { ok: true, src: info.src, awemeId: String(info.awemeId || ''), title: String(info.title || ''), url: String(info.url || target) };
+  return { ok: true, src: info.src, awemeId: String(info.awemeId || ''), title: String(info.title || ''), author: String(info.author || ''), url: String(info.url || target) };
 }

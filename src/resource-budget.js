@@ -71,8 +71,9 @@ export function createBudget(limit, name = '', directory = name ? localResourceD
 }
 const counters = new WeakMap();
 
-export const downloadBudget = createBudget(4, 'download');
-export const transcodeBudget = createBudget(2, 'transcode');
+export const DOWNLOAD_LIMIT = 8;
+export const downloadBudget = createBudget(DOWNLOAD_LIMIT, 'download');
+export const transcodeBudget = createBudget(3, 'transcode');
 
 export function runBounded(budget, work, { signal, pending = 64 } = {}) {
   if (signal?.aborted) return Promise.reject(signal.reason);
