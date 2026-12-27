@@ -13,6 +13,21 @@
 | 7 | 会话恢复和 OneBot 输入分别由 session-store.js、media/onebot-input.js 管理。损坏状态保持只读，恢复时尊重已删除条目及全量重置。 | scripts/test-five-sessions.mjs、scripts/test-media-search.mjs |
 | 8 | 同目录 LoRA 清单合并异步扫描，排名和触发词更新使缓存失效。相同搜索合并在途请求，缓存按配置隔离，主动清空后旧结果不得回填。7799 前台每 5 秒刷新，闲置一分钟后每 15 秒刷新，隐藏且无操作时暂停普通请求。 | scripts/test-four-3j.mjs、scripts/test-four-4k.mjs、scripts/test-issue-followup-mcp.mjs |
 
+## Rust 运行时开关一览
+
+所有 Rust 路径都是可选增强：产物缺失、协议不符、超时或结果异常时回退原 JS/Python 实现。构建产物都在忽略目录，不入库。
+
+| 开关 | 默认 | 生效路径 | 关闭/回退 |
+| --- | --- | --- | --- |
+| `QQB_CHAT_CORE` | `auto` | Rust→WASM 群聊计算（详见 [rust-chat-core.md](rust-chat-core.md)） | `js` 禁用；`shadow` 对照后仍用 JS；`native` 强制尝试六项内核 |
+| `QQB_HTML_MODE` | `js` | `native/qq-perf` 的 HTML→纯文本 | 未设置或无效值走 JS；仅 256 KiB–2 MiB 合法 Unicode HTML 进管道 |
+| `QQB_NATIVE_MEDIA` | 关闭 | `native/qq-perf` 的 SHA-256 / 文件头探测 | 默认用 Node `crypto` 与普通读取；仅 `=1` 启用共享管道 |
+| `QQB_PALETTE_MODE` | 由状态文件决定，默认 `python` | `tools/native_palette.py` 的 64×96 色板提取 | `shadow` 对照后仍用 Python；`native` 才返回原生结果；`python` 禁用 |
+| `QQB_NATIVE_BINARY` | 发行构建默认路径 | 覆盖 `qq-perf` 可执行文件路径 | 仅用于隔离测试/自定义构建 |
+| `QQB_NATIVE_SSIM` | 启用（库存在时） | `tools/fidelity_check.py` 的 SSIM/RGB 动态库 | `=0` 或库不存在/接口异常时用 NumPy |
+
+色板模式优先级：`QQB_PALETTE_MODE` 环境变量 > `state/performance/native-palette.enabled` 空文件（`QQ_BRIDGE_TEST_LIVE=0` 时忽略） > `python`。CI 构建并验证 Rust chat-core、`qq-perf` 和原生色板；`native/fidelity` 动态库不随 CI 构建，由离线基准脚本按需生成。
+
 ## 启用和恢复
 
 - 先在独立临时目录测试，运行 node scripts/test-all.mjs 验证离线行为。Rust 在 native/qq-perf 下以 cargo build --release --locked 构建。无原生程序或协议不兼容时，色板回退 Python。
@@ -53,7 +68,13 @@ node --test scripts/test-native-html.mjs scripts/test-four-3a.mjs
 node scripts/bench-native.mjs
 ```
 
-本机 1,000,000 字节重复段落样本每轮预热 5 次、计时 100 次。三轮吞吐量为 JS 101、106、103 次/秒，Rust 144、148、146 次/秒。计时包含进程间传输和 UTF-8 编解码，未计冷启动、抓取或浏览器渲染。具体收益随页面结构变化。
+本机 1,000,000 字节重复段落样本每轮预热 5 次、计时 100 次。三轮吞吐量为 JS 101、106、103 次/秒，Rust 144、148、146 次/秒（2026-12-27 复测 JS 82–87、Rust 119–123 次/秒，p95 约 14.5–16.9 ms 对 9.5–10.6 ms）。计时包含进程间传输和 UTF-8 编解码，未计冷启动、抓取或浏览器渲染。具体收益随页面结构变化。
+
+2026-12-27 同机离线复测其它开关的结论：
+
+- `bench-chat-core.mjs`：200 条密集引用链自动走 Rust 约 265 µs，对比纯 JS 约 4104 µs；但 `native` 全量下稀疏/无引用/历史/关键词等小输入反而更慢（例如 `read` 5.2 µs 对 1.2 µs），所以默认 `auto` 只放行满足条件的 `threads`。
+- `bench-native-media.mjs`：Node `crypto` 的 SHA-256 约 1.3–1.7 GB/s，`qq-perf` 管道约 0.15–0.23 GB/s（慢约 7–10 倍）；文件头探测约 0.10 ms/次。因此媒体 hash 保持默认关闭，只有需要进程隔离时才开。
+- `bench_palette_index.py`：100 张合成图的批量索引 Python 约 2.0–2.46 s，原生约 0.46–0.62 s（约 4 倍）；单图 p95 约 29–30 ms 对 25–30 ms，差异不稳定。色板仍保持默认 Python、按需启用 native。
 
 ## 图像保真检查的可选加速
 

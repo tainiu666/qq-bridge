@@ -31,7 +31,7 @@ foreach ($mode in 'auto','native','shadow','js') {
 
 ## 启用与回退
 
-- 默认使用 `QQB_CHAT_CORE=auto`。至少 64 条有效消息且至少一半带引用时，引用链闭包使用 Rust。其余调用直接走 JS，批量历史查询超过 4 项时复用单次索引。
+- 默认使用 `QQB_CHAT_CORE=auto`。只有 `threads` 且调用方标记 `denseReferenceChain`（至少 64 条消息、至少一半带有效引用）时走 Rust 引用链闭包；其余调用直接走 JS。2026-12-27 本机合成 200 条密集链约 265 µs 对 JS 4104 µs，但稀疏/无引用/历史/关键词等小输入原生开销更大，因此不要把 `auto` 改成全量 `native`。批量历史查询超过 4 项时由 JS 的 `indexedHistoryBatch` 复用单次索引。
 - `QQB_CHAT_CORE=native` 强制尝试所有内核，供对照测试。未构建、文件损坏、ABI 不匹配或执行异常时回到 JS。单次数据超过 262144 个数值、无法无损转换的消息 ID 或超过匹配预算的输入只回退本次调用。
 - `QQB_CHAT_CORE=shadow` 同时运行两种实现，使用 JS 的结果。首次差异会禁用当前实例的 Rust 路径。
 - `QQB_CHAT_CORE=js` 禁用 Rust。更改运行模式或替换产物后需要重启桥接。构建本身不会重载已运行实例。

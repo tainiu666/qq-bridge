@@ -1,6 +1,6 @@
 # 性能重构与 Rust 迁移验收
 
-2026-12-22，Windows 本机离线。桥接仍由 Node.js 运行。Python 负责模型、质检和索引，FFmpeg 负责转码。Rust 仅由离线工具显式启动。生产服务无须安装 Rust，也不读取试点输出。
+2026-12-22，Windows 本机离线。桥接仍由 Node.js 运行。Python 负责模型、质检和索引，FFmpeg 负责转码。本文记录六批试点阶段：当时 Rust 仅由离线工具显式启动。后续八批已把部分内核接入运行时可选开关（默认仍为 JS/Python），见 [performance-eight-batches.md](performance-eight-batches.md) 与 [rust-chat-core.md](rust-chat-core.md) 的“Rust 运行时开关一览”。生产服务不安装 Rust 也可运行，但启用相应开关前必须先生成对应构建产物。
 
 ## 六批交付
 
