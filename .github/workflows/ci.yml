@@ -58,6 +58,10 @@ jobs:
           echo "检查了 $count 个 JSON 文件"
           exit $fail
 
+      - name: 文档与脚本引用检查
+        shell: bash
+        run: node scripts/check-refs.mjs
+
       - name: 许可证声明一致（LICENSE ↔ package.json）
         shell: bash
         run: |

@@ -106,7 +106,7 @@ for (const f of scriptFiles) {
 const dupes = [...byHash.values()].filter(g => g.length > 1);
 
 // ---- 4. 引用图 --------------------------------------------------------------
-const SCAN_DIRS = ['src', 'scripts', 'dsh', 'public', 'docs', 'tools'];
+const SCAN_DIRS = ['src', 'scripts', 'dsh', 'public', 'docs', 'tools', 'roles'];
 const ROOT_FILE_RE = /\.(json|md|yml|yaml|ps1|cmd|vbs)$/i;
 const corpus = [];
 for (const d of SCAN_DIRS) {
@@ -135,7 +135,14 @@ for (const { rel: rp, text } of texts) {
     refs.get(stem).add(rp);
   }
 }
-const orphans = stems.filter(s => refs.get(s).size === 0);
+// 归档脚本已由 scripts/legacy/README.md 统一登记，不再逐个报孤儿。
+const legacyStems = new Set(scriptFiles
+  .filter(f => rel(f).startsWith('scripts/legacy/'))
+  .map(f => path.basename(f).replace(/\.[^.]+$/, '')));
+const activeStems = [...new Set(scriptFiles
+  .filter(f => !rel(f).startsWith('scripts/legacy/'))
+  .map(f => path.basename(f).replace(/\.[^.]+$/, '')))].sort();
+const orphans = activeStems.filter(s => refs.get(s).size === 0);
 
 // ---- 5. npm 挂载 + 悬空指向 -------------------------------------------------
 let pkg = {};

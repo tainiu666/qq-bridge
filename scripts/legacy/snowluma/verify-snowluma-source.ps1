@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$RuntimeRoot
 )
 $ErrorActionPreference = 'Stop'
-$repo = Split-Path $PSScriptRoot -Parent
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../..')).Path
 $source = (Resolve-Path -LiteralPath $SourceRoot).Path
 $runtime = (Resolve-Path -LiteralPath $RuntimeRoot).Path
 $version = (Get-Content -Raw -LiteralPath (Join-Path $source 'package.json') | ConvertFrom-Json).version

@@ -4,7 +4,7 @@
 
 | 批次 | 运行行为 | 验证入口 |
 | --- | --- | --- |
-| 1 | Rust 管道操作 4 读取帧数与请求字节数，查询本身不计数。Python 记录握手冷启动、管道耗时、超时和回退次数。合成基准采样父子进程内存及 CPU。 | scripts/check-native.mjs、scripts/bench-seven.mjs |
+| 1 | Rust 管道操作 4 读取帧数与请求字节数，查询本身不计数。Python 记录握手冷启动、管道耗时、超时和回退次数。合成基准采样父子进程内存及 CPU。 | scripts/check-native.mjs、scripts/bench-seven.mjs、scripts/bench-native-media.mjs |
 | 2 | 下载、转码、浏览器默认分别限 4、2、2。设置 QQB_RESOURCE_DIR 为各参与进程共用的本机绝对目录后，以 SQLite 写事务占槽。进程退出时由系统释放。GPU 继续使用原有租约。 | scripts/test-upgrade-shared-budget.mjs |
 | 3 | QQB_GROUP_SQLITE=shadow 在 JSON 写入成功后增量更新 WAL 副本，失败时下次写入重建。控制台重置也清空副本。QQB_DRAW_SQLITE=1 允许绘图任务按 ID 查询使用 WAL 索引，保留对同长改写和残尾的检查。 | scripts/test-five-snapshot.mjs、tools/test_draw_jobs_index.py |
 | 4 | 本地视频和 OneBot 内联视频分块落入私有临时目录，抽帧后清理。内联 JSON 仍需整体解析。丢弃超过模型上限的图片输出前先检查文件长度。 | scripts/test-upgrade-video-worker.mjs |

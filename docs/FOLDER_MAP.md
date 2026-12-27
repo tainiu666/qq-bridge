@@ -22,7 +22,7 @@ DSH/                         ← 工作区根（不是仓库根）
 | 目录 | 作用 | 能不能删/动 |
 | --- | --- | --- |
 | `src/` | **桥接内核**：主程序、DSH 客户端、三个 MCP server、黑话/表情/语音共享库 | 不能动。`bridge.js` 是主程序（约 590KB / 10,369 行）；`voice-core.js` 与 `snowluma-conn.js` 是**独立工具也在用的单一实现**。目录以 `.js` 为主，另有 `dsh-auto-route.mjs` / `dsh-dispatch.mjs` / `dsh-dispatch-files.mjs` / `state-acl.mjs`；`bridge.js` 超过 512KiB 不进代码索引，历史 `.bak-*` 不入库 |
-| `scripts/` | 调试 / 测试 / 一次性运维脚本（见第二节命名约定） | 测试脚本不能删；`cleanup-*` / `fix-*` / `patch-*` / `diag-*` 多为历史遗留 |
+| `scripts/` | 启动 / 运维 / 测试 / 夹具脚本；分类索引见 [`scripts/README.md`](../scripts/README.md) | 测试脚本不能删；不再被引用的一次性工具移入 `scripts/legacy/`，不要混在顶层 |
 | `dsh/` | 要装进 DSH 的东西：`agent-presets/qq-chat-v2`、`agent-presets/qq-chat-v2-owner`（preset 的**权威源**，含工具白名单 `qq-tool-restrict.mjs` 的 re-export 壳）。DSH 0.1.7 起 preset 以 bundle patch 形式安装，patch 由 `scripts/build-agent-preset-patches.mjs` 从这里的源生成到 `plugins/qq-agent-presets/presets/` | 改 preset 会影响所有人设行为；改完必须重新生成 patch |
 | `plugins/` | DSH 插件：`qq-mode-console`（暴露 `qq-mode` 设置命名空间；**只有 host 半**，浏览器 UI 卡片未实现）、`qq-agent-presets`（生成两个 preset 行；守卫实现为 `qq-tool-restrict-lean7.mjs` 群聊版与 `qq-tool-restrict-fullpower.mjs` 主人版，`qq-tool-restrict.mjs` 仅为兼容转发壳） | 改了要重装/重启 DSH |
 | `roles/` | 人格卡（共 5 个 .md：小鲸鱼 / 傲娇助手 / 游戏懂哥 / 肉便器 / README）：控制台「人格与角色」页可编辑，保存即生效 | 用户内容，别乱动 |
@@ -60,6 +60,9 @@ DSH/                         ← 工作区根（不是仓库根）
 | `dsh-modules.mjs` | 小工具：按路径加载 DSH 安装内的模块 | 保留 |
 | `check-onebot-status.mjs` | 手工排查：查 OneBot 连通性 | 保留（运维常用） |
 | `patch-snowluma-sdk.mjs` | 修复 SnowLuma SDK 的 ESM 打包问题 | `postinstall` 依赖 |
+| `check-refs.mjs` | 引用检查：`package.json` 脚本入口、文档相对链接、正文仓库路径引用 | 保留（`npm run check:refs`，CI 语法 job 执行） |
+| `audit-scripts.mjs` | `scripts/` 体检：语法 / 重复 / 孤儿 / npm 悬挂指向 | 保留（`npm run audit:scripts`，手工运行） |
+| `legacy/` | 已脱离 CI 与现行文档的一次性归档工具（如 SnowLuma 2.4.2 旧补丁/校验） | 确认不再需要后清理，说明见 `legacy/README.md` |
 
 ---
 

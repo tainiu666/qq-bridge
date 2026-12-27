@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { inspectGroupVideoUpload, negotiateGroupVideo } from './snowluma-video-negotiation.mjs';
-import { upgrade } from './snowluma-local-v2.mjs';
+import { inspectGroupVideoUpload, negotiateGroupVideo } from '../../snowluma-video-negotiation.mjs';
+import { upgrade } from '../../snowluma-local-v2.mjs';
 
 const [, , file, mode = '--check'] = process.argv;
 assert.ok(file && path.basename(file) === 'index.mjs');
