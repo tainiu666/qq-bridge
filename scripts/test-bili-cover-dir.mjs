@@ -42,10 +42,11 @@ try {
   assert.equal(fs.existsSync(newThumb), true);
   assert.equal(fs.statSync(covers).isDirectory(), true);
 
-  // bridge.js 写入封面走 covers 子目录，且缓存清理目标包含 covers。
+  // bridge.js 写入封面走 covers 子目录，缓存清理目标包含 covers（清理已抽到 media/cache-cleanup.js）。
   const bridge = fs.readFileSync(path.join(ROOT, 'src/bridge.js'), 'utf8');
-  assert.match(bridge, /const dir = biliCoversDir\(path\.join\(STATE_DIR, 'bili'\)\);/);
-  assert.match(bridge, /label: 'B站视频封面'/);
+  const cleanup = fs.readFileSync(path.join(ROOT, 'src/media/cache-cleanup.js'), 'utf8');
+  assert.match(cleanup, /biliCoversDir\(path\.join\(stateDir, 'bili'\)\)/);
+  assert.match(cleanup, /label: 'B站视频封面'/);
   assert.match(bridge, /await makeVideoThumb\(videoPath, \{/);
   console.log('test-bili-cover-dir: ok');
 } finally {

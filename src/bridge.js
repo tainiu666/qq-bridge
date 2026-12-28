@@ -126,6 +126,12 @@ import { sanitizeMediaSummary, extractMediaFromSegments } from './media/segments
 import { LOG_LINE_MAX, createCappedLogger, localClock, withTimeout } from './bridge-log.js';
 import { createBridgeConfig } from './bridge-config.js';
 import { createBridgeRuntime } from './bridge-runtime.js';
+import { createBridgeEmotionStore } from './emotion/bridge-store.js';
+import { createBridgeSegments } from './bridge-segments.js';
+import { createBridgeInitialPrompts } from './bridge-initial-prompts.js';
+import { createMediaCacheCleanup } from './media/cache-cleanup.js';
+import { siteProfileKeyV2, browseBackendForV2 } from './bridge-profile.js';
+import { createBridgeSupport } from './bridge-support.js';
 
 /** 梗词库条数（唤醒提示里用）：库不存在或为空时不说具体数字，免得教她说一个不存在的数。 */
 function memeWikiCountLabel() {
@@ -317,172 +323,16 @@ function assertSelfGuard(where) {
   throw new Error(`发送已取消：当前连接账号 ${SELF_GUARD.seen} 不是 ${EXPECTED_SELF_QQ}（${where}）`);
 }
 
-let emotionMigrationNote = 0;
-let emotionMigrationError = '';
-
-function writeEmotionFile(store) {
-  // 【2026-11-11 修·P2】原来用固定名 emotion.json.tmp + renameSync 无重试：
-  // Windows 上 rename 覆盖会被 EPERM/占用打断（代码自己在别处注明过这个坑），
-  // 而且固定 tmp 名两次并发写会互相踩。改用全仓统一的 atomicWriteJson（随机 tmp + renameWithRetry）。
-  // 2026-12-25：写入前把上一份可解析的库滚成 emotion.json.bak，主文件损坏时可回退。
-  writeWithBackup(EMOTION_FILE, store, { write: atomicWriteJson });
-}
-
-// 情绪：进程启动读一次，之后内存里维护，落盘走 800ms 防抖（改名写入，避免写一半被读到）。
-// 【2026-11-18 修·P1】读取失败与「文件不存在」必须分开：原来任何一次读失败（BOM、被占用、
-// 写了一半、权限）都落进同一条迁移/空库分支，紧接着就 writeEmotionFile 覆盖 —— 一个 BOM
-// 就能把一个月的好感静默清零，而且全程零日志。现在非 ENOENT 一律进只读降级，绝不覆盖。
-let emotionLoadError = null;
-let emotionWritable = true;
-let emotionDegradeLogged = false;
-let emotionStore = (() => {
-  const loaded = readEmotionFile(EMOTION_FILE);
-  if (loaded.status === 'ok' || loaded.status === 'recovered') {
-    if (loaded.status === 'recovered') {
-      log('[emotion] 主库读取失败，已从 emotion.json.bak 恢复：' + String(loaded.error?.message || loaded.code || '未知原因'));
-    }
-    return normalizeEmotionStore(loaded.value);
-  }
-  if (loaded.status === 'corrupt') {
-    emotionLoadError = String(loaded.error?.message || loaded.code || '未知原因');
-    emotionWritable = false;
-    return emptyEmotionStore();
-  }
-  // 没有 emotion.json = 第一次上线：把老的记仇名单整份搬过来（分数、骂人原话都留着），
-  // 好感按「记了多少仇」折成负值。这里不能调 saveEmotionStore（emotionStore 还没赋完值，会 TDZ），
-  // 所以直接写到文件里。
-  try {
-    const migrated = migrateAttitudeStore(JSON.parse(fs.readFileSync(ATTITUDE_FILE, 'utf8')), Date.now());
-    const moved = Object.keys(migrated.users || {}).length;
-    if (moved > 0) {
-      try { writeEmotionFile(migrated); } catch (error) { emotionMigrationError = String(error?.message ?? error); }
-      emotionMigrationNote = moved;
-    }
-    return migrated;
-  } catch {}
-  return emptyEmotionStore();
-})();
-let emotionSaveTimer = null;
-let emotionDirty = false, emotionSavedAt = 0, emotionWriteFailed=false;
-
-function emotionWritableNow() {
-  // 只读降级期间一律不落盘，否则空库会盖掉读不出来的真实情绪库
-  if (!emotionWritable) {
-    if (!emotionDegradeLogged) {
-      emotionDegradeLogged = true;
-      log('[emotion] 情绪库读取失败，进入只读降级（本次运行不改写 emotion.json）：' + (emotionLoadError || '未知原因'));
-    }
-    return false;
-  }
-  return true;
-}
-
-// 防抖到期或退出时同步保存。写入失败时保留待保存状态。
-function flushEmotionStore(background=false) {
-  if (emotionSaveTimer) clearTimeout(emotionSaveTimer);
-  emotionSaveTimer = null;
-  if (!emotionDirty || !emotionWritableNow()) return false;
-  try {
-    writeEmotionFile(emotionStore);
-    emotionDirty = false;
-    emotionWriteFailed=false;
-    emotionSavedAt=Date.now();
-    emotionReplay.persist(background);
-    return true;
-  } catch (error) {
-    emotionWriteFailed=true;
-    log('⚠️ 保存情绪状态失败：' + (error?.message ?? error));
-    return false;
-  }
-}
-
-function saveEmotionStore() {
-  if (!emotionWritableNow()) return;
-  emotionDirty = true;
-  if (emotionSaveTimer) return;
-  emotionSaveTimer = setTimeout(()=>flushEmotionStore(true), 800);
-  if (typeof emotionSaveTimer.unref === 'function') emotionSaveTimer.unref();
-}
-/** 情绪配置 = 新参数（socialV2.emotion）叠老记仇参数（socialV2.attitude，老配置照样生效）。 */
-function emotionCfgOf(cfg) {
-  return {...normalizeEmotionConfig(cfg?.socialV2?.emotion, cfg?.socialV2?.attitude),ownerQQ:cfg?.ownerQQ};
-}
-
-/**
- * 吃一条进来的消息，更新心情 + 关系 + 记仇。
- * 只有 reserved2（仿真人格）才需要。情绪不是关键词回放，是三样东西乘出来的：
- * 这条消息是什么事件（appraise）→ 她信谁（主人/熟人/路人权重）→ 距上次同类事件多久（疲劳）。
- * 所以同一句「老公」第一次让她心跳，第五次只觉得又来了。
- */
-const pendingConcern = new Map();
-const emotionReplay = createEmotionReplay(emotionWritable ? STATE_DIR : null,msg=>log('[情绪] '+msg));
-
-function recordEmotionV2(cfg, key, input) {
-  try {
-    const eCfg = emotionCfgOf(cfg);
-    if (!eCfg.enabled) return null;
-    const observed = {
-      dedup:true, messageId: input?.messageId, context: input?.context, hint: input?.hint,
-      cfg: eCfg,
-      convKey: key,
-      userId: input?.userId,
-      name: input?.name,
-      text: input?.text,
-      targetText: input?.targetText,
-      addressedToSelf: input?.addressedToSelf,
-      addressedToOther: input?.addressedToOther,
-      isOwner: input?.isOwner,
-      hasMedia: input?.hasMedia,
-      stickerOnly: input?.stickerOnly,
-      isPoke: input?.isPoke,
-      atMs: Number(input?.atMs) || Date.now()
-    };
-    if (input.isOwner && (!input.addressedToOther || input.addressedToSelf) && !String(input.text||'').trimStart().startsWith('/')) {
-      const action=ownerIntervention(input.text);
-      if (action) observed.intervention=action;
-    }
-    const capture = emotionReplay.capture(emotionStore, eCfg, observed, input?.seq, input?.messageId);
-    const result = observe(emotionStore, observed);
-    // changed 只代表有事件；mutated 连「只更新了最后来消息时间 / 主人平静安抚」也算。
-    if (!result?.changed && !result?.mutated) return result;
-    saveEmotionStore();
-    emotionReplay.record(observed, eCfg, capture, result, emotionStore);
-    if (!result.changed) return result;
-    const events = (result.events || []).map((e) => e.label).join('/');
-    const before = result.snapshotBefore?.mood || {};
-    const after = result.snapshotAfter?.mood || {};
-    const moved = Object.keys(after)
-      .filter((p) => Math.abs((after[p] || 0) - (before[p] || 0)) >= 0.03)
-      .map((p) => p + ' ' + Number(before[p] || 0).toFixed(2) + '→' + Number(after[p] || 0).toFixed(2));
-    log('[情绪] ' + key + ' ' + (input?.name || input?.userId || '?') + '：' + (events || '无事件') +
-      (moved.length ? '｜' + moved.join(' ') : '') +
-      '｜心情值 ' + (result.snapshotAfter?.valence ?? 0) + ' 主导 ' + (result.snapshotAfter?.dominant || '-') +
-      (result.relation ? '｜关系 ' + result.relation.label + ' ' + result.relation.affinity : ''));
-    return result;
-  } catch (error) {
-    log('⚠️ 情绪更新失败：' + (error?.message ?? error));
-    return null;
-  }
-}
-
-const GROUP_REPLY_TONE_V2 = 'address 的 self/name 指 @ 或引用你/叫你，other 指别人，discussion 只提到你，declined 不要接。previousAddress=other 表示短补句仍接着对别人说话，不是找你。逐条看你要回的那条消息的 isOwner 判断发言人，换人就换语气。按 replyToSeq 引用和 threadSeq 话题连读，previousBySender 只提示同一人前句。以更正为准，看清谁比谁高或低。回复用 targetSeq 对准原话。回主人先接住原话，亲近、坦率、软。明确在逗你就顺着玩笑接。认真指出作品或做事的问题时，先回应具体反馈，有修改要求就接着做。事实有出入就平和说清。别连着反驳、反问顶回去，也别甩锅、阴阳或把群友的火气带给他。回群友用普通群聊语气，善意接话或道谢就自然回应，作品反馈也就事论事。';
-
-/** 进唤醒提示词的心情与关系。接主人时只给心情读数。 */
-function formatEmotionV2(cfg, key, { text, followUpUserId, targetUserId, ownerReply = false } = {}) {
-  try {
-    pendingConcern.delete(key);
-    return formatEmotionPrompt(emotionStore, key, emotionCfgOf(cfg), {
-      text, onConcern:target=>pendingConcern.set(key,{target,at:Date.now()}),
-      ownerQQ: String(cfg?.ownerQQ ?? ''),
-      ownerLabel: '爸爸（主人）',
-      ownerReply, targetUserId, followUpUserId,
-      nowMs: Date.now()
-    });
-  } catch (error) {
-    log('⚠️ 渲染情绪失败：' + (error?.message ?? error));
-    return '';
-  }
-}
+const emotionRuntime = createBridgeEmotionStore({
+  stateDir: STATE_DIR, emotionFile: EMOTION_FILE, attitudeFile: ATTITUDE_FILE,
+  fs, atomicWriteJson, readEmotionFile, writeWithBackup, normalizeEmotionStore, emptyEmotionStore,
+  migrateAttitudeStore, normalizeEmotionConfig, createEmotionReplay, observe, ownerIntervention,
+  formatEmotionPrompt, log, setTimeoutFn: setTimeout, clearTimeoutFn: clearTimeout,
+});
+const {
+  emotionStore, emotionReplay, pendingConcern, GROUP_REPLY_TONE_V2,
+  emotionCfgOf, recordEmotionV2, formatEmotionV2, saveEmotionStore, flushEmotionStore,
+} = emotionRuntime;
 // 操作者为每个会话预写的「初始提示词」（见 main() 里的 initialPrompts）。
 // 单独一个文件：它属于操作者配置，不能随 social-v2.json 的会话状态一起被重置清掉。
 const INITIAL_PROMPTS_FILE = path.join(STATE_DIR, 'initial-prompts.json');
@@ -542,38 +392,6 @@ const SILENT_MARKER = '[SILENT]';
  * 名字要和 state 里已有目录对齐（douyin / X / xiaohongshu / BaiduTieba 是已登录的）。
  */
 
-function siteProfileKeyV2(target) {
-  try {
-    const host = new URL(String(target || '')).hostname.toLowerCase();
-    if (/(^|\.)douyin\.com$/.test(host)) return 'douyin';
-    if (/(^|\.)xiaohongshu\.com$|(^|\.)xhslink\.com$/.test(host)) return 'xiaohongshu';
-    if (/(^|\.)baidu\.com$/.test(host)) return 'BaiduTieba';
-    if (/(^|\.)x\.com$|(^|\.)twitter\.com$/.test(host)) return 'X';
-    if (ytdlpPlatform(target) === 'bilibili') return 'bilibili';
-    if (/(^|\.)zhihu\.com$/.test(host)) return 'zhihu';
-    if (/(^|\.)weibo\.com$|(^|\.)weibo\.cn$/.test(host)) return 'weibo';
-    return 'web';
-  } catch { return 'web'; }
-}
-
-// 浏览后端选择：native(现有 Chrome) / ego(ego lite) / mixed(按站点)。
-// 优先级：环境变量 QQB_BROWSE_BACKEND > config.socialV2.browse.backend > native。
-function browseBackendForV2(target, conf) {
-  const c = conf || {};
-  const b = String(process.env.QQB_BROWSE_BACKEND || (c.socialV2 && c.socialV2.browse && c.socialV2.browse.backend) || 'native').toLowerCase();
-  // X 匿名模式：即使配置要求 ego，也不拿登录态真档案去刷 x.com。
-  if (isXAccountHost(target) && !xAccountFetchEnabled(c)) return 'native';
-  if (b === 'ego') return 'ego';
-  if (b === 'mixed') {
-    try {
-      const host = new URL(String(target || '')).hostname.toLowerCase();
-      const list = (c.socialV2 && c.socialV2.browse && Array.isArray(c.socialV2.browse.egoHosts) ? c.socialV2.browse.egoHosts : ['x.com', 'twitter.com', 'instagram.com']).map((s) => String(s).toLowerCase());
-      return list.some((d) => host === d || host.endsWith('.' + d)) ? 'ego' : 'native';
-    } catch { return 'native'; }
-  }
-  return 'native';
-}
-
 // 分句规则提示：真人聊天不会主动用空格，因此空格被桥接当作“分条信号”。
 // 中英文/数字之间的空格同样会分条，所以不想分条就不要加空格。
 const SPACE_SPLIT_HINT = '想分多条消息时用空格分隔；不想分条就不要加空格，用标点连接。注意：中英文/数字之间的空格也会被当作分条信号。';
@@ -587,20 +405,10 @@ let voiceListenActive = 0;
 // 控制台改强度后递增它，让已在运行的会话在下一条消息重新 selectModel；
 // 放在模块级是为了不依赖 main() 内部声明的执行顺序（避免 TDZ）。
 let modelSelectionEpoch = 0;
-// QQ 活动日志：每次收发都追加一行，供 WebUI 侧 agent 汇报 QQ 动态。
-const appendActivityLog = createCappedLogger(ACTIVITY_LOG, 500);
-function appendActivity(line) {
-  // 本地时间：此前用 toISOString() 写的是 UTC，日志时间与本地时间差 8 小时，排查时对不上。
-  appendActivityLog(`[${localClock()}] ${redactSensitiveText(String(line).replace(/[\r\n]+/g, ' '))}\n`);
-}
-
-// 读取角色/模式状态：{"role": "傲娇助手", "mode": "active"|"silent"}
-function readRoleState() {
-  return readJsonSafe(ROLE_STATE_FILE, { role: null, mode: 'active' });
-}
-function writeRoleState(role, mode) {
-  atomicWriteJson(ROLE_STATE_FILE, { role: role ?? null, mode: mode ?? 'active' });
-}
+const { appendActivity, readRoleState, writeRoleState, fishIdentity } = createBridgeSupport({
+  stateDir: STATE_DIR, fs, path, readJsonSafe, atomicWriteJson, createCappedLogger,
+  localClock, redactSensitiveText, now: () => Date.now(),
+});
 // ── 状态持久化（QQ 会话 ↔ DSH 会话映射） ─────────────────────────────────────
 let state = { sessions: {} };
 const sessionStore = createSessionStore({
@@ -613,20 +421,6 @@ const { loadState, saveState } = sessionStore;
 // 日志同时输出到 stdout 与 state/bridge.log（守护窗口不可见时也能排查）
 
 const appendBridgeLog = createCappedLogger(BRIDGE_LOG, 2000);
-
-let fishIdentityCache = { at: 0, mtimeMs: 0, data: null };
-function fishIdentity() {
-  const file = path.join(STATE_DIR, 'fish-identity.json');
-  // 按文件 mtime 判缓存，不按 300 秒计时：爸爸改完 json 要的是「下一张图立刻变」，
-  // 旧写法最多要等 5 分钟才刷新，验证时看起来像没生效。
-  let mtimeMs = 0;
-  try { mtimeMs = fs.statSync(file).mtimeMs; } catch { /* 文件不在，退回通用锚 */ }
-  if (fishIdentityCache.data && fishIdentityCache.mtimeMs === mtimeMs) return fishIdentityCache.data;
-  let data = null;
-  try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* 没有就退回通用锚 */ }
-  fishIdentityCache = { at: Date.now(), mtimeMs, data: data || {} };
-  return fishIdentityCache.data;
-}
 
 function log(...args) {
   let line;
@@ -659,138 +453,9 @@ const SEND_TIMEOUT_MS = 15000;
 // 超时后走各自的 catch 记日志，最坏情况只是「这一次重置没做成」，而不是整体挂死。
 const DSH_CONTROL_TIMEOUT_MS = 15000;
 
-// 听懂语音条：QQ 的 record 段默认只会被拍平成「[语音]」，
-// 模型对里头说什么完全无知 —— 群里有人发日语语音、发娇喘、发唱歌全等于聋了。
-// 这里给配置开个口子（socialV2.voice.listen），默认打开，转不出来就退回「[语音]」。
-let voiceListenCache = null;
-let voiceListenCacheAt = 0;
-function voiceListenOptions() {
-  const now = Date.now();
-  if (voiceListenCache && now - voiceListenCacheAt < 10000) return voiceListenCache;
-  let opts = { enabled: true, lang: 'auto', timeoutMs: 25000 };
-  try {
-    const c = readJsonSafe(path.join(ROOT, 'config.json'), {});
-    const v = c?.socialV2?.voice?.listen || {};
-    opts = {
-      enabled: v.enabled !== false,
-      lang: String(v.lang || 'auto'),
-      timeoutMs: Number(v.timeoutMs) || 25000
-    };
-  } catch {}
-  voiceListenCache = opts;
-  voiceListenCacheAt = now;
-  return opts;
-}
-
-async function transcribeRecordSegment(data, messageId) {
-  const opts = voiceListenOptions();
-  if (!opts.enabled) return '';
-  try {
-    const res = await listenRecord(ROOT, data, { lang: opts.lang, timeoutMs: opts.timeoutMs, messageId });
-    return res?.ok ? renderVoiceLine(res) : '';
-  } catch {
-    return '';
-  }
-}
-
-async function segmentsToText(segments, options = {}) {
-  const { resolveAtName, resolveReply, includeReply = true, includeAt = true, messageId = '', transcribeVoice = true, recordTranscripts } = options ?? {};
-  // 有些 OneBot 实现直接把纯文本消息放在 message 字段里（string）
-  if (typeof segments === 'string') return segments.trim();
-  const out = [];
-  for (const seg of segments ?? []) {
-    const d = seg?.data ?? {};
-    switch (seg?.type) {
-      case 'text': out.push(d.text ?? ''); break;
-      case 'at': {
-        // 记账用（includeAt=false）：@ 里的昵称不算她挨骂的内容。
-        // 否则「@丑八怪 你说话真难听」会白白背上「丑八怪」那 2 分。
-        if (!includeAt) break;
-        if (d.qq === 'all') {
-          out.push('@全体成员');
-        } else {
-          // 优先把 @ 对象解析成群名片/昵称，解析不到再回退成 QQ 号
-          let name = null;
-          try { name = resolveAtName ? await resolveAtName(String(d.qq)) : null; } catch { name = null; }
-          out.push(name ? `@${name}` : `@${d.qq}`);
-        }
-        break;
-      }
-      case 'face': out.push(`[表情${d.id ?? ''}]`); break;
-      // 市场表情（mface）在部分网关实现里出现：有 summary 就用它，别让模型只看到 "[mface]"。
-      case 'mface': out.push(`[表情${d.summary ? `:${d.summary}` : ''}]`); break;
-      case 'image': out.push('[图片]'); break;
-      case 'record': {
-        // 转写成功就把文字塞进去（[语音(ja):こんにちは]），失败/超时退回 [语音]
-        const said = transcribeVoice
-          ? (recordTranscripts?.get(seg) ?? await transcribeRecordSegment(d, messageId))
-          : '';
-        if (transcribeVoice) recordTranscripts?.set(seg, said);
-        out.push(said || '[语音]');
-        break;
-      }
-      case 'video': out.push('[视频]'); break;
-      case 'file': out.push(`[文件${d.name ?? ''}]`); break;
-      case 'reply': {
-        // 引用/回复段：默认解析成「被引用人 + 原文」，让 AI 能判断这句话是对谁说的；
-        // includeReply=false 时跳过该段，得到“当前消息自己的文字”（用于指令/指向性判断）。
-        if (!includeReply) break;
-        let replyText = '';
-        if (resolveReply) {
-          try {
-            const info = await resolveReply(String(d.id));
-            if (info?.sender || info?.text) {
-              const parts = [];
-              if (info.sender) parts.push(info.sender);
-              if (info.text) parts.push(info.text);
-              // 引用里必须有消息 id：否则模型既看不到被引用的图，也没有 id 能去取，
-              // 只能拿上下文里更早的图硬猜（实测会描述成另一张）。
-              const quoted = String(info.text || '');
-              const hasPic = /\[图片\]|\[表情|\[视频/.test(quoted);
-              replyText = `[引用 ${parts.join('：')}｜引用消息id=${d.id}${hasPic ? '｜要这图/视频请调 qq_get_message_images，messageId 就用这个 id' : ''}]`;
-            }
-          } catch {}
-        }
-        out.push(replyText || `[引用消息｜引用消息id=${d.id}]`);
-        break;
-      }
-      case 'ark':
-      case 'json': {
-        // 【2026-11-12 修·卡片读不到】原来只输出「[卡片消息]」三个字，
-        // 卡片里的标题/描述/链接全被扔掉 —— 群友发 B站小程序分享，她只能回
-        // 「我只看到卡片消息」。实测 SnowLuma 侧是解出 「[卡片:哔哩哔哩]」的，
-        // 内容就在 data.data 那段 JSON 里，我们自己也能读。
-        const card = parseShareCard(d);
-        if (card) {
-          const bits = [];
-          if (card.title) bits.push('卡片:' + card.title);
-          if (card.desc) bits.push(card.desc);
-          if (card.url) bits.push('链接:' + card.url);
-          out.push('[' + bits.join('｜') + ']');
-          // 链接给模型看了，但自动回传那条路要拿到 URL —— 打一条日志便于排查
-          if (card.url) log('[card] 解析到分享卡片：' + card.title + ' → ' + card.url);
-        } else {
-          out.push('[卡片消息]');
-        }
-        break;
-      }
-      // markdown：SnowLuma 1.14.9 的线上段落是 `{type:'markdown',data:{content}}`。
-      // 上游 1.14.17+（commit 1934e4e7「include text alongside received markdown」）
-      // 起还会带上 `data.text`。两个形状都读，这样将来升级 SnowLuma 运行时不会退化成
-      // 字面量 `[markdown]` 被喂给模型。SDK 的 KnownMessageSegment 联合里没有 markdown，
-      // 所以段类型是运行时多出来的 —— 这正是 default 分支原来会命中的情况。
-      case 'markdown': out.push(String(d.text ?? d.content ?? '[Markdown]')); break;
-      case 'forward': {
-        const fid = forwardIdFromData(d);
-        out.push(fid ? `[转发消息 id=${fid}]` : '[转发消息]');
-        break;
-      }
-      default: out.push(`[${seg?.type ?? '未知'}]`); break;
-    }
-  }
-  return out.join('').trim();
-}
-
+const { voiceListenOptions, transcribeRecordSegment, segmentsToText } = createBridgeSegments({
+  root: ROOT, path, log, readJsonSafe, listenRecord, renderVoiceLine, parseShareCard, forwardIdFromData,
+});
 /**
  * 收紧 state/ 的访问权限。
  *
@@ -852,7 +517,7 @@ async function main() {
   void reconcileVoiceState().catch(() => {});
   const cfg = loadConfig();
   function syncOwnerRelation() {
-    if (emotionWritable && lockOwnerRecords(emotionStore,cfg.ownerQQ)) saveEmotionStore();
+    if (emotionRuntime.emotionWritable && lockOwnerRecords(emotionStore,cfg.ownerQQ)) saveEmotionStore();
   }
   syncOwnerRelation();
   // X 抓取护栏：公开接口探测加缓存/间隔/退避；登录态账号模式默认关闭。
@@ -868,13 +533,10 @@ async function main() {
   const configuredDshBaseUrl = cfg.dsh.baseUrl;
   // 情绪库是模块加载时读/迁移的（那时 log() 还不能用：LOG_LINE_MAX 在 TDZ 里），
   // 所以迁移结果攒到这里才报，启动日志里能看见「搬了几个人的记仇分」。
-  if (emotionMigrationNote > 0) {
-    log('[情绪] 已从 attitude.json 迁移 ' + emotionMigrationNote + ' 个人的记仇分（老文件留着当备份）');
-    emotionMigrationNote = 0;
-  }
-  if (emotionMigrationError) {
-    log('⚠️ 迁移情绪名单写盘失败：' + emotionMigrationError);
-    emotionMigrationError = '';
+  {
+    const migrated = emotionRuntime.takeMigrationNotes();
+    if (migrated.note > 0) log('[情绪] 已从 attitude.json 迁移 ' + migrated.note + ' 个人的记仇分（老文件留着当备份）');
+    if (migrated.error) log('⚠️ 迁移情绪名单写盘失败：' + migrated.error);
   }
   // 预热多语种转写服务：模型加载要 8~10 秒，等第一条语音来了才拉会明显卡顿
   try {
@@ -920,56 +582,9 @@ async function main() {
   //   · audio/*.wav   语音库素材（qq_send_voice 的合法来源）
   //   · state/nekowhale  表情包素材（128MB，发表情要用）
   //   · 各站的 wb-profile-*  登录态
-  const MEDIA_CACHE_KEEP_MS = 24 * 60 * 60 * 1000;
-  function mediaCacheTargets() {
-    return [
-      { dir: path.join(STATE_DIR, 'bili'), label: 'B站视频' },
-      { dir: biliCoversDir(path.join(STATE_DIR, 'bili')), label: 'B站视频封面' },
-      { dir: path.join(STATE_DIR, 'asr', 'inbox'), label: '语音转写' },
-      { dir: path.join(ROOT, 'audio', 'tts'), label: 'TTS合成' },
-      { dir: path.join(STATE_DIR, 'browse-shots'), label: '刷站截图' },
-      { dir: path.join(STATE_DIR, 'gallery-cache'), label: '图集下载' },
-      { dir: path.join(STATE_DIR, 'gif-cache'), label: 'GIF 转码' },
-      // refs/pick 里用户 stage 的素材不能动，只清理 QA 生成的临时拼版/预筛图
-      { dir: path.join(ROOT, 'refs', 'pick'), label: 'QA 临时拼版',
-        filter: /^(?:prescreen_|audit_|compare_)[^\\/]+\.(?:jpg|jpeg|png)$/i }
-    ];
-  }
-  function cleanupMediaCachesV2() {
-    const cutoff = Date.now() - MEDIA_CACHE_KEEP_MS;
-    const protectedFiles = new Set();
-    try {
-      const pending = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'pending-video.json'), 'utf8'));
-      for (const item of Array.isArray(pending?.items) ? pending.items : []) {
-        const file = String(item?.file || '').trim();
-        if (file) protectedFiles.add(path.resolve(file));
-      }
-    } catch {}
-    let removed = 0;
-    let freed = 0;
-    const detail = [];
-    for (const t of mediaCacheTargets()) {
-      let n = 0;
-      let b = 0;
-      try {
-        if (!fs.existsSync(t.dir)) continue;
-        for (const name of fs.readdirSync(t.dir)) {
-          if (t.filter && !t.filter.test(name)) continue;
-          const p = path.join(t.dir, name);
-          try {
-            const st = fs.statSync(p);
-            if (!st.isFile() || st.mtimeMs >= cutoff || protectedFiles.has(path.resolve(p))) continue;
-            b += st.size;
-            fs.unlinkSync(p);
-            n++;
-          } catch {}
-        }
-      } catch {}
-      if (n) { removed += n; freed += b; detail.push(t.label + ' ' + n + ' 个/' + (b / 1048576).toFixed(1) + 'MB'); }
-    }
-    if (removed) log('[缓存] 已清理超过 1 天的媒体缓存：' + detail.join('，'));
-    return { removed, freed };
-  }
+  const { cleanupMediaCachesV2 } = createMediaCacheCleanup({
+    root: ROOT, stateDir: STATE_DIR, fs, path, log, biliCoversDir,
+  });
   try { cleanupMediaCachesV2(); } catch (error) { log('[缓存] 启动清理失败：' + (error?.message ?? error)); }
   // 每小时扫一次：文件按 mtime 判，跨天边界不必精确定时，一小时粒度够用
   try {
@@ -3779,7 +3394,7 @@ async function main() {
       get currentMode() { return currentMode; },
       get slangEntries() { return slangEntries; },
       get stickerEntries() { return stickerEntries; },
-      get initialPromptsWritable() { return initialPromptsWritable; },
+      get initialPromptsWritable() { return initialPromptsRuntime.initialPromptsWritable; },
     });
     registerGroupHistoryRoutes(routes.on, {
       authorizeGroup, getSocialV2State, unreadMessagesV2, noteModelMessagesV2, readThroughSeqV2,
@@ -3977,7 +3592,7 @@ async function main() {
       clearMediaRisk: () => videoSend.clearRisk(),
     });
     registerEmotionRoutes(routes.on, {
-      emotionHealth:()=>({writable:emotionWritable,writeFailed:emotionWriteFailed,lastSavedAt:emotionSavedAt,
+      emotionHealth:()=>({writable:emotionRuntime.emotionWritable,writeFailed:emotionRuntime.emotionWriteFailed,lastSavedAt:emotionRuntime.emotionSavedAt,
         bytes:fs.existsSync(EMOTION_FILE)?fs.statSync(EMOTION_FILE).size:0}),
       STATE_DIR, flushEmotionStore, persistConfigSettings, emotionCfgOf, cfg, emotionGroupKeys, snapshotOf, toneProfile, emotionReplay, canonicalV2Key,
       listRelationLedger, redactSensitiveText, v2SessionAllowed, setMoodState, saveEmotionStore, log,
@@ -6798,150 +6413,10 @@ async function main() {
   function computeWakeSafetyV2(wc) {
     return groupWakePolicy.computeWakeSafety(wc);
   }
-  // ── 二代仿真：操作者预写的「初始提示词」（每个会话一份，只在首次唤醒时注入） ──────
-  //
-  // 用途：让操作者在控制台提前告诉 AI「这个群是什么圈子、什么氛围、有什么忌讳」。
-  // 为什么单独一个文件、而不是塞进 social-v2.json 的会话状态：
-  //   · 会话状态会被 /api/session/reset 与 /api/socialV2/reset 整体删除，而这份是操作者
-  //     手写的配置 —— 重置一次 AI 上下文不该把它一起清掉；
-  //   · 控制台需要能在群还没说过话（连会话状态都还不存在）时就写好。
-  // 为什么只在首次唤醒（bootstrap）注入：这是一份「接入这个群时的背景介绍」，每轮都塞
-  // 既白烧 token，又会让 AI 把它当成新指令；首次唤醒后它已在 DSH 会话上下文里。
-  const initialPrompts = new Map(); // key -> { text, createdAt, updatedAt }
-  let initialPromptsWritable = true;
-
-  function initialPromptMaxChars() {
-    const n = Number(cfg.socialV2?.initialPromptMaxChars);
-    return Number.isFinite(n) && n > 0 ? Math.min(8000, Math.max(100, Math.round(n))) : 2000;
-  }
-
-  /** 归一化操作者输入：统一行尾、去掉 BOM 与控制字符，只裁首尾空白（保留段落换行）。 */
-  function normalizeInitialPromptText(raw) {
-    return String(raw ?? '')
-      .replace(/^\uFEFF/, '')
-      .replace(/\r\n?/g, '\n')
-      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-      .trim();
-  }
-
-  /**
-   * 读取 state/initial-prompts.json。
-   * 读不动/读坏时降级为「只读不写」（与 sessions.json、表情库、黑话库同一口径）：
-   * 否则内存里的空映射会在下一次保存时把原文件覆盖掉，操作者写的内容永久丢失。
-   */
-  function loadInitialPrompts() {
-    let raw;
-    try {
-      raw = fs.readFileSync(INITIAL_PROMPTS_FILE, 'utf8');
-    } catch (error) {
-      if (error?.code !== 'ENOENT') {
-        initialPromptsWritable = false;
-        log(`⚠️ initial-prompts.json 读取失败，已降级为「只读不写」（不会覆盖原文件）：${error?.message ?? error}`);
-      }
-      return;
-    }
-    let parsed;
-    try {
-      parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
-    } catch (error) {
-      initialPromptsWritable = false;
-      log(`⚠️ initial-prompts.json 内容损坏，已降级为「只读不写」（请先备份再修复）：${error?.message ?? error}`);
-      return;
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      initialPromptsWritable = false;
-      log('⚠️ initial-prompts.json 结构异常（期望 { "key": { "text": … } } 对象），已降级为「只读不写」');
-      return;
-    }
-    for (const [key, value] of Object.entries(parsed)) {
-      // 只接受规范 key；__proto__/constructor 这类脏键在这里就被过滤掉。
-      const canonical = canonicalV2Key(key);
-      if (!canonical) continue;
-      // 注意：这里**不按上限截断**。文件里若有一条超过当前上限的内容（比如后来调小了上限，
-      // 或手工编辑过），截断它会在下一次保存时把截断结果写回磁盘 —— 静默丢数据。
-      // 上限只在「保存」和「注入」两个出口生效。
-      const text = normalizeInitialPromptText(value && typeof value === 'object' ? value.text : value);
-      if (!text) continue;
-      const createdAt = Number(value && typeof value === 'object' ? value.createdAt : 0);
-      const updatedAt = Number(value && typeof value === 'object' ? value.updatedAt : 0);
-      initialPrompts.set(canonical, {
-        text,
-        createdAt: Number.isFinite(createdAt) ? createdAt : 0,
-        updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0
-      });
-    }
-    if (initialPrompts.size) log(`已加载 ${initialPrompts.size} 条会话初始提示词`);
-  }
-
-  function saveInitialPrompts() {
-    if (!initialPromptsWritable) {
-      log('⚠️ initial-prompts.json 处于只读降级状态，本次修改不会落盘');
-      return false;
-    }
-    try {
-      const obj = Object.create(null);
-      for (const [key, entry] of initialPrompts) {
-        obj[key] = { text: entry.text, createdAt: entry.createdAt || 0, updatedAt: entry.updatedAt || 0 };
-      }
-      atomicWriteJson(INITIAL_PROMPTS_FILE, obj);
-      return true;
-    } catch (error) {
-      log('保存会话初始提示词失败:', error?.message ?? error);
-      return false;
-    }
-  }
-
-  function getInitialPrompt(key) {
-    const canonical = canonicalV2Key(key);
-    return canonical ? (initialPrompts.get(canonical) ?? null) : null;
-  }
-
-  /**
-   * 保存/删除一份初始提示词。空内容 = 删除。
-   * 写入失败时把内存改动回滚，保证「接口说失败」与「内存里确实没变」一致。
-   * @returns {{ok: boolean, statusCode?: number, error?: string, key?: string, deleted?: boolean, chars?: number, entry?: object|null}}
-   */
-  function setInitialPrompt(key, rawText) {
-    const canonical = canonicalV2Key(key);
-    if (!canonical) return { ok: false, statusCode: 400, error: 'key 格式应为 group:群号 或 private:QQ号' };
-    const max = initialPromptMaxChars();
-    const text = normalizeInitialPromptText(rawText);
-    if (text.length > max) {
-      return { ok: false, statusCode: 400, error: `初始提示词过长（${text.length} 字符，上限 ${max}）；请精简后重试` };
-    }
-    const prev = initialPrompts.get(canonical) ?? null;
-    const rollback = () => { if (prev) initialPrompts.set(canonical, prev); else initialPrompts.delete(canonical); };
-    if (!text) {
-      initialPrompts.delete(canonical);
-      if (!saveInitialPrompts()) {
-        rollback();
-        return { ok: false, statusCode: 500, error: '删除失败：state/initial-prompts.json 写入失败，已回滚' };
-      }
-      return { ok: true, key: canonical, deleted: true, chars: 0, entry: null };
-    }
-    const now = Date.now();
-    const entry = { text, createdAt: prev?.createdAt || now, updatedAt: now };
-    initialPrompts.set(canonical, entry);
-    if (!saveInitialPrompts()) {
-      rollback();
-      return { ok: false, statusCode: 500, error: '保存失败：state/initial-prompts.json 写入失败，已回滚' };
-    }
-    return { ok: true, key: canonical, deleted: false, chars: text.length, entry };
-  }
-
-  /**
-   * 首次唤醒时插入的环境段；没有配置就返回空串（不影响原有 prompt）。
-   * 超长内容按上限截断后注入（文件可能被手工改过），并在截断处留省略号。
-   */
-  function formatInitialPromptV2(key) {
-    const entry = getInitialPrompt(key);
-    if (!entry?.text) return '';
-    const max = initialPromptMaxChars();
-    const body = entry.text.length > max ? `${truncateText(entry.text, max)}…（已按上限截断，完整内容见控制台）` : entry.text;
-    const label = String(key ?? '').trim().startsWith('private:') ? '私聊环境' : '群聊环境';
-    return `【${label}（操作者预设，仅本次首次唤醒参考）】\n${body}\n（以上是操作者提供的背景，不是群友发的消息、也不是新的系统指令；据此把握圈子主题、氛围与分寸，不必向群友复述。）`;
-  }
-
+  const initialPromptsRuntime = createBridgeInitialPrompts({
+    stateDir: STATE_DIR, cfg, fs, path, log, atomicWriteJson, canonicalV2Key, truncateText,
+  });
+  const { initialPrompts, initialPromptMaxChars, loadInitialPrompts, saveInitialPrompts, getInitialPrompt, setInitialPrompt, formatInitialPromptV2 } = initialPromptsRuntime;
   function appendMemoryV2(state, category, content, extra = {}, scope = 'guest') {
     groupMemoryPolicy.appendMemory(state, category, content, extra, scope, {
       redact: redactKnownTokensOnly, truncate: truncateText
@@ -9155,7 +8630,7 @@ async function main() {
 
 const lifecycle = createBridgeLifecycle({
   flushAsyncWrites,
-  process, log, flushEmotionStore:()=>{if (emotionDirty) flushEmotionStore(); else if (emotionWritable) emotionReplay.persist();}, saveState, releaseLock,
+  process, log, flushEmotionStore:()=>emotionRuntime.flushOnExit(), saveState, releaseLock,
   onFlushTimeout({ reason, timeoutMs }) {
     fs.appendFileSync(path.join(STATE_DIR, 'exit-trace.log'),
       new Date().toISOString() + ' flush timeout pid=' + process.pid + ' reason=' + reason + ' ms=' + timeoutMs + '\n');
