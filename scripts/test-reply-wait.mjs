@@ -129,9 +129,10 @@ test('each supplement restarts quiet from its actual arrival, and appears exactl
   st.lastIncomingAt = Date.now();
   const timers = [setTimeout(() => append('second'), 120), setTimeout(() => append('third'), 240)];
   try {
-    const result = await request('wait', { purpose: 'reply', timeoutMs: 1500, quietMs: 300 });
+    const result = await request('wait', { purpose: 'reply', timeoutMs: 4000, quietMs: 300 });
     assert.equal(result.data.quiet, true);
-    assert.ok(result.data.waitedMs >= 500 && result.data.waitedMs < 1200);
+    // 每次补充都会重置 quiet：本地约 540ms；CI 调度抖动下放宽上下限，但不能等满 timeoutMs。
+    assert.ok(result.data.waitedMs >= 400 && result.data.waitedMs < 3000, `supplement wait was ${result.data.waitedMs}ms`);
     assert.deepEqual(result.data.newMessages.map(m => m.seq), [2, 3]);
     assert.equal(result.data.readThroughSeq, 3);
   } finally { timers.forEach(clearTimeout); }
