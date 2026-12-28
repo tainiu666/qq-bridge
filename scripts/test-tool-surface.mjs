@@ -42,7 +42,7 @@ async function test(name, run) {
 }
 
 async function withBridge(run, config = {}, globals = {}, mode = 'reserved2', files = {}) {
-  const h = await bridgeHarness({ config: { socialV2: { sticker: { enabled: false }, proactive: { enabled: false }, qqPacing: { mediaGapMs: 0 }, ...config } }, globals, files });
+  const h = await bridgeHarness({ config: { socialV2: { sticker: { enabled: false }, proactive: { enabled: false }, qqPacing: { mediaGapMs: 0, mediaMaxPerWindow: 0 }, ...config } }, globals, files });
   h.setMode(mode);
   const st = h.getSocialV2State(KEY);
   const server = h.startConsoleServer();
