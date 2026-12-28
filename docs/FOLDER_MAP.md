@@ -21,7 +21,7 @@ DSH/                         ← 工作区根（不是仓库根）
 
 | 目录 | 作用 | 能不能删/动 |
 | --- | --- | --- |
-| `src/` | **桥接内核**：主程序、DSH 客户端、三个 MCP server、黑话/表情/语音共享库 | 不能动。`bridge.js` 是主程序（约 590KB / 10,369 行）；`voice-core.js` 与 `snowluma-conn.js` 是**独立工具也在用的单一实现**。目录以 `.js` 为主，另有 `dsh-auto-route.mjs` / `dsh-dispatch.mjs` / `dsh-dispatch-files.mjs` / `state-acl.mjs`；`bridge.js` 超过 512KiB 不进代码索引，历史 `.bak-*` 不入库 |
+| `src/` | **桥接内核**：主程序、DSH 客户端、三个 MCP server、黑话/表情/语音共享库 | 不能动。`bridge.js` 是主程序（约 481KB / 8,271 行，阶段 2 拆分后）；`voice-core.js` 与 `snowluma-conn.js` 是**独立工具也在用的单一实现**。目录以 `.js` 为主，另有 `dsh-auto-route.mjs` / `dsh-dispatch.mjs` / `dsh-dispatch-files.mjs` / `state-acl.mjs`；`bridge.js` 超过 512KiB 不进代码索引，历史 `.bak-*` 不入库 |
 | `scripts/` | 启动 / 运维 / 测试 / 夹具脚本；分类索引见 [`scripts/README.md`](../scripts/README.md) | 测试脚本不能删；不再被引用的一次性工具移入 `scripts/legacy/`，不要混在顶层 |
 | `dsh/` | 要装进 DSH 的东西：`agent-presets/qq-chat-v2`、`agent-presets/qq-chat-v2-owner`（preset 的**权威源**，含工具白名单 `qq-tool-restrict.mjs` 的 re-export 壳）。DSH 0.1.7 起 preset 以 bundle patch 形式安装，patch 由 `scripts/build-agent-preset-patches.mjs` 从这里的源生成到 `plugins/qq-agent-presets/presets/` | 改 preset 会影响所有人设行为；改完必须重新生成 patch |
 | `plugins/` | DSH 插件：`qq-mode-console`（暴露 `qq-mode` 设置命名空间；**只有 host 半**，浏览器 UI 卡片未实现）、`qq-agent-presets`（生成两个 preset 行；守卫实现为 `qq-tool-restrict-lean7.mjs` 群聊版与 `qq-tool-restrict-fullpower.mjs` 主人版，`qq-tool-restrict.mjs` 仅为兼容转发壳） | 改了要重装/重启 DSH |

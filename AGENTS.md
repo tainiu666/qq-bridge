@@ -2,7 +2,7 @@
 
 > 本文件只保留**现在仍生效**的规则。2026-12-19 之前的全部复盘、历史踩坑与旧行号已归档到
 > [docs/archive/AGENTS-archive-2026-12-19.md](docs/archive/AGENTS-archive-2026-12-19.md)，遇到疑难先在那里搜关键词。
-> 现行口径：Node `>=22.15.0`（`package.json` / `package-lock.json` 已对齐）；`src/bridge.js` 约 590KB（1.04 万行）。
+> 现行口径：Node `>=22.15.0`（`package.json` / `package-lock.json` 已对齐）；`src/bridge.js` 约 481KB（8,271 行，阶段 2 拆分后）。
 > 旧文里的 1.45MB / 1088KB / 114 个函数 / 107 个测试等数字均已过期，以当前文件为准。
 
 ## 1. 代码地图与检索
