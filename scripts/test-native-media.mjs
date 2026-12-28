@@ -134,6 +134,19 @@ await check('videoFileId uses native sha256 when pipe is healthy', async () => {
   }
 });
 
+await check('videoFileId caches identical file and invalidates when size/content changes', async () => {
+  setSharedNativePipe(null);
+  const file = path.join(work, 'cache.bin');
+  const a = synthetic(1000); fs.writeFileSync(file, a);
+  const first = await videoFileId(file);
+  same(first, 'file:' + sha(a), 'first hash');
+  same(await videoFileId(file), first, 'cached hash');
+  const b = synthetic(1001); fs.writeFileSync(file, b);
+  const changed = await videoFileId(file);
+  assert(changed !== first, 'changed file must invalidate cache');
+  same(changed, 'file:' + sha(b), 'changed hash semantics');
+});
+
 await check('scoped JS files pass node --check', async () => {
   for (const rel of ['src/native-pipe.js', 'src/video-delivery.js', 'src/media/file-send-route.js', 'src/media/save-route.js']) {
     const res = spawnSync(process.execPath, ['--check', path.join(root, rel)], { encoding: 'utf8' });

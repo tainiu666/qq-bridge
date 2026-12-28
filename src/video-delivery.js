@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import crypto from 'node:crypto';
 import { getSharedNativePipe, reportNativePipeFailure } from './native-pipe.js';
 
@@ -130,18 +131,36 @@ export function albumUrlHash(url) {
   return albumKeyHash(albumUrlKey(url));
 }
 
+// 同一文件在自动回传链路会被 rememberVideoFileSource / prepareVideoDelivery 各算一次哈希；
+// 按绝对路径 + size + mtime 缓存，文件改名或内容/大小变化自动失效，避免重复读整文件。
+const videoIdCache = new Map();
+const VIDEO_ID_CACHE_MAX = 128;
+
 export async function videoFileId(file) {
+  const raw = String(file || '');
+  let st = null;
+  try { st = fs.statSync(raw); } catch {}
+  const cacheKey = st && st.isFile() ? `${path.resolve(raw)}|${st.size}|${st.mtimeMs}` : '';
+  if (cacheKey && videoIdCache.has(cacheKey)) return videoIdCache.get(cacheKey);
+  let id;
   const pipe = getSharedNativePipe();
   if (pipe) {
     try {
-      return 'file:' + await pipe.sha256File(file);
+      id = 'file:' + await pipe.sha256File(raw);
     } catch (error) {
       reportNativePipeFailure(pipe, error);
     }
   }
-  const hash = crypto.createHash('sha256');
-  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
-  return 'file:' + hash.digest('hex');
+  if (!id) {
+    const hash = crypto.createHash('sha256');
+    for await (const chunk of fs.createReadStream(raw)) hash.update(chunk);
+    id = 'file:' + hash.digest('hex');
+  }
+  if (cacheKey) {
+    videoIdCache.set(cacheKey, id);
+    if (videoIdCache.size > VIDEO_ID_CACHE_MAX) videoIdCache.delete(videoIdCache.keys().next().value);
+  }
+  return id;
 }
 
 // 运维视图只认白名单字段。指纹（ids）、来源 URL、文件路径、正文、令牌都不许离开这个模块：

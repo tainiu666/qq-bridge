@@ -1,5 +1,6 @@
 import { resolveMediaFfmpegPath } from '../ffmpeg-path.js';
 import { isQqEmptyReceipt } from '../video-send/receipt.js';
+import { runBounded, transcodeBudget } from '../resource-budget.js';
 import { checkGroupMedia, inspectAfterRetry } from './video-history.js';
 
 /**
@@ -84,7 +85,8 @@ export function createImageSender({
 
   // 单次 ffmpeg 缩放转码。首档与逐级降档共用这一份，避免两处参数/回调漂移。
   function transcodeForQQ(ffmpeg, input, output, edge, quality, landscape) {
-    return new Promise((resolve, reject) => {
+    // 与视频/GIF 共用转码并发预算，避免多张图集同时缩图时冲出过多 ffmpeg 进程。
+    return runBounded(transcodeBudget, () => new Promise((resolve, reject) => {
       execFile(ffmpeg, [
         '-y', '-loglevel', 'error', '-i', input,
         // 别用 min(a,b) 表达式：filtergraph 里逗号是链分隔符，必须写成 \, 才不会被切断。
@@ -92,7 +94,7 @@ export function createImageSender({
         '-vf', landscape ? ('scale=' + edge + ':-2') : ('scale=-2:' + edge),
         '-q:v', quality, output
       ], { timeout: 25000, windowsHide: true }, (error) => (error ? reject(error) : resolve()));
-    });
+    }));
   }
 
   async function shrinkImageForQQ(buffer) {

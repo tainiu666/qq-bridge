@@ -356,10 +356,10 @@ export async function videoToGif(inputFile, opts = {}) {
       continue;
     }
     if (bytes <= plan.maxBytes) {
-      const actualSeconds = await probeDuration(ffmpeg, outFile);
+      // 首次已拿过输入时长，成功后不再为读一个时长额外 spawn 一次 ffmpeg。
       const estimate = duration > plan.startSec ? Math.min(step.seconds, duration - plan.startSec) : step.seconds;
       return { ok: true, stage: 'ok', file: outFile, bytes, width: step.width, fps: step.fps,
-        seconds: actualSeconds || estimate, attempts, duration };
+        seconds: estimate, attempts, duration };
     }
     sawTooBig = true;
     lastFailureStage = 'too-large';
