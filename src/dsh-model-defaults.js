@@ -56,7 +56,7 @@ export function createDshModelDefaults({ api, log = () => {}, unwrap, sleep, wit
     const patch = { provider: snapshot.provider, model: snapshot.model };
     if (snapshot.reasoningEffort) patch.reasoningEffort = snapshot.reasoningEffort;
     try {
-      await withTimeout(api.settings.update({ ns: DSH_DEFAULT_MODEL_NS, patch }), DSH_CONTROL_TIMEOUT_MS, 'settings.update');
+      await withTimeout(api.settings.update({ ns: DSH_DEFAULT_MODEL_NS, patch }), controlTimeoutMs, 'settings.update');
       log(`已还原 DSH 全局默认模型为 ${snapshot.provider}/${snapshot.model}${snapshot.reasoningEffort ? ' (' + snapshot.reasoningEffort + ')' : ''}：控制台的模型与思考强度只作用于 QQ 会话`);
       return 'restored';
     } catch (error) {

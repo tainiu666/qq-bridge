@@ -34,6 +34,7 @@
 
 | 文档 | 用途 |
 | --- | --- |
+| [桥接拆分模块地图](guides/BRIDGE_MODULES.md) | 阶段 2 拆出的 bridge 模块职责与夹具注入约定 |
 | [五批升级验收](five-batch-upgrade.md) | 当前功能升级总览和验收入口 |
 | [六批性能与 Rust 验收](performance-six-batches.md) | 性能、资源限制和 Rust 试点边界 |
 | [七批底层性能验收](performance-seven-batches.md) | 当前基准、回退和启用说明 |

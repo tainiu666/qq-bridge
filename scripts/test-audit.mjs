@@ -35,6 +35,8 @@ const tests = [
   'test-real-role-routing.mjs',
   // 角色卡注入节奏：首次/换卡/新会话必须全量，其余只给一行提醒（#118）。
   'test-role-injection-cadence.mjs',
+  // 阶段 2 拆出的 bridge 模块行为回归（不读源码、不碰真实状态）。
+  'test-bridge-helpers.mjs', 'test-bridge-modules.mjs',
   // 体检修复回归：无令牌智能体调用面、send-burst 失败回滚、唤醒限频重试、
   // 定时器类暂存唤醒补发、collector 生命周期、ownerQQ 覆盖语义、预设名校验、
   // wake triggers 白名单、memory-update 边界、wait 租约归一化、md/黑话/表情/账本；
