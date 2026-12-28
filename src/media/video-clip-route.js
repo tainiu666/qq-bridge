@@ -31,6 +31,10 @@ export function registerVideoClipRoutes(on, deps) {
       return;
     }
     if (!v2ToolEnabled('videoClip')) { sendJson({ ok: false, error: '工具未启用：qq_video_clip' }, 403); return; }
+    if (deps.cfg.socialV2?.biliVideo?.enabled === false) {
+      sendJson({ ok: false, error: '视频发送已临时关闭（socialV2.biliVideo.enabled=false）' }, 403);
+      return;
+    }
     await deps.handleVideoClipRequest(body, sendJson);
   });
 }

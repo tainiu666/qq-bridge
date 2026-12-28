@@ -48,6 +48,11 @@ export function registerVideoGifRoutes(on, deps = {}) {
     const srcUrl = String(body?.url ?? '').trim();
     if (Boolean(srcPath) === Boolean(srcUrl)) { sendJson({ ok: false, error: 'path 和 url 需要且只能传一个' }, 400); return; }
     const wantsSend = body?.send !== false;
+    // 总开关关闭时，请求发送 GIF 在入口直接拒绝，避免先下载/转码再失败。
+    if (wantsSend && cfg.socialV2?.biliVideo?.enabled === false) {
+      sendJson({ ok: false, error: '视频发送已临时关闭（socialV2.biliVideo.enabled=false）' }, 403);
+      return;
+    }
     const checks = [
       parseGifNumber(body, 'width', { min: 64, max: 2048, integer: true, even: true }),
       parseGifNumber(body, 'fps', { min: 1, max: 30, integer: true }),

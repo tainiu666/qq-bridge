@@ -118,3 +118,13 @@ function ok(condition, message) { assert.ok(condition, message); passed += 1; }
 }
 
 console.log('test-video-clip-route: 通过 ' + passed + ' 项');
+
+// 6) 视频发送总开关关闭：在入口直接拒绝，不进入下载/裁剪处理器。
+{
+  const { state, call } = setup();
+  state.cfg.socialV2.biliVideo = { enabled: false };
+  const out = await call({ headers: { 'x-agent-call': '1', 'x-agent-token': 't' }, body: { key: 'group:1', token: 't', url: 'https://example.invalid/v' } });
+  ok(out.response.status === 403, '总开关关闭返回 403');
+  ok(/视频发送已临时关闭/.test(out.response.data.error), '提示明确已临时关闭');
+  ok(state.handlerCalls.length === 0, '总开关关闭不进入裁剪处理器');
+}

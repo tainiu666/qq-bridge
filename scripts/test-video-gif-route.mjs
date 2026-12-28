@@ -642,3 +642,18 @@ test('临时文件删除异常被吞掉，不影响成功响应', async (t) => {
   assert.equal(fs.existsSync(fx.calls.unlinked), true);
   assert.equal(fx.calls.logs.some((line) => line.includes('处理异常')), false);
 });
+
+test('biliVideo.enabled=false 时发送请求在入口被拒，不做下载/转码/发送', async (t) => {
+  const fx = makeFixture(t, (f) => { f.deps.cfg.socialV2.biliVideo = { enabled: false }; });
+  const r = await fx.call({ headers: AUTH, body: { key: KEY, path: fx.source } });
+  assert.equal(r.status, 403);
+  assert.match(r.data.error, /视频发送已临时关闭/);
+  assert.equal(fx.calls.allowed.length, 0);
+  assert.equal(fx.calls.gif.length, 0);
+  assert.equal(fx.calls.tracked.length, 0);
+  // send=false 只做本地转换、不碰 QQ，仍允许。
+  const convert = await fx.call({ headers: AUTH, body: { key: KEY, path: fx.source, send: false } });
+  assert.equal(convert.status, 200);
+  assert.equal(convert.data.ok, true);
+  assert.equal(fx.calls.tracked.length, 0);
+});

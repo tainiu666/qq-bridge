@@ -16,6 +16,8 @@ const DEFAULT_RISK_COOLDOWN_MS = 5 * 60 * 1000;
 const MAX_RISK_COOLDOWN_MS = 60 * 60 * 1000;
 // 媒体默认最小间隔：连续上传视频/预览是风控高发场景，未显式关闭限速时默认 15 秒。
 const DEFAULT_MEDIA_GAP_MS = 15 * 1000;
+const DEFAULT_MEDIA_WINDOW_MS = 10 * 60 * 1000;
+const DEFAULT_MEDIA_MAX_PER_WINDOW = 3;
 
 /** QQ 空回执判定：SnowLuma 明确说没有 message receipt 时才算风控信号。 */
 export function isQqEmptyReceipt(delivery) {
@@ -77,9 +79,43 @@ export function createMediaRiskGate({ cfg, now = Date.now, sleep = defaultSleep,
       DEFAULT_MEDIA_GAP_MS,
     );
   };
+  const mediaWindowMs = () => {
+    const pacing = readCfg()?.socialV2?.qqPacing ?? {};
+    if (pacing.enabled === false) return 0;
+    const n = Number(pacing.mediaWindowMs);
+    return Number.isFinite(n) && n >= 0 ? n : DEFAULT_MEDIA_WINDOW_MS;
+  };
+  const mediaMaxPerWindow = () => {
+    const pacing = readCfg()?.socialV2?.qqPacing ?? {};
+    if (pacing.enabled === false) return 0;
+    const raw = pacing.mediaMaxPerWindow;
+    if (raw === undefined) return DEFAULT_MEDIA_MAX_PER_WINDOW;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return DEFAULT_MEDIA_MAX_PER_WINDOW;
+    return Math.min(50, Math.max(0, Math.floor(n)));
+  };
   let pausedUntil = 0;
   let lastSubmitAt = 0;
   let lastReason = '';
+  let riskStreak = 0;
+  let recentSubmits = [];
+
+  function pruneSubmits(at = now()) {
+    const win = mediaWindowMs();
+    if (win <= 0) return [];
+    recentSubmits = recentSubmits.filter((ts) => Number.isFinite(ts) && ts > at - win && ts <= at + 1000).slice(-64);
+    return recentSubmits;
+  }
+
+  function windowWait(at = now()) {
+    const win = mediaWindowMs();
+    const max = mediaMaxPerWindow();
+    if (win <= 0 || max <= 0) return 0;
+    const list = pruneSubmits(at);
+    if (list.length < max) return 0;
+    const need = list[list.length - max];
+    return Math.max(0, need + win - at);
+  }
 
   function restore(state) {
     const until = Number(state?.pausedUntil);
@@ -88,34 +124,61 @@ export function createMediaRiskGate({ cfg, now = Date.now, sleep = defaultSleep,
     // 媒体间隔跨重启延续：上次提交时间也从持久化恢复，避免重启后立刻连发。
     const last = Number(state?.lastSubmitAt);
     if (Number.isFinite(last) && last > lastSubmitAt) lastSubmitAt = last;
+    const streak = Number(state?.riskStreak);
+    if (Number.isFinite(streak) && streak > 0) riskStreak = Math.min(5, Math.floor(streak));
+    if (Array.isArray(state?.recentSubmits)) {
+      recentSubmits = state.recentSubmits
+        .map(Number).filter((ts) => Number.isFinite(ts) && ts > 0)
+        .slice(-64);
+    } else if (lastSubmitAt > 0) {
+      recentSubmits = [lastSubmitAt];
+    }
   }
   if (initial) restore(initial);
 
   function pauseRemaining(at = now()) { return Math.max(0, pausedUntil - at); }
 
   function notifyChange() {
-    try { onChange?.({ pausedUntil, lastReason, lastSubmitAt, at: now() }); } catch {}
+    try { onChange?.({ pausedUntil, lastReason, lastSubmitAt, riskStreak, recentSubmits: recentSubmits.slice(-64), at: now() }); } catch {}
   }
 
-  function trip(reason = 'risk') {
+  function setCooldown(reason, cooldown) {
     const at = now();
-    const until = at + riskCooldownMs();
+    const until = at + cooldown;
     if (until > pausedUntil) pausedUntil = until;
     lastReason = String(reason || 'risk');
-    log('[video] 媒体风控闸门：暂停媒体发送 ' + Math.ceil(riskCooldownMs() / 1000) + 's（' + lastReason + '）');
+    log('[video] 媒体风控闸门：暂停媒体发送 ' + Math.ceil(cooldown / 1000) + 's（' + lastReason + '）');
     notifyChange();
     return pausedUntil;
   }
 
+  // 外部直接 trip（测试/服务调用）保持原语义：按当前配置的基础冷却暂停。
+  function trip(reason = 'risk') {
+    return setCooldown(reason, riskCooldownMs());
+  }
+
   function noteOutcome(verdict) {
+    if (verdict?.outcome === 'sent') {
+      if (riskStreak === 0) return false;
+      riskStreak = 0;
+      notifyChange();
+      return false;
+    }
     if (!verdict?.riskSignal) return false;
-    trip(verdict.reason || 'risk');
+    // 连续空回执说明上次冷却结束后仍然在撞风控：指数退避到最长 1 小时，
+    // 成功发送后 noteOutcome({outcome:'sent'}) 清零，避免每 5 分钟重复提交。
+    const base = riskCooldownMs();
+    const exponent = Math.min(4, riskStreak);
+    const cooldown = Math.min(MAX_RISK_COOLDOWN_MS, base * (2 ** exponent));
+    riskStreak = Math.min(5, riskStreak + 1);
+    setCooldown(verdict.reason || 'risk', cooldown);
     return true;
   }
 
   function clear() {
-    if (pausedUntil === 0) return false;
+    if (pausedUntil === 0 && riskStreak === 0) return false;
     pausedUntil = 0;
+    riskStreak = 0;
     lastReason = 'manual';
     log('[video] 媒体风控闸门：控制台手动解除冷却');
     notifyChange();
@@ -124,7 +187,7 @@ export function createMediaRiskGate({ cfg, now = Date.now, sleep = defaultSleep,
 
   function waitNeeded(at = now()) {
     const gapWait = lastSubmitAt ? lastSubmitAt + mediaGapMs() - at : 0;
-    return Math.max(pauseRemaining(at), gapWait);
+    return Math.max(pauseRemaining(at), gapWait, windowWait(at));
   }
 
   async function waitTurn() {
@@ -139,13 +202,20 @@ export function createMediaRiskGate({ cfg, now = Date.now, sleep = defaultSleep,
 
   return {
     trip, noteOutcome, clear, waitTurn, restore,
-    noteSubmitted: () => { lastSubmitAt = now(); notifyChange(); },
+    noteSubmitted: () => {
+      const at = now();
+      lastSubmitAt = at;
+      recentSubmits.push(at);
+      pruneSubmits(at);
+      notifyChange();
+    },
     needsWait: (at = now()) => waitNeeded(at) > 0,
     pauseRemaining,
     isPaused: () => pauseRemaining() > 0,
-    riskCooldownMs, mediaGapMs,
-    snapshot: () => ({ pausedUntil, lastReason, lastSubmitAt }),
+    riskCooldownMs, mediaGapMs, mediaWindowMs, mediaMaxPerWindow,
+    snapshot: () => ({ pausedUntil, lastReason, lastSubmitAt, riskStreak, recentSubmits: recentSubmits.slice(-64) }),
     get lastReason() { return lastReason; },
     get pausedUntil() { return pausedUntil; },
+    get riskStreak() { return riskStreak; },
   };
 }

@@ -142,15 +142,21 @@ const row = (seq, time, author = 2, type = 'text') => ({
 // 与 test-video-history 同一套覆盖窗口夹具：相对 sentAt=1000 的时间。
 const covered = [row(12, 1004), row(11, 1001), row(10, 993)];
 
-function makeHarness({ histories = [covered.slice(1), covered, covered, covered, covered], first = emptyReceipt, second = { status: 'sent', messageId: 42 }, cooldown = 30_000, mediaGapMs = 0, queue = { enqueue: (_, task) => task() }, gateSleep = null, noGate = false, guardImpl = null, retryAfterRisk = false } = {}) {
+function makeHarness({ histories = [covered.slice(1), covered, covered, covered, covered], first = emptyReceipt, second = { status: 'sent', messageId: 42 }, cooldown = 30_000, mediaGapMs = 0, queue = { enqueue: (_, task) => task() }, gateSleep = null, noGate = false, guardImpl = null, retryAfterRisk = false, fallbackToGif = true, fallbackFrames } = {}) {
   const submissions = [];
   const sleeps = [];
   let reads = 0;
   let sentAt = 1000;
   let cleanupCount = 0;
+  let gifCalls = 0;
+  let frameCalls = 0;
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-send-policy-'));
   tempDirs.push(stateDir);
-  const cfg = { socialV2: { qqPacing: { riskCooldownMs: cooldown, mediaGapMs }, biliVideo: { retryAfterRiskEmptyReceipt: retryAfterRisk } } };
+  const cfg = { socialV2: { qqPacing: { riskCooldownMs: cooldown, mediaGapMs }, biliVideo: {
+    retryAfterRiskEmptyReceipt: retryAfterRisk,
+    ...(fallbackToGif === false ? { fallbackToGif: false } : {}),
+    ...(fallbackFrames !== undefined ? { fallbackFrames } : {}),
+  } } };
   const gate = createMediaRiskGate({
     cfg,
     now: () => Date.now(),
@@ -175,8 +181,8 @@ function makeHarness({ histories = [covered.slice(1), covered, covered, covered,
     deliveryError: d => new Error(d?.error || 'send failed'),
     definitelyNotSubmitted: () => false,
     fs, path, STATE_DIR: stateDir,
-    videoToGif: async () => ({ ok: false, error: 'nogif', stage: 'input' }),
-    runMediaProcess: async () => ({ status: 1 }),
+    videoToGif: async () => { gifCalls++; return { ok: false, error: 'nogif', stage: 'input' }; },
+    runMediaProcess: async () => { frameCalls++; return { status: 1 }; },
     messageTransport: { postOneBot: async (_, id, parts, opts) => {
       opts.beforeSubmit();
       sentAt = Math.floor(Date.now() / 1000);
@@ -184,7 +190,7 @@ function makeHarness({ histories = [covered.slice(1), covered, covered, covered,
       return submissions.length === 1 ? first : second;
     } },
   });
-  return { sender, gate, submissions, sleeps, reads: () => reads, cleanup: () => cleanupCount };
+  return { sender, gate, submissions, sleeps, reads: () => reads, cleanup: () => cleanupCount, gifCalls: () => gifCalls, frameCalls: () => frameCalls };
 }
 
 test('空回执命中风控：默认暂停媒体、不查历史、不自动补发', async () => {
@@ -248,13 +254,49 @@ test('明确拒绝走降级路径，不触发风控暂停', async () => {
   test.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   try {
     const rejected = { status: 'failed', raw: { retcode: 100 }, httpStatus: 200, error: 'rejected' };
-    const { sender, gate, submissions } = makeHarness({ first: rejected });
+    const { sender, gate, submissions, gifCalls, frameCalls } = makeHarness({ first: rejected });
     // 降级会先转 GIF 再抽帧；这里只关心不进入风控冷却、只提交一次。
     const result = await sender.uploadVideoToQQ('group:123', 'original.mp4', {});
     assert.equal(submissions.length, 1);
     assert.notEqual(result.status, 'sent');
     assert.equal(gate.isPaused(), false);
+    assert.equal(gifCalls(), 1);
+    assert.equal(frameCalls() > 0, true);
   } finally { test.mock.timers.reset(); }
+});
+
+test('显式关闭自动降级后，明确拒绝不再转 GIF 或抽帧', async () => {
+  test.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  try {
+    const rejected = { status: 'failed', raw: { retcode: 100 }, httpStatus: 200, error: 'rejected' };
+    const { sender, submissions, gifCalls, frameCalls } = makeHarness({ first: rejected, fallbackToGif: false, fallbackFrames: 0 });
+    const result = await sender.uploadVideoToQQ('group:123', 'original.mp4', {});
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /自动 GIF\/抽帧预览已关闭/);
+    assert.equal(submissions.length, 1);
+    assert.equal(gifCalls(), 0);
+    assert.equal(frameCalls(), 0);
+  } finally { test.mock.timers.reset(); }
+});
+
+test('媒体窗口频控：窗口内达到上限后等待最早一条过期', async () => {
+  let now = 1_000_000;
+  const sleeps = [];
+  const gate = createMediaRiskGate({
+    cfg: { socialV2: { qqPacing: { mediaGapMs: 0, mediaMaxPerWindow: 2, mediaWindowMs: 10_000 } } },
+    now: () => now,
+    sleep: async (ms) => { sleeps.push(ms); now += ms; },
+    log() {},
+  });
+  gate.noteSubmitted();
+  now += 1_000;
+  gate.noteSubmitted();
+  assert.equal(gate.needsWait(), true, '窗口内已到 2 条，第 3 条应等待');
+  await gate.waitTurn();
+  assert.deepEqual(sleeps, [9_000]);
+  assert.equal(gate.needsWait(), false, '最早一条滑出窗口后恢复额度');
+  gate.noteSubmitted();
+  assert.equal(gate.needsWait(), true);
 });
 
 test('retcode=100 无文案空回执同样按风控暂停且默认不补发（与 isQqEmptyReceipt 同源）', async () => {

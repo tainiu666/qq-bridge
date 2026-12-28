@@ -118,14 +118,14 @@ export function createVideoSender(deps) {
     return { type: 'video', data };
   }
 
-  async function sendFrameFallback(key, filePath, meta, onQuiet) {
+  async function sendFrameFallback(key, filePath, meta, onQuiet, requestedCount) {
     const framePaths = [];
     try {
       const ffmpeg = resolveMediaFfmpegPath(cfg);
       const duration = Number(meta.duration) || 0;
-      // 默认只发 1 张预览帧（可配置 1~3）：视频被拒后连续发多张图也会触发风控。
-      const rawFrames = Math.trunc(Number(cfg?.socialV2?.biliVideo?.fallbackFrames));
-      const frameCount = Number.isFinite(rawFrames) ? Math.min(3, Math.max(1, rawFrames)) : 1;
+      // 默认只发 1 张预览帧（可配置 1~3；显式设 0 关闭抽帧降级）。
+      const frameCount = requestedCount ?? 1;
+      if (frameCount <= 0) return { status: 'failed', format: 'video', error: '视频被拒绝，自动抽帧预览已关闭' };
       const positions = frameCount === 1 ? [0.5] : frameCount === 2 ? [0.25, 0.75] : [0.15, 0.5, 0.85];
       const stops = duration > 1 ? positions.map((p) => (duration * p).toFixed(2)) : ['0'];
       const dir = path.join(STATE_DIR, 'bili');
@@ -171,21 +171,28 @@ export function createVideoSender(deps) {
   }
 
   async function sendFallbackPreview(key, filePath, meta, onQuiet) {
-    // 明确被拒绝才降级。GIF 也明确失败时才尝试抽帧。
-    try {
-      const gif = await videoToGif(filePath, {
-        ffmpegPath: resolveMediaFfmpegPath(cfg),
-        maxBytes: Number(cfg.socialV2?.biliVideo?.gifMaxBytes) || 6 * 1024 * 1024,
-        maxSeconds: Number(cfg.socialV2?.biliVideo?.gifSeconds) || 8
-      });
-      if (gif.ok) {
-        try {
-          return await sendVideoPreviewNow(key, fs.readFileSync(gif.file), 'gif', 'fallback', onQuiet);
-        } finally { try { fs.unlinkSync(gif.file); } catch {} }
-      }
-      log('[video] 转 GIF 未成：' + String(gif.error || '').slice(0, 120));
-    } catch (error) { log('[video] 转 GIF 异常：' + (error?.message ?? error)); }
-    return sendFrameFallback(key, filePath, meta, onQuiet);
+    // 明确被拒绝才降级。GIF 也明确失败时才尝试抽帧；两项都可在风控期显式关闭。
+    const bv = cfg?.socialV2?.biliVideo ?? {};
+    const allowGif = bv.fallbackToGif !== false;
+    const rawFrames = Math.trunc(Number(bv.fallbackFrames));
+    const frameCount = Number.isFinite(rawFrames) ? Math.min(3, Math.max(0, rawFrames)) : 1;
+    if (allowGif) {
+      try {
+        const gif = await videoToGif(filePath, {
+          ffmpegPath: resolveMediaFfmpegPath(cfg),
+          maxBytes: Number(bv.gifMaxBytes) || 6 * 1024 * 1024,
+          maxSeconds: Number(bv.gifSeconds) || 8
+        });
+        if (gif.ok) {
+          try {
+            return await sendVideoPreviewNow(key, fs.readFileSync(gif.file), 'gif', 'fallback', onQuiet);
+          } finally { try { fs.unlinkSync(gif.file); } catch {} }
+        }
+        log('[video] 转 GIF 未成：' + String(gif.error || '').slice(0, 120));
+      } catch (error) { log('[video] 转 GIF 异常：' + (error?.message ?? error)); }
+    }
+    if (frameCount <= 0) return { status: 'failed', format: 'video', error: '视频被拒绝，自动 GIF/抽帧预览已关闭' };
+    return sendFrameFallback(key, filePath, meta, onQuiet, frameCount);
   }
 
   async function uploadVideoNow(key, filePath, { requireAudio = false, beforeSubmit, onQuiet } = {}) {
