@@ -81,6 +81,9 @@ import * as bridgeInitialPrompts from '../src/bridge-initial-prompts.js';
 import * as mediaCacheCleanup from '../src/media/cache-cleanup.js';
 import * as bridgeProfile from '../src/bridge-profile.js';
 import * as bridgeSupport from '../src/bridge-support.js';
+import * as bridgeToolLog from '../src/bridge-tool-log.js';
+import * as dshModelDefaults from '../src/dsh-model-defaults.js';
+import * as bridgeRole from '../src/bridge-role.js';
 import * as videoDelivery from '../src/video-delivery.js';
 import { isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
 // 分槽记忆与唤醒配置的策略模块：bridge.js 用**命名空间**导入（groupMemoryPolicy.xxx），
@@ -637,7 +640,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     ...boundedJson,
     ...workspaceReset,
     ...restartState,
-    ...bridgeKeys, ...agentTokens, ...bridgeText, ...mediaSegments, ...bridgeLog, ...bridgeConfig, ...bridgeRuntime, ...bridgeEmotionStore, ...bridgeSegments, ...bridgeInitialPrompts, ...mediaCacheCleanup, ...bridgeProfile, ...bridgeSupport,
+    ...bridgeKeys, ...agentTokens, ...bridgeText, ...mediaSegments, ...bridgeLog, ...bridgeConfig, ...bridgeRuntime, ...bridgeEmotionStore, ...bridgeSegments, ...bridgeInitialPrompts, ...mediaCacheCleanup, ...bridgeProfile, ...bridgeSupport, ...bridgeToolLog, ...dshModelDefaults, ...bridgeRole,
     // 现代视频回执：bridge.js 用 imageReceiptStatus / albumUrlHash 判回执状态，
     // 只注入 tracker 的三个符号不够，缺那两个就是 ReferenceError。
     ...videoDelivery, ...videoClip, isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS,
