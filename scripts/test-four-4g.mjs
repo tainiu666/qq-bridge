@@ -196,6 +196,7 @@ try {
     'scripts/check-presleep-copy.mjs',
     'scripts/test-four-4g.mjs',
     'src/bridge.js',
+    'src/bridge-config.js',
     'src/group-wake-prompt.js',
     'src/chat-relevance.js',
     'src/chat-questions.js',

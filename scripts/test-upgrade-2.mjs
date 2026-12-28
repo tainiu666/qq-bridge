@@ -166,8 +166,8 @@ test('三处已接入生产调用：bridge / 唤醒提示 / 夹具注入', () =>
   const wake = readSource('src/group-wake-prompt.js');
   const harness = readSource('scripts/audit-bridge-harness.mjs');
   assert.match(bridge, /from '\.\/role-card\.js'/);
-  assert.match(bridge, /buildRoleHintText\(roleRawContent\(\), mode, roleInjectMaxChars\)/);
-  assert.match(bridge, /buildRoleHintText\(fs\.readFileSync\(resolved, 'utf8'\), mode, roleInjectMaxChars\)/);
+  assert.match(bridge, /buildRoleHintText\(roleRawContent\(\), mode, getRoleInjectMaxChars\(\)\)/);
+  assert.match(bridge, /buildRoleHintText\(fs\.readFileSync\(resolved, 'utf8'\), mode, getRoleInjectMaxChars\(\)\)/);
   assert.doesNotMatch(bridge, /function convertExampleSpacesToComma/, '精简逻辑已从 bridge 移除');
   assert.doesNotMatch(bridge, /GEN1_ROLE_LINE_RE/, '一代过滤统一走 role-card');
   assert.match(bridge, /from '\.\/social-reply-policy\.js'/);

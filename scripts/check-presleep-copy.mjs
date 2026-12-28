@@ -17,6 +17,7 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 
 const TARGETS = [
   'src/bridge.js',
+  'src/bridge-config.js',
   'src/group-wake-prompt.js',
   'dsh/agent-presets/qq-chat-v2/agent.cordis.yml',
   'dsh/agent-presets/qq-chat-v2-owner/agent.cordis.yml',
@@ -52,21 +53,26 @@ function plainOf(rel) {
   return fs.readFileSync(abs, 'utf8').replaceAll('\\"', '"');
 }
 
+const allTargets = [];
 for (const rel of TARGETS) {
   const plain = plainOf(rel);
   if (!plain) continue;
+  allTargets.push(plain);
   const lines = plain.split(/\r?\n/);
   for (const bad of BANNED) {
     lines.forEach((line, i) => {
       if (line.includes(bad)) violations.push(rel + ':' + (i + 1) + ' 出现旧话术「' + bad + '」');
     });
   }
-  if (!plain.includes('qq_set_wake_config')) violations.push(rel + ': 缺收尾动作 qq_set_wake_config');
-  if (!plain.includes('qq_wait_for_messages')) violations.push(rel + ': 缺等待动作 qq_wait_for_messages');
 }
+// 动作名可以分布在默认配置/唤醒提示词等多个文案面，整体必须覆盖两个入口动作。
+const allCopy = allTargets.join('\n');
+if (!allCopy.includes('qq_set_wake_config')) violations.push('文案面缺收尾动作 qq_set_wake_config');
+if (!allCopy.includes('qq_wait_for_messages')) violations.push('文案面缺等待动作 qq_wait_for_messages');
 
 // 实现面：先等再收尾的零件必须在，缺一个就是「声明了没接线」。
 const bridge = plainOf('src/bridge.js');
+const bridgeConfig = plainOf('src/bridge-config.js');
 const promptPath = path.join(ROOT, 'src', 'group-wake-prompt.js');
 const promptSrc = fs.existsSync(promptPath) ? fs.readFileSync(promptPath, 'utf8') : '';
 if (bridge) {
@@ -127,7 +133,7 @@ const examplePath = path.join(ROOT, 'config.example.json');
 if (fs.existsSync(examplePath)) {
   try {
     const example = JSON.parse(fs.readFileSync(examplePath, 'utf8'));
-    const suggestedDefault = Number(/preSleepWaitMs:\s*(\d+)/.exec(bridge)?.[1]);
+    const suggestedDefault = Number(/preSleepWaitMs:\s*(\d+)/.exec(bridgeConfig || bridge)?.[1]);
     if (Number.isFinite(suggestedDefault) && example?.socialV2?.wake?.preSleepWaitMs !== suggestedDefault) {
       violations.push('示例配置与桥接的收尾观察默认值不一致');
     }

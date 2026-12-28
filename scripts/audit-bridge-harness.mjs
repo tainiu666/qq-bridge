@@ -73,6 +73,8 @@ import * as agentTokens from '../src/agent-tokens.js';
 import * as bridgeText from '../src/bridge-text.js';
 import * as mediaSegments from '../src/media/segments.js';
 import * as bridgeLog from '../src/bridge-log.js';
+import * as bridgeConfig from '../src/bridge-config.js';
+import * as bridgeRuntime from '../src/bridge-runtime.js';
 import * as videoDelivery from '../src/video-delivery.js';
 import { isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS } from '../src/social-tool-flags.js';
 // 分槽记忆与唤醒配置的策略模块：bridge.js 用**命名空间**导入（groupMemoryPolicy.xxx），
@@ -523,7 +525,14 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   bot.onPrivateMessage(async (event) => {`);
   const timers = new Set();
   const context = vm.createContext({
-    fs, os, path, http, crypto, fileURLToPath, URL, Buffer, AbortSignal, isDeepStrictEqual, backupLocalFile,
+    fs, os, path, http, crypto, fileURLToPath, URL, Buffer, AbortSignal,
+    // 拆出来的模块在 Node realm 创建对象，VM 里的对象属于另一个 realm；
+    // isDeepStrictEqual 会比较原型，同一份配置会被误判为不同。先克隆到同一 realm 再比较。
+    isDeepStrictEqual: (a, b) => {
+      try { return isDeepStrictEqual(structuredClone(a), structuredClone(b)); }
+      catch { return isDeepStrictEqual(a, b); }
+    },
+    backupLocalFile,
     createVideoDeliveryTracker, videoFileId, videoSourceId, console: { log() {}, error() {} },
     ...messageDelivery,
     fetch: fakeFetch,
@@ -622,7 +631,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     ...boundedJson,
     ...workspaceReset,
     ...restartState,
-    ...bridgeKeys, ...agentTokens, ...bridgeText, ...mediaSegments, ...bridgeLog,
+    ...bridgeKeys, ...agentTokens, ...bridgeText, ...mediaSegments, ...bridgeLog, ...bridgeConfig, ...bridgeRuntime,
     // 现代视频回执：bridge.js 用 imageReceiptStatus / albumUrlHash 判回执状态，
     // 只注入 tracker 的三个符号不够，缺那两个就是 ReferenceError。
     ...videoDelivery, ...videoClip, isVoiceOutputEnabled, normalizeSocialToolFlags, SOCIAL_TOOL_DEFAULTS,

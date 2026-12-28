@@ -811,9 +811,10 @@ await checkAsync('后端契约：旧路由只回 video/gif；config 版本与解
   deepStrictEqual(calls[1], { limit: 120, mediaType: 'image', status: 'sent', scope: 'group', scopeQuery: '456', inProgress: true, includeMediaType: true }, '新接口保留全部筛选项和媒体类型');
   const trackerSource = await readFile(join(projectRoot, 'src/video-delivery.js'), 'utf8');
   assert(/includeMediaType = false/.test(trackerSource), 'snapshot 默认不得输出 mediaType');
-  // 版本号必须与解析结果来自同一次读取。
-  assert(/function readConfigSnapshot\(/.test(bridge), '应存在单次读取快照函数');
-  assert(!/configRevisionOf/.test(bridge), '不应再保留「另读一次求 hash」的旧函数');
+  // 版本号必须与解析结果来自同一次读取（函数已抽到 bridge-config.js）。
+  const configModule = await readFile(join(projectRoot, 'src/bridge-config.js'), 'utf8');
+  assert(/function readConfigSnapshot\(/.test(configModule), '应存在单次读取快照函数');
+  assert(!/configRevisionOf/.test(bridge) && !/configRevisionOf/.test(configModule), '不应再保留「另读一次求 hash」的旧函数');
   const snapshots = [];
   const configRouter = createConsoleRouter();
   registerConfigRoutes(configRouter.on, {
@@ -864,18 +865,18 @@ await checkAsync('后端契约：旧路由只回 video/gif；config 版本与解
 });
 
 await checkAsync('后端源码：readConfigSnapshot 用同一份字节产出 config 与 revision（含 BOM）', async () => {
-  const bridge = await readFile(join(projectRoot, 'src/bridge.js'), 'utf8');
-  const start = bridge.indexOf('function readConfigSnapshot(');
+  const configModule = await readFile(join(projectRoot, 'src/bridge-config.js'), 'utf8');
+  const start = configModule.indexOf('function readConfigSnapshot(');
   assert(start >= 0, '缺少 readConfigSnapshot');
-  const open = bridge.indexOf('{', start);
+  const open = configModule.indexOf('{', start);
   let depth = 0;
   let end = -1;
-  for (let i = open; i < bridge.length; i += 1) {
-    if (bridge[i] === '{') depth += 1;
-    else if (bridge[i] === '}') { depth -= 1; if (!depth) { end = i; break; } }
+  for (let i = open; i < configModule.length; i += 1) {
+    if (configModule[i] === '{') depth += 1;
+    else if (configModule[i] === '}') { depth -= 1; if (!depth) { end = i; break; } }
   }
   assert(end > start, 'readConfigSnapshot 未闭合');
-  const fn = new Function('fs', 'crypto', 'return (' + bridge.slice(start, end + 1) + ')')(fsSync, crypto);
+  const fn = new Function('fs', 'crypto', 'return (' + configModule.slice(start, end + 1) + ')')(fsSync, crypto);
   const file = join(tmpdir(), 'console-ops-config-' + process.pid + '-' + Date.now() + '.json');
   try {
     const withBom = Buffer.from('\uFEFF' + JSON.stringify({ demo: 1 }));
