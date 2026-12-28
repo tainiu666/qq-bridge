@@ -132,7 +132,7 @@ export function createMediaDelivery({
         throw new Error('视频发送前已暂停、取消或已有投递记录');
       }
       pending.status = 'sending';
-      savePending();
+      savePending({ immediate: true });
     }
     let result;
     try { result = await deliver(scope, beforeSubmit); }

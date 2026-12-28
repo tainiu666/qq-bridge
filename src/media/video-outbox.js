@@ -27,8 +27,11 @@ export function createVideoOutbox(deps) {
   });
   const { videoSenderCheck, videoSenderCommit, dropPendingLinkSources } = downloads;
 
+  let pendingVideoSaveScheduled = false;
+  let pendingVideoDirty = false;
+
   /** 待发队列落盘：写临时文件再 rename，避免半截 JSON。 */
-  function savePendingVideoV2() {
+  function writePendingVideoNow() {
     try {
       const items = [];
       for (const [key, list] of biliPending) {
@@ -47,6 +50,26 @@ export function createVideoOutbox(deps) {
       fs.writeFileSync(tmp, JSON.stringify({ version: 3, items, links, active, clipIntents }));
       fs.renameSync(tmp, PENDING_VIDEO_FILE);
     } catch (error) { log('[video] 待发队列落盘失败：' + (error?.message ?? error)); }
+  }
+
+  // 同一 tick 里入队/出队/暂停变更可能连续触发多次写盘；已有文件且仍有待发项时
+  // 合并到微任务末尾写一次。首次创建/清空队列仍同步落盘，保证关键边界立即可见。
+  function savePendingVideoV2({ immediate = false } = {}) {
+    pendingVideoDirty = true;
+    const mustSync = immediate || !fs.existsSync(PENDING_VIDEO_FILE) || biliPending.size === 0;
+    if (mustSync) {
+      pendingVideoDirty = false;
+      writePendingVideoNow();
+      return;
+    }
+    if (pendingVideoSaveScheduled) return;
+    pendingVideoSaveScheduled = true;
+    queueMicrotask(() => {
+      pendingVideoSaveScheduled = false;
+      if (!pendingVideoDirty) return;
+      pendingVideoDirty = false;
+      writePendingVideoNow();
+    });
   }
 
   function clipIntentSet(key) {

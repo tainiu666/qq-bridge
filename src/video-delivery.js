@@ -728,7 +728,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     return hash;
   }
 
-  function albumMark(scope, albumId, hash, status) {
+  function albumMark(scope, albumId, hash, status, { save: shouldSave = true } = {}) {
     const h = String(hash ?? '');
     if (!h || !ALBUM_ITEM_STATUS.has(status)) return false;
     load();
@@ -739,7 +739,7 @@ export function createVideoDeliveryTracker({ file, write, now = Date.now, log = 
     if (item) { item.status = status; item.at = now(); }
     else row.items.push({ h, status, at: now() });
     if (row.items.length > MAX_ALBUM_ITEMS) row.items = row.items.slice(-MAX_ALBUM_ITEMS);
-    save();
+    if (shouldSave) save();
     return true;
   }
   function albumStatus(scope, albumId, hash) {

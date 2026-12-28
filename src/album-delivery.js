@@ -45,7 +45,8 @@ export function createAlbumDelivery({
       status = looksLikeUnknownSendError(error) ? 'unconfirmed' : 'failed';
       failure = error;
     }
-    if (tracked) videoDelivery.albumMark(scope, albumId, hash, status);
+    // 状态更新与媒体事件紧接着一起写，合并为一次全量落盘。
+    if (tracked) videoDelivery.albumMark(scope, albumId, hash, status, { save: false });
     const note = status === 'unconfirmed' ? 'QQ 回执未确认' : status === 'failed' ? '发送失败（未重发）' : '';
     recordMediaSafe({ scope, status, mediaType: 'gallery', note });
     if (status === 'unconfirmed') log('[gallery] 图片按未确认处理（不重发）');

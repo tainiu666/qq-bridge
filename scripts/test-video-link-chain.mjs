@@ -327,7 +327,7 @@ ok('重启恢复只重新排队活动下载，QQ 已发送或未确认记录会�
   && /!\['queued', 'processing'\]\.includes\(item\.status\)/.test(fs.readFileSync(path.join(ROOT, 'src/video-link-batch.js'), 'utf8'))
   && /已恢复重启中断的视频下载任务/.test(outbox));
 const mediaDelivery = fs.readFileSync(path.join(ROOT, 'src/media-delivery.js'), 'utf8');
-ok('QQ 提交前标记成品正在发送', /pending\.status = 'sending';\s*savePending\(\)/.test(mediaDelivery)
+ok('QQ 提交前标记成品正在发送', /pending\.status = 'sending';\s*savePending\(\{ immediate: true \}\)/.test(mediaDelivery)
   && /savePending: savePendingVideoV2/.test(bridge));
 {
   let clock = 1_700_000_000_000;
