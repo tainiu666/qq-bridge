@@ -1,4 +1,4 @@
-// 视频发送板块重构回归（2026-12-27）：回执分类、风控闸门、空回执冷却后补发、不立即重试。
+// 视频发送板块回归：回执分类、风控闸门、空回执默认不自动补发（显式配置才冷却后补发一次）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -71,13 +71,15 @@ test('createMediaRiskGate：空回执触发冷却，waitTurn 等冷却结束，�
   assert.ok(gate.pauseRemaining() > 0);
 });
 
-test('默认冷却 5 分钟、默认无媒体间隔；配置非法值回退', () => {
+test('默认冷却 5 分钟、默认媒体间隔 15 秒；配置非法值回退', () => {
   const gate = createMediaRiskGate({ cfg: {}, now: () => 0, sleep: async () => {}, log() {} });
   assert.equal(gate.riskCooldownMs(), 300_000);
-  assert.equal(gate.mediaGapMs(), 0);
+  assert.equal(gate.mediaGapMs(), 15_000);
   const bad = createMediaRiskGate({ cfg: { socialV2: { qqPacing: { riskCooldownMs: 0, mediaGapMs: -1 } } }, now: () => 0, sleep: async () => {}, log() {} });
   assert.equal(bad.riskCooldownMs(), 300_000);
-  assert.equal(bad.mediaGapMs(), 0);
+  assert.equal(bad.mediaGapMs(), 15_000);
+  const off = createMediaRiskGate({ cfg: { socialV2: { qqPacing: { enabled: false } } }, now: () => 0, sleep: async () => {}, log() {} });
+  assert.equal(off.mediaGapMs(), 0, '显式关闭限速总开关才归零');
 });
 
 const row = (seq, time, author = 2, type = 'text') => ({
@@ -87,7 +89,7 @@ const row = (seq, time, author = 2, type = 'text') => ({
 // 与 test-video-history 同一套覆盖窗口夹具：相对 sentAt=1000 的时间。
 const covered = [row(12, 1004), row(11, 1001), row(10, 993)];
 
-function makeHarness({ histories = [covered.slice(1), covered, covered, covered, covered], first = emptyReceipt, second = { status: 'sent', messageId: 42 }, cooldown = 30_000, mediaGapMs = 0, queue = { enqueue: (_, task) => task() }, gateSleep = null, noGate = false, guardImpl = null } = {}) {
+function makeHarness({ histories = [covered.slice(1), covered, covered, covered, covered], first = emptyReceipt, second = { status: 'sent', messageId: 42 }, cooldown = 30_000, mediaGapMs = 0, queue = { enqueue: (_, task) => task() }, gateSleep = null, noGate = false, guardImpl = null, retryAfterRisk = false } = {}) {
   const submissions = [];
   const sleeps = [];
   let reads = 0;
@@ -95,13 +97,15 @@ function makeHarness({ histories = [covered.slice(1), covered, covered, covered,
   let cleanupCount = 0;
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-send-policy-'));
   tempDirs.push(stateDir);
+  const cfg = { socialV2: { qqPacing: { riskCooldownMs: cooldown, mediaGapMs }, biliVideo: { retryAfterRiskEmptyReceipt: retryAfterRisk } } };
   const gate = createMediaRiskGate({
-    cfg: { socialV2: { qqPacing: { riskCooldownMs: cooldown, mediaGapMs } } },
+    cfg,
     now: () => Date.now(),
     sleep: gateSleep ?? (async ms => { sleeps.push(ms); test.mock.timers.tick(ms); }),
     log() {},
   });
   const sender = createVideoSender({
+    cfg,
     ...(noGate ? {} : { mediaRiskGate: gate }),
     getVideoSelfId: () => '1',
     readVideoHistory: async (group) => {
@@ -130,10 +134,24 @@ function makeHarness({ histories = [covered.slice(1), covered, covered, covered,
   return { sender, gate, submissions, sleeps, reads: () => reads, cleanup: () => cleanupCount };
 }
 
-test('空回执命中风控：冷却期内不立即重试，冷却结束才补发一次并成功', async () => {
+test('空回执命中风控：默认暂停媒体、不查历史、不自动补发', async () => {
   test.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   try {
-    const { sender, gate, submissions, sleeps, cleanup } = makeHarness();
+    const { sender, gate, submissions, reads, cleanup } = makeHarness();
+    const result = await sender.uploadVideoToQQ('group:123', 'original.mp4', {});
+    assert.equal(result.status, 'unconfirmed');
+    assert.equal(result.riskHold, true);
+    assert.equal(submissions.length, 1, '默认不得在风控空回执后自动二次上传');
+    assert.equal(reads(), 0, '默认不查群历史触发补发流程');
+    assert.ok(gate.isPaused(), '空回执后应暂停媒体发送');
+    assert.equal(cleanup(), 1);
+  } finally { test.mock.timers.reset(); }
+});
+
+test('显式开启 retryAfterRiskEmptyReceipt：冷却结束才补发一次并成功', async () => {
+  test.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  try {
+    const { sender, gate, submissions, sleeps, cleanup } = makeHarness({ retryAfterRisk: true });
     const result = await sender.uploadVideoToQQ('group:123', 'original.mp4', {});
     assert.equal(result.status, 'sent');
     assert.equal(result.messageId, 42);
@@ -146,10 +164,10 @@ test('空回执命中风控：冷却期内不立即重试，冷却结束才补�
   } finally { test.mock.timers.reset(); }
 });
 
-test('空回执连续两次仍无回执：只补发一次，返回 riskHold + historyRetried，不第三次提交', async () => {
+test('显式开启重试后连续两次空回执：只补发一次，返回 riskHold + historyRetried，不第三次提交', async () => {
   test.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   try {
-    const { sender, gate, submissions } = makeHarness({ second: emptyReceipt });
+    const { sender, gate, submissions } = makeHarness({ retryAfterRisk: true, second: emptyReceipt });
     const result = await sender.uploadVideoToQQ('group:123', 'original.mp4', {});
     assert.equal(result.status, 'unconfirmed');
     assert.equal(result.riskHold, true);
@@ -186,17 +204,16 @@ test('明确拒绝走降级路径，不触发风控暂停', async () => {
   } finally { test.mock.timers.reset(); }
 });
 
-test('retcode=100 无文案空回执同样进入冷却后补发（与 isQqEmptyReceipt 同源）', async () => {
+test('retcode=100 无文案空回执同样按风控暂停且默认不补发（与 isQqEmptyReceipt 同源）', async () => {
   test.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   try {
-    // 旧网关/旧桩只给 retcode=100，没有 wording 与 error。
     const bare = { status: 'unconfirmed', raw: { status: 'failed', retcode: 100 } };
     const { sender, submissions, gate } = makeHarness({ first: bare });
     const result = await sender.uploadVideoToQQ('group:123', 'original.mp4', {});
-    assert.equal(result.status, 'sent');
-    assert.equal(submissions.length, 2);
-    assert.ok(submissions[1].at - submissions[0].at >= 30_000);
-    assert.equal(gate.pauseRemaining() <= 0, true);
+    assert.equal(result.status, 'unconfirmed');
+    assert.equal(result.riskHold, true);
+    assert.equal(submissions.length, 1);
+    assert.ok(gate.isPaused());
   } finally { test.mock.timers.reset(); }
 });
 
@@ -207,7 +224,7 @@ test('冷却等待发生在会话发送队列之外：同会话文本不被视�
     const waits = [];
     let releaseWait = null;
     const { sender, submissions } = makeHarness({
-      queue,
+      queue, retryAfterRisk: true,
       gateSleep: (ms) => new Promise(resolve => {
         waits.push(ms);
         releaseWait = () => { test.mock.timers.tick(ms); resolve(); };
@@ -269,6 +286,7 @@ test('补发前 guard 抛错：返回 riskHold + retryAt + historyRetried（不�
   try {
     let blocked = false;
     const { sender, gate, submissions } = makeHarness({
+      retryAfterRisk: true,
       guardImpl: () => () => { if (blocked) throw new Error('QQ 账号已变化'); },
       // 首次提交与历史核对期间不拦；进入冷却等待时开始拦（模拟补发前 guard 失败）。
       gateSleep: (ms) => { blocked = true; test.mock.timers.tick(ms); },
@@ -282,28 +300,26 @@ test('补发前 guard 抛错：返回 riskHold + retryAt + historyRetried（不�
   } finally { test.mock.timers.reset(); }
 });
 
-test('无风控闸门时 riskHold 不带 retryAt，提示不承诺冷却后自动补发', async () => {
+test('无风控闸门时空回执默认不自动补发；提示明确不会自动重发', async () => {
   test.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   try {
     const { sender, submissions } = makeHarness({ noGate: true, second: emptyReceipt });
     const result = await sender.uploadVideoToQQ('group:123', 'original.mp4', {});
     assert.equal(result.status, 'unconfirmed');
     assert.equal(result.riskHold, true);
-    assert.equal(result.historyRetried, true);
+    assert.equal(result.historyRetried, undefined);
     assert.equal('retryAt' in result, false);
-    assert.equal(submissions.length, 2);
+    assert.equal(submissions.length, 1);
     const view = videoDeliveryResult(result);
     assert.equal('retryAt' in view, false);
-    assert.match(view.note, /已补发一次仍无回执/);
+    assert.match(view.note, /不会自动重发/);
     assert.doesNotMatch(view.note, /自动补发一次/);
-    // 有 retryAt 但没真正补发（历史核对 possible/unknown、私聊）：只提示已暂停，不承诺自动补发。
     const paused = videoDeliveryResult({ status: 'unconfirmed', riskHold: true, retryAt: 123 });
     assert.match(paused.note, /媒体发送已暂停/);
-    assert.doesNotMatch(paused.note, /自动补发/);
+    assert.match(paused.note, /不会自动补发/);
     assert.equal(paused.retryAt, 123);
-    // 连闸门都没有：停止本次重试。
     const stopped = videoDeliveryResult({ status: 'unconfirmed', riskHold: true });
-    assert.match(stopped.note, /停止本次重试/);
+    assert.match(stopped.note, /不会自动重发/);
     assert.doesNotMatch(stopped.note, /自动补发/);
   } finally { test.mock.timers.reset(); }
 });
@@ -369,6 +385,28 @@ test('槽位内复核连续未通过：有限次后结构化返回失败，不�
   assert.equal(cleanupCount, 1);
 });
 
+test('视频预览/GIF 空回执：不触发发图层自动重试并触发风控暂停', async () => {
+  test.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  try {
+    const gate = createMediaRiskGate({ cfg: { socialV2: { qqPacing: { riskCooldownMs: 30_000, mediaGapMs: 0 } } }, now: () => Date.now(), sleep: async () => {}, log() {} });
+    let previewOpts = null;
+    const sender = createVideoSender({
+      mediaRiskGate: gate,
+      confirmedMessageId: () => null,
+      sendImageToQQ: async (_key, _buf, options) => {
+        previewOpts = options;
+        options.onRiskSignal?.({ status: 'unconfirmed', riskSignal: true, raw: { retcode: 100, wording: 'group message delivery was not confirmed: QQ returned no message receipt' } });
+        return null;
+      },
+    });
+    const result = await sender.sendVideoPreviewToQQ('group:1', Buffer.from('gif'), 'frames', 'fallback');
+    assert.equal(previewOpts.retryOnEmptyReceipt, false, '视频预览必须关闭发图层的空回执自动重试');
+    assert.equal(result.status, 'unconfirmed');
+    assert.equal(result.riskHold, true);
+    assert.ok(gate.isPaused(), '预览空回执也要触发媒体风控冷却');
+  } finally { test.mock.timers.reset(); }
+});
+
 test('两条并发预览也遵守 mediaGapMs：第二条重新等待后再提交', async () => {
   test.mock.timers.enable({ apis: ['Date'], now: 1_500_000 });
   try {
@@ -425,12 +463,12 @@ test('冷却时长上限 1 小时：配置误填超大值被钳制', () => {
   assert.equal(gate.riskCooldownMs(), 3_600_000);
 });
 
-test('同会话并发视频按调用顺序串行：A 未结束前 B 不开始，A 补发成功后才发 B', async () => {
+test('显式开启空回执重试时同会话并发视频串行：A 未结束前 B 不开始，A 补发成功后才发 B', async () => {
   test.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   try {
     const queue = createMessageSendQueue();
     const { sender, submissions, gate } = makeHarness({
-      queue,
+      queue, retryAfterRisk: true,
       first: emptyReceipt,
       second: { status: 'sent', messageId: 42 },
     });

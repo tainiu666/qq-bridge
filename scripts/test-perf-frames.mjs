@@ -64,7 +64,7 @@ function makeDeps({ duration, runner, sent }) {
     deliveryError: () => 'rejected',
     definitelyNotSubmitted: () => false,
     process,
-    cfg: { socialV2: { biliVideo: { gifMaxBytes: 1024, gifSeconds: 3 } } },
+    cfg: { socialV2: { qqPacing: { mediaGapMs: 0 }, biliVideo: { gifMaxBytes: 1024, gifSeconds: 3, fallbackFrames: 3 } } },
     ROOT: root,
     STATE_DIR: stateDir,
     runMediaProcess: runner,

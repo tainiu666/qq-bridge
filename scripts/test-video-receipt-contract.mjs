@@ -127,12 +127,12 @@ function makeRealSender({ baseUrl, histories = [covered.slice(1), covered, cover
   return { sender, gate, submissions, cleanup: () => cleanupCount };
 }
 
-test('真实假 SnowLuma 网关：空回执触发风控冷却，群历史核对后补发一次成功', async () => {
+test('真实假 SnowLuma 网关：空回执触发风控冷却，默认不自动补发', async () => {
   test.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const events = [];
-  const gateway = await startGateway((n) => ({
+  const gateway = await startGateway(() => ({
     status: 200,
-    body: n === 1 ? emptyReceiptBody() : okBody(123),
+    body: emptyReceiptBody(),
   }));
   try {
     const { sender, gate, submissions, cleanup } = makeRealSender({
@@ -140,22 +140,15 @@ test('真实假 SnowLuma 网关：空回执触发风控冷却，群历史核对�
       onGateChange: (state) => events.push({ ...state }),
     });
     const result = await sender.uploadVideoToQQ('group:123', 'original.mp4', {});
-    assert.equal(result.status, 'sent');
-    assert.equal(result.messageId, 123);
-    // POST 共 2 次，且都打到 /send_group_msg。
-    assert.equal(gateway.requests.length, 2);
-    assert.ok(gateway.requests.every((r) => r.method === 'POST' && r.url === '/send_group_msg'));
-    // 第二次请求体是视频段。
-    assert.equal(gateway.requests[1].body.message[0].type, 'video');
-    // 两次提交间隔至少 30000ms（风控冷却）。
-    assert.equal(submissions.length, 2);
-    const gap = submissions[1].at - submissions[0].at;
-    assert.ok(gap >= 30_000, '第二次提交必须等冷却结束，实际间隔 ' + gap);
-    // 闸门在第一次后确实暂停过：onChange 留下 qq-empty-receipt 且 pausedUntil > at。
+    assert.equal(result.status, 'unconfirmed');
+    assert.equal(result.riskHold, true);
+    assert.equal(gateway.requests.length, 1, '默认风控空回执不自动二次上传');
+    assert.equal(gateway.requests[0].method, 'POST');
+    assert.equal(gateway.requests[0].url, '/send_group_msg');
+    assert.equal(submissions.length, 1);
     assert.ok(events.some((e) => e.lastReason === 'qq-empty-receipt' && e.pausedUntil > e.at),
       '闸门应在第一次空回执后暂停，事件：' + JSON.stringify(events));
-    // 最终冷却已结束。
-    assert.equal(gate.pauseRemaining() <= 0, true);
+    assert.equal(gate.pauseRemaining() > 0, true, '默认保持风控冷却，等待人工核对');
     assert.equal(cleanup(), 1);
   } finally {
     await gateway.close();

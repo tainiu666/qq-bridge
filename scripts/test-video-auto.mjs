@@ -245,7 +245,7 @@ test('网关上传后未返回群消息回执，明确提示去重时长，重�
   }, h.cfg);
   await submit(801, bili);
   await until(() => attempts && idle());
-  assert.equal(historyReads, 1);
+  assert.equal(historyReads, 0, '空回执默认不查群历史也不自动补发');
   const ids = [videoSourceId(bili)];
   assert.equal(h.videoDelivery.lookup(key, ids)?.status, 'unconfirmed');
   await submit(802, bili);

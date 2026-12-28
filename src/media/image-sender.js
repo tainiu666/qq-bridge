@@ -1,4 +1,5 @@
 import { resolveMediaFfmpegPath } from '../ffmpeg-path.js';
+import { isQqEmptyReceipt } from '../video-send/receipt.js';
 import { checkGroupMedia, inspectAfterRetry } from './video-history.js';
 
 /**
@@ -143,7 +144,7 @@ export function createImageSender({
     return messageSendQueue.enqueue(key, () => sendImageToQQNow(key, buffer, assertAllowed, options));
   }
 
-  async function sendImageToQQNow(key, buffer, assertAllowed, { gallery = false, onQuiet, onRetry, checkMedia }) {
+  async function sendImageToQQNow(key, buffer, assertAllowed, { gallery = false, onQuiet, onRetry, checkMedia, retryOnEmptyReceipt = true, onRiskSignal }) {
     const m = /^(group|private):(\d+)$/.exec(normalizeConvKeyInput(key));
     if (!m) throw new Error('会话 key 格式应为 group:群号 或 private:QQ号');
     // 2026-11-05 审计修复：发图以前完全绕过暂停闸门（文字停了图还在发）。
@@ -172,7 +173,9 @@ export function createImageSender({
     const submit = () => messageTransport.sendSdk(bot, m[1], m[2], [seg], opts);
     const delivery = await submit();
     if (delivery.status === 'unconfirmed') {
-      if (self) {
+      const riskEmpty = isQqEmptyReceipt(delivery);
+      if (riskEmpty) { try { onRiskSignal?.(delivery); } catch {} }
+      if (self && !(riskEmpty && retryOnEmptyReceipt === false)) {
         const check = await checkGroupMedia({ media: 'image', onQuiet, delivery, group: m[2], self, started,
           ended: Date.now(), priorImages, read: readVideoHistory, guard, delay: historyDelay });
         log('[发图] ' + (gif ? 'GIF' : '图集') + ' 群历史核对结果 ' + check);
@@ -196,7 +199,9 @@ export function createImageSender({
           return null;
         }
       }
-      log('[发图] 没拿到回执/发送后断链，按未知态处理（不重发）：' + String(delivery.error || '回执缺失').slice(0, 90));
+      log('[发图] ' + (riskEmpty && retryOnEmptyReceipt === false
+        ? '空回执疑似风控，按未知态处理（不重试）'
+        : '没拿到回执/发送后断链，按未知态处理（不重发）') + '：' + String(delivery.error || '回执缺失').slice(0, 90));
       return null;
     }
     if (delivery.status !== 'sent') throw deliveryError(delivery);

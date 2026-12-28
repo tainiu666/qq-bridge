@@ -143,3 +143,12 @@ test('GIF 重试未确认时仅复核一次，保留本次重试标记', async t
   assert.equal(retries, 1);
   assert.equal(h.calls.length, 2);
 });
+
+test('视频预览调用显式关闭空回执重试：不查历史、不二次提交，并上报风险信号', async t => {
+  const h = setup(t);
+  let risk = null;
+  assert.equal(await h.sendImageToQQ('group:123', gif, { retryOnEmptyReceipt: false, onRiskSignal: d => { risk = d; } }), null);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.reads(), 0);
+  assert.equal(risk?.status, 'unconfirmed');
+});

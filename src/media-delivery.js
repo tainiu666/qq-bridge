@@ -31,8 +31,8 @@ export function videoDeliveryResult(result, duplicate = false) {
   const note = status === 'failed' && detail ? detail
     : riskHold ? (result.historyRetried
       ? 'QQ 回执为空（疑似媒体风控），已补发一次仍无回执；请先核对会话消息，不会再自动重发。'
-      : Number(result.retryAt) > 0 ? 'QQ 回执为空（疑似媒体风控），媒体发送已暂停；请先核对会话消息。'
-        : 'QQ 回执为空（疑似媒体风控），已停止本次重试；请先核对会话消息。')
+      : Number(result.retryAt) > 0 ? 'QQ 回执为空（疑似媒体风控），媒体发送已暂停且不会自动补发；请先核对会话消息。'
+        : 'QQ 回执为空（疑似媒体风控），不会自动重发；请先核对会话消息。')
       : notes[status];
   return { sendStatus: status, sent: !duplicate && (status === 'sent' || status === 'fallback'),
     duplicate, format, messageId, note, error: detail || undefined,

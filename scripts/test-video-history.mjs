@@ -24,6 +24,8 @@ async function run({ histories = [covered, covered], first = missing, second, ch
   let reads = 0, self = '1', paused = false, cleanup = 0, sentAt;
   const submissions = [];
   const sender = createVideoSender({
+    // 这里回归的是显式开启空回执重试时的历史核对链；默认关闭由 test-video-send-policy 覆盖。
+    cfg: { socialV2: { qqPacing: { mediaGapMs: 0 }, biliVideo: { retryAfterRiskEmptyReceipt: true } } },
     getVideoSelfId: () => self,
     readVideoHistory: async group => {
       assert.equal(group, '123');

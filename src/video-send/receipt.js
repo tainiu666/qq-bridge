@@ -14,6 +14,8 @@ const EMPTY_RECEIPT_RE = /returned no message receipt/i;
 const DEFAULT_RISK_COOLDOWN_MS = 5 * 60 * 1000;
 // 冷却上限 1 小时：配置误填超大值时避免真实链路无限期挂起。
 const MAX_RISK_COOLDOWN_MS = 60 * 60 * 1000;
+// 媒体默认最小间隔：连续上传视频/预览是风控高发场景，未显式关闭限速时默认 15 秒。
+const DEFAULT_MEDIA_GAP_MS = 15 * 1000;
 
 /** QQ 空回执判定：SnowLuma 明确说没有 message receipt 时才算风控信号。 */
 export function isQqEmptyReceipt(delivery) {
@@ -52,7 +54,7 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.m
  * 媒体风控闸门：全视频链路共享一个实例。
  *
  * - trip(reason)：进入冷却（时长取 cfg.socialV2.qqPacing.riskCooldownMs，默认 5 分钟）；
- * - waitTurn()：提交媒体前等待冷却结束与媒体间隔（cfg.socialV2.qqPacing.mediaGapMs，默认 0）；
+ * - waitTurn()：提交媒体前等待冷却结束与媒体间隔（cfg.socialV2.qqPacing.mediaGapMs，默认 15 秒）；
  * - noteOutcome(verdict)：riskSignal 时自动 trip；
  * - initial/onChange：可选持久化（重启后不带着未结束的冷却继续撞风控）。
  */
@@ -66,10 +68,15 @@ export function createMediaRiskGate({ cfg, now = Date.now, sleep = defaultSleep,
     const ms = nonNegative(readCfg()?.socialV2?.qqPacing?.riskCooldownMs, DEFAULT_RISK_COOLDOWN_MS);
     return ms > 0 ? Math.min(ms, MAX_RISK_COOLDOWN_MS) : DEFAULT_RISK_COOLDOWN_MS;
   };
-  const mediaGapMs = () => nonNegative(
-    readCfg()?.socialV2?.qqPacing?.mediaGapMs ?? readCfg()?.socialV2?.biliVideo?.mediaGapMs,
-    0,
-  );
+  const mediaGapMs = () => {
+    const pacing = readCfg()?.socialV2?.qqPacing ?? {};
+    // 显式关闭 qqPacing 时尊重总开关；否则未配置 mediaGapMs 用安全的默认间隔。
+    if (pacing.enabled === false) return 0;
+    return nonNegative(
+      pacing.mediaGapMs ?? readCfg()?.socialV2?.biliVideo?.mediaGapMs,
+      DEFAULT_MEDIA_GAP_MS,
+    );
+  };
   let pausedUntil = 0;
   let lastSubmitAt = 0;
   let lastReason = '';

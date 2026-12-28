@@ -18,9 +18,12 @@ export function createVideoSender(deps) {
   } = deps;
   const riskGate = deps.mediaRiskGate ?? null;
   const waitMediaTurn = async () => { if (riskGate) await riskGate.waitTurn(); };
+  // 空回执是 QQ 媒体风控信号：默认不自动补发，必须人工核对后由用户重新发起。
+  const retryAfterRisk = () => cfg?.socialV2?.biliVideo?.retryAfterRiskEmptyReceipt === true;
 
   async function sendVideoPreviewNow(key, buffer, format, status = 'sent', onQuiet) {
     let retried = false;
+    let riskHold = false;
     try {
       // 等待闸门后在同步段内复核并记账：两个并发预览不会都按旧间隔通过。
       let admitted = false;
@@ -32,12 +35,25 @@ export function createVideoSender(deps) {
         break;
       }
       if (!admitted) return { status: 'failed', format, error: '媒体风控冷却未结束，本次未提交' };
-      const messageId = confirmedMessageId(await sendImageToQQ(key, buffer, { onQuiet, onRetry: () => { retried = true; } }));
+      const messageId = confirmedMessageId(await sendImageToQQ(key, buffer, {
+        onQuiet,
+        onRetry: () => { retried = true; },
+        // 视频预览/GIF 走发图通道，但空回执时不能再触发发图层的自动重试。
+        retryOnEmptyReceipt: false,
+        onRiskSignal: (delivery) => {
+          riskHold = true;
+          try { riskGate?.noteOutcome?.(classifyVideoDelivery(delivery)); } catch {}
+        },
+      }));
       if (messageId !== null) return { status, format, messageId };
     } catch (error) {
       if (!looksLikeUnknownSendError(error)) throw error;
     }
-    return { status: 'unconfirmed', format, ...(retried ? { historyRetried: true } : {}) };
+    return {
+      status: 'unconfirmed', format,
+      ...(retried ? { historyRetried: true } : {}),
+      ...(riskHold ? { riskHold: true, ...(riskGate?.pausedUntil > 0 ? { retryAt: riskGate.pausedUntil } : {}) } : {}),
+    };
   }
 
   /**
@@ -96,7 +112,11 @@ export function createVideoSender(deps) {
     try {
       const ffmpeg = resolveMediaFfmpegPath(cfg);
       const duration = Number(meta.duration) || 0;
-      const stops = duration > 1 ? [0.15, 0.5, 0.85].map((p) => (duration * p).toFixed(2)) : ['0'];
+      // 默认只发 1 张预览帧（可配置 1~3）：视频被拒后连续发多张图也会触发风控。
+      const rawFrames = Math.trunc(Number(cfg?.socialV2?.biliVideo?.fallbackFrames));
+      const frameCount = Number.isFinite(rawFrames) ? Math.min(3, Math.max(1, rawFrames)) : 1;
+      const positions = frameCount === 1 ? [0.5] : frameCount === 2 ? [0.25, 0.75] : [0.15, 0.5, 0.85];
+      const stops = duration > 1 ? positions.map((p) => (duration * p).toFixed(2)) : ['0'];
       const dir = path.join(STATE_DIR, 'bili');
       fs.mkdirSync(dir, { recursive: true });
       const prefix = 'vf-' + crypto.randomUUID();
@@ -239,27 +259,32 @@ export function createVideoSender(deps) {
         attempts++;
         const verdict = classifyVideoDelivery(delivery);
         if (verdict.outcome === 'unconfirmed') {
+          const allowRiskRetry = retryAfterRisk();
           if (verdict.riskSignal) {
             riskHold = true;
             if (riskGate) riskGate.noteOutcome(verdict);
             if (riskGate) retryAt = riskGate.pausedUntil ?? 0;
             log('[video] QQ 空回执（疑似风控）：不立即重试'
-              + (riskGate ? '，媒体发送暂停 ' + Math.ceil(riskGate.pauseRemaining() / 1000) + 's' : ''));
+              + (allowRiskRetry ? '（已显式开启冷却后补发）' : '且默认不自动补发，请人工核对')
+              + (riskGate ? '；媒体发送暂停 ' + Math.ceil(riskGate.pauseRemaining() / 1000) + 's' : ''));
           } else {
             log('[video] QQ 未确认视频送达：' + String(delivery.error || '回执未知').slice(0, 90));
           }
-          if (isFirst && kind === 'group' && started) {
+          // 空回执默认不读历史、不补发：风险信号下任何自动二次上传都可能继续撞风控。
+          if (isFirst && kind === 'group' && started && (!verdict.riskSignal || allowRiskRetry)) {
             const check = await checkGroupMedia({ media: 'video', onQuiet, delivery, group: id, self, started, ended: Date.now(),
               read: deps.readVideoHistory, guard, delay: deps.historyDelay });
             if (check === 'absent') {
               log(riskHold && riskGate
-                ? '[video] 群历史确认未见本号视频：等风控冷却结束后原格式自动补发一次'
+                ? '[video] 群历史确认未见本号视频：等风控冷却结束后原格式补发一次'
                 : '[video] 两次群历史连续覆盖提交时段且未见本号视频，原格式重试一次');
               historyRetry = true;
               if (riskHold && riskGate) retryAt = riskGate.pausedUntil ?? 0;
               continue;
             }
             log(check === 'possible' ? '[video] 历史已有本号视频，不重复发' : '[video] 群历史证据不足，不重发');
+          } else if (isFirst && verdict.riskSignal && !allowRiskRetry) {
+            log('[video] 空回执按风控处理：不查询历史补发，保持 unconfirmed 等待人工核对');
           }
           if (historyRetry && started) {
             const state = await inspectAfterRetry({ media: 'video', onQuiet, group: id, self, started, ended: Date.now(),

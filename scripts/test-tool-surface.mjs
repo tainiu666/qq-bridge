@@ -42,7 +42,7 @@ async function test(name, run) {
 }
 
 async function withBridge(run, config = {}, globals = {}, mode = 'reserved2', files = {}) {
-  const h = await bridgeHarness({ config: { socialV2: { sticker: { enabled: false }, proactive: { enabled: false }, ...config } }, globals, files });
+  const h = await bridgeHarness({ config: { socialV2: { sticker: { enabled: false }, proactive: { enabled: false }, qqPacing: { mediaGapMs: 0 }, ...config } }, globals, files });
   h.setMode(mode);
   const st = h.getSocialV2State(KEY);
   const server = h.startConsoleServer();
@@ -474,7 +474,7 @@ await test('补发首条仍等 QQ 回执时，其他视频仍可从磁盘队列�
     await Promise.race([flushing, new Promise((_, reject) => setTimeout(() => reject(new Error('补发仍未结束')), 10000).unref())]);
     assert.equal(uploads.length, 2, queueLogs.join('\n'));
     assert.deepEqual(JSON.parse(fs.readFileSync(queue, 'utf8')).items, []);
-  }, { biliVideo: { introNote: false } }, {
+  }, { biliVideo: { introNote: false }, qqPacing: { mediaGapMs: 0 } }, {
     console: { log: (message) => { if (/补发|视频|未确认/.test(message)) queueLogs.push(message); }, error() {} },
     makeVideoThumb: async () => '',
     fetch: async (_url, init) => {
