@@ -20,8 +20,15 @@ export function createVideoSender(deps) {
   const waitMediaTurn = async () => { if (riskGate) await riskGate.waitTurn(); };
   // 空回执是 QQ 媒体风控信号：默认不自动补发，必须人工核对后由用户重新发起。
   const retryAfterRisk = () => cfg?.socialV2?.biliVideo?.retryAfterRiskEmptyReceipt === true;
+  // 视频发送总开关：biliVideo.enabled=false 时自动回传、AI 工具、控制台、GIF/预览、裁剪上传全部停掉。
+  const videoSendDisabled = () => cfg?.socialV2?.biliVideo?.enabled === false;
+  const disabledResult = (format = 'video') => {
+    const error = '视频发送已临时关闭（socialV2.biliVideo.enabled=false）';
+    return { status: 'failed', sendStatus: 'failed', sent: false, duplicate: false, format, note: error, error };
+  };
 
   async function sendVideoPreviewNow(key, buffer, format, status = 'sent', onQuiet) {
+    if (videoSendDisabled()) return { status: 'failed', format, error: '视频发送已临时关闭（socialV2.biliVideo.enabled=false）' };
     let retried = false;
     let riskHold = false;
     try {
@@ -45,7 +52,10 @@ export function createVideoSender(deps) {
           try { riskGate?.noteOutcome?.(classifyVideoDelivery(delivery)); } catch {}
         },
       }));
-      if (messageId !== null) return { status, format, messageId };
+      if (messageId !== null) {
+        try { riskGate?.noteOutcome?.({ outcome: 'sent', riskSignal: false }); } catch {}
+        return { status, format, messageId };
+      }
     } catch (error) {
       if (!looksLikeUnknownSendError(error)) throw error;
     }
@@ -85,6 +95,7 @@ export function createVideoSender(deps) {
 
   async function sendVideoToQQ(key, filePath, { urls = [], own, asGif = false, onQuiet, gifOpts = {}, requireAudio = false } = {}) {
     ensurePendingVideoLoaded();
+    if (videoSendDisabled()) return disabledResult(asGif ? 'gif' : 'video');
     const { ids, duplicate } = await prepareVideoDelivery(key, filePath, urls, own);
     if (duplicate) return duplicate;
     if (asGif || ids.some((id) => String(id).startsWith('x-gif:'))) {
@@ -178,6 +189,7 @@ export function createVideoSender(deps) {
   }
 
   async function uploadVideoNow(key, filePath, { requireAudio = false, beforeSubmit, onQuiet } = {}) {
+    if (videoSendDisabled()) return disabledResult('video');
     const sendGuard = captureSendGuard(key, { ai: true });
     const self = deps.getVideoSelfId?.();
     function guard() {
@@ -318,6 +330,7 @@ export function createVideoSender(deps) {
           failure = delivery.error || 'QQ 明确拒绝视频发送';
           break;
         }
+        try { riskGate?.noteOutcome?.({ outcome: 'sent', riskSignal: false }); } catch {}
         return { status: 'sent', format: 'video', messageId: delivery.messageId };
       }
       log('[video] 视频发送明确失败，尝试降级：' + failure.slice(0, 90));

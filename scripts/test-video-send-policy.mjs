@@ -71,6 +71,59 @@ test('createMediaRiskGate：空回执触发冷却，waitTurn 等冷却结束，�
   assert.ok(gate.pauseRemaining() > 0);
 });
 
+test('biliVideo.enabled=false 总开关：视频/GIF/预览/上传均直接失败且不提交', async () => {
+  let sideEffects = 0;
+  const sender = createVideoSender({
+    cfg: { socialV2: { biliVideo: { enabled: false } } },
+    ensurePendingVideoLoaded: () => {},
+    prepareVideoDelivery: async () => { sideEffects++; return { ids: ['id'], duplicate: null }; },
+    videoIdsForFile: async () => { sideEffects++; return ['id']; },
+    videoDelivery: { remember() {} },
+    captureSendGuard: () => { sideEffects++; return () => {}; },
+    messageSendQueue: { enqueue: async () => { sideEffects++; return {}; } },
+    messageTransport: { postOneBot: async () => { sideEffects++; return { status: 'sent', messageId: 1 }; } },
+    sendTrackedVideo: async () => { sideEffects++; return {}; },
+    fs, path, STATE_DIR: os.tmpdir(), log() {},
+  });
+  const v = await sender.sendVideoToQQ('group:1', 'a.mp4', {});
+  assert.equal(v.sendStatus, 'failed');
+  assert.equal(v.sent, false);
+  assert.match(v.note, /视频发送已临时关闭/);
+  const gif = await sender.sendVideoToQQ('group:1', 'a.mp4', { asGif: true });
+  assert.equal(gif.sendStatus, 'failed');
+  assert.equal(gif.format, 'gif');
+  const up = await sender.uploadVideoToQQ('group:1', 'a.mp4', {});
+  assert.equal(up.status, 'failed');
+  const pv = await sender.sendVideoPreviewToQQ('group:1', Buffer.from('gif'), 'gif', 'sent');
+  assert.equal(pv.status, 'failed');
+  assert.match(pv.error, /视频发送已临时关闭/);
+  assert.equal(sideEffects, 0, '总开关关闭时不得进入准备/上传/队列');
+});
+
+test('连续空回执指数退避，成功发送后风控连击清零', () => {
+  let now = 1_000_000;
+  const gate = createMediaRiskGate({
+    cfg: { socialV2: { qqPacing: { riskCooldownMs: 30_000, mediaGapMs: 0 } } },
+    now: () => now, sleep: async () => {}, log() {},
+  });
+  gate.noteOutcome({ outcome: 'unconfirmed', riskSignal: true, reason: 'qq-empty-receipt' });
+  assert.equal(gate.pauseRemaining(), 30_000);
+  assert.equal(gate.riskStreak, 1);
+  now += 30_000;
+  gate.noteOutcome({ outcome: 'unconfirmed', riskSignal: true, reason: 'qq-empty-receipt' });
+  assert.equal(gate.pauseRemaining(), 60_000, '连续第二次空回执应翻倍冷却');
+  now += 60_000;
+  gate.noteOutcome({ outcome: 'unconfirmed', riskSignal: true, reason: 'qq-empty-receipt' });
+  assert.equal(gate.pauseRemaining(), 120_000);
+  gate.noteOutcome({ outcome: 'sent', riskSignal: false });
+  assert.equal(gate.riskStreak, 0, '成功发送后清零');
+  now += 120_000;
+  gate.noteOutcome({ outcome: 'unconfirmed', riskSignal: true, reason: 'qq-empty-receipt' });
+  assert.equal(gate.pauseRemaining(), 30_000, '清零后回到基础冷却');
+  gate.clear();
+  assert.equal(gate.riskStreak, 0, '手动解除也清零');
+});
+
 test('默认冷却 5 分钟、默认媒体间隔 15 秒；配置非法值回退', () => {
   const gate = createMediaRiskGate({ cfg: {}, now: () => 0, sleep: async () => {}, log() {} });
   assert.equal(gate.riskCooldownMs(), 300_000);
